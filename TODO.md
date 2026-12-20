@@ -57,14 +57,42 @@ we walk it in small, test-first steps.
 - [x] Verify on Linux (VM) and macOS (Mac mini): `swift test` green on both,
       CLI run shows the `increment` x3 counterexample with exit code 1
 
+## Second slice: parameters, bounds, guards
+
+Test list, from the tla-ts "types and bounds" and "state and actions" docs:
+
+- [ ] `docs/modeling.md`: top-level declarations are canonical (struct form
+      is future sugar that desugars), bounds table, guard semantics
+- [ ] Action parameters `func deposit(amount: Int)`, also `_ amount` and
+      `by amount` label forms; type annotation required, no defaults
+  - [ ] Compile: `deposit(amount) == balance' = balance + amount`,
+        `Next == \E amount \in -3..3 : deposit(amount)`
+  - [ ] Domains: Int -3..3, Bool `BOOLEAN`, String `{"", "a", "b"}`;
+        several parameters enumerate every combination
+  - [ ] Check: nondeterministic calls over the domain; trace shows the call
+        with argument values, e.g. `deposit(amount: -3)`
+  - [ ] Name collisions: parameter vs. state variable / constant / function
+        / sibling parameter is a semantic error; the same parameter name in
+        different actions is kept as-is; assigning to a parameter errors;
+        invariants take no parameters
+- [ ] Guards and early `return` as enabling conditions (disabled, not
+      stuttering): `guard amount > 0 else { return }`,
+      `if amount <= 0 { return }`, several guards compose, `return` after
+      an assignment ends that path
+- [ ] Bank-transfer example (the tla-ts signboard case): unguarded
+      `transfer(amount: Int)` violates `noOverdraft` in one step with
+      `amount = -3`; the guarded version exhausts with no violation
+- [ ] README supported-scope update; verify on Linux and macOS
+
 ## Swift -> TLA+ language coverage (grow toward tla-ts)
 
-- [ ] Decide the modelling surface: top-level declarations only, or also a
-      `struct` / type that holds state and actions? (Undecided; needs a
-      design note before code.)
-- [ ] Action parameters and nondeterministic inputs (finite domains)
-- [ ] `guard` statements, early `return`, `switch`, `for` / `while` loops
-      (bounded unrolling vs. TLA+ quantification)
+- [x] Decide the modelling surface: top-level declarations are canonical;
+      a `struct` form, if added, desugars into them (docs/modeling.md)
+- [ ] Struct sugar for state + actions, desugaring to top-level declarations
+- [ ] Action parameters and nondeterministic inputs (finite domains) for
+      Int / Bool / String; other types arrive with their own slices
+- [ ] `switch`, `for` / `while` loops (bounded unrolling vs. TLA+
+      quantification); `guard` and early `return` landed in the second slice
 - [ ] Enums (with associated values), optionals, tuples
 - [ ] Arrays, dictionaries, sets: literals, indexing, mutation, iteration;
       map to TLA+ sequences / functions / sets
@@ -82,11 +110,13 @@ we walk it in small, test-first steps.
 ## Types and bounds
 
 - [ ] Full type checking of the subset (today: lightweight inference only)
-- [ ] Bounds annotations so unbounded Int / String domains become finite,
-      mirroring tla-ts "types and bounds"
+- [ ] Narrowing a parameter domain (tla-ts: literal unions; Swift has none,
+      so decide enum raw values vs. bounds annotation in the enum slice).
+      The tla-ts bounds themselves (Int -3..3, Bool, String {"", "a", "b"})
+      landed with action parameters; no CLI flag changes them
 - [ ] Type invariants generated from declared types
-- [ ] Decide how Swift types map to TLA+ sets (Int ranges, Bool, String,
-      enum cases, collections) and document the mapping
+- [ ] Decide how the remaining Swift types map to TLA+ sets (enum cases,
+      collections); Int / Bool / String are documented in docs/modeling.md
 
 ## Temporal properties
 
