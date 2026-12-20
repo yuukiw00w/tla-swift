@@ -654,6 +654,121 @@ func isABag(_ value: Value) -> Bool {
     }
 }
 
+/// The integer counts of a bag-like value; a non-function or a
+/// non-integer count contributes nothing. TLC's Bags Java
+/// overrides are total in this way: `3 (+) EmptyBag` is EmptyBag,
+/// not an evaluation failure (corpus standard/bags).
+func bagCounts(of value: Value) -> [(key: Value, count: Int)] {
+    guard let entries = try? bagEntries(of: value, operatorName: "bag")
+    else { return [] }
+    return entries.compactMap { entry in
+        if case .int(let count) = entry.value {
+            return (entry.key, count)
+        }
+        return nil
+    }
+}
+
+/// The counts of a function value for the Bags infix operators.
+/// Both operands must be functions; for `(+)` they must be bags
+/// (positive integer counts). Anything else is an evaluation
+/// failure in TLC's override, not EmptyBag (the corpus cases
+/// named `... = EmptyBag` record that failure).
+func bagOperandCounts(
+    _ value: Value, operatorName: String, side: String,
+    requireBag: Bool
+) throws(TLAError) -> [(key: Value, count: Int)] {
+    let entries: [DictionaryEntry]
+    do {
+        entries = try bagEntries(of: value, operatorName: operatorName)
+    } catch {
+        throw TLAError.evaluation(
+            message: "The \(side) argument of \(operatorName) should "
+                + "be a bag, but instead it is: \(value)")
+    }
+    var counts: [(key: Value, count: Int)] = []
+    for entry in entries {
+        guard case .int(let count) = entry.value,
+              !requireBag || count > 0 else {
+            throw TLAError.evaluation(
+                message: "The \(side) argument of \(operatorName) "
+                    + "should be a bag, but instead it is: \(value)")
+        }
+        counts.append((entry.key, count))
+    }
+    return counts
+}
+
+/// `B1 (+) B2` (sign 1) and `B1 (-) B2` (sign -1). `(+)` requires
+/// bags and crashes on 32-bit overflow; `(-)` requires functions,
+/// wraps on overflow, and drops non-positive results.
+func bagCombine(
+    _ left: Value, _ right: Value, sign: Int
+) throws(TLAError) -> Value {
+    let symbol = sign > 0 ? "(+)" : "(-)"
+    var totals = try bagOperandCounts(
+        left, operatorName: symbol, side: "first",
+        requireBag: sign > 0)
+    for (key, count) in try bagOperandCounts(
+        right, operatorName: symbol, side: "second",
+        requireBag: sign > 0) {
+        if let index = totals.firstIndex(where: { valuesEqual($0.key, key) }) {
+            if sign > 0 {
+                let combined = totals[index].count
+                    .addingReportingOverflow(count)
+                guard !combined.overflow,
+                      combined.partialValue <= Int(Int32.max) else {
+                    throw TLAError.evaluation(
+                        message: "Overflow when computing (+) of bags")
+                }
+                totals[index].count = combined.partialValue
+            } else {
+                // 32-bit wrap, as in TLC: a wrapped-negative
+                // result drops the key.
+                totals[index].count = Int(Int32(
+                    truncatingIfNeeded: totals[index].count - count))
+            }
+        } else if sign > 0 {
+            totals.append((key, count))
+        }
+    }
+    return .dictionary(totals.filter { $0.count > 0 }.map {
+        DictionaryEntry(key: $0.key, value: .int($0.count))
+    })
+}
+
+/// `B1 \sqsubseteq B2`: both operands must be functions with
+/// integer counts; every positive count of B1 is at most the
+/// copies in B2.
+func isSubBag(_ left: Value, of right: Value) throws(TLAError) -> Bool {
+    let leftCounts = try bagOperandCounts(
+        left, operatorName: "\\sqsubseteq", side: "first",
+        requireBag: false)
+    let rightCounts = try bagOperandCounts(
+        right, operatorName: "\\sqsubseteq", side: "second",
+        requireBag: false)
+    for (key, count) in leftCounts where count > 0 {
+        let copies = rightCounts.first(where: { valuesEqual($0.key, key) })?.count ?? 0
+        if count > copies { return false }
+    }
+    return true
+}
+
+/// `SubBag(B)`: every subbag of B.
+func subBags(of value: Value) -> Value {
+    var bags: [[DictionaryEntry]] = [[]]
+    for (key, count) in bagCounts(of: value) where count > 0 {
+        bags = bags.flatMap { prefix in
+            (0...count).map { copies in
+                copies == 0
+                    ? prefix
+                    : prefix + [DictionaryEntry(key: key, value: .int(copies))]
+            }
+        }
+    }
+    return .set(canonicalSetElements(bags.map(Value.dictionary)))
+}
+
 // MARK: - Randomization
 
 /// RandomSubset / RandomSetOfSubsets pick deterministically here:

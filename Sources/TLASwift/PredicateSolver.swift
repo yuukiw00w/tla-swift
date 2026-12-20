@@ -638,6 +638,26 @@ struct PredicateSolver {
                 message: "UNCHANGED cannot appear in Init"
             )
         }
+        if case .arrayLiteral(let elements) = operand.kind,
+           elements.count > 1 {
+            // UNCHANGED <<x, x + 1>> is the conjunction of the
+            // element constraints.
+            let conjunction = elements.dropFirst().reduce(
+                Expr(.unchanged(elements[0]), line: operand.line)
+            ) { result, element in
+                Expr(
+                    .binary(
+                        .and, result,
+                        Expr(.unchanged(element), line: element.line)
+                    ),
+                    line: element.line
+                )
+            }
+            return try solve(
+                conjunction, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+        }
         let names = try unchangedVariables(
             operand, environment: environment, bound: bound
         )
@@ -1215,6 +1235,12 @@ struct PredicateSolver {
                 .letIn(bindings: parameterized, body: result),
                 line: expression.line
             )
+        case .label(_, let body):
+            return rewriteTargets(body, bound: bound)
+        case .subexpression(let base, let selector):
+            let selected = try selectSubexpression(
+                base: base, selector: selector, operators: operators)
+            return rewriteTargets(selected, bound: bound)
         default:
             return expression
         }
@@ -1528,7 +1554,8 @@ struct PredicateSolver {
         case .enabled(let inner):
             return Expr(.enabled(transform(inner)), line: line)
         case .quantified, .setBuilder, .functionConstructor, .choose,
-             .letIn, .lambda, .actionBox, .actionDiamond, .fairness:
+             .letIn, .lambda, .actionBox, .actionDiamond, .fairness,
+             .label, .subexpression:
             // Handled by the caller, which knows the shadowing.
             return expression
         }
@@ -1588,7 +1615,8 @@ struct PredicateSolver {
             return [body, subscriptExpression]
         case .fairness(_, let subscriptExpression, let action):
             return [subscriptExpression, action]
-        case .lambda(_, let body):
+        case .lambda(_, let body), .label(_, let body),
+             .subexpression(let body, _):
             return [body]
         }
     }

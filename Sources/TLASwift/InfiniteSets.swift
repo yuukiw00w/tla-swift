@@ -43,6 +43,8 @@ func infiniteSetMembership(
     _ element: Value, in set: InfiniteSet
 ) throws(TLAError) -> Bool {
     switch set {
+    case .any:
+        return true
     case .interval(let low, let high):
         guard case .int(let value) = element else {
             throw TLAError.evaluation(
@@ -190,6 +192,8 @@ func valueMembership(_ element: Value, in set: Value) throws(TLAError) -> Bool {
 /// guessed (a documented deviation risk, pinned by corpus tests).
 func infiniteSubsetValues(_ left: Value, _ right: Value) throws(TLAError) -> Bool {
     if valuesEqual(left, right) { return true }
+    if right == .infiniteSet(.any) { return true }
+    if left == .infiniteSet(.any) { return false }
     if case .set(let elements) = left {
         for element in elements {
             if try !valueMembership(element, in: right) { return false }
@@ -248,7 +252,7 @@ func infiniteSubsetValues(_ left: Value, _ right: Value) throws(TLAError) -> Boo
             return try infiniteSubsetValues(codomain, rightCodomain)
         }
         return false
-    case .int, .string, .recordSet, .interval:
+    case .int, .string, .recordSet, .interval, .any:
         return false
     }
 }

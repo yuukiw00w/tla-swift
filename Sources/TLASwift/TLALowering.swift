@@ -22,6 +22,7 @@ struct TLAConfig {
     var postconditions: [String] = []
     var view: String?
     var symmetry: String?
+    var alias: String?
     var constants: [(name: String, value: Expr)] = []
     var checkDeadlock: Bool?
 }
@@ -93,6 +94,11 @@ func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
                 throw parser.error("the .cfg gives VIEW more than once")
             }
             config.view = try parser.expectIdentifier().name
+        case "ALIAS":
+            guard config.alias == nil else {
+                throw parser.error("the .cfg gives ALIAS more than once")
+            }
+            config.alias = try parser.expectIdentifier().name
         default:
             throw parser.error("\(keyword) in a .cfg is not supported yet")
         }
@@ -145,7 +151,8 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     // Bags.
     "IsABag": 1...1, "BagToSet": 1...1, "SetToBag": 1...1,
     "BagUnion": 1...1, "BagCardinality": 1...1, "CopiesIn": 2...2,
-    "BagIn": 2...2, "BagOfAll": 2...2,
+    "BagIn": 2...2, "BagOfAll": 2...2, "SubBag": 1...1,
+    "TLCEval": 1...1,
     // Randomization.
     "RandomSubset": 2...2, "RandomSetOfSubsets": 3...3,
     "RandomElement": 1...1,
@@ -154,7 +161,7 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
 ]
 
 private let tlaBuiltinIdentifiers: Set<String> = [
-    "Nat", "Int", "STRING",
+    "Nat", "Int", "STRING", "Any",
     // TLCExt / Bags / _Possible state-level identifiers.
     "Trace", "CounterExample", "EmptyBag", "_Counts",
 ]
@@ -212,7 +219,7 @@ private func checkTLAImpl(
 }
 
 private struct TLALowering {
-    let module: TLAModule
+    var module: TLAModule
     let config: TLAConfig?
     var definitions: [String: TLAModule.Definition] = [:]
     var constantValues: [String: Value] = [:]
@@ -230,7 +237,90 @@ private struct TLALowering {
         .semantic(line: line, message: message)
     }
 
+    /// INSTANCE expansion: a bare instance of a standard module
+    /// is an EXTENDS; a named one makes its operators available
+    /// qualified (`M!BagIn`, dispatched to the builtin by suffix).
+    /// An instance of an inner module generates one definition
+    /// per inner definition, qualified by the instance name when
+    /// named, with WITH substitutions and inner references
+    /// rewritten. There is no module loading: instantiating a
+    /// module that is neither standard nor inner is an error.
+    mutating func expandInstances() throws(TLAError) {
+        for instance in module.instances {
+            if tlaStandardModules.contains(instance.module) {
+                if instance.name == nil,
+                   !module.extends.contains(instance.module) {
+                    module.extends.append(instance.module)
+                }
+                continue
+            }
+            guard let inner = module.innerModules[instance.module] else {
+                throw semanticError(
+                    "INSTANCE \(instance.module): no such module "
+                        + "(only standard modules and inner modules "
+                        + "can be instantiated; there is no module "
+                        + "loading yet)",
+                    line: instance.line
+                )
+            }
+            for name in inner.extends
+            where tlaStandardModules.contains(name)
+                && !module.extends.contains(name) {
+                module.extends.append(name)
+            }
+            let prefix = instance.name.map { "\($0)!" } ?? ""
+            let innerNames = Set(inner.definitions.map(\.name))
+            for definition in inner.definitions {
+                var body = substituting(
+                    definition.body,
+                    assignments: instance.substitutions
+                        + innerNames.map {
+                            (name: $0, value: Expr(
+                                .identifier(prefix + $0),
+                                line: definition.line))
+                        }
+                )
+                body = renamingCalls(
+                    body, names: innerNames, prefix: prefix)
+                // Priming a substituted expression (`v <- x + 1`,
+                // body `v' = 1`) is an evaluation failure in TLC.
+                for substitution in instance.substitutions {
+                    if case .identifier = substitution.value.kind {
+                        continue
+                    }
+                    if containsPrimedName(
+                        definition.body, name: substitution.name) {
+                        body = Expr(
+                            .trap(
+                                "primed substituted expression "
+                                    + "'\(substitution.name)'"),
+                            line: definition.line)
+                    }
+                }
+                var generated = TLAModule.Definition(
+                    name: prefix + definition.name,
+                    parameters: definition.parameters,
+                    body: body, line: definition.line,
+                    operatorParameters: definition.operatorParameters
+                )
+                generated.operatorParameters = definition.operatorParameters
+                module.definitions.append(generated)
+            }
+        }
+    }
+
+    func containsPrimedName(_ expression: Expr, name: String) -> Bool {
+        if case .prime(let inner) = expression.kind,
+           case .identifier(let primed) = inner.kind, primed == name {
+            return true
+        }
+        return children(of: expression).contains {
+            containsPrimedName($0, name: name)
+        }
+    }
+
     mutating func lower() throws(TLAError) -> AnalyzedModel {
+        try expandInstances()
         for name in module.extends where !tlaStandardModules.contains(name) {
             throw semanticError(
                 "EXTENDS \(name) is not supported yet (standard modules "
@@ -465,6 +555,21 @@ private struct TLALowering {
             allOperators: allOperators
         )
         model.postconditions = postconditions
+        if let aliasName = config?.alias {
+            if let definition = definitions[aliasName],
+               definition.parameters.isEmpty {
+                model.aliasExpression = definition.body
+            } else if module.constants.contains(aliasName) {
+                // ALIAS naming a constant: TLC shows the state plus
+                // _ALIASEvalError (corpus checker/alias).
+                model.aliasExpression = Expr(
+                    .trap("ALIAS '\(aliasName)' is not an operator"),
+                    line: 0)
+            } else {
+                throw semanticError(
+                    ".cfg ALIAS '\(aliasName)' is not defined in the module")
+            }
+        }
         model.viewName = viewName
         model.symmetryPermutations = symmetryPermutations
         return model
@@ -738,6 +843,8 @@ private struct TLALowering {
                 || module.constants.contains(name)
                 || definitions[name] != nil
                 || tlaBuiltinIdentifiers.contains(name)
+                || tlaBuiltinIdentifiers.contains(
+                    String(name.split(separator: "!").last ?? ""))
                 || name == "@" else {
                 throw semanticError(
                     "unknown name '\(name)'", line: expression.line
@@ -760,7 +867,9 @@ private struct TLALowering {
                         line: expression.line
                     )
                 }
-            } else if let arity = tlaBuiltinOperators[name] {
+            } else if let arity = tlaBuiltinOperators[name]
+                ?? tlaBuiltinOperators[
+                    String(name.split(separator: "!").last ?? "")] {
                 guard arity.contains(arguments.count) else {
                     throw semanticError(
                         "'\(name)' takes \(arity.lowerBound) argument(s), "
@@ -871,6 +980,12 @@ private struct TLALowering {
                 body, bound: bound.union(binder.boundNames),
                 boundOperators: boundOperators
             )
+        case .label(_, let body):
+            try validate(
+                body, bound: bound, boundOperators: boundOperators)
+        case .subexpression(let base, _):
+            try validate(
+                base, bound: bound, boundOperators: boundOperators)
         case .lambda(let parameters, let body):
             try checkRebinding(parameters, line: expression.line)
             try validate(
@@ -880,18 +995,24 @@ private struct TLALowering {
         case .letIn(let bindings, let body):
             try checkRebinding(bindings.map(\.name), line: expression.line)
             let names = bound.union(bindings.map(\.name))
+            // LET operators are callable in the body and in each
+            // other's values (LET RECURSIVE sum(_) sum(n) == ...).
+            var letOperators = boundOperators
+            for binding in bindings where !binding.parameters.isEmpty {
+                letOperators[binding.name] = binding.parameters.count
+            }
             for binding in bindings {
                 try validate(
                     binding.value,
                     bound: names.union(binding.parameters).subtracting(
                         binding.operatorParameters.keys
                     ),
-                    boundOperators: boundOperators.merging(
+                    boundOperators: letOperators.merging(
                         binding.operatorParameters
                     ) { _, new in new }
                 )
             }
-            try validate(body, bound: names, boundOperators: boundOperators)
+            try validate(body, bound: names, boundOperators: letOperators)
         case .enabled(let action):
             switch action.kind {
             case .always, .eventually, .leadsTo, .fairness:
@@ -981,7 +1102,8 @@ private struct TLALowering {
             return [body, subscriptExpression]
         case .fairness(_, let subscriptExpression, let action):
             return [subscriptExpression, action]
-        case .lambda(_, let body):
+        case .lambda(_, let body), .label(_, let body),
+             .subexpression(let body, _):
             return [body]
         }
     }
@@ -1057,6 +1179,13 @@ private struct TLALowering {
                 result = substitutingCalls(result, bindings: parameterized)
             }
             return try expanded(result, depth: depth + 1)
+        case .label(_, let body):
+            return try expanded(body, depth: depth + 1)
+        case .subexpression(let base, let selector):
+            let operators = definitionOperators()
+            let selected = try selectSubexpression(
+                base: base, selector: selector, operators: operators)
+            return try expanded(selected, depth: depth + 1)
         default:
             return expression
         }
@@ -1302,11 +1431,8 @@ private struct TLALowering {
             }
             throw error
         }
-        guard !solutions.isEmpty else {
-            throw semanticError(
-                "no initial state satisfies Init", line: initExpr.line
-            )
-        }
+        // An unsatisfiable Init is not an error in TLC: the search
+        // succeeds with zero initial states (corpus checker/init).
         var states: [[Value]] = []
         var seen: Set<[Value]> = []
         for solution in solutions {
@@ -1631,15 +1757,13 @@ private struct TLALowering {
                 )
             }
             try checkFiniteDomains(in: builder.primeConstraints)
+            // Assigning and leaving UNCHANGED the same variable is
+            // not an error in TLC (it warns): the UNCHANGED filters
+            // the successors to those where the assigned value
+            // equals the current one. Route it through the solver
+            // as a prime constraint.
             let conflicting = builder.unchanged.filter {
                 builder.assignments[$0] != nil
-            }
-            guard conflicting.isEmpty else {
-                throw semanticError(
-                    "an action both assigns and leaves UNCHANGED "
-                        + conflicting.sorted().joined(separator: ", "),
-                    line: body.line
-                )
             }
             var path = ActionPath()
             path.guards = builder.guards
@@ -1647,8 +1771,17 @@ private struct TLALowering {
                 builder.assignments[name].map { (name: name, value: $0) }
             }
             path.primeConstraints = builder.primeConstraints
+            if !conflicting.isEmpty {
+                let operand = conflicting.count == 1
+                    ? Expr(.identifier(conflicting.first!), line: body.line)
+                    : Expr(.arrayLiteral(conflicting.sorted().map {
+                        Expr(.identifier($0), line: body.line)
+                    }), line: body.line)
+                path.primeConstraints.append(
+                    Expr(.unchanged(operand), line: body.line))
+            }
             path.unchangedNames = module.variables.filter {
-                builder.unchanged.contains($0)
+                builder.unchanged.contains($0) && !conflicting.contains($0)
             }
             return path
         }
@@ -1718,12 +1851,39 @@ private struct TLALowering {
             )
             return thenBuilders + elseBuilders
         case .unchanged(let inner):
-            let names = try unchangedNames(inner, line: conjunct.line)
-            return builders.map { builder in
-                var builder = builder
-                builder.unchanged.formUnion(names)
-                return builder
+            if let names = try? unchangedNames(inner, line: conjunct.line) {
+                return builders.map { builder in
+                    var builder = builder
+                    builder.unchanged.formUnion(names)
+                    return builder
+                }
             }
+            // UNCHANGED e for a general e is e' = e, a relational
+            // constraint the predicate solver filters successors by
+            // (UNCHANGED 1 is vacuous; UNCHANGED Id(x) drops the
+            // successors where x changed).
+            return addingPrimeConstraint(expanded, to: builders)
+        case .quantified(true, let binders, let body):
+            // A universal conjunct over a finite domain is the
+            // conjunction of its instances (\A i \in 1..2 :
+            // UNCHANGED x).
+            var result = builders
+            for combination in try binderCombinations(
+                binders, environment: constantValues,
+                operators: definitionOperators(), depth: 0
+            ) {
+                let assignments = combination.map {
+                    (name: $0.name, value: Expr(.literal($0.value), line: conjunct.line))
+                }
+                result = try processConjuncts(
+                    try flatten(
+                        substituting(body, assignments: assignments),
+                        operator: .and
+                    ),
+                    into: result
+                )
+            }
+            return result
         case .binary(.equal, let left, let right):
             if let assignment = primedAssignment(left: left, right: right) {
                 return try addingAssignment(assignment, to: builders, line: conjunct.line)
@@ -1779,6 +1939,14 @@ private struct TLALowering {
            case .identifier(let name) = inner.kind,
            variableNames.contains(name) {
             return [name]
+        }
+        if case .unchanged(let inner) = expression.kind {
+            // UNCHANGED e determines the variables e mentions
+            // (e' = e), as far as successor construction cares.
+            var calls: Set<String> = []
+            var identifiers: Set<String> = []
+            collectNames(in: inner, calls: &calls, identifiers: &identifiers)
+            return identifiers.intersection(variableNames)
         }
         if let expanded = try? expanded(expression),
            expanded != expression {
@@ -1858,6 +2026,13 @@ private struct TLALowering {
             case .unchanged(let inner):
                 if let names = try? unchangedNames(inner, line: expr.line) {
                     determined.formUnion(names)
+                } else {
+                    var calls: Set<String> = []
+                    var identifiers: Set<String> = []
+                    collectNames(
+                        in: inner, calls: &calls, identifiers: &identifiers)
+                    determined.formUnion(
+                        identifiers.intersection(variableNames))
                 }
             case .quantified(_, _, let body):
                 walk(body, spine: false, depth: depth + 1)
@@ -1922,14 +2097,26 @@ private struct TLALowering {
         }
     }
 
+    /// The variable a name denotes, expanding parameterless
+    /// definitions (`V == x`, so `V'` assigns x).
+    func resolveVariableName(_ name: String, depth: Int = 0) -> String? {
+        if variableNames.contains(name) { return name }
+        guard depth < 100,
+              let definition = definitions[name],
+              definition.parameters.isEmpty,
+              case .identifier(let inner) = definition.body.kind
+        else { return nil }
+        return resolveVariableName(inner, depth: depth + 1)
+    }
+
     func primedAssignment(
         left: Expr, right: Expr
     ) -> [(name: String, value: Expr)]? {
         guard case .prime(let primed) = left.kind,
               !containsPrime(right) else { return nil }
         if case .identifier(let name) = primed.kind,
-           variableNames.contains(name) {
-            return [(name, right)]
+           let variable = resolveVariableName(name) {
+            return [(variable, right)]
         }
         if case .arrayLiteral(let primedElements) = primed.kind,
            case .arrayLiteral(let values) = right.kind,
@@ -1937,9 +2124,9 @@ private struct TLALowering {
             var assignments: [(name: String, value: Expr)] = []
             for (element, value) in zip(primedElements, values) {
                 guard case .identifier(let name) = element.kind,
-                      variableNames.contains(name),
+                      let variable = resolveVariableName(name),
                       !containsPrime(value) else { return nil }
-                assignments.append((name, value))
+                assignments.append((variable, value))
             }
             return assignments
         }
@@ -1956,11 +2143,22 @@ private struct TLALowering {
             for assignment in assignments {
                 if let existing = builder.assignments[assignment.name],
                    existing != assignment.value {
-                    throw semanticError(
-                        "an action assigns '\(assignment.name)' twice "
-                            + "with different values",
+                    // Assigning twice with different values is a
+                    // filter, not an error: \A v \in {1, 2} :
+                    // x' = v has no successor (deadlock in TLC).
+                    builder.primeConstraints.append(Expr(
+                        .binary(
+                            .equal,
+                            Expr(
+                                .prime(Expr(
+                                    .identifier(assignment.name),
+                                    line: line)),
+                                line: line),
+                            assignment.value
+                        ),
                         line: line
-                    )
+                    ))
+                    continue
                 }
                 builder.assignments[assignment.name] = assignment.value
             }
@@ -1978,21 +2176,21 @@ private struct TLALowering {
         }
     }
 
+    /// The variables an UNCHANGED operand lists, expanding
+    /// definitions recursively (`UNCHANGED c` where
+    /// `c == <<a, y>>` and `a == x`). Throws for a general
+    /// expression, which the caller treats as `e' = e`.
     func unchangedNames(_ expression: Expr, line: Int) throws(TLAError) -> [String] {
         let expanded = try expanded(expression)
         switch expanded.kind {
         case .identifier(let name) where variableNames.contains(name):
             return [name]
         case .arrayLiteral(let elements):
-            return try elements.map { (element) throws(TLAError) in
-                guard case .identifier(let name) = element.kind,
-                      variableNames.contains(name) else {
-                    throw semanticError(
-                        "UNCHANGED must list variables", line: line
-                    )
-                }
-                return name
+            var names: [String] = []
+            for element in elements {
+                names += try unchangedNames(element, line: line)
             }
+            return names
         default:
             throw semanticError("UNCHANGED must list variables", line: line)
         }

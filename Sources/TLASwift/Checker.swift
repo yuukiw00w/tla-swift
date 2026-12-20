@@ -36,9 +36,7 @@ struct StateGraph {
         while let index = current {
             steps.append(TraceStep(
                 action: parentCalls[index],
-                state: zip(model.variables, states[index]).map {
-                    VariableValue(name: $0.name, value: $1)
-                }
+                state: displayState(states[index], model: model)
             ))
             current = parents[index]
         }
@@ -50,10 +48,61 @@ struct StateGraph {
     ) -> TraceStep {
         TraceStep(
             action: action,
-            state: zip(model.variables, states[nodeIndex]).map {
-                VariableValue(name: $0.name, value: $1)
-            }
+            state: displayState(states[nodeIndex], model: model)
         )
+    }
+}
+
+/// A state as shown in a trace: the variables, unless a `.cfg
+/// ALIAS` record replaces them with its fields (TLC semantics).
+/// A non-record alias is ignored; an alias that fails to evaluate
+/// leaves the state and adds `_ALIASEvalError`. A `_format` field
+/// formats the other fields with `%s` placeholders.
+func displayState(
+    _ state: [Value], model: AnalyzedModel
+) -> [VariableValue] {
+    let plain = zip(model.variables, state).map {
+        VariableValue(name: $0.name, value: $1)
+    }
+    guard let alias = model.aliasExpression else { return plain }
+    var environment = model.constantValues
+    for (variable, value) in zip(model.variables, state) {
+        environment[variable.name] = value
+    }
+    do {
+        let value = try evaluate(
+            alias, environment: environment,
+            operators: model.operatorsByName,
+            variables: model.variables.map(\.name)
+        )
+        guard case .dictionary(let entries) = value,
+              entries.allSatisfy({
+                  if case .string = $0.key { return true }
+                  return false
+              }) else { return plain }
+        if let format = entries.first(where: {
+            $0.key == .string("_format")
+        }), case .string(let template) = format.value {
+            var text = template
+            for entry in entries where entry.key != .string("_format") {
+                if let range = text.range(of: "%s") {
+                    text.replaceSubrange(
+                        range, with: tlaToString(entry.value))
+                }
+            }
+            return [VariableValue(name: "_format", value: .string(text))]
+        }
+        return entries.map { entry in
+            guard case .string(let field) = entry.key else {
+                return VariableValue(name: "\(entry.key)", value: entry.value)
+            }
+            return VariableValue(name: field, value: entry.value)
+        }
+    } catch {
+        return plain + [VariableValue(
+            name: "_ALIASEvalError",
+            value: .string("\(error)")
+        )]
     }
 }
 
@@ -334,9 +383,7 @@ private func runCheckSearch(
         TLCRuntime.shared.generatedStates += 1
         let initialTrace = [TraceStep(
             action: nil,
-            state: zip(model.variables, initialState).map {
-                VariableValue(name: $0.name, value: $1)
-            }
+            state: displayState(initialState, model: model)
         )]
         let initialIdentity = identity(of: initialState)
         if let crash = initialIdentity.crash {
@@ -444,9 +491,7 @@ private func runCheckSearch(
                         var trace = graph.traceSteps(to: frontier, model: model)
                         trace.append(TraceStep(
                             action: step.call,
-                            state: zip(model.variables, successor).map {
-                                VariableValue(name: $0.name, value: $1)
-                            }
+                            state: displayState(successor, model: model)
                         ))
                         return trace
                     }

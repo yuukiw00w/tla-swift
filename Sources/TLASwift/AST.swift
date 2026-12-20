@@ -161,6 +161,9 @@ enum BinaryOperator: Equatable, Sendable {
     /// TLC.tla function operators: `a :> b` is the singleton
     /// function, `f @@ g` is f overriding g.
     case singletonFunction, functionMerge
+    /// Exponentiation `a ^ b` (Integers/Naturals) and the Bags
+    /// infix operators `(+)`, `(-)`, `\sqsubseteq`.
+    case power, bagCup, bagDiff, subBag
 
     var precedence: Int {
         switch self {
@@ -175,6 +178,10 @@ enum BinaryOperator: Equatable, Sendable {
             return 5
         case .multiply, .divide, .remainder, .tlaDivide, .tlaRemainder:
             return 6
+        case .power:
+            return 7
+        case .bagCup, .bagDiff, .subBag:
+            return 5
         case .singletonFunction, .functionMerge:
             return 5
         }
@@ -212,6 +219,10 @@ enum BinaryOperator: Equatable, Sendable {
         case .tlaRemainder: return "%"
         case .singletonFunction: return ":>"
         case .functionMerge: return "@@"
+        case .power: return "^"
+        case .bagCup: return "(+)"
+        case .bagDiff: return "(-)"
+        case .subBag: return "\\sqsubseteq"
         }
     }
 }
@@ -330,6 +341,12 @@ struct Expr: Equatable, Sendable {
         /// (`SelectSeq(s, LAMBDA e : ...)`). It is not a value: it
         /// only appears as an argument, where the callee binds it.
         case lambda(parameters: [String], body: Expr)
+        /// `lab:: expr`: a label, transparent to evaluation.
+        case label(name: String, body: Expr)
+        /// `A!1` / `A!lab`: a subexpression reference into a
+        /// definition's body (1-based conjunct/disjunct index, or
+        /// a label name).
+        case subexpression(base: Expr, selector: String)
     }
 
     let kind: Kind

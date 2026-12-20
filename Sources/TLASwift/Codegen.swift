@@ -496,6 +496,12 @@ private func print(
     case .lambda(let parameters, let body):
         return "LAMBDA " + parameters.joined(separator: ", ") + " : "
             + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+    case .label(let name, let body):
+        return "\(name):: "
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+    case .subexpression(let base, let selector):
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false)
+            + "!" + selector
     case .enabled(let inner):
         return "ENABLED ("
             + print(inner, types: types, parentPrecedence: 0, isRightChild: false)
@@ -578,7 +584,8 @@ private func isAssociative(_ binaryOperator: BinaryOperator) -> Bool {
     case .subtract, .divide, .remainder, .less, .lessOrEqual, .greater,
         .greaterOrEqual, .equal, .notEqual, .implies, .iff, .membership,
         .notMembership, .subsetEq, .setMinus, .range, .product,
-        .tlaDivide, .tlaRemainder, .singletonFunction: return false
+        .tlaDivide, .tlaRemainder, .singletonFunction, .power, .bagCup,
+        .bagDiff, .subBag: return false
     }
 }
 
@@ -743,7 +750,8 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
             return expressionUsesNull(action)
         case .trap:
             return false
-        case .lambda(_, let body):
+        case .lambda(_, let body), .label(_, let body),
+             .subexpression(let body, _):
             return expressionUsesNull(body)
         }
     }
@@ -863,7 +871,7 @@ private func primed(
         case .quantified, .setBuilder, .functionConstructor, .functionSet,
              .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
              .unchanged, .always, .eventually, .leadsTo, .actionBox,
-             .actionDiamond, .fairness, .trap, .lambda, .enabled:
+             .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
             // TLA+ frontend constructs never reach a Swift step
             // predicate; leave them as written.
             return inner

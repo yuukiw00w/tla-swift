@@ -186,7 +186,7 @@ struct Slice12Tests {
         #expect(violation.trace.first?.state.first?.value == Value.int(2))
     }
 
-    @Test func initUnboundedOrUndeterminedErrors() {
+    @Test func initUnboundedOrUndeterminedErrors() throws {
         // No finite domain: a clear semantic error, not a hang or a
         // silently chosen value.
         #expect(throws: TLAError.self) {
@@ -207,12 +207,14 @@ struct Slice12Tests {
                 Next == x' = x
                 """))
         }
-        #expect(throws: TLAError.self) {
-            try checkTLA(source: module("""
-                Init == x \\in {}
-                Next == x' = x
-                """))
-        }
+        // An unsatisfiable Init is not an error in TLC: zero
+        // initial states, success (corpus checker/init, nineteenth
+        // slice; this expectation previously pinned our error).
+        let empty = try checkTLA(source: module("""
+            Init == x \\in {}
+            Next == x' = x
+            """))
+        #expect(empty == .noViolationExhausted(exploredStates: 0))
     }
 
     // MARK: Relational Next
