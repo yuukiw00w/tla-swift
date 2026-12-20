@@ -1,0 +1,76 @@
+name: CI
+
+# Prepared before the GitHub repository exists: the workflow has
+# been validated locally for YAML syntax and for the exact
+# commands it runs (Linux), but neither job has run on GitHub
+# yet, and the macOS job in particular is unverified — the
+# Swift 6.4 toolchain it asks setup-swift for may need adjusting
+# to whatever the runner image actually provides.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            container: swift:6.4
+          - os: macos-26
+            container: ""
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'macOS'
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.4"
+      - run: swift --version
+      - run: swift test
+
+  release-smoke:
+    name: release build and CLI smoke (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: swift:6.4
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build -c release
+      - name: CLI smoke checks
+        shell: bash
+        run: |
+          set -u
+          tla=.build/release/tla
+          expect() {
+            local expected="$1"; shift
+            "$@" > /tmp/tla-smoke.out 2>&1
+            local actual=$?
+            if [ "$actual" -ne "$expected" ]; then
+              echo "FAIL: $* exited $actual, expected $expected"
+              cat /tmp/tla-smoke.out
+              exit 1
+            fi
+            echo "ok ($actual): $*"
+          }
+          # A violated invariant exits 1, an exhausted proof 0.
+          expect 1 "$tla" Examples/counter.swift
+          expect 0 "$tla" Examples/bounded-counter.swift
+          expect 0 "$tla" Examples/TwoPhaseCommit.tla
+          # Lint: clean model 0, liveness-without-fairness 1.
+          expect 0 "$tla" lint Examples/bounded-counter.swift
+          expect 1 "$tla" lint Examples/job.swift
+          expect 0 "$tla" lint Examples/TwoPhaseCommit.tla

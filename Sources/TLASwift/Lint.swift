@@ -1,0 +1,556 @@
+/// One `tla lint` diagnostic: a model smell that is decidable
+/// from the analysed model alone, without exploring the state
+/// space. Every rule is a warning; lint never changes a verdict.
+public struct LintDiagnostic: Equatable, Sendable {
+    /// The rule identifier, e.g. `unused-variable`.
+    public let rule: String
+    public let message: String
+    /// 1-based source line, when the declaration carries one.
+    public let line: Int?
+
+    public init(rule: String, message: String, line: Int?) {
+        self.rule = rule
+        self.message = message
+        self.line = line
+    }
+}
+
+/// Statically lints a Swift model: unused variables, constants,
+/// helpers, and parameters; actions that only stutter or can
+/// never be enabled; a model with nothing checked; liveness
+/// without fairness; very wide parameter bounds; duplicate
+/// action paths; a trivially true invariant.
+///
+/// The tla-ts lint-plugin is a code-style plugin for that
+/// repository's own TypeScript, not a model linter; this is the
+/// model-file analogue. Rules are deliberately conservative:
+/// each fires only on a shape that is a mistake or dead weight
+/// in essentially every model that contains it, so a clean
+/// result needs no suppressions. Parse and semantic errors
+/// throw, exactly as `check` throws them.
+public func lint(
+    source: String,
+    moduleName: String,
+    files: [String: String] = [:]
+) throws(TLAError) -> [LintDiagnostic] {
+    try runWithLargeStack { () throws(TLAError) -> [LintDiagnostic] in
+        let model = try parseAndAnalyze(
+            source: source, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        return lintModel(model, frontend: .swift)
+    }
+}
+
+/// Statically lints a TLA+ module (with its `.cfg` text, when
+/// given). A subset of the Swift rules applies: TLA+ definitions
+/// all lower to helper operators, so `unused-helper`,
+/// `unused-constant`, `unused-parameter`,
+/// `wide-parameter-bounds`, and `duplicate-action-path` — whose
+/// shapes the lowering does not preserve — are not reported for
+/// `.tla` input rather than reported wrongly.
+public func lintTLA(
+    source: String,
+    config: String? = nil,
+    modules: [String: String] = [:]
+) throws(TLAError) -> [LintDiagnostic] {
+    try runWithLargeStack { () throws(TLAError) -> [LintDiagnostic] in
+        let parsedConfig: TLAConfig?
+        if let config {
+            parsedConfig = try parseTLAConfig(source: config)
+        } else {
+            parsedConfig = nil
+        }
+        let (_, model) = try lowerTLAModule(
+            source: source, config: parsedConfig, modules: modules)
+        return lintModel(model, frontend: .tla)
+    }
+}
+
+private enum LintFrontend {
+    case swift
+    case tla
+}
+
+private func lintModel(
+    _ model: AnalyzedModel, frontend: LintFrontend
+) -> [LintDiagnostic] {
+    var diagnostics: [LintDiagnostic] = []
+    func warn(_ rule: String, _ message: String, line: Int? = nil) {
+        diagnostics.append(LintDiagnostic(
+            rule: rule, message: message,
+            line: (line ?? 0) > 0 ? line : nil))
+    }
+
+    // Everything the model reads, and every operator it calls.
+    var reads: Set<String> = []
+    var calls: Set<String> = []
+    func collect(_ expression: Expr) {
+        collectReads(expression, into: &reads, calls: &calls)
+    }
+    for variable in model.variables { collect(variable.initial) }
+    for constant in model.constants { collect(constant.value) }
+    for action in model.actions {
+        for path in action.paths {
+            for guardExpression in path.guards { collect(guardExpression) }
+            for assignment in path.assignments { collect(assignment.value) }
+            for binding in path.bindings { collect(binding.value) }
+            for constraint in path.primeConstraints { collect(constraint) }
+        }
+    }
+    for invariant in model.invariants { collect(invariant.expression) }
+    for analyzedOperator in model.allOperators {
+        // The TLA+ frontend keeps Init as an operator; its
+        // `spare = 0` conjuncts assign initial values rather
+        // than read them, so they must not mark a variable used.
+        if frontend == .tla
+            && (analyzedOperator.name == "Init"
+                || analyzedOperator.name == model.specInitName) {
+            continue
+        }
+        collect(analyzedOperator.expression)
+    }
+    for refinement in model.refinements {
+        for field in refinement.fields { collect(field.expression) }
+    }
+    if let alias = model.aliasExpression { collect(alias) }
+
+    let checksSomething = !model.invariants.isEmpty
+        || !model.temporalProperties.isEmpty
+        || !model.actionProperties.isEmpty
+        || !model.refinements.isEmpty
+        || !model.postconditions.isEmpty
+    if !checksSomething && !model.assumeOnly {
+        warn(
+            "no-invariant",
+            "the model checks nothing: no invariant, temporal "
+                + "property, action property, or refinement")
+    }
+
+    if !model.temporalProperties.isEmpty
+        && model.actions.allSatisfy({ $0.fairness == nil })
+        && model.refinements.isEmpty {
+        warn(
+            "liveness-without-fairness",
+            "a temporal property is checked but no action is "
+                + "@fair or @strongFair, so stuttering forever "
+                + "is a legal run")
+    }
+
+    if model.actions.isEmpty && model.hasNextRelation
+        && !model.assumeOnly && !model.variables.isEmpty {
+        warn(
+            "no-actions",
+            "the model has state but no actions, so nothing moves")
+    }
+
+    // Variables an action can change (or explicitly keeps, in
+    // the TLA+ frontend's UNCHANGED): the rest are constants in
+    // effect.
+    var assigned: Set<String> = []
+    for action in model.actions {
+        for path in action.paths {
+            for assignment in path.assignments {
+                assigned.insert(assignment.name)
+            }
+            assigned.formUnion(path.unchangedNames)
+            for constraint in path.primeConstraints {
+                collectPrimed(constraint, into: &assigned)
+            }
+        }
+    }
+    for variable in model.variables {
+        if !reads.contains(variable.name) {
+            warn(
+                "unused-variable",
+                "state variable '\(variable.name)' is never read",
+                line: variable.line)
+        }
+        // Only for a variable that is read: an unread, unassigned
+        // variable is already reported as unused, and one
+        // diagnostic per dead declaration is enough.
+        if model.hasNextRelation && !assigned.contains(variable.name)
+            && reads.contains(variable.name) {
+            warn(
+                "never-assigned-variable",
+                "state variable '\(variable.name)' is never "
+                    + "assigned by any action; declare it as a "
+                    + "constant if it does not change",
+                line: variable.line)
+        }
+    }
+
+    if frontend == .swift {
+        for constant in model.constants
+        where !reads.contains(constant.name) {
+            warn(
+                "unused-constant",
+                "constant '\(constant.name)' is never read",
+                line: constant.line)
+        }
+
+        let entryPoints = Set(model.constraints)
+            .union(model.actionProperties)
+            .union(model.actionConstraints)
+            .union(model.postconditions)
+            .union(model.possiblePredicates)
+            .union(model.temporalProperties.map(\.name))
+            .union(model.temporalProperties.compactMap(\.targetName))
+            .union([model.viewName, model.rewardName].compactMap { $0 })
+        for analyzedOperator in model.allOperators
+        where analyzedOperator.kind == .helper
+            || analyzedOperator.kind == .computed {
+            if !calls.contains(analyzedOperator.name)
+                && !reads.contains(analyzedOperator.name)
+                && !entryPoints.contains(analyzedOperator.name) {
+                warn(
+                    "unused-helper",
+                    "'\(analyzedOperator.name)' is never used",
+                    line: analyzedOperator.line)
+            }
+        }
+    }
+
+    for action in model.actions {
+        if action.paths.allSatisfy({
+            $0.assignments.isEmpty && $0.primeConstraints.isEmpty
+        }) {
+            warn(
+                "stuttering-action",
+                "action '\(action.name)' assigns nothing on any "
+                    + "path, so it only stutters",
+                line: action.line)
+        } else if action.paths.allSatisfy({ path in
+            path.guards.contains { constantBool($0) == false }
+        }) {
+            warn(
+                "never-enabled-action",
+                "action '\(action.name)' has a literally false "
+                    + "guard on every path, so it can never run",
+                line: action.line)
+        }
+
+        if frontend == .swift {
+            var actionReads: Set<String> = []
+            var actionCalls: Set<String> = []
+            for path in action.paths {
+                for guardExpression in path.guards {
+                    collectReads(
+                        guardExpression,
+                        into: &actionReads, calls: &actionCalls)
+                }
+                for assignment in path.assignments {
+                    collectReads(
+                        assignment.value,
+                        into: &actionReads, calls: &actionCalls)
+                }
+                for binding in path.bindings {
+                    collectReads(
+                        binding.value,
+                        into: &actionReads, calls: &actionCalls)
+                }
+                for constraint in path.primeConstraints {
+                    collectReads(
+                        constraint,
+                        into: &actionReads, calls: &actionCalls)
+                }
+            }
+            for parameter in action.parameters
+            where !actionReads.contains(parameter.name) {
+                warn(
+                    "unused-parameter",
+                    "parameter '\(parameter.name)' of action "
+                        + "'\(action.name)' is never read",
+                    line: parameter.line)
+            }
+
+            var combinations = 1
+            for parameter in action.parameters {
+                let count = parameter.domainOverride?.count
+                    ?? parameter.type.domainCount
+                combinations = combinations > 10_000
+                    ? combinations
+                    : combinations * max(count, 1)
+            }
+            if combinations > 10_000 {
+                warn(
+                    "wide-parameter-bounds",
+                    "action '\(action.name)' enumerates more than "
+                        + "10,000 argument combinations per step; "
+                        + "narrow a parameter type",
+                    line: action.line)
+            }
+
+            // Two paths that assign identically: one of the
+            // branches is dead weight, or the branch condition
+            // was meant to change the outcome.
+            let outcomes = action.paths
+                .filter { !$0.assignments.isEmpty }
+                .map { path in
+                    path.assignments
+                        .map { "\($0.name)=\(structuralKey($0.value))" }
+                        .joined(separator: ";")
+                }
+            if Set(outcomes).count < outcomes.count {
+                warn(
+                    "duplicate-action-path",
+                    "action '\(action.name)' has paths that "
+                        + "assign identically",
+                    line: action.line)
+            }
+        }
+    }
+
+    for invariant in model.invariants
+    where constantBool(invariant.expression) == true {
+        warn(
+            "trivial-invariant",
+            "invariant '\(invariant.name)' is literally true",
+            line: invariant.line)
+    }
+
+    return diagnostics.sorted {
+        (($0.line ?? 0), $0.rule) < (($1.line ?? 0), $1.rule)
+    }
+}
+
+/// The constant value of a Bool-literal expression, folding
+/// `!`, `&&`, and `||` over literals only.
+private func constantBool(_ expression: Expr) -> Bool? {
+    switch expression.kind {
+    case .literal(.bool(let value)):
+        return value
+    case .unary(.not, let inner):
+        return constantBool(inner).map { !$0 }
+    case .binary(.and, let left, let right):
+        if constantBool(left) == false || constantBool(right) == false {
+            return false
+        }
+        if constantBool(left) == true && constantBool(right) == true {
+            return true
+        }
+        return nil
+    case .binary(.or, let left, let right):
+        if constantBool(left) == true || constantBool(right) == true {
+            return true
+        }
+        if constantBool(left) == false && constantBool(right) == false {
+            return false
+        }
+        return nil
+    default:
+        return nil
+    }
+}
+
+/// Names read by an expression. A primed identifier is a write,
+/// not a read; `UNCHANGED x` mentions without reading; a
+/// `before.<variable>` step-predicate read counts for the
+/// variable. Binder names are collected too — a binder that
+/// shadows a state variable can only suppress a warning, which
+/// is the safe direction for a linter.
+private func collectReads(
+    _ expression: Expr,
+    into reads: inout Set<String>,
+    calls: inout Set<String>
+) {
+    switch expression.kind {
+    case .literal, .memberAccess, .nilLiteral, .trap:
+        break
+    case .identifier(let name):
+        reads.insert(name)
+        if let dot = name.firstIndex(of: ".") {
+            reads.insert(String(name[name.index(after: dot)...]))
+        }
+    case .unary(_, let inner), .unwrap(let inner),
+         .tail(let inner), .always(let inner),
+         .eventually(let inner), .enabled(let inner):
+        collectReads(inner, into: &reads, calls: &calls)
+    case .binary(_, let left, let right),
+         .coalesce(let left, let right),
+         .leadsTo(let left, let right),
+         .index(let left, let right),
+         .tlaIndex(let left, let right),
+         .append(let left, let right),
+         .setInsert(let left, let right),
+         .setRemove(let left, let right),
+         .functionSet(let left, let right):
+        collectReads(left, into: &reads, calls: &calls)
+        collectReads(right, into: &reads, calls: &calls)
+    case .dictionaryLiteral(let entries):
+        for entry in entries {
+            collectReads(entry.key, into: &reads, calls: &calls)
+            collectReads(entry.value, into: &reads, calls: &calls)
+        }
+    case .dictionaryUpdate(let base, let key, let value),
+         .arrayUpdate(let base, let key, let value):
+        collectReads(base, into: &reads, calls: &calls)
+        collectReads(key, into: &reads, calls: &calls)
+        collectReads(value, into: &reads, calls: &calls)
+    case .arrayLiteral(let elements), .setLiteral(let elements):
+        for element in elements {
+            collectReads(element, into: &reads, calls: &calls)
+        }
+    case .member(let base, _):
+        collectReads(base, into: &reads, calls: &calls)
+    case .call(let base, _, let arguments):
+        collectReads(base, into: &reads, calls: &calls)
+        for argument in arguments {
+            collectReads(argument, into: &reads, calls: &calls)
+        }
+    case .conditional(let condition, let then, let otherwise):
+        collectReads(condition, into: &reads, calls: &calls)
+        collectReads(then, into: &reads, calls: &calls)
+        collectReads(otherwise, into: &reads, calls: &calls)
+    case .functionCall(let name, let arguments):
+        calls.insert(name)
+        for argument in arguments {
+            collectReads(argument.value, into: &reads, calls: &calls)
+        }
+    case .quantified(_, let binders, let body):
+        for binder in binders {
+            collectReads(binder.domain, into: &reads, calls: &calls)
+        }
+        collectReads(body, into: &reads, calls: &calls)
+    case .setBuilder(let element, let binders, let predicate):
+        collectReads(element, into: &reads, calls: &calls)
+        for binder in binders {
+            collectReads(binder.domain, into: &reads, calls: &calls)
+        }
+        if let predicate {
+            collectReads(predicate, into: &reads, calls: &calls)
+        }
+    case .functionConstructor(let binders, let body):
+        for binder in binders {
+            collectReads(binder.domain, into: &reads, calls: &calls)
+        }
+        collectReads(body, into: &reads, calls: &calls)
+    case .recordSet(let fields):
+        for field in fields {
+            collectReads(field.domain, into: &reads, calls: &calls)
+        }
+    case .except(let base, let updates):
+        collectReads(base, into: &reads, calls: &calls)
+        for update in updates {
+            for component in update.path {
+                if case .key(let key) = component {
+                    collectReads(key, into: &reads, calls: &calls)
+                }
+            }
+            collectReads(update.value, into: &reads, calls: &calls)
+        }
+    case .choose(let binder, let body):
+        collectReads(binder.domain, into: &reads, calls: &calls)
+        collectReads(body, into: &reads, calls: &calls)
+    case .letIn(let bindings, let body):
+        for binding in bindings {
+            collectReads(binding.value, into: &reads, calls: &calls)
+        }
+        collectReads(body, into: &reads, calls: &calls)
+    case .prime, .unchanged:
+        break
+    case .actionBox(let body, _, _),
+         .actionDiamond(let body, _),
+         .fairness(_, _, let body):
+        // The subscript names the vars tuple; it mentions the
+        // variables without reading them.
+        collectReads(body, into: &reads, calls: &calls)
+    case .lambda(_, let body), .label(_, let body):
+        collectReads(body, into: &reads, calls: &calls)
+    case .subexpression(let base, _):
+        collectReads(base, into: &reads, calls: &calls)
+    }
+}
+
+/// Variables written through a prime in a relational conjunct.
+private func collectPrimed(
+    _ expression: Expr, into assigned: inout Set<String>
+) {
+    switch expression.kind {
+    case .prime(let inner):
+        if case .identifier(let name) = inner.kind {
+            assigned.insert(name)
+        }
+    case .unary(_, let inner), .unwrap(let inner),
+         .tail(let inner), .always(let inner),
+         .eventually(let inner), .enabled(let inner),
+         .unchanged(let inner):
+        collectPrimed(inner, into: &assigned)
+    case .binary(_, let left, let right),
+         .coalesce(let left, let right),
+         .leadsTo(let left, let right),
+         .index(let left, let right),
+         .tlaIndex(let left, let right),
+         .append(let left, let right),
+         .setInsert(let left, let right),
+         .setRemove(let left, let right),
+         .functionSet(let left, let right):
+        collectPrimed(left, into: &assigned)
+        collectPrimed(right, into: &assigned)
+    case .conditional(let condition, let then, let otherwise):
+        collectPrimed(condition, into: &assigned)
+        collectPrimed(then, into: &assigned)
+        collectPrimed(otherwise, into: &assigned)
+    case .functionCall(_, let arguments):
+        for argument in arguments {
+            collectPrimed(argument.value, into: &assigned)
+        }
+    case .quantified(_, _, let body),
+         .functionConstructor(_, let body),
+         .choose(_, let body), .letIn(_, let body),
+         .lambda(_, let body), .label(_, let body):
+        collectPrimed(body, into: &assigned)
+    case .setBuilder(let element, _, let predicate):
+        collectPrimed(element, into: &assigned)
+        if let predicate { collectPrimed(predicate, into: &assigned) }
+    case .dictionaryLiteral(let entries):
+        for entry in entries {
+            collectPrimed(entry.key, into: &assigned)
+            collectPrimed(entry.value, into: &assigned)
+        }
+    case .dictionaryUpdate(let base, let key, let value),
+         .arrayUpdate(let base, let key, let value):
+        collectPrimed(base, into: &assigned)
+        collectPrimed(key, into: &assigned)
+        collectPrimed(value, into: &assigned)
+    case .arrayLiteral(let elements), .setLiteral(let elements):
+        for element in elements { collectPrimed(element, into: &assigned) }
+    case .member(let base, _), .subexpression(let base, _):
+        collectPrimed(base, into: &assigned)
+    case .call(let base, _, let arguments):
+        collectPrimed(base, into: &assigned)
+        for argument in arguments { collectPrimed(argument, into: &assigned) }
+    case .recordSet(let fields):
+        for field in fields { collectPrimed(field.domain, into: &assigned) }
+    case .except(let base, let updates):
+        collectPrimed(base, into: &assigned)
+        for update in updates {
+            collectPrimed(update.value, into: &assigned)
+        }
+    case .actionBox(let body, _, _), .actionDiamond(let body, _),
+         .fairness(_, _, let body):
+        collectPrimed(body, into: &assigned)
+    case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
+        break
+    }
+}
+
+/// A structural key for an expression, ignoring source lines:
+/// two assignment right-hand sides written on different lines
+/// are the same outcome. Reflection keeps this total over the
+/// expression grammar without a second recursive walker to
+/// maintain beside `collectReads`.
+private func structuralKey(_ value: Any) -> String {
+    let mirror = Mirror(reflecting: value)
+    guard let style = mirror.displayStyle else {
+        return "\(type(of: value)):\(value)"
+    }
+    let children = mirror.children
+        .filter { $0.label != "line" }
+        .map { child in
+            "\(child.label ?? "")=\(structuralKey(child.value))"
+        }
+    let body = (style == .set || style == .dictionary)
+        ? children.sorted().joined(separator: ",")
+        : children.joined(separator: ",")
+    return "\(type(of: value))(\(body))"
+}

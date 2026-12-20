@@ -9,6 +9,7 @@ import Darwin
 
 let usage = """
 usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
+       tla lint [-config FILE] <file.swift|file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
 temporal properties (doc-comment tags such as /// @eventually).
@@ -47,16 +48,136 @@ options:
 exit codes:
   0  no violation (state space exhausted, or none within the bound;
      a temporal property left undecided by the bound also exits 0
-     and says so)
+     and says so); for lint, no warnings
   1  an invariant or temporal property is violated, a deadlock is
      reached (with -checkDeadlock), or the model crashes (a trap
-     such as an out-of-bounds subscript); a trace is printed
+     such as an out-of-bounds subscript); a trace is printed.
+     For lint, at least one warning was printed
   2  usage, file, parse, or semantic error
+
+lint statically reports model smells decidable without exploring
+the state space: nothing checked (no invariant or property),
+liveness without fairness, unused variables / constants /
+helpers / parameters, a variable no action assigns, an action
+that only stutters or can never be enabled, very wide parameter
+bounds, duplicate action paths, a literally true invariant.
 """
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("error: \(message)\n".utf8))
     exit(2)
+}
+
+/// Sibling `.tla` / `.cfg` / `.swift` files beside a model,
+/// keyed by file name (and, for `.tla`, also by module name):
+/// the `@refines` contracts and EXTENDS / INSTANCE modules a
+/// check or lint may need to load.
+func siblingFiles(beside path: String) -> [String: String] {
+    let name = (path as NSString).lastPathComponent
+    let directory = (path as NSString).deletingLastPathComponent
+    let siblings = (try? FileManager.default.contentsOfDirectory(
+        atPath: directory.isEmpty ? "." : directory)) ?? []
+    var files: [String: String] = [:]
+    for sibling in siblings
+    where sibling != name
+        && (sibling.hasSuffix(".tla") || sibling.hasSuffix(".cfg")
+            || sibling.hasSuffix(".swift")) {
+        let siblingPath = directory.isEmpty
+            ? sibling : "\(directory)/\(sibling)"
+        if let text = try? String(
+            contentsOfFile: siblingPath, encoding: .utf8) {
+            if sibling.hasSuffix(".tla") {
+                files[String(sibling.dropLast(".tla".count))] = text
+            }
+            files[sibling] = text
+        }
+    }
+    return files
+}
+
+// `tla lint [-config FILE] <file>`: static model smells,
+// exit 1 when any warning is printed, 0 when clean, 2 on error.
+if CommandLine.arguments.dropFirst().first == "lint" {
+    var lintArguments = Array(CommandLine.arguments.dropFirst(2))
+    var lintConfigPath: String?
+    var lintFilePath: String?
+    while !lintArguments.isEmpty {
+        let argument = lintArguments.removeFirst()
+        switch argument {
+        case "-h", "--help":
+            print(usage)
+            exit(0)
+        case "-config":
+            guard let value = lintArguments.first else {
+                fail("-config requires a value")
+            }
+            lintArguments.removeFirst()
+            lintConfigPath = value
+        default:
+            if argument.hasPrefix("-") {
+                FileHandle.standardError.write(Data("\(usage)\n".utf8))
+                fail("unknown lint option '\(argument)'")
+            } else if lintFilePath == nil {
+                lintFilePath = argument
+            } else {
+                FileHandle.standardError.write(Data("\(usage)\n".utf8))
+                fail("lint expects exactly one file")
+            }
+        }
+    }
+    guard let lintFilePath else {
+        FileHandle.standardError.write(Data("\(usage)\n".utf8))
+        exit(2)
+    }
+    let lintSource: String
+    do {
+        lintSource = try String(
+            contentsOfFile: lintFilePath, encoding: .utf8)
+    } catch {
+        fail("cannot read \(lintFilePath): \(error.localizedDescription)")
+    }
+    let diagnostics: [LintDiagnostic]
+    do {
+        if lintFilePath.hasSuffix(".tla") {
+            let siblingConfig =
+                String(lintFilePath.dropLast(".tla".count)) + ".cfg"
+            let effectiveConfig = lintConfigPath
+                ?? (FileManager.default.fileExists(atPath: siblingConfig)
+                    ? siblingConfig : nil)
+            var config: String?
+            if let effectiveConfig {
+                config = try String(
+                    contentsOfFile: effectiveConfig, encoding: .utf8)
+            }
+            diagnostics = try lintTLA(
+                source: lintSource, config: config,
+                modules: siblingFiles(beside: lintFilePath))
+        } else if lintFilePath.hasSuffix(".swift") {
+            diagnostics = try lint(
+                source: lintSource,
+                moduleName: moduleName(
+                    fromFileName:
+                        (lintFilePath as NSString).lastPathComponent),
+                files: siblingFiles(beside: lintFilePath))
+        } else {
+            fail("expected a .swift model or a .tla module, "
+                + "got \((lintFilePath as NSString).lastPathComponent)")
+        }
+    } catch {
+        fail("\(lintFilePath): \(error)")
+    }
+    if diagnostics.isEmpty {
+        print("\(lintFilePath): no lint warnings")
+        exit(0)
+    }
+    for diagnostic in diagnostics {
+        let location = diagnostic.line.map {
+            "\(lintFilePath):\($0)"
+        } ?? lintFilePath
+        print("\(location): warning: [\(diagnostic.rule)] "
+            + diagnostic.message)
+    }
+    exit(1)
 }
 
 var filePath: String?
@@ -238,28 +359,9 @@ do {
             print("Checking \(fileName) (no .cfg; invariants and properties inferred)")
         }
         // Sibling .tla modules, loaded on demand by EXTENDS /
-        // INSTANCE name.
-        var modules: [String: String] = [:]
-        let directory = (filePath as NSString).deletingLastPathComponent
-        let siblings = (try? FileManager.default.contentsOfDirectory(
-            atPath: directory.isEmpty ? "." : directory)) ?? []
-        for sibling in siblings
-        where sibling != fileName
-            && (sibling.hasSuffix(".tla") || sibling.hasSuffix(".cfg")
-                || sibling.hasSuffix(".swift")) {
-            let path = directory.isEmpty
-                ? sibling : "\(directory)/\(sibling)"
-            if let text = try? String(
-                contentsOfFile: path, encoding: .utf8) {
-                // EXTENDS / INSTANCE load by module name; a
-                // generated module's REFINES hint loads its
-                // abstract contract (and .cfg) by file name.
-                if sibling.hasSuffix(".tla") {
-                    modules[String(sibling.dropLast(".tla".count))] = text
-                }
-                modules[sibling] = text
-            }
-        }
+        // INSTANCE name; a generated module's REFINES hint loads
+        // its abstract contract (and .cfg) by file name.
+        let modules = siblingFiles(beside: filePath)
         result = try checkTLA(
             source: source, config: config,
             maxStates: maxStates, checkDeadlock: checkDeadlock,
@@ -268,21 +370,7 @@ do {
     } else if filePath.hasSuffix(".swift") {
         // Sibling files, for `@refines` abstract contracts (and
         // their .cfg / .tla siblings), keyed by file name.
-        var files: [String: String] = [:]
-        let directory = (filePath as NSString).deletingLastPathComponent
-        let siblings = (try? FileManager.default.contentsOfDirectory(
-            atPath: directory.isEmpty ? "." : directory)) ?? []
-        for sibling in siblings
-        where sibling != fileName
-            && (sibling.hasSuffix(".tla") || sibling.hasSuffix(".cfg")
-                || sibling.hasSuffix(".swift")) {
-            let path = directory.isEmpty
-                ? sibling : "\(directory)/\(sibling)"
-            if let text = try? String(
-                contentsOfFile: path, encoding: .utf8) {
-                files[sibling] = text
-            }
-        }
+        let files = siblingFiles(beside: filePath)
         let tla = try compile(
             source: source, moduleName: module, files: files)
         print(tla, terminator: "")
