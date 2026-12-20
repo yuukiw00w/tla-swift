@@ -15,10 +15,11 @@ timeout, and classifies the result. Expression tests (flags:
 [expression], a `Test == ...` definition) are wrapped in the
 invariant context from tla-ts's own harness
 (packages/conformance/scripts/test-file.ts): a dummy state variable
-whose invariant is `conformance_state /\\ Test`. The other four
-contexts (assume/init/next/property) are not run; a test whose
-`contexts:` metadata excludes the invariant context is skipped and
-counted as such.
+whose invariant is `conformance_state /\\ Test`. A test whose
+`contexts:` metadata excludes the invariant context runs in the
+first context it declares instead (assume/init/next/property, the
+same wrappers tla-ts uses), so no expression test is skipped for
+its context.
 
 Deadlock checking is on, as in TLC by default, unless the test's
 config says CHECK_DEADLOCK FALSE or its args pass -deadlock.
@@ -109,13 +110,43 @@ def module_source(text):
     return text
 
 
-def expression_module(source):
-    appended = (
+# The expression contexts from tla-ts's harness: appended source
+# and config per context name.
+EXPRESSION_CONTEXTS = {
+    "assume": ("ASSUME Test\n", ""),
+    "init": (
+        "VARIABLE conformance_state\n"
+        "Init == conformance_state = Test\n"
+        "Next == UNCHANGED conformance_state\n"
+        "Inv == conformance_state\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    ),
+    "next": (
+        "VARIABLE conformance_state\n"
+        "Init == conformance_state = TRUE\n"
+        "Next == conformance_state' = Test\n"
+        "Inv == conformance_state\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    ),
+    "invariant": (
         "VARIABLE conformance_state\n"
         "Init == conformance_state = TRUE\n"
         "Next == UNCHANGED conformance_state\n"
-        "Inv == conformance_state /\\ Test\n"
-    )
+        "Inv == conformance_state /\\ Test\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    ),
+    "property": (
+        "VARIABLE conformance_state\n"
+        "Spec == conformance_state = TRUE"
+        " /\\ [][UNCHANGED conformance_state]_conformance_state\n"
+        "Prop == [](conformance_state /\\ Test)\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+    ),
+}
+
+
+def expression_module(source, context="invariant"):
+    appended = EXPRESSION_CONTEXTS[context][0]
     ends = list(MODULE_END.finditer(source))
     if not ends:
         return None
@@ -272,17 +303,25 @@ def run_one(binary, test, timeout, max_states):
         config = ""
     source = test["source"]
     if "expression" in flags:
-        contexts = meta.get("contexts")
+        contexts = meta.get("contexts") or []
+        if isinstance(contexts, str):
+            contexts = [contexts]
+        context = "invariant"
         if contexts and "invariant" not in contexts:
-            return {"actual": "skipped", "category": "harness-context",
-                    "message": f"contexts {contexts} exclude invariant",
-                    "states": None}
-        wrapped = expression_module(source)
+            context = next(
+                (name for name in contexts
+                 if name in EXPRESSION_CONTEXTS), None)
+            if context is None:
+                return {"actual": "skipped",
+                        "category": "harness-context",
+                        "message": f"unknown contexts {contexts}",
+                        "states": None}
+        wrapped = expression_module(source, context)
         if wrapped is None:
             return {"actual": "skipped", "category": "harness-context",
                     "message": "no module end line", "states": None}
         source = wrapped
-        config = "INIT Init\nNEXT Next\nINVARIANT Inv\n" + config
+        config = EXPRESSION_CONTEXTS[context][1] + config
     module_name = os.path.basename(test["path"])
     with tempfile.TemporaryDirectory() as tmp:
         module_path = os.path.join(tmp, module_name)

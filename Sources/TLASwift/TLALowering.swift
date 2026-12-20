@@ -24,6 +24,9 @@ struct TLAConfig {
     var symmetry: String?
     var alias: String?
     var constants: [(name: String, value: Expr)] = []
+    /// `CONSTANT name <- expr`: a definition substitution, as TLC
+    /// allows for operators from extended modules (_TETrace).
+    var overrides: [(name: String, value: Expr)] = []
     var checkDeadlock: Bool?
     var possible: [String] = []
     var reward: String?
@@ -74,10 +77,13 @@ func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
             while case .identifier(let name) = parser.current.kind,
                   !tlaConfigKeywords.contains(name) {
                 parser.advance()
-                if parser.isSymbol("<") {
-                    throw parser.error(
-                        "constant override '\(name) <- ...' is not supported yet"
-                    )
+                if parser.isSymbol("<-") {
+                    parser.advance()
+                    let value = try parser.parseExpr(
+                        minPrecedence: 0, bullet: nil)
+                    config.overrides.append((name: name, value: value))
+                    if parser.isSymbol(",") { parser.advance() }
+                    continue
                 }
                 try parser.expectSymbol("=")
                 let value = try parser.parseExpr(minPrecedence: 0, bullet: nil)
@@ -142,6 +148,48 @@ private let tlaStandardModules: Set<String> = [
     "_Possible", "_JsonTrace",
 ]
 
+/// Standard modules whose definitions are plain TLA+ (no Java
+/// override), bundled as source and merged like a sibling module:
+/// Reals (dummy definitions; TLC cannot evaluate real arithmetic),
+/// RealTime (declares `now`; RTBound/RTnow are temporal forms TLC
+/// cannot check, kept as harmless dummies), Toolbox (trace
+/// exploration position), and _TLCTrace (a postcondition that
+/// writes the counterexample; here it simply holds).
+private let tlaBundledModules: [String: String] = [
+    "Reals": """
+        ---- MODULE Reals ----
+        EXTENDS Integers
+        Real == "Reals"
+        Infinity == CHOOSE i : (i \\notin Real)
+            /\\ (\\A r \\in Real : i > r)
+        ====
+        """,
+    "RealTime": """
+        ---- MODULE RealTime ----
+        EXTENDS Reals
+        VARIABLE now
+        RTBound(A, v, D, E) == TRUE
+        RTnow(v) == TRUE
+        ====
+        """,
+    "Toolbox": """
+        ---- MODULE Toolbox ----
+        EXTENDS Naturals, FiniteSets, TLC
+        _TETrace == CHOOSE f \\in [(Nat \\ {0}) -> STRING] : TRUE
+        _TETraceLength == Cardinality(DOMAIN _TETrace)
+        _TEPosition ==
+            IF TLCGet("level") >= _TETraceLength
+            THEN _TETraceLength
+            ELSE IF TLCGet("level") = 0 THEN 1 ELSE TLCGet("level")
+        ====
+        """,
+    "_TLCTrace": """
+        ---- MODULE _TLCTrace ----
+        _TLCTrace == TRUE
+        ====
+        """,
+]
+
 private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "Len": 1...1, "Head": 1...1, "Tail": 1...1, "Append": 2...2,
     "SubSeq": 3...3, "Cardinality": 1...1, "IsFiniteSet": 1...1,
@@ -153,7 +201,7 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     // TLCExt.
     "AssertEq": 2...2, "AssertError": 2...2, "TLCCache": 2...2,
     "TLCFP": 1...1, "TLCModelValue": 1...1, "TLCGetOrDefault": 2...2,
-    "TLCEvalDefinition": 1...1, "ToTrace": 1...1,
+    "TLCEvalDefinition": 1...1, "TLCGetAndSet": 4...4, "ToTrace": 1...1,
     "PickSuccessor": 1...1, "TLCNoOp": 1...1, "TLCDefer": 1...1,
     // Json.
     "ToJson": 1...1, "ToJsonArray": 1...1, "ToJsonObject": 1...1,
@@ -166,6 +214,7 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "TLCEval": 1...1,
     // Randomization.
     "RandomSubset": 2...2, "RandomSetOfSubsets": 3...3,
+    "TestRandomSetOfSubsets": 3...3,
     "RandomElement": 1...1, "RandomSubsetSet": 3...3,
     // TransitiveClosure / IOUtils overrides.
     "Warshall": 1...1, "Serialize": 3...3, "Deserialize": 2...2,
@@ -176,7 +225,7 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
 private let tlaBuiltinIdentifiers: Set<String> = [
     "Nat", "Int", "STRING", "Any", "ANY",
     // TLCExt / Bags / _Possible state-level identifiers.
-    "Trace", "CounterExample", "EmptyBag", "_Counts",
+    "Trace", "CounterExample", "EmptyBag", "_Counts", "_PrintCounts",
 ]
 
 /// Model checks a TLA+ module. `config` is the text of the `.cfg`
@@ -233,7 +282,15 @@ private func checkTLAImpl(
     TLCRuntime.shared.defines = options.defines
     TLCRuntime.shared.simulating = options.simulation != nil
     TLCRuntime.shared.coverage = options.coverage
-    TLCRuntime.shared.configRecord = configRecord(options: options)
+    TLCRuntime.shared.configRecord = configRecord(
+        options: options,
+        deadlock: options.deadlockChecking
+            ?? (checkDeadlock || (parsedConfig?.checkDeadlock ?? false)))
+    if options.simulation != nil {
+        // Diameter in simulation counts the current trace, and
+        // Init may already read it during lowering.
+        TLCRuntime.shared.diameter = 1
+    }
     var lowering = TLALowering(
         module: module, config: parsedConfig, moduleSources: modules)
     let model = try lowering.lower()
@@ -272,7 +329,8 @@ private struct TLALowering {
     /// Parse a sibling module by name, on demand.
     mutating func loadModule(_ name: String) throws(TLAError) -> TLAModule? {
         if let loaded = loadedModules[name] { return loaded }
-        guard let source = moduleSources[name] else { return nil }
+        guard let source = moduleSources[name]
+            ?? tlaBundledModules[name] else { return nil }
         var parser = try TLAParser(source: source)
         let parsed = try parser.parseModule()
         loadedModules[name] = parsed
@@ -856,12 +914,36 @@ private struct TLALowering {
             }
             return
         }
+        for (name, value) in config.overrides {
+            // A substitution replaces the definition's body (the
+            // _TETrace pattern); a declared constant is assigned.
+            if let index = module.definitions.firstIndex(
+                where: { $0.name == name }) {
+                let old = module.definitions[index]
+                let replaced = TLAModule.Definition(
+                    name: old.name, parameters: old.parameters,
+                    body: value, line: old.line,
+                    operatorParameters: old.operatorParameters)
+                module.definitions[index] = replaced
+                definitions[name] = replaced
+            } else if module.constants.contains(name) {
+                constantValues[name] = try evaluate(
+                    value, environment: constantValues,
+                    operators: definitionOperators())
+            } else {
+                throw semanticError(
+                    ".cfg overrides '\(name)', which the module "
+                        + "does not define")
+            }
+        }
         for (name, value) in config.constants {
             // _JsonTrace's file constants are declared by the
             // standard module, not the user's module.
             guard module.constants.contains(name)
                 || name == "_JsonTraceFile"
-                || name == "_JsonTraceInputFile" else {
+                || name == "_JsonTraceInputFile"
+                || name == "_TLCTraceFile"
+                || name == "_TLCTraceInputFile" else {
                 throw semanticError(
                     ".cfg assigns constant '\(name)', which the module "
                         + "does not declare"

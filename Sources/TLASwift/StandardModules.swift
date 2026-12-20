@@ -192,6 +192,8 @@ final class TLCRuntime: @unchecked Sendable {
             DictionaryEntry(key: .string("generated"), value: .int(generatedStates)),
             DictionaryEntry(key: .string("diameter"), value: .int(diameter)),
             DictionaryEntry(key: .string("worker"), value: .int(1)),
+            // -1 without extended statistics, as in TLC.
+            DictionaryEntry(key: .string("retries"), value: .int(-1)),
             DictionaryEntry(key: .string("traces"), value: .int(initialStates)),
             DictionaryEntry(
                 key: .string("actions"),

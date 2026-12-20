@@ -120,8 +120,9 @@ func runCheck(
     runtime.defines = options.defines
     runtime.simulating = options.simulation != nil
     runtime.coverage = options.coverage
-    runtime.configRecord = configRecord(options: options)
     let effectiveDeadlock = options.deadlockChecking ?? checkDeadlock
+    runtime.configRecord = configRecord(
+        options: options, deadlock: effectiveDeadlock)
     let result: CheckResult
     if let simulation = options.simulation {
         result = runSimulation(
@@ -138,28 +139,43 @@ func runCheck(
     return evaluatePostconditions(model: model, result: result)
 }
 
-/// `TLCGet("config")`: the run's mode, as a record. TLC's fields
-/// vary by mode; the corpus reads `mode` and `traces`.
-func configRecord(options: CheckOptions) -> Value {
+/// `TLCGet("config")`: the run's configuration record, with TLC's
+/// fields per mode. Breadth-first search (and -dfid, which shares
+/// its record) has install/mode/deadlock/seed/fingerprint/worker;
+/// simulation replaces fingerprint with traces/depth/aril/sched.
+/// Seed and aril are strings, as in TLC. The install and
+/// fingerprint values are this implementation's own.
+func configRecord(options: CheckOptions, deadlock: Bool = true) -> Value {
+    func field(_ name: String, _ value: Value) -> DictionaryEntry {
+        DictionaryEntry(key: .string(name), value: value)
+    }
     var fields: [DictionaryEntry] = [
-        DictionaryEntry(
-            key: .string("mode"),
-            value: .string(
-                options.simulation.map { $0.generate ? "generate" : "simulate" }
-                    ?? (options.depthFirstDepth != nil ? "dfid" : "model-check")
+        field("install", .string("tla-swift")),
+        field(
+            "mode",
+            .string(
+                options.simulation.map {
+                    $0.generate ? "generate" : "simulate"
+                } ?? "bfs"
             )
         ),
-        DictionaryEntry(key: .string("seed"), value: .int(options.seed)),
+        field("deadlock", .bool(deadlock)),
+        field("seed", .string("\(options.seed)")),
+        field("worker", .int(1)),
     ]
     if let simulation = options.simulation {
-        fields.append(DictionaryEntry(
-            key: .string("traces"), value: .int(simulation.traces)))
-        fields.append(DictionaryEntry(
-            key: .string("depth"), value: .int(simulation.depth)))
-    }
-    if let depth = options.depthFirstDepth {
-        fields.append(DictionaryEntry(
-            key: .string("depth"), value: .int(depth)))
+        fields.append(field("traces", .int(simulation.traces)))
+        fields.append(field("depth", .int(simulation.depth)))
+        // TLC's config record is built before the aril is read, so
+        // it always reports "0" there (a flagged TLC bug the corpus
+        // records; the value is harmless either way).
+        fields.append(field("aril", .string("0")))
+        fields.append(field(
+            "sched",
+            .string(simulation.reinforcementLearning ? "rl" : "random")))
+    } else {
+        fields.append(field(
+            "fingerprint", .string("\(options.seed &* 2_654_435_761)")))
     }
     return .dictionary(fields)
 }
@@ -930,7 +946,8 @@ private func runSimulation(
     var recorded: CheckResult?
     var witnessedPossible: Set<String> = []
     let traceCount = max(simulation.traces, 0)
-    for _ in 0..<traceCount {
+    for traceIndex in 0..<traceCount {
+        TLCRuntime.shared.diameter = traceIndex + 1
         var state = model.initialStates[
             nextRandom(model.initialStates.count)]
         var trace = [TraceStep(

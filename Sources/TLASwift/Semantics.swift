@@ -4308,6 +4308,9 @@ private func evaluatePrimary(
                 return .dictionary([])
             case "_Counts":
                 return TLCRuntime.shared.counts()
+            case "_PrintCounts":
+                _ = TLCRuntime.shared.counts()
+                return .bool(true)
             case "Nat":
                 return .infiniteSet(.nat)
             case "Int":
@@ -6712,6 +6715,49 @@ private func evaluateBuiltin(
             return value
         }
         return try argument(1)
+    case "TLCGetAndSet":
+        // TLCGetAndSet(key, Op, val, default): stores
+        // Op(old, val) (default when unset) and returns old.
+        guard arguments.count == 4 else {
+            throw TLAError.evaluation(
+                message: "'TLCGetAndSet' takes 4 arguments")
+        }
+        let key = try argument(0)
+        let update = try operatorArgument(
+            arguments[1], arity: 2, operators: operators, line: 0)
+        let old: Value
+        if let existing = registerValue(for: key) {
+            old = existing
+        } else {
+            old = try argument(3)
+        }
+        var inner = environment
+        inner[update.parameters[0].name] = old
+        inner[update.parameters[1].name] = try argument(2)
+        var innerOperators = operators
+        innerOperators[update.name] = update
+        let stored = try evaluate(
+            update.expression, environment: inner,
+            operators: innerOperators, depth: depth + 1,
+            variables: variables)
+        _ = try tlcSet(key, stored)
+        return old
+    case "TestRandomSetOfSubsets":
+        // Five cardinalities of RandomSetOfSubsets(k, n, S), as a
+        // sequence (the Randomization module's own definition).
+        guard arguments.count == 3 else {
+            throw TLAError.evaluation(
+                message: "'TestRandomSetOfSubsets' takes 3 arguments")
+        }
+        let drawn = try evaluateBuiltin(
+            name: "RandomSetOfSubsets", arguments: arguments,
+            environment: environment, operators: operators,
+            depth: depth, variables: variables)
+        guard case .set(let subsets) = drawn else {
+            throw TLAError.evaluation(
+                message: "RandomSetOfSubsets did not return a set")
+        }
+        return .array(Array(repeating: .int(subsets.count), count: 5))
     case "AssertEq":
         let left = try argument(0)
         let right = try argument(1)
@@ -7000,12 +7046,9 @@ private func evaluateBuiltin(
             )
         }
         if count > elements.count {
-            // TLC returns {} when S is empty; other oversize
-            // requests are evaluation failures.
-            if elements.isEmpty { return .set([]) }
-            throw TLAError.evaluation(
-                message: "RandomSubset(\(count), S) where S has "
-                    + "\(elements.count) element(s)")
+            // TLC's subset enumerator stops at |S|, so an oversize
+            // request returns S itself ({} when S is empty).
+            return .set(canonicalSetElements(elements))
         }
         let picked = combinations(
             canonicalSetElements(elements), choose: count
@@ -7020,17 +7063,24 @@ private func evaluateBuiltin(
             )
         }
         let elements = try finiteSetArgument(2, name: name)
+        guard number >= 0, count >= 0 else {
+            throw TLAError.evaluation(
+                message: "RandomSetOfSubsets(\(number), \(count), S) "
+                    + "where S has \(elements.count) element(s)"
+            )
+        }
+        // Each draw keeps each element with probability
+        // count/|S|: count 0 collapses every draw to {}, count
+        // >= |S| to S, and duplicates collapse in the result set,
+        // so asking for more subsets than exist is harmless.
+        if number == 0 { return .set([]) }
+        if count == 0 { return .set([.set([])]) }
+        if count >= elements.count {
+            return .set([.set(canonicalSetElements(elements))])
+        }
         let subsets = combinations(
             canonicalSetElements(elements), choose: count
         )
-        guard number >= 0, count >= 0, count <= elements.count,
-              number <= subsets.count else {
-            throw TLAError.evaluation(
-                message: "RandomSetOfSubsets(\(number), \(count), S) "
-                    + "where S has \(elements.count) element(s) and "
-                    + "\(subsets.count) subset(s) of that size"
-            )
-        }
         return .set(canonicalSetElements(
             subsets.prefix(number).map { Value.set(canonicalSetElements($0)) }
         ))
@@ -7270,8 +7320,22 @@ func registerValue(for key: Value) -> Value? {
         return .int(runtime.generatedStates)
     case .string("initial") where !runtime.simulating:
         return .int(runtime.initialStates)
-    case .string("diameter") where !runtime.simulating:
+    case .string("diameter"):
+        // In simulation, the worker's trace count so far.
         return .int(runtime.diameter)
+    case .string("revision"):
+        return .dictionary([
+            DictionaryEntry(
+                key: .string("count"), value: .int(0)),
+            DictionaryEntry(
+                key: .string("timestamp"), value: .int(0)),
+            DictionaryEntry(
+                key: .string("date"), value: .string("")),
+            DictionaryEntry(
+                key: .string("tag"), value: .string("tla-swift")),
+            DictionaryEntry(
+                key: .string("calver"), value: .string("")),
+        ])
     case .string("queue") where !runtime.simulating:
         return .int(runtime.queueStates)
     case .string("worker"):
