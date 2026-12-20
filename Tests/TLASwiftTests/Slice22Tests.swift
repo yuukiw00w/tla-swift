@@ -404,4 +404,177 @@ struct Slice22Tests {
             )
         }
     }
+
+    // MARK: Simulation modes and TLCGet records
+
+    private func simulate(
+        _ body: String, config: String, traces: Int = 1, depth: Int = 5,
+        checkDeadlock: Bool = true, reward: Bool = false
+    ) throws -> CheckResult {
+        var options = CheckOptions()
+        options.simulation = .init(traces: traces, depth: depth)
+        options.simulation?.reinforcementLearning = reward
+        return try checkModule(
+            body, config: config, checkDeadlock: checkDeadlock,
+            options: options)
+    }
+
+    @Test func simulateConstraintFilteredSuccessorIsDeadlock() throws {
+        let state = try simulate(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x + 1
+            Con == x < 2
+            """,
+            config: "INIT Init\nNEXT Next\nCONSTRAINT Con\n")
+        guard case .deadlocked = state else {
+            Issue.record("expected deadlock, got \(state)")
+            return
+        }
+        let action = try simulate(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x + 1
+            Con == x' < 2
+            """,
+            config: "INIT Init\nNEXT Next\nACTION_CONSTRAINT Con\n")
+        guard case .deadlocked = action else {
+            Issue.record("expected deadlock, got \(action)")
+            return
+        }
+    }
+
+    @Test func simulateConstraintRemovingAllInitialCrashes() throws {
+        let result = try simulate(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x
+            Con == x > 0
+            """,
+            config: "INIT Init\nNEXT Next\nCONSTRAINT Con\n")
+        #expect(result.isCrash, "\(result)")
+    }
+
+    @Test func simulateStatsFields() throws {
+        let result = try simulate(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x + 1
+                /\\ TLCGet("stats").distinctvalues = -1
+                /\\ TLCGet("stats").distinct = -1
+                /\\ TLCGet("stats").behavior.id >= 1
+                /\\ TLCGet("stats").levelmean >= 0
+                /\\ TLCGet("stats").levelvariance >= 0
+            """,
+            config: "INIT Init\nNEXT Next\n", traces: 2, depth: 2,
+            checkDeadlock: false)
+        #expect(result == .noViolationExhausted(exploredStates: 6),
+                "\(result)")
+    }
+
+    @Test func specAndActionRecords() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = (x + 1) % 3
+            Inv == {v.name : v \\in TLCGet("spec").invariants} = {"Inv"}
+                /\\ {v.name : v \\in TLCGet("spec").inits} = {"Init"}
+                /\\ DOMAIN TLCGet("action").location
+                    = {"beginLine", "beginColumn", "endLine",
+                       "endColumn", "module"}
+            """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+        #expect(result == .noViolationExhausted(exploredStates: 3),
+                "\(result)")
+    }
+
+    @Test func simulateLivenessViolation() throws {
+        let result = try simulate(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x
+            Spec == Init /\\ [][Next]_x
+            Prop == <>(x = 1)
+            """,
+            config: "SPECIFICATION Spec\nPROPERTY Prop\n",
+            depth: 3, checkDeadlock: false)
+        guard case .temporalViolated = result else {
+            Issue.record("expected temporal violation, got \(result)")
+            return
+        }
+    }
+
+    @Test func simulateRewardReadsPrimed() throws {
+        let result = try simulate(
+            """
+            VARIABLE x
+            Init == x = 0
+            A == x' = (x + 1) % 3
+            B == x' = x
+            Next == A \\/ B
+            Reward == x'
+            """,
+            config: "INIT Init\nNEXT Next\n_RL_REWARD Reward\n",
+            traces: 2, depth: 4, checkDeadlock: false, reward: true)
+        #expect(!result.isCrash, "\(result)")
+    }
+
+    @Test func traceWithUnassignedVariableFails() throws {
+        // In Init the failure surfaces from lowering (a thrown
+        // error, as other Init evaluation failures do).
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == Trace = <<>> /\\ x = 0
+                Next == UNCHANGED x
+                """,
+                extends: "TLCExt, TLC, Sequences")
+        }
+        let post = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x
+            Post == PrintT(Trace)
+            """,
+            config: "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            extends: "TLCExt, TLC, Naturals, Sequences")
+        #expect(post.isCrash, "\(post)")
+    }
+
+    @Test func stepPredicatePrimesInsideTuple() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = (x + 1) % 3
+            Act == PrintT(<<x, x', Trace>>)
+                /\\ PrintT(<<TLCGet("level"), TLCGet("level")'>>)
+            """,
+            config: "INIT Init\nNEXT Next\nACTION_CONSTRAINT Act\n",
+            extends: "TLCExt, TLC, Naturals, Sequences")
+        #expect(result == .noViolationExhausted(exploredStates: 3),
+                "\(result)")
+    }
+
+    @Test func cacheIsPerStateForStateLevel() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = (x + 1) % 3
+            Inv == TLCCache(Print(x, x), 0) = x
+            """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            extends: "TLCExt, TLC, Naturals, Sequences")
+        #expect(result == .noViolationExhausted(exploredStates: 3),
+                "\(result)")
+    }
 }

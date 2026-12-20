@@ -54,6 +54,19 @@ final class TLCRuntime: @unchecked Sendable {
     /// names, set by the checker at the start of a run.
     var specVariables: [String] = []
     var specActions: [String] = []
+    var specInits: [String] = []
+    var specInvariants: [String] = []
+    var specConstraints: [String] = []
+    var specProperties: [String] = []
+    /// Simulation statistics: the current trace's id and action
+    /// counts (`stats.behavior`), and finished traces' depths
+    /// (`stats.levelmean` / `levelvariance`).
+    var traceID = 1
+    var traceActionCounts: [String: Int] = [:]
+    var finishedTraceLevels: [Int] = []
+    var currentActionLine = 0
+    /// Finished simulated traces, for `-simulate file=` output.
+    var simulatedTraces: [[TraceStep]] = []
     /// `TLCGet("action")`: the action being evaluated, if any.
     var currentAction: String?
     /// In simulation there is no main checker, so the search
@@ -96,6 +109,15 @@ final class TLCRuntime: @unchecked Sendable {
         queueStates = 0
         specVariables = []
         specActions = []
+        specInits = []
+        specInvariants = []
+        specConstraints = []
+        specProperties = []
+        traceID = 1
+        traceActionCounts = [:]
+        finishedTraceLevels = []
+        currentActionLine = 0
+        simulatedTraces = []
         currentAction = nil
         simulating = false
         workerID = 0
@@ -191,19 +213,47 @@ final class TLCRuntime: @unchecked Sendable {
     }
 
     func stats() -> Value {
-        .dictionary([
+        let levels = finishedTraceLevels
+        let mean = levels.isEmpty
+            ? 0 : levels.reduce(0, +) / levels.count
+        let variance = levels.isEmpty
+            ? 0
+            : levels.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+                / levels.count
+        return .dictionary([
             DictionaryEntry(key: .string("queue"), value: .int(queueStates)),
-            DictionaryEntry(key: .string("distinct"), value: .int(distinctStates)),
+            // In simulation distinct is -1 (no state set is kept).
+            DictionaryEntry(
+                key: .string("distinct"),
+                value: .int(simulating ? -1 : distinctStates)),
             DictionaryEntry(key: .string("initial"), value: .int(initialStates)),
             DictionaryEntry(key: .string("generated"), value: .int(generatedStates)),
             DictionaryEntry(key: .string("diameter"), value: .int(diameter)),
             DictionaryEntry(key: .string("worker"), value: .int(workerID)),
             // -1 without extended statistics, as in TLC.
             DictionaryEntry(key: .string("retries"), value: .int(-1)),
+            DictionaryEntry(key: .string("distinctvalues"), value: .int(-1)),
+            DictionaryEntry(key: .string("levelmean"), value: .int(mean)),
+            DictionaryEntry(
+                key: .string("levelvariance"), value: .int(variance)),
             DictionaryEntry(key: .string("traces"), value: .int(initialStates)),
             DictionaryEntry(
+                key: .string("behavior"),
+                value: .dictionary([
+                    DictionaryEntry(key: .string("id"), value: .int(traceID)),
+                    DictionaryEntry(
+                        key: .string("actions"),
+                        value: .dictionary(
+                            traceActionCounts.keys.sorted().map {
+                                DictionaryEntry(
+                                    key: .string($0),
+                                    value: .int(traceActionCounts[$0]!))
+                            })),
+                ])),
+            DictionaryEntry(
                 key: .string("actions"),
-                value: .dictionary(actionCounts.keys.sorted().map {
+                // Empty in simulation without extended statistics.
+                value: .dictionary(simulating ? [] : actionCounts.keys.sorted().map {
                     DictionaryEntry(
                         key: .string($0), value: .int(actionCounts[$0]!))
                 })

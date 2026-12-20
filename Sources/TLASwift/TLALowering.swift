@@ -787,6 +787,7 @@ private struct TLALowering {
         model.symmetryPermutations = symmetryPermutations
         model.assumeOnly = assumeOnly
         model.hasNextRelation = hasNextRelation
+        model.specInitName = initName
         return model
     }
 
@@ -1409,7 +1410,7 @@ private struct TLALowering {
             "TLCGet", "TLCSet", "TLCGetOrDefault", "TLCGetAndSet",
             "Trace", "CounterExample", "ToTrace", "PickSuccessor",
             "_JsonTrace", "_Possible", "_Counts", "_CheckName",
-            "_Track", "TLCCache",
+            "_Track", "_PrintCounts", "TLCCache",
         ]
         switch expression.kind {
         case .identifier(let name):
@@ -2804,7 +2805,15 @@ private struct TLALowering {
                variableNames.contains(name), !bound.contains(name) {
                 return Expr(.identifier(name), line: expression.line)
             }
-            return stepPredicate(inner, bound: bound)
+            // A primed expression reads the after state: plain
+            // variables stay plain there (the checker's plain
+            // names), unlike the unprimed reading. TLCGet("level")'
+            // is left primed for the evaluator.
+            if case .functionCall(let name, _) = inner.kind,
+               name == "TLCGet" {
+                return expression
+            }
+            return afterPredicate(inner, bound: bound)
         case .identifier(let name)
         where variableNames.contains(name) && !bound.contains(name):
             return Expr(.identifier("before.\(name)"), line: expression.line)
@@ -2925,6 +2934,168 @@ private struct TLALowering {
                         value: stepPredicate(update.value, bound: bound)
                     )
                 }
+            ), line: expression.line)
+        case .arrayLiteral(let elements):
+            return Expr(
+                .arrayLiteral(elements.map {
+                    stepPredicate($0, bound: bound)
+                }), line: expression.line)
+        case .setLiteral(let elements):
+            return Expr(
+                .setLiteral(elements.map {
+                    stepPredicate($0, bound: bound)
+                }), line: expression.line)
+        case .dictionaryLiteral(let entries):
+            return Expr(
+                .dictionaryLiteral(entries.map {
+                    DictionaryLiteralEntry(
+                        key: stepPredicate($0.key, bound: bound),
+                        value: stepPredicate($0.value, bound: bound))
+                }), line: expression.line)
+        case .member(let base, let name):
+            return Expr(
+                .member(
+                    base: stepPredicate(base, bound: bound), name: name),
+                line: expression.line)
+        case .index(let base, let key):
+            return Expr(
+                .index(
+                    base: stepPredicate(base, bound: bound),
+                    key: stepPredicate(key, bound: bound)),
+                line: expression.line)
+        case .coalesce(let left, let right):
+            return Expr(
+                .coalesce(
+                    stepPredicate(left, bound: bound),
+                    stepPredicate(right, bound: bound)),
+                line: expression.line)
+        case .unwrap(let inner):
+            return Expr(
+                .unwrap(stepPredicate(inner, bound: bound)),
+                line: expression.line)
+        case .functionSet(let domain, let codomain):
+            return Expr(
+                .functionSet(
+                    domain: stepPredicate(domain, bound: bound),
+                    codomain: stepPredicate(codomain, bound: bound)),
+                line: expression.line)
+        case .recordSet(let fields):
+            return Expr(
+                .recordSet(fields: fields.map {
+                    TLARecordField(
+                        name: $0.name,
+                        domain: stepPredicate($0.domain, bound: bound))
+                }), line: expression.line)
+        case .call(let base, let method, let arguments):
+            return Expr(
+                .call(
+                    base: stepPredicate(base, bound: bound),
+                    method: method,
+                    arguments: arguments.map {
+                        stepPredicate($0, bound: bound)
+                    }), line: expression.line)
+        case .append(let base, let element):
+            return Expr(
+                .append(
+                    base: stepPredicate(base, bound: bound),
+                    element: stepPredicate(element, bound: bound)),
+                line: expression.line)
+        case .tail(let base):
+            return Expr(
+                .tail(base: stepPredicate(base, bound: bound)),
+                line: expression.line)
+        case .setInsert(let base, let element):
+            return Expr(
+                .setInsert(
+                    base: stepPredicate(base, bound: bound),
+                    element: stepPredicate(element, bound: bound)),
+                line: expression.line)
+        case .setRemove(let base, let element):
+            return Expr(
+                .setRemove(
+                    base: stepPredicate(base, bound: bound),
+                    element: stepPredicate(element, bound: bound)),
+                line: expression.line)
+        case .label(let name, let body):
+            return Expr(
+                .label(
+                    name: name,
+                    body: stepPredicate(body, bound: bound)),
+                line: expression.line)
+        case .lambda(let parameters, let body):
+            return Expr(
+                .lambda(
+                    parameters: parameters,
+                    body: stepPredicate(
+                        body, bound: bound.union(parameters))),
+                line: expression.line)
+        default:
+            return expression
+        }
+    }
+
+    /// An expression read in the after state (under a prime):
+    /// plain variables are the after state, which is what the
+    /// checker's plain names already mean, so only nested primes
+    /// and definition references need rewriting.
+    func afterPredicate(_ expression: Expr, bound: Set<String>) -> Expr {
+        switch expression.kind {
+        case .prime(let inner):
+            return afterPredicate(inner, bound: bound)
+        case .identifier(let name)
+        where definitions[name] != nil && !bound.contains(name)
+            && !variableNames.contains(name):
+            // A definition reference under a prime reads the
+            // after state through its body.
+            if let definition = definitions[name],
+               definition.parameters.isEmpty {
+                return afterPredicate(definition.body, bound: bound)
+            }
+            return expression
+        case .binary(let binaryOperator, let left, let right):
+            return Expr(.binary(
+                binaryOperator,
+                afterPredicate(left, bound: bound),
+                afterPredicate(right, bound: bound)
+            ), line: expression.line)
+        case .unary(let unaryOperator, let inner):
+            return Expr(.unary(
+                unaryOperator, afterPredicate(inner, bound: bound)
+            ), line: expression.line)
+        case .arrayLiteral(let elements):
+            return Expr(
+                .arrayLiteral(elements.map {
+                    afterPredicate($0, bound: bound)
+                }), line: expression.line)
+        case .setLiteral(let elements):
+            return Expr(
+                .setLiteral(elements.map {
+                    afterPredicate($0, bound: bound)
+                }), line: expression.line)
+        case .functionCall(let name, let arguments):
+            return Expr(.functionCall(
+                name: name,
+                arguments: arguments.map {
+                    CallArgument(
+                        label: $0.label,
+                        value: afterPredicate($0.value, bound: bound))
+                }
+            ), line: expression.line)
+        case .tlaIndex(let base, let key):
+            return Expr(.tlaIndex(
+                base: afterPredicate(base, bound: bound),
+                key: afterPredicate(key, bound: bound)
+            ), line: expression.line)
+        case .member(let base, let name):
+            return Expr(
+                .member(
+                    base: afterPredicate(base, bound: bound), name: name),
+                line: expression.line)
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return Expr(.conditional(
+                condition: afterPredicate(condition, bound: bound),
+                then: afterPredicate(thenExpr, bound: bound),
+                else: afterPredicate(elseExpr, bound: bound)
             ), line: expression.line)
         default:
             return expression

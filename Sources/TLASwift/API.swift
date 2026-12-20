@@ -453,12 +453,24 @@ public struct CheckOptions: Equatable, Sendable {
         /// every simulated state; a non-integer reward is an
         /// evaluation failure, as in TLC.
         public var reinforcementLearning = false
+        /// `file=<prefix>` in the `-simulate` argument: write one
+        /// trace module per trace, `<prefix>_0_<trace>`, as TLC
+        /// does. The CLI does the writing (like `statistics`);
+        /// setting it through the API alone writes nothing.
+        /// TLC requires `num=` alongside it.
+        public var traceFilePrefix: String?
 
         public init(traces: Int, depth: Int) {
             self.traces = traces
             self.depth = depth
         }
     }
+}
+
+/// The traces of the last simulation run, for `-simulate file=`
+/// output. Empty after a non-simulation check.
+public func lastSimulatedTraces() -> [[TraceStep]] {
+    TLCRuntime.shared.simulatedTraces
 }
 
 /// Transpiles a Swift model (the supported subset; see README) to a TLA+

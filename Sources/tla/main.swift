@@ -85,6 +85,7 @@ var arguments = Array(CommandLine.arguments.dropFirst())
     simulation.generate = generate
     // The optional argument is a comma list (num=1,stats=full,...);
     // unknown keys are ignored, as TLC ignores them.
+    var sawNum = false
     if let next = arguments.first, !next.hasPrefix("-"),
        next.contains("=") {
         arguments.removeFirst()
@@ -97,6 +98,9 @@ var arguments = Array(CommandLine.arguments.dropFirst())
                     fail("\(flag) num requires a nonnegative integer")
                 }
                 simulation.traces = traces
+                sawNum = true
+            case "file":
+                simulation.traceFilePrefix = String(parts[1])
             case "stats":
                 simulation.statistics = parts[1] != "off"
             case "sched":
@@ -105,6 +109,10 @@ var arguments = Array(CommandLine.arguments.dropFirst())
                 break
             }
         }
+    }
+    if simulation.traceFilePrefix != nil, !sawNum {
+        fail("You need to specify a 'num' argument when using the "
+            + "'file' argument, for example: '\"num=5,file=test.txt\"'")
     }
     options.simulation = simulation
 }
@@ -254,6 +262,20 @@ do {
 
 // `-simulate stats=...` writes the action-statistics graph beside
 // the working directory, as TLC does.
+if let prefix = options.simulation?.traceFilePrefix {
+    for (index, trace) in lastSimulatedTraces().enumerated() {
+        let name = "\(prefix)_0_\(index)"
+        var text = "---------------- MODULE \(name) -----------------\n"
+        for (stateIndex, step) in trace.enumerated() {
+            text += "STATE_\(stateIndex + 1) ==\n"
+            text += step.state.map { "\($0.name) = \($0.value)" }
+                .joined(separator: " /\\ ")
+            text += "\n\n"
+        }
+        text += "==================================================\n"
+        try? text.write(toFile: name, atomically: true, encoding: .utf8)
+    }
+}
 if options.simulation?.statistics == true {
     let base = String(fileName.dropLast(
         fileName.hasSuffix(".tla") ? ".tla".count : ".swift".count))

@@ -117,6 +117,11 @@ func runCheck(
     let runtime = TLCRuntime.shared
     runtime.specVariables = model.variables.map(\.name)
     runtime.specActions = model.actions.map(\.name)
+    runtime.specInits = model.specInitName.map { [$0] } ?? []
+    runtime.specInvariants = model.invariants.map(\.name)
+    runtime.specConstraints = model.constraints + model.actionConstraints
+    runtime.specProperties = model.temporalProperties.map(\.name)
+        + model.actionProperties
     // CLI -D values seed the properties; one set by the model
     // during ASSUME evaluation wins for the same key.
     runtime.defines = options.defines.merging(runtime.defines) { $1 }
@@ -916,6 +921,82 @@ private func runCheckSearch(
 }
 
 
+/// A temporal property violated by a simulated behavior read
+/// with a stuttering suffix (the final state repeats forever),
+/// as TLC's simulator live-checks the trace. If a fair action
+/// instance can still change the final state, the stuttering
+/// extension is unfair and no violation is reported on this
+/// trace.
+private func simulationTemporalViolation(
+    model: AnalyzedModel, traceStates: [[Value]], trace: [TraceStep],
+    explored: Int, operators: [String: AnalyzedOperator],
+    combinationsByAction: [[[Value]]],
+    variableIndexByName: [String: Int]
+) -> CheckResult? {
+    guard let finalState = traceStates.last else { return nil }
+    for (actionIndex, action) in model.actions.enumerated()
+    where action.fairness != nil {
+        let steps = successors(
+            of: finalState, action: action, model: model,
+            combinations: combinationsByAction[actionIndex],
+            baseEnvironment: environment(for: finalState, model: model),
+            operators: operators,
+            variableIndexByName: variableIndexByName)
+        if steps.contains(where: {
+            $0.state != nil && $0.state != finalState
+        }) {
+            return nil
+        }
+    }
+    func values(named name: String) -> [Bool]? {
+        guard let predicate = operators[name] else { return nil }
+        var result: [Bool] = []
+        for state in traceStates {
+            guard let value = try? evaluate(
+                predicate.expression,
+                environment: environment(for: state, model: model),
+                operators: operators,
+                variables: model.variables.map(\.name)
+            ), case .bool(let holds) = value else { return nil }
+            result.append(holds)
+        }
+        return result
+    }
+    for property in model.temporalProperties {
+        guard let predicate = values(named: property.name),
+              let final = predicate.last else { continue }
+        let violated: Bool
+        switch property.kind {
+        case .eventually:
+            violated = !predicate.contains(true)
+        case .alwaysEventually, .eventuallyAlways:
+            violated = !final
+        case .leadsTo:
+            guard let targetName = property.targetName,
+                  let target = values(named: targetName) else {
+                continue
+            }
+            violated = predicate.indices.contains { index in
+                predicate[index]
+                    && !target[index...].contains(true)
+            }
+        }
+        if violated {
+            let kind: TemporalPropertyKind = switch property.kind {
+            case .eventually: .eventually
+            case .alwaysEventually: .alwaysEventually
+            case .eventuallyAlways: .eventuallyAlways
+            case .leadsTo: .leadsTo(target: property.targetName ?? "")
+            }
+            return .temporalViolated(TemporalViolation(
+                property: property.name, kind: kind,
+                trace: trace, loopBackToState: trace.count - 1,
+                loopAction: nil, exploredStates: explored))
+        }
+    }
+    return nil
+}
+
 /// `-simulate` / `-generate`: random traces from a random initial
 /// state, checking invariants, action properties, constraints, and
 /// deadlock along the way, as TLC's simulator does. The choice of
@@ -1005,13 +1086,75 @@ private func runSimulation(
     let traceCount = max(simulation.traces, 0)
     for traceIndex in 0..<traceCount {
         TLCRuntime.shared.diameter = traceIndex + 1
-        var state = model.initialStates[
-            nextRandom(model.initialStates.count)]
+        TLCRuntime.shared.traceID = traceIndex + 1
+        TLCRuntime.shared.traceActionCounts = [:]
+        TLCRuntime.shared.currentAction = model.specInitName ?? "Init"
+        TLCRuntime.shared.currentActionLine = 0
+        // The simulator filters the initial pool by the state
+        // constraint (after invariant checking, so a constraint
+        // does not shield an invariant); an empty pool is TLC's
+        // own error.
+        var initialPool = model.initialStates
+        var outcome: CheckResult?
+        if !model.constraints.isEmpty {
+            var kept: [[Value]] = []
+            for candidate in initialPool {
+                TLCRuntime.shared.level = 1
+                TLCRuntime.shared.trace = [zip(
+                    model.variables, candidate).map {
+                        VariableValue(name: $0.name, value: $1)
+                    }]
+                let check = violatedInvariant(
+                    in: candidate, initial: true)
+                if let crash = check.crash {
+                    outcome = .crashed(Crash(
+                        message: crash,
+                        trace: [TraceStep(
+                            action: nil,
+                            state: displayState(candidate, model: model))],
+                        exploredStates: explored + 1))
+                    break
+                }
+                if let invariant = check.invariant {
+                    outcome = .violated(Violation(
+                        invariant: invariant.name,
+                        trace: [TraceStep(
+                            action: nil,
+                            state: displayState(candidate, model: model))],
+                        exploredStates: explored + 1,
+                        isProperty: invariant.isProperty))
+                    break
+                }
+                let constraint = constraintHolds(in: candidate)
+                if let crash = constraint.crash {
+                    outcome = .crashed(Crash(
+                        message: crash,
+                        trace: [TraceStep(
+                            action: nil,
+                            state: displayState(candidate, model: model))],
+                        exploredStates: explored + 1))
+                    break
+                }
+                if constraint.holds { kept.append(candidate) }
+            }
+            if outcome == nil {
+                if kept.isEmpty {
+                    outcome = .crashed(Crash(
+                        message: "There is no state satisfying the "
+                            + "initial state predicate and the "
+                            + "state-constraint(s).",
+                        trace: [], exploredStates: explored))
+                } else {
+                    initialPool = kept
+                }
+            }
+        }
+        var state = initialPool[nextRandom(initialPool.count)]
         var trace = [TraceStep(
             action: nil, state: displayState(state, model: model))]
+        var traceStates: [[Value]] = [state]
         explored += 1
         TLCRuntime.shared.initialStates += 1
-        var outcome: CheckResult?
         func setRuntime(level: Int) {
             let runtime = TLCRuntime.shared
             runtime.level = level
@@ -1020,7 +1163,9 @@ private func runSimulation(
             runtime.generatedStates = explored
         }
         setRuntime(level: 1)
-        let initialCheck = violatedInvariant(in: state, initial: true)
+        let initialCheck = outcome == nil
+            ? violatedInvariant(in: state, initial: true)
+            : (invariant: nil, crash: nil)
         if let crash = initialCheck.crash {
             outcome = .crashed(Crash(
                 message: crash, trace: trace, exploredStates: explored))
@@ -1046,30 +1191,6 @@ private func runSimulation(
                 break
             }
             setRuntime(level: step + 1)
-            if simulation.reinforcementLearning,
-               let rewardName = model.rewardName,
-               let reward = operators[rewardName] {
-                do throws(TLAError) {
-                    let value = try evaluate(
-                        reward.expression,
-                        environment: environment(for: state, model: model),
-                        operators: operators,
-                        variables: model.variables.map(\.name)
-                    )
-                    guard case .int = value else {
-                        outcome = .crashed(Crash(
-                            message: "TLC expected a integer value, "
-                                + "but did not find one.",
-                            trace: trace, exploredStates: explored))
-                        break
-                    }
-                } catch {
-                    outcome = .crashed(Crash(
-                        message: crashMessage(error),
-                        trace: trace, exploredStates: explored))
-                    break
-                }
-            }
             let baseEnvironment = environment(for: state, model: model)
             var entries: [(
                 call: String, actionName: String,
@@ -1099,6 +1220,42 @@ private func runSimulation(
             }
             var advanced = false
             var generatedAny = false
+            // sched=rl scores each candidate transition: plain
+            // names read the current state, primed names the
+            // candidate successor.
+            if simulation.reinforcementLearning,
+               let rewardName = model.rewardName,
+               let reward = operators[rewardName] {
+                for entry in entries {
+                    guard let successor = entry.state else { continue }
+                    var rewardEnvironment = environment(
+                        for: state, model: model)
+                    for (variable, value) in zip(
+                        model.variables, successor) {
+                        rewardEnvironment[variable.name + "'"] = value
+                    }
+                    do throws(TLAError) {
+                        let value = try evaluate(
+                            reward.expression,
+                            environment: rewardEnvironment,
+                            operators: operators,
+                            variables: model.variables.map(\.name))
+                        guard case .int = value else {
+                            outcome = .crashed(Crash(
+                                message: "TLC expected a integer "
+                                    + "value, but did not find one.",
+                                trace: trace, exploredStates: explored))
+                            break
+                        }
+                    } catch {
+                        outcome = .crashed(Crash(
+                            message: crashMessage(error),
+                            trace: trace, exploredStates: explored))
+                        break
+                    }
+                }
+                if outcome != nil { break }
+            }
             for entry in entries {
                 if let crash = entry.crash {
                     var crashTrace = trace
@@ -1112,6 +1269,7 @@ private func runSimulation(
                 }
                 guard let successor = entry.state else { continue }
                 generatedAny = true
+                TLCRuntime.shared.currentAction = entry.actionName
                 var successorTrace = trace
                 successorTrace.append(TraceStep(
                     action: entry.call,
@@ -1219,21 +1377,40 @@ private func runSimulation(
                     }
                 }
                 TLCRuntime.shared.actionCounts[entry.actionName, default: 0] += 1
+                TLCRuntime.shared.traceActionCounts[
+                    entry.actionName, default: 0] += 1
                 state = successor
                 trace = successorTrace
+                traceStates.append(successor)
                 explored += 1
                 step += 1
                 advanced = true
                 break
             }
             if outcome == nil, !advanced {
-                if checkDeadlock, !generatedAny || entries.isEmpty {
+                // In simulation a constraint that removes every
+                // successor is deadlock, unlike BFS where the
+                // generated successor counts as enabled.
+                _ = generatedAny
+                if checkDeadlock {
                     outcome = .deadlocked(Deadlock(
                         trace: trace, exploredStates: explored))
                 }
                 break
             }
         }
+        // Temporal properties over the simulated behavior plus a
+        // stuttering suffix, unless a fair action can still move
+        // (then the stuttering extension is unfair).
+        if outcome == nil, !model.temporalProperties.isEmpty {
+            outcome = simulationTemporalViolation(
+                model: model, traceStates: traceStates, trace: trace,
+                explored: explored, operators: operators,
+                combinationsByAction: combinationsByAction,
+                variableIndexByName: variableIndexByName)
+        }
+        TLCRuntime.shared.finishedTraceLevels.append(step)
+        TLCRuntime.shared.simulatedTraces.append(trace)
         if let outcome {
             if options.continueAfterViolation {
                 if recorded == nil { recorded = outcome }

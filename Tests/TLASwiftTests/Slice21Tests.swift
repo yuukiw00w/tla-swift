@@ -422,8 +422,10 @@ struct Slice21Tests {
                 """,
             config: nil
         )
-        // TRUE as Init over no variables is one (empty) state.
-        #expect(result == .noViolationExhausted(exploredStates: 1),
+        // Slice 22: an ASSUME-only module explores no states in
+        // TLC (the assumption is the whole run), not one dummy
+        // empty state.
+        #expect(result == .noViolationExhausted(exploredStates: 0),
                 "\(result)")
     }
 

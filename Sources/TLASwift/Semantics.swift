@@ -224,6 +224,8 @@ struct AnalyzedModel: Sendable {
     /// them under `-dfid` (TLC reports success after the initial
     /// states).
     var hasNextRelation = true
+    /// The Init definition's name, for `TLCGet("spec").inits`.
+    var specInitName: String?
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -4318,7 +4320,29 @@ private func evaluatePrimary(
                 .map(String.init) ?? name
             switch plainName {
             case "Trace":
+                // Trace before every variable is assigned (in
+                // Init, or in a postcondition where variables are
+                // undefined) is an evaluation failure in TLC.
+                let unassigned = variables.filter {
+                    environment[$0] == nil
+                }
+                if !unassigned.isEmpty {
+                    throw TLAError.evaluation(
+                        message: "Trace is undefined because "
+                            + (unassigned.count == 1
+                                ? "the variable \(unassigned[0]) is"
+                                : "the variables "
+                                    + unassigned.joined(separator: ", ")
+                                    + " are")
+                            + " unassigned")
+                }
                 let trace = TLCRuntime.shared.trace
+                if trace.isEmpty, !variables.isEmpty {
+                    return .array([.dictionary(variables.map {
+                        DictionaryEntry(
+                            key: .string($0), value: environment[$0]!)
+                    })])
+                }
                 return .array(
                     trace.isEmpty
                         ? [.dictionary([])]
@@ -5081,6 +5105,25 @@ private func evaluateExceptAndControl(
         if case .identifier(let name) = inner.kind,
            let value = environment[name + "'"] {
             return value
+        }
+        // TLCGet("level")' is the successor's level.
+        if case .functionCall(let name, let arguments) = inner.kind,
+           name == "TLCGet", arguments.count == 1,
+           case .literal(.string("level")) = arguments[0].value.kind {
+            return .int(TLCRuntime.shared.level + 1)
+        }
+        // A primed expression evaluates in the successor state:
+        // plain variables swap to their primed values.
+        if variables.contains(where: { environment[$0 + "'"] != nil }) {
+            var swapped = environment
+            for variable in variables {
+                if let value = environment[variable + "'"] {
+                    swapped[variable] = value
+                }
+            }
+            return try evaluate(
+                inner, environment: swapped, operators: operators,
+                depth: depth + 1, variables: variables)
         }
         throw TLAError.evaluation(
             message: "primed expression outside an action or step predicate"
@@ -7001,7 +7044,15 @@ private func evaluateBuiltin(
         // The closure is evaluated (and can fail) even on a hit, as
         // in TLC; the cached value is keyed by it.
         let closure = try argument(1)
-        let key = "\(arguments[0].kind)|\(fingerprintKey(closure))"
+        // A state-level expression caches per state (TLC caches
+        // constant-level per closure, action-level not at all;
+        // keying on the state values also covers the latter
+        // outcome-wise). Bound names are not state variables, so
+        // their stale values stay cached, as in TLC.
+        let stateKey = variables.map { name in
+            environment[name].map(fingerprintKey) ?? "-"
+        }.joined(separator: ",")
+        let key = "\(arguments[0].kind)|\(fingerprintKey(closure))|\(stateKey)"
         if let cached = TLCRuntime.shared.cached(key: key) {
             return cached
         }
@@ -7589,14 +7640,16 @@ func registerValue(for key: Value) -> Value? {
     case .string("all"):
         return runtime.allRegisters()
     case .string("spec"):
+        func nameSet(_ names: [String]) -> Value {
+            .set(canonicalSetElements(names.map { name in
+                .dictionary([DictionaryEntry(
+                    key: .string("name"), value: .string(name))])
+            }))
+        }
         return .dictionary([
             DictionaryEntry(
                 key: .string("variables"),
-                value: .set(canonicalSetElements(
-                    runtime.specVariables.map { name in
-                        .dictionary([DictionaryEntry(
-                            key: .string("name"), value: .string(name))])
-                    }))),
+                value: nameSet(runtime.specVariables)),
             DictionaryEntry(
                 key: .string("actions"),
                 value: .set(canonicalSetElements(
@@ -7611,12 +7664,40 @@ func registerValue(for key: Value) -> Value? {
                         }
                         return .dictionary(fields)
                     }))),
+            DictionaryEntry(
+                key: .string("inits"), value: nameSet(runtime.specInits)),
+            DictionaryEntry(
+                key: .string("invariants"),
+                value: nameSet(runtime.specInvariants)),
+            DictionaryEntry(
+                key: .string("constraints"),
+                value: nameSet(runtime.specConstraints)),
+            DictionaryEntry(
+                key: .string("properties"),
+                value: nameSet(runtime.specProperties)),
         ])
     case .string("action"):
         return .dictionary([
             DictionaryEntry(
                 key: .string("name"),
                 value: .string(runtime.currentAction ?? "UnnamedAction")),
+            DictionaryEntry(
+                key: .string("location"),
+                value: .dictionary([
+                    DictionaryEntry(
+                        key: .string("beginLine"),
+                        value: .int(runtime.currentActionLine)),
+                    DictionaryEntry(
+                        key: .string("beginColumn"), value: .int(0)),
+                    DictionaryEntry(
+                        key: .string("endLine"),
+                        value: .int(runtime.currentActionLine)),
+                    DictionaryEntry(
+                        key: .string("endColumn"), value: .int(0)),
+                    DictionaryEntry(
+                        key: .string("module"),
+                        value: .string("--TLA+ BUILTINS--")),
+                ])),
         ])
     case .string(let name) where name.hasPrefix("-D"):
         // An unset -D system property reads as its own text.
