@@ -358,10 +358,23 @@ struct Expr: Equatable, Sendable {
 
     let kind: Kind
     let line: Int
+    /// The interned id of the name this expression reads, for
+    /// `.identifier` and `.functionCall`; -1 otherwise.
+    /// Computed once at construction so evaluation looks the
+    /// name up by integer id and never hashes the string
+    /// (see Interning.swift). Derived from the name alone, so
+    /// equality is unaffected: equal names intern to equal ids.
+    let nameID: Int
 
     init(_ kind: Kind, line: Int) {
         self.kind = kind
         self.line = line
+        switch kind {
+        case .identifier(let name), .functionCall(let name, _):
+            nameID = NameInterner.id(for: name)
+        default:
+            nameID = -1
+        }
     }
 }
 
@@ -374,12 +387,27 @@ struct CallArgument: Equatable, Sendable {
 /// function constructor.
 struct TLABinder: Equatable, Sendable {
     let name: String
+    /// The interned id of `name`, for environment writes
+    /// without hashing (see Interning.swift).
+    let nameID: Int
     let domain: Expr
     /// `<<a, b>> \in S`: the component names, when the binder
     /// destructures a tuple. `name` is then a display spelling.
     var tupleNames: [String]? = nil
 
+    init(name: String, domain: Expr, tupleNames: [String]? = nil) {
+        self.name = name
+        nameID = NameInterner.id(for: name)
+        self.domain = domain
+        self.tupleNames = tupleNames
+    }
+
     var boundNames: [String] { tupleNames ?? [name] }
+
+    /// The interned ids of `boundNames`, in the same order.
+    var boundNameIDs: [Int] {
+        tupleNames?.map { NameInterner.id(for: $0) } ?? [nameID]
+    }
 }
 
 struct TLARecordField: Equatable, Sendable {
@@ -488,10 +516,24 @@ struct DeclTag: Equatable, Sendable {
 
 struct VariableDecl: Equatable, Sendable {
     let name: String
+    /// The interned id of `name` (see Interning.swift).
+    let nameID: Int
     let annotation: TypeAnnotation?
     let initial: Expr
     let line: Int
     var tags: [DeclTag] = []
+
+    init(
+        name: String, annotation: TypeAnnotation?, initial: Expr,
+        line: Int, tags: [DeclTag] = []
+    ) {
+        self.name = name
+        nameID = NameInterner.id(for: name)
+        self.annotation = annotation
+        self.initial = initial
+        self.line = line
+        self.tags = tags
+    }
 }
 
 struct ConstantDecl: Equatable, Sendable {

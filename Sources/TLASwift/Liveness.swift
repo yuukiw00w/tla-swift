@@ -137,7 +137,7 @@ private func checkTemporalProperty(
             }
             return (values, nil)
         }
-        let operators = model.operatorsByName
+        let operators = model.operatorTable
         guard let predicate = operators[name] else {
             return (nil, Crash(
                 message: "unknown predicate '\(name)'",

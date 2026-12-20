@@ -27,7 +27,7 @@ struct GraphEdge: Equatable, Sendable {
 /// rather than allowed to re-retain the whole graph.
 final class ReplayCache: @unchecked Sendable {
     var states: [Int: [Value]] = [:]
-    var operators: [String: AnalyzedOperator]?
+    var operators: OperatorTable?
     var variableIndexByName: [String: Int]?
 }
 
@@ -123,7 +123,7 @@ struct StateGraph {
         chain.reverse()
         let cache = replayCache
         if cache.operators == nil {
-            cache.operators = model.operatorsByName
+            cache.operators = model.operatorTable
             cache.variableIndexByName = Dictionary(
                 uniqueKeysWithValues: model.variables.enumerated().map {
                     ($0.element.name, $0.offset)
@@ -212,14 +212,14 @@ func displayState(
         VariableValue(name: $0.name, value: $1)
     }
     guard let alias = model.aliasExpression else { return plain }
-    var environment = model.constantValues
+    var environment = Environment(model.constantValues)
     for (variable, value) in zip(model.variables, state) {
         environment[variable.name] = value
     }
     do {
         let value = try evaluate(
             alias, environment: environment,
-            operators: model.operatorsByName,
+            operators: model.operatorTable,
             variables: model.variables.map(\.name)
         )
         guard case .dictionary(let entries) = value,
@@ -396,21 +396,21 @@ private func evaluatePostconditions(
         ? emptyCounterExample()
         : makeCounterExample(trace: trace)
     guard !model.postconditions.isEmpty else { return result }
-    let operators = model.operatorsByName
+    let operators = model.operatorTable
     for name in model.postconditions {
         do throws(TLAError) {
             let value: Value
             if name == "_JsonTrace", operators[name] == nil {
                 value = try evaluate(
                     Expr(.functionCall(name: "_JsonTrace", arguments: []), line: 0),
-                    environment: model.constantValues,
+                    environment: Environment(model.constantValues),
                     operators: operators,
                     variables: model.variables.map(\.name)
                 )
             } else if let predicate = operators[name] {
                 value = try evaluate(
                     predicate.expression,
-                    environment: model.constantValues,
+                    environment: Environment(model.constantValues),
                     operators: operators,
                     variables: model.variables.map(\.name)
                 )
@@ -795,11 +795,11 @@ private func runCheckSearch(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool,
     options: CheckOptions = CheckOptions()
 ) throws(TLAError) -> CheckResult {
-    // Computed once: operatorsByName builds a dictionary, and the
+    // Computed once: operatorTable builds a table, and the
     // argument combinations and variable indices are fixed for the
     // whole search. Rebuilding any of them per state or per successor
     // dominated the conformance benchmarks.
-    let operators = model.operatorsByName
+    let operators = model.operatorTable
     let variableNames = model.variables.map(\.name)
     let refinements = refinementContexts(for: model)
     let hasTemporal = !model.temporalProperties.isEmpty
@@ -815,7 +815,7 @@ private func runCheckSearch(
     )
     func evaluatePredicate(
         named name: String, in state: [Value],
-        environment providedEnvironment: [String: Value]? = nil
+        environment providedEnvironment: Environment? = nil
     ) -> (holds: Bool?, crash: String?) {
         guard let predicate = operators[name] else {
             return (nil, "unknown predicate '\(name)'")
@@ -841,7 +841,7 @@ private func runCheckSearch(
     /// an invariant traps (e.g. it reads `queue[0]` of an empty queue).
     func violatedInvariant(
         in state: [Value], initial: Bool = false,
-        environment providedEnvironment: [String: Value]? = nil
+        environment providedEnvironment: Environment? = nil
     ) -> (invariant: AnalyzedInvariant?, crash: String?) {
         let environment = providedEnvironment
             ?? environment(for: state, model: model)
@@ -872,7 +872,7 @@ private func runCheckSearch(
     /// outside the search").
     func constraintHolds(
         in state: [Value],
-        environment providedEnvironment: [String: Value]? = nil
+        environment providedEnvironment: Environment? = nil
     ) -> (holds: Bool, crash: String?) {
         // One environment for every constraint, not one per name.
         let environment = model.constraints.isEmpty
@@ -1074,7 +1074,7 @@ private func runCheckSearch(
     var witnessedPossible: Set<String> = []
     func trackPossible(
         in state: [Value],
-        environment providedEnvironment: [String: Value]? = nil
+        environment providedEnvironment: Environment? = nil
     ) {
         for name in model.possiblePredicates
         where !witnessedPossible.contains(name) {
@@ -2178,7 +2178,7 @@ private func runCheckSearch(
 /// trace.
 private func simulationTemporalViolation(
     model: AnalyzedModel, traceStates: [[Value]], trace: [TraceStep],
-    explored: Int, operators: [String: AnalyzedOperator],
+    explored: Int, operators: OperatorTable,
     combinationsByAction: [[[Value]]],
     variableIndexByName: [String: Int]
 ) -> CheckResult? {
@@ -2259,7 +2259,7 @@ private func runSimulation(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool,
     options: CheckOptions, simulation: CheckOptions.Simulation
 ) -> CheckResult {
-    let operators = model.operatorsByName
+    let operators = model.operatorTable
     let combinationsByAction = model.actions.map {
         argumentCombinations($0.parameters)
     }
@@ -2812,10 +2812,10 @@ func crashMessage(_ error: TLAError) -> String {
     return error.description
 }
 
-func environment(for state: [Value], model: AnalyzedModel) -> [String: Value] {
-    var environment = model.constantValues
+func environment(for state: [Value], model: AnalyzedModel) -> Environment {
+    var environment = model.constantEnvironment
     for (variable, value) in zip(model.variables, state) {
-        environment[variable.name] = value
+        environment.set(value, forID: variable.nameID)
     }
     return environment
 }
@@ -2835,8 +2835,8 @@ func successors(
     action: AnalyzedAction,
     model: AnalyzedModel,
     combinations: [[Value]],
-    baseEnvironment: [String: Value],
-    operators: [String: AnalyzedOperator],
+    baseEnvironment: Environment,
+    operators: OperatorTable,
     variableIndexByName: [String: Int],
     variableNames: [String],
     deferPickSuccessor: Bool = true
@@ -2879,7 +2879,7 @@ func successors(
     var environment = baseEnvironment
     for arguments in combinations {
         for (parameter, value) in zip(action.parameters, arguments) {
-            environment[parameter.name] = value
+            environment.set(value, forID: parameter.nameID)
         }
         for (pathIndex, path) in action.paths.enumerated() {
             do throws(TLAError) {

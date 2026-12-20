@@ -635,7 +635,7 @@ struct TLALowering {
             }
             try validate(assumption, bound: [])
             let value = try evaluate(
-                assumption, environment: constantValues,
+                assumption, environment: Environment(constantValues),
                 operators: definitionOperators()
             )
             guard value == .bool(true) else {
@@ -872,6 +872,7 @@ struct TLALowering {
             operators: [],
             allOperators: allOperators
         )
+        model.constantEnvironment = Environment(constantValues)
         model.postconditions = postconditions
         for name in config?.possible ?? [] {
             guard let definition = definitions[name] else {
@@ -1060,7 +1061,7 @@ struct TLALowering {
             )
         }
         let value = try evaluate(
-            definition.body, environment: constantValues,
+            definition.body, environment: Environment(constantValues),
             operators: definitionOperators()
         )
         guard case .set(let elements) = value else {
@@ -1118,9 +1119,9 @@ struct TLALowering {
         return name
     }
 
-    func definitionOperators() -> [String: AnalyzedOperator] {
-        Dictionary(uniqueKeysWithValues: module.definitions.map { definition in
-            (definition.name, AnalyzedOperator(
+    func definitionOperators() -> OperatorTable {
+        OperatorTable(module.definitions.map { definition in
+            AnalyzedOperator(
                 name: definition.name, kind: .helper,
                 parameters: definition.parameters.map {
                     AnalyzedParameter(
@@ -1130,7 +1131,7 @@ struct TLALowering {
                 returnType: .int, expression: definition.body,
                 line: definition.line,
                 operatorParameters: definition.operatorParameters
-            ))
+            )
         })
     }
 
@@ -1158,7 +1159,7 @@ struct TLALowering {
                 definitions[name] = replaced
             } else if module.constants.contains(name) {
                 constantValues[name] = try evaluate(
-                    value, environment: constantValues,
+                    value, environment: Environment(constantValues),
                     operators: definitionOperators())
             } else {
                 throw semanticError(
@@ -1179,7 +1180,7 @@ struct TLALowering {
                         + "does not declare"
                 )
             }
-            var environment = constantValues
+            var environment = Environment(constantValues)
             var calls: Set<String> = []
             var identifiers: Set<String> = []
             collectNames(in: value, calls: &calls, identifiers: &identifiers)
@@ -2026,7 +2027,7 @@ struct TLALowering {
         let solutions: [[String: Value]]
         do throws(TLAError) {
             solutions = try solver.solve(
-                initExpr, environment: constantValues, bound: [],
+                initExpr, environment: Environment(constantValues), bound: [],
                 assignment: [:], domains: [:], depth: 0
             )
         } catch {
@@ -2034,9 +2035,9 @@ struct TLALowering {
             // does not determine finitely many initial states);
             // other evaluation failures keep their kind.
             if case .evaluation(let message) = error,
-               message.range(of: "finite domain") != nil
-                || message.range(of: "infinite set") != nil
-                || message.range(of: "too large") != nil {
+               message.contains("finite domain")
+                || message.contains("infinite set")
+                || message.contains("too large") {
                 throw semanticError(message, line: initExpr.line)
             }
             throw error
@@ -2103,7 +2104,7 @@ struct TLALowering {
             do {
                 return (try setElements(
                     of: evaluate(
-                        binder.domain, environment: constantValues,
+                        binder.domain, environment: Environment(constantValues),
                         operators: definitionOperators()
                     ),
                     context: "domain of '\(binder.name)'"
@@ -2138,7 +2139,7 @@ struct TLALowering {
         var domain: [Value] = []
         var seen: Set<Value> = []
         for combination in combinations {
-            var environment = constantValues
+            var environment = Environment(constantValues)
             for entry in combination {
                 environment[entry.name] = entry.value
             }
@@ -2241,7 +2242,7 @@ struct TLALowering {
                     let domain = try setElements(
                         of: evaluate(
                             binder.domain,
-                            environment: constantValues,
+                            environment: Environment(constantValues),
                             operators: definitionOperators()),
                         context: "domain of '\(binder.name)'")
                     var components: [[Value]] =
@@ -2493,11 +2494,11 @@ struct TLALowering {
                = definition.body.kind,
            binders.count == 1 {
             if let keyValue = try? evaluate(
-                key, environment: constantValues,
+                key, environment: Environment(constantValues),
                 operators: definitionOperators()),
                let member = try? isMember(
                 keyValue, ofSetExpression: binders[0].domain,
-                environment: constantValues,
+                environment: Environment(constantValues),
                 operators: definitionOperators(), depth: 0),
                !member {
                 throw semanticError(
@@ -2540,7 +2541,7 @@ struct TLALowering {
             }
             var result: [PathBuilder] = []
             for combination in try binderCombinations(
-                binders, environment: constantValues,
+                binders, environment: Environment(constantValues),
                 operators: definitionOperators(), depth: 0
             ) {
                 let assignments = combination.map {
@@ -2621,7 +2622,7 @@ struct TLALowering {
             // UNCHANGED x).
             var result = builders
             for combination in try binderCombinations(
-                binders, environment: constantValues,
+                binders, environment: Environment(constantValues),
                 operators: definitionOperators(), depth: 0
             ) {
                 let assignments = combination.map {
@@ -3554,7 +3555,7 @@ struct TLALowering {
                 in: assumption, calls: &calls, identifiers: &identifiers)
             referenced.formUnion(calls.union(identifiers))
         }
-        var environment = constantValues
+        var environment = Environment(constantValues)
         for (name, value) in zip(
             module.variables, initialStates.first ?? []
         ) {

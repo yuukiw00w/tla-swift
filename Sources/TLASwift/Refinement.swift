@@ -288,7 +288,7 @@ private func resolveViewRefinement(
     moduleName: String,
     maxStates: Int
 ) throws(TLAError) -> ResolvedRefinement {
-    let operators = abstract.operatorsByName
+    let operators = abstract.operatorTable
     guard let view = operators[viewName] else {
         throw TLAError.semantic(
             line: refinement.line,
@@ -517,9 +517,9 @@ final class RefinementContext {
     let refinement: AnalyzedRefinement
     let abstract: ResolvedRefinement
     let instanceOffset: Int
-    private let concreteOperators: [String: AnalyzedOperator]
+    private let concreteOperators: OperatorTable
     private let concreteVariableNames: [String]
-    private let abstractOperators: [String: AnalyzedOperator]
+    private let abstractOperators: OperatorTable
     private let abstractCombinations: [[[Value]]]
     private let abstractVariableIndex: [String: Int]
     private var mappedCache: [[Value]: [Value]] = [:]
@@ -534,9 +534,9 @@ final class RefinementContext {
         self.refinement = refinement
         self.abstract = abstract
         self.instanceOffset = instanceOffset
-        concreteOperators = model.operatorsByName
+        concreteOperators = model.operatorTable
         concreteVariableNames = model.variables.map(\.name)
-        abstractOperators = abstract.model.operatorsByName
+        abstractOperators = abstract.model.operatorTable
         abstractCombinations = abstract.model.actions.map {
             argumentCombinations($0.parameters)
         }
@@ -595,7 +595,7 @@ final class RefinementContext {
         return (mapped, nil)
     }
 
-    private func abstractEnvironment(_ state: [Value]) -> [String: Value] {
+    private func abstractEnvironment(_ state: [Value]) -> Environment {
         environment(for: state, model: abstract.model)
     }
 

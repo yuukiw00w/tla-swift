@@ -26,7 +26,7 @@
 /// unbounded enumeration. Candidate combinations are capped.
 struct PredicateSolver {
     let variables: [String]
-    var operators: [String: AnalyzedOperator]
+    var operators: OperatorTable
     /// True when targets are primed variables (an action), false
     /// when they are the plain variables of `Init`.
     let primed: Bool
@@ -60,7 +60,7 @@ struct PredicateSolver {
     /// variable; callers that need complete states check that.
     mutating func solve(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -80,7 +80,7 @@ struct PredicateSolver {
 
     private mutating func solveRewritten(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -221,7 +221,7 @@ struct PredicateSolver {
 
     private mutating func solveConjunction(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -266,7 +266,7 @@ struct PredicateSolver {
     /// the type. Evaluation failures are deferred (see `Domain`).
     private func collectDomains(
         _ conjuncts: [Expr],
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         depth: Int
     ) -> [String: Domain] {
@@ -500,7 +500,7 @@ struct PredicateSolver {
 
     private mutating func solveNegation(
         _ inner: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -527,7 +527,7 @@ struct PredicateSolver {
         isUniversal: Bool,
         binders: [TLABinder],
         body: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -566,7 +566,9 @@ struct PredicateSolver {
                 var assignments = [seed]
                 for combination in combinations {
                     var inner = seedEnvironment
-                    for (name, value) in combination { inner[name] = value }
+                    for entry in combination {
+                        inner.set(entry.value, forID: entry.id)
+                    }
                     var next: [[String: Value]] = []
                     for current in assignments {
                         next += try solveRewritten(
@@ -582,7 +584,9 @@ struct PredicateSolver {
             } else {
                 for combination in combinations {
                     var inner = seedEnvironment
-                    for (name, value) in combination { inner[name] = value }
+                    for entry in combination {
+                        inner.set(entry.value, forID: entry.id)
+                    }
                     result += try solveRewritten(
                         body, environment: inner, bound: innerBound,
                         assignment: seed, domains: domains,
@@ -599,7 +603,7 @@ struct PredicateSolver {
         condition: Expr,
         thenExpr: Expr,
         elseExpr: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -633,7 +637,7 @@ struct PredicateSolver {
 
     private mutating func solveUnchanged(
         _ operand: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -698,7 +702,7 @@ struct PredicateSolver {
     /// is a variable, a tuple of variables, or a definition of one
     /// (`vars == <<x, y>>`). Nil for a general expression.
     private func unchangedVariables(
-        _ operand: Expr, environment: [String: Value], bound: Set<String>
+        _ operand: Expr, environment: Environment, bound: Set<String>
     ) throws(TLAError) -> [String]? {
         let expanded = try expand(
             operand, environment: environment, bound: bound, depth: 0
@@ -721,7 +725,7 @@ struct PredicateSolver {
     }
 
     private func subscriptVariables(
-        _ operand: Expr, environment: [String: Value], bound: Set<String>
+        _ operand: Expr, environment: Environment, bound: Set<String>
     ) throws(TLAError) -> [String] {
         guard let names = try unchangedVariables(
             operand, environment: environment, bound: bound
@@ -739,7 +743,7 @@ struct PredicateSolver {
     /// target. Nil when the shape is not a generator.
     private mutating func solveGenerator(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -860,7 +864,7 @@ struct PredicateSolver {
         _ name: String,
         from valueExpression: Expr,
         expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -902,7 +906,7 @@ struct PredicateSolver {
         _ names: [String],
         from valueExpression: Expr,
         expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -941,7 +945,7 @@ struct PredicateSolver {
 
     private mutating func solveLeaf(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         domains: [String: Domain],
@@ -977,7 +981,7 @@ struct PredicateSolver {
     /// inside a definition.
     private func evaluateLeaf(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         assignment: [String: Value],
         depth: Int
@@ -1180,7 +1184,7 @@ struct PredicateSolver {
     /// one layer, rewriting target occurrences in the body.
     private func expand(
         _ expression: Expr,
-        environment: [String: Value],
+        environment: Environment,
         bound: Set<String>,
         depth: Int
     ) throws(TLAError) -> Expr {

@@ -9,6 +9,9 @@ let swiftSettings: [SwiftSetting] = [
 
 let package = Package(
     name: "tla-swift",
+    // macOS 27 and later only (user decision, 2026-12-21):
+    // no availability workarounds for older macOS releases.
+    platforms: [.macOS(.v27)],
     products: [
         .library(name: "TLASwift", targets: ["TLASwift"]),
         .executable(name: "tla", targets: ["tla"]),

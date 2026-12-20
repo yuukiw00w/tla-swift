@@ -103,7 +103,7 @@ private func valueNodeCount(_ value: Value, cap: Int) -> Int {
 
 private final class ModelRewriter {
     let model: AnalyzedModel
-    let operatorsByName: [String: AnalyzedOperator]
+    let operatorsByName: OperatorTable
     let variableNames: [String]
     /// Operators whose bodies depend only on their parameters,
     /// constants, and folded constant operators.
@@ -114,7 +114,7 @@ private final class ModelRewriter {
 
     init(model: AnalyzedModel) {
         self.model = model
-        operatorsByName = model.operatorsByName
+        operatorsByName = model.operatorTable
         variableNames = model.variables.map(\.name)
         computeClosedOperators()
     }
@@ -291,7 +291,7 @@ private final class ModelRewriter {
                     // constant at all.
                     guard let value = try? evaluate(
                         analyzedOperator.expression,
-                        environment: model.constantValues,
+                        environment: Environment(model.constantValues),
                         operators: operatorsByName,
                         variables: variableNames),
                         valueNodeCount(value, cap: 100_000) <= 100_000
@@ -689,7 +689,7 @@ private final class ModelRewriter {
         guard isClosedConstant(
             expression, bound: bound, operatorShadow: operatorShadow),
             let value = try? evaluate(
-                expression, environment: model.constantValues,
+                expression, environment: Environment(model.constantValues),
                 operators: operatorsByName, variables: variableNames),
             valueNodeCount(value, cap: 100_000) <= 100_000
         else { return expression }
