@@ -64,23 +64,23 @@ Test list, from the tla-ts "types and bounds" and "state and actions" docs:
 - [x] `docs/modeling.md`: the common IR is canonical, with a source
       frontend (top-level declarations, implemented) and a result-builder
       DSL frontend (designed); bounds table, guard semantics
-- [ ] Action parameters `func deposit(amount: Int)`, also `_ amount` and
+- [x] Action parameters `func deposit(amount: Int)`, also `_ amount` and
       `by amount` label forms; type annotation required, no defaults
-  - [ ] Compile: `deposit(amount) == balance' = balance + amount`,
+  - [x] Compile: `deposit(amount) == balance' = balance + amount`,
         `Next == \E amount \in -3..3 : deposit(amount)`
-  - [ ] Domains: Int -3..3, Bool `BOOLEAN`, String `{"", "a", "b"}`;
+  - [x] Domains: Int -3..3, Bool `BOOLEAN`, String `{"", "a", "b"}`;
         several parameters enumerate every combination
-  - [ ] Check: nondeterministic calls over the domain; trace shows the call
+  - [x] Check: nondeterministic calls over the domain; trace shows the call
         with argument values, e.g. `deposit(amount: -3)`
-  - [ ] Name collisions: parameter vs. state variable / constant / function
+  - [x] Name collisions: parameter vs. state variable / constant / function
         / sibling parameter is a semantic error; the same parameter name in
         different actions is kept as-is; assigning to a parameter errors;
         invariants take no parameters
-- [ ] Guards and early `return` as enabling conditions (disabled, not
+- [x] Guards and early `return` as enabling conditions (disabled, not
       stuttering): `guard amount > 0 else { return }`,
       `if amount <= 0 { return }`, several guards compose, `return` after
       an assignment ends that path
-- [ ] Bank-transfer example (the tla-ts signboard case): unguarded
+- [x] Bank-transfer example (the tla-ts signboard case): unguarded
       `transfer(amount: Int)` violates `noOverdraft` in one step with
       `amount = -3`; the guarded version exhausts with no violation
 - [ ] README supported-scope update; verify on Linux and macOS
@@ -114,7 +114,7 @@ then implement smallest-first:
       DSL frontends both lower to it (docs/modeling.md)
 - [ ] Struct sugar for state + actions in the source frontend, desugaring
       to the IR
-- [ ] Action parameters and nondeterministic inputs (finite domains) for
+- [x] Action parameters and nondeterministic inputs (finite domains) for
       Int / Bool / String; other types arrive with their own slices
 - [ ] `switch`, `for` / `while` loops (bounded unrolling vs. TLA+
       quantification); `guard` and early `return` landed in the second slice

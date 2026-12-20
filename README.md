@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: first vertical slice.** This is the beginning of a port, not a
+> **Status: second vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -58,6 +58,31 @@ Counterexample trace:
 The exit code is 1 here. `Examples/bounded-counter.swift` shows the guarded
 version whose invariant holds in every reachable state (exit code 0).
 
+Actions may take parameters, and the checker tries every value of each
+parameter's type over the tla-ts bounds (Int: -3 to 3, Bool: both values,
+String: `""`, `"a"`, `"b"`). That is how the bank transfer from the tla-ts
+documentation fails in one step -- a transfer of -3 overdraws the other
+account:
+
+```shell
+$ swift run tla Examples/bank-transfer.swift
+...
+transfer(amount) ==
+    /\ alice' = alice - amount
+    /\ bob' = bob + amount
+Next == \E amount \in -3..3 : transfer(amount)
+...
+Check: invariant "noOverdraft" violated (explored 2 states)
+Counterexample trace:
+  Init: alice = 2, bob = 2
+  transfer(amount: -3): alice = 5, bob = -1
+```
+
+`Examples/bank-transfer-guarded.swift` adds `guard` conditions and exhausts
+with no violation. [docs/modeling.md](docs/modeling.md) records the design:
+a common IR with a source frontend (this one) and a planned result-builder
+DSL frontend, the bounds table, and guard semantics.
+
 Name a model that is separate from your app code `[name].tla.swift`, such as
 `counter.tla.swift`; the module name is derived from the file name either
 way (`counter.swift` and `counter.tla.swift` both become `Counter`).
@@ -87,12 +112,21 @@ temporal properties, liveness, and proofs are not supported.
 - State: top-level `var count = 0` with an `Int`, `Bool`, or `String`
   initial value (optional type annotation, e.g. `var count: Int = 0`).
 - Constants: top-level `let limit = 3`.
-- Actions: parameterless `func increment() { ... }` whose body assigns to
-  state variables with `=`, `+=`, or `-=`. Several statements run with
-  normal sequential Swift semantics. `if` / `else` act as enabling
-  conditions: `if count < 3 { count += 1 }` is an action that is disabled
-  at `count == 3`, not a stuttering step. Variables an action does not
-  assign become `UNCHANGED` in the generated TLA+.
+- Actions: `func increment() { ... }` or with parameters,
+  `func deposit(amount: Int) { balance += amount }` (also `_ amount` and
+  `by amount` label forms; the type annotation is required and there are
+  no default values). The body assigns to state variables with `=`, `+=`,
+  or `-=`; several statements run with normal sequential Swift semantics.
+  The checker calls each action with every combination of parameter values
+  from the bounded domains above, and traces show the call, e.g.
+  `deposit(amount: -3)`. A parameter name must not collide with a state
+  variable, constant, or function.
+- Guards: `guard amount > 0 else { return }` and
+  `if amount <= 0 { return }` are enabling conditions -- the action does
+  not fire when they fail, rather than stuttering. `if` / `else` around
+  assignments work the same way: `if count < 3 { count += 1 }` is disabled
+  at `count == 3`. A bare `return` ends that execution path. Variables an
+  action does not assign become `UNCHANGED` in the generated TLA+.
 - Invariants: `func small() -> Bool { count < 3 }` (a single expression,
   with or without `return`).
 - Expressions: identifiers, `Int` / `Bool` / `String` literals, `+ - *`
@@ -101,11 +135,12 @@ temporal properties, liveness, and proofs are not supported.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): parameters and nondeterministic inputs, `guard` / `switch` / loops,
-enums, optionals, arrays / dictionaries / sets, helper functions and
-closures, multiple files and imports, `/` and `%`, string interpolation,
-temporal property tags, and checking real app code in place. Type checking
-is lightweight inference over the subset, not the Swift type checker.
+item): `switch` / loops, enums (including narrowing a parameter domain,
+which tla-ts spells as a literal union), optionals, arrays / dictionaries /
+sets, helper functions and closures, multiple files and imports, `/` and
+`%`, string interpolation, temporal property tags, checking real app code
+in place, and the result-builder DSL frontend. Type checking is
+lightweight inference over the subset, not the Swift type checker.
 
 ## API
 
@@ -118,6 +153,7 @@ let result = try check(source: source, moduleName: "Counter", maxStates: 10_000)
 switch result {
 case .violated(let violation):
     print(violation.invariant, violation.actions) // e.g. "small", ["increment", ...]
+    // Parameterised actions appear as calls: "transfer(amount: -3)"
 case .noViolationWithinBound(let explored, let bound):
     print("no violation within \(bound) states (\(explored) explored)")
 case .noViolationExhausted(let explored):
