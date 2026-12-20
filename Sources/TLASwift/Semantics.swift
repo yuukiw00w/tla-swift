@@ -5,14 +5,27 @@
 struct ActionPath: Equatable, Sendable {
     var guards: [Expr] = []
     var assignments: [(name: String, value: Expr)] = []
+    /// `if let` / `guard let` bindings: name -> unwrapped pre-state
+    /// expression, substituted wherever the name is read.
+    var bindings: [(name: String, value: Expr)] = []
+    var localTypes: [String: ValueType] = [:]
     /// The path hit a bare `return`: later statements do not run on it.
     var terminated = false
 
     static func == (lhs: ActionPath, rhs: ActionPath) -> Bool {
         lhs.guards == rhs.guards
             && lhs.terminated == rhs.terminated
+            && lhs.localTypes == rhs.localTypes
             && lhs.assignments.count == rhs.assignments.count
             && zip(lhs.assignments, rhs.assignments).allSatisfy { $0.name == $1.name && $0.value == $1.value }
+            && lhs.bindings.count == rhs.bindings.count
+            && zip(lhs.bindings, rhs.bindings).allSatisfy { $0.name == $1.name && $0.value == $1.value }
+    }
+
+    /// Everything substituted into a read on this path: bindings and
+    /// already-assigned state variables, both referring to the pre-state.
+    var substitutions: [(name: String, value: Expr)] {
+        bindings + assignments
     }
 }
 
@@ -68,7 +81,7 @@ struct AnalyzedModel: Sendable {
 private let reservedNames: Set<String> = [
     "Init", "Next", "Spec", "vars", "TRUE", "FALSE",
     "MODULE", "EXTENDS", "VARIABLES", "CONSTANTS", "UNCHANGED",
-    "IF", "THEN", "ELSE", "LET", "IN", "CASE", "OTHER",
+    "IF", "THEN", "ELSE", "LET", "IN", "CASE", "OTHER", "Null",
 ]
 
 func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
@@ -214,7 +227,7 @@ private func analyzeInvariant(
     switch function.body[0].kind {
     case .expression(let value), .returnValue(let value):
         expression = value
-    case .assign, .assignIndex, .ifElse, .guardElse, .switchStmt, .returnVoid:
+    case .assign, .assignIndex, .ifElse, .guardElse, .ifLet, .guardLet, .switchStmt, .returnVoid:
         throw TLAError.semantic(
             line: function.body[0].line,
             message: "invariant '\(function.name)' must be a single Bool expression, not statements"
@@ -326,7 +339,7 @@ private func expand(
     into path: ActionPath,
     context: AnalysisContext
 ) throws(TLAError) -> [ActionPath] {
-    let types = context.types
+    let types = context.types.merging(path.localTypes) { _, local in local }
     let enums = context.enums
     switch statement.kind {
     case .assign(let name, let value):
@@ -343,7 +356,7 @@ private func expand(
             )
         }
         let substituted = try resolveEnumLiterals(
-            substituting(value, assignments: path.assignments),
+            substituting(value, assignments: path.substitutions),
             expected: types[name], types: types, enums: enums
         )
         let type = try inferType(of: substituted, types: types, enums: enums)
@@ -351,6 +364,13 @@ private func expand(
             throw TLAError.semantic(
                 line: statement.line,
                 message: "cannot assign \(type.swiftName) to '\(name)' of type \(expected.swiftName)"
+            )
+        }
+        if case .nilLiteral = substituted.kind, let expected = types[name],
+           !isOptional(expected) {
+            throw TLAError.semantic(
+                line: statement.line,
+                message: "cannot assign nil to '\(name)' of type \(expected.swiftName)"
             )
         }
         if path.terminated {
@@ -379,7 +399,7 @@ private func expand(
             )
         }
         let substitutedKey = try resolveEnumLiterals(
-            substituting(key, assignments: path.assignments),
+            substituting(key, assignments: path.substitutions),
             expected: keyType, types: types, enums: enums
         )
         // Validate the key against the dictionary's key domain.
@@ -391,7 +411,7 @@ private func expand(
             types: types, enums: enums
         )
         let substitutedValue = try resolveEnumLiterals(
-            substituting(value, assignments: path.assignments),
+            substituting(value, assignments: path.substitutions),
             expected: valueType, types: types, enums: enums
         )
         let valueInferred = try inferType(of: substitutedValue, types: types, enums: enums)
@@ -409,7 +429,7 @@ private func expand(
         // updated on this path, so `balances[from] -= amount` followed by
         // `balances[to] += amount` reads the updated value when from == to.
         let base = substituting(
-            Expr(.identifier(name), line: statement.line), assignments: path.assignments
+            Expr(.identifier(name), line: statement.line), assignments: path.substitutions
         )
         let update = Expr(
             .dictionaryUpdate(base: base, key: substitutedKey, value: substitutedValue),
@@ -424,7 +444,7 @@ private func expand(
         return [result]
     case .ifElse(let condition, let thenBody, let elseBody):
         let substituted = try resolveEnumLiterals(
-            substituting(condition, assignments: path.assignments),
+            substituting(condition, assignments: path.substitutions),
             expected: .bool, types: types, enums: enums
         )
         let type = try inferType(of: substituted, types: types, enums: enums)
@@ -443,6 +463,51 @@ private func expand(
             results.append(contentsOf: try expandBody(body, into: start, context: context))
         }
         return results
+    case .ifLet(let name, let value, let thenBody, let elseBody):
+        let (resolved, wrapped) = try resolveOptionalBinding(
+            name: name, value: value, path: path, types: types, context: context,
+            line: statement.line
+        )
+        var thenPath = path
+        thenPath.guards.append(Expr(
+            .binary(.notEqual, resolved, Expr(.nilLiteral, line: statement.line)),
+            line: statement.line
+        ))
+        thenPath.bindings.append((name: name, value: Expr(.unwrap(resolved), line: statement.line)))
+        thenPath.localTypes[name] = wrapped
+        var elsePath = path
+        elsePath.guards.append(Expr(
+            .binary(.equal, resolved, Expr(.nilLiteral, line: statement.line)),
+            line: statement.line
+        ))
+        var results: [ActionPath] = []
+        for (body, start) in [(thenBody, thenPath), (elseBody, elsePath)] {
+            results.append(contentsOf: try expandBody(body, into: start, context: context))
+        }
+        return results
+    case .guardLet(let name, let value, let elseBody):
+        guard elseBody.count == 1, case .returnVoid = elseBody[0].kind else {
+            throw TLAError.semantic(
+                line: statement.line,
+                message: "a 'guard let' else block must be exactly 'return'"
+            )
+        }
+        let (resolved, wrapped) = try resolveOptionalBinding(
+            name: name, value: value, path: path, types: types, context: context,
+            line: statement.line
+        )
+        var result = path
+        if !path.terminated {
+            result.guards.append(Expr(
+                .binary(.notEqual, resolved, Expr(.nilLiteral, line: statement.line)),
+                line: statement.line
+            ))
+            result.bindings.append(
+                (name: name, value: Expr(.unwrap(resolved), line: statement.line))
+            )
+            result.localTypes[name] = wrapped
+        }
+        return [result]
     case .switchStmt(let subject, let cases):
         return try expandSwitch(
             subject: subject, cases: cases, into: path, line: statement.line, context: context
@@ -458,7 +523,7 @@ private func expand(
         var result = path
         for condition in conditions {
             let substituted = try resolveEnumLiterals(
-                substituting(condition, assignments: path.assignments),
+                substituting(condition, assignments: path.substitutions),
                 expected: .bool, types: types, enums: enums
             )
             let type = try inferType(of: substituted, types: types, enums: enums)
@@ -494,6 +559,46 @@ private func expand(
     }
 }
 
+func isOptional(_ type: ValueType) -> Bool {
+    if case .optional = type { return true }
+    return false
+}
+
+/// Validates an `if let` / `guard let` binding and returns the resolved
+/// optional expression and its wrapped type. The binding name must not
+/// shadow a top-level declaration, parameter, or earlier binding: in the
+/// generated TLA+ there is no scope for it to shadow in.
+private func resolveOptionalBinding(
+    name: String,
+    value: Expr,
+    path: ActionPath,
+    types: [String: ValueType],
+    context: AnalysisContext,
+    line: Int
+) throws(TLAError) -> (resolved: Expr, wrapped: ValueType) {
+    if reservedNames.contains(name) || context.variableNames.contains(name)
+        || context.constantNames.contains(name) || context.parameterNames.contains(name)
+        || context.enums[name] != nil || path.localTypes[name] != nil {
+        throw TLAError.semantic(
+            line: line,
+            message: "binding '\(name)' collides with an existing name; rename the binding"
+        )
+    }
+    let resolved = try resolveEnumLiterals(
+        substituting(value, assignments: path.substitutions),
+        expected: nil, types: types, enums: context.enums
+    )
+    let type = try inferType(of: resolved, types: types, enums: context.enums)
+    guard let type, case .optional(let wrapped) = type else {
+        throw TLAError.semantic(
+            line: line,
+            message: "'if let' / 'guard let' requires an optional value, found "
+                + (type?.swiftName ?? "nil")
+        )
+    }
+    return (resolved, wrapped)
+}
+
 private func expandBody(
     _ body: [Stmt],
     into path: ActionPath,
@@ -522,10 +627,10 @@ private func expandSwitch(
     line: Int,
     context: AnalysisContext
 ) throws(TLAError) -> [ActionPath] {
-    let types = context.types
+    let types = context.types.merging(path.localTypes) { _, local in local }
     let enums = context.enums
     let resolvedSubject = try resolveEnumLiterals(
-        substituting(subject, assignments: path.assignments),
+        substituting(subject, assignments: path.substitutions),
         expected: nil, types: types, enums: enums
     )
     guard let subjectType = try inferType(of: resolvedSubject, types: types, enums: enums) else {
@@ -836,6 +941,14 @@ func reconciledType(
                         + "missing \(missing.map { "\($0)" }.joined(separator: ", "))"
                 )
             }
+            if let inferred, case .dictionary(_, let inferredValue, _) = inferred,
+               !assignmentCompatible(expected: dictValueType, actual: inferredValue) {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "'\(name)' is annotated \(annotation.swiftName) "
+                        + "but its values are \(inferredValue.swiftName)"
+                )
+            }
             let extra = entries.map(\.key).filter { !keys.contains($0) }
             if !extra.isEmpty {
                 throw TLAError.semantic(
@@ -860,6 +973,12 @@ func reconciledType(
             keys: canonicalKeys(entries.map(\.key), keyType: keyType)
         )
     }
+    if case .optional(nil) = value, !isOptional(annotation) {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(name)' is annotated \(annotation.swiftName) but its value is nil"
+        )
+    }
     if let inferred, !assignmentCompatible(expected: annotation, actual: inferred) {
         throw TLAError.semantic(
             line: line,
@@ -880,10 +999,20 @@ func resolveAnnotation(
     switch annotation {
     case .named(let name):
         return try resolveType(named: name, line: line, enums: enums)
-    case .optional:
-        throw TLAError.semantic(
-            line: line, message: "optionals are not supported yet"
-        )
+    case .optional(let wrapped):
+        let wrappedType = try resolveAnnotation(wrapped, line: line, enums: enums)
+        switch wrappedType {
+        case .optional:
+            throw TLAError.semantic(
+                line: line, message: "nested optionals are not supported yet"
+            )
+        case .dictionary:
+            throw TLAError.semantic(
+                line: line, message: "optional dictionaries are not supported yet"
+            )
+        case .int, .bool, .string, .enumeration:
+            return .optional(wrappedType)
+        }
     case .dictionary(let key, let value):
         let keyType = try resolveAnnotation(key, line: line, enums: enums)
         let valueType = try resolveAnnotation(value, line: line, enums: enums)

@@ -301,6 +301,33 @@ struct Parser {
         let line = current.line
         if isKeyword("if") {
             index += 1
+            if isKeyword("let") {
+                index += 1
+                let (name, _) = try expectIdentifier(what: "a binding name after 'if let'")
+                guard isSymbol("=") else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'if let \(name)' shorthand is not supported; "
+                            + "write 'if let value = \(name)'"
+                    )
+                }
+                index += 1
+                let value = try parseExpression()
+                try expectSymbol("{")
+                let thenBody = try parseStatements()
+                try expectSymbol("}")
+                var elseBody: [Stmt] = []
+                if isKeyword("else") {
+                    index += 1
+                    try expectSymbol("{")
+                    elseBody = try parseStatements()
+                    try expectSymbol("}")
+                }
+                return Stmt(
+                    .ifLet(name: name, value: value, thenBody: thenBody, elseBody: elseBody),
+                    line: line
+                )
+            }
             let condition = try parseExpression()
             try expectSymbol("{")
             let thenBody = try parseStatements()
@@ -320,10 +347,34 @@ struct Parser {
         }
         if isKeyword("guard") {
             index += 1
-            if isKeyword("let") || isKeyword("var") {
+            if isKeyword("let") {
+                index += 1
+                let (name, _) = try expectIdentifier(what: "a binding name after 'guard let'")
+                guard isSymbol("=") else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'guard let \(name)' shorthand is not supported; "
+                            + "write 'guard let value = \(name) else { return }'"
+                    )
+                }
+                index += 1
+                let value = try parseExpression()
+                guard isKeyword("else") else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "expected 'else' after 'guard let' binding, found \(current.description)"
+                    )
+                }
+                index += 1
+                try expectSymbol("{")
+                let elseBody = try parseStatements()
+                try expectSymbol("}")
+                return Stmt(.guardLet(name: name, value: value, elseBody: elseBody), line: line)
+            }
+            if isKeyword("var") {
                 throw TLAError.parse(
                     line: line,
-                    message: "'guard let' optional binding is not supported yet"
+                    message: "'guard var' is not supported; use 'guard let'"
                 )
             }
             var conditions = [try parseExpression()]

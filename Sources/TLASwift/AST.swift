@@ -165,6 +165,10 @@ struct Stmt: Equatable, Sendable {
         case assignIndex(name: String, key: Expr, value: Expr)
         case ifElse(condition: Expr, thenBody: [Stmt], elseBody: [Stmt])
         case guardElse(conditions: [Expr], elseBody: [Stmt])
+        /// `if let value = pending { ... } else { ... }`
+        case ifLet(name: String, value: Expr, thenBody: [Stmt], elseBody: [Stmt])
+        /// `guard let value = pending else { return }`
+        case guardLet(name: String, value: Expr, elseBody: [Stmt])
         case switchStmt(subject: Expr, cases: [SwitchCase])
         case returnVoid
         case returnValue(Expr)
