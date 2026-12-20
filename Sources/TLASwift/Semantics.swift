@@ -220,7 +220,7 @@ private func analyzeInvariant(
     switch function.body[0].kind {
     case .expression(let value), .returnValue(let value):
         expression = value
-    case .assign, .ifElse, .guardElse, .returnVoid:
+    case .assign, .ifElse, .guardElse, .switchStmt, .returnVoid:
         throw TLAError.semantic(
             line: function.body[0].line,
             message: "invariant '\(function.name)' must be a single Bool expression, not statements"
@@ -380,17 +380,13 @@ private func expand(
         elsePath.guards.append(negated(substituted))
         var results: [ActionPath] = []
         for (body, start) in [(thenBody, thenPath), (elseBody, elsePath)] {
-            var branchPaths = [start]
-            for inner in body {
-                var next: [ActionPath] = []
-                for branchPath in branchPaths {
-                    next.append(contentsOf: try expand(inner, into: branchPath, context: context))
-                }
-                branchPaths = next
-            }
-            results.append(contentsOf: branchPaths)
+            results.append(contentsOf: try expandBody(body, into: start, context: context))
         }
         return results
+    case .switchStmt(let subject, let cases):
+        return try expandSwitch(
+            subject: subject, cases: cases, into: path, line: statement.line, context: context
+        )
     case .guardElse(let conditions, let elseBody):
         guard elseBody.count == 1, case .returnVoid = elseBody[0].kind else {
             throw TLAError.semantic(
@@ -435,6 +431,159 @@ private func expand(
             message: "expression statements in actions are not supported; "
                 + "assign to a state variable instead"
         )
+    }
+}
+
+private func expandBody(
+    _ body: [Stmt],
+    into path: ActionPath,
+    context: AnalysisContext
+) throws(TLAError) -> [ActionPath] {
+    var paths = [path]
+    for inner in body {
+        var next: [ActionPath] = []
+        for branchPath in paths {
+            next.append(contentsOf: try expand(inner, into: branchPath, context: context))
+        }
+        paths = next
+    }
+    return paths
+}
+
+/// A switch is a choice of paths, like if/else: each case's enabling
+/// condition is `subject = pattern` (several patterns disjoin), and
+/// `default` is the negation of every other pattern. Exhaustiveness
+/// follows the Swift compiler: enum and Bool switches must cover every
+/// value or have a default; Int and String switches require a default.
+private func expandSwitch(
+    subject: Expr,
+    cases: [SwitchCase],
+    into path: ActionPath,
+    line: Int,
+    context: AnalysisContext
+) throws(TLAError) -> [ActionPath] {
+    let types = context.types
+    let enums = context.enums
+    let resolvedSubject = try resolveEnumLiterals(
+        substituting(subject, assignments: path.assignments),
+        expected: nil, types: types, enums: enums
+    )
+    guard let subjectType = try inferType(of: resolvedSubject, types: types, enums: enums) else {
+        throw TLAError.semantic(
+            line: subject.line,
+            message: "cannot infer the type of the switch subject"
+        )
+    }
+
+    var defaultCount = 0
+    var covered: [Value] = []
+    var patternGuards: [Expr?] = []
+    for switchCase in cases {
+        guard let patterns = switchCase.patterns else {
+            defaultCount += 1
+            patternGuards.append(nil)
+            continue
+        }
+        var equalities: [Expr] = []
+        for pattern in patterns {
+            let resolved = try resolveEnumLiterals(
+                pattern, expected: subjectType, types: types, enums: enums
+            )
+            let patternType = try inferType(of: resolved, types: types, enums: enums)
+            if let patternType, patternType != subjectType {
+                throw TLAError.semantic(
+                    line: pattern.line,
+                    message: "switch pattern is \(patternType.swiftName) "
+                        + "but the subject is \(subjectType.swiftName)"
+                )
+            }
+            covered.append(try patternValue(resolved, context: context))
+            equalities.append(Expr(
+                .binary(.equal, resolvedSubject, resolved), line: pattern.line
+            ))
+        }
+        patternGuards.append(disjunction(equalities))
+    }
+    guard defaultCount <= 1 else {
+        throw TLAError.semantic(line: line, message: "switch has more than one 'default' case")
+    }
+    if defaultCount == 0 {
+        switch subjectType {
+        case .enumeration(_, let caseNames):
+            let coveredNames = Set(covered.compactMap { value -> String? in
+                if case .enumeration(_, let caseName) = value { return caseName }
+                return nil
+            })
+            let missing = caseNames.filter { !coveredNames.contains($0) }
+            if !missing.isEmpty {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "switch over \(subjectType.swiftName) is not exhaustive; "
+                        + "missing \(missing.map { ".\($0)" }.joined(separator: ", ")) "
+                        + "(add the cases or a 'default')"
+                )
+            }
+        case .bool:
+            if !(covered.contains(.bool(true)) && covered.contains(.bool(false))) {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "switch over Bool is not exhaustive; "
+                        + "cover both true and false or add a 'default'"
+                )
+            }
+        case .int, .string:
+            throw TLAError.semantic(
+                line: line,
+                message: "switch over \(subjectType.swiftName) is not exhaustive; "
+                    + "add a 'default' case"
+            )
+        }
+    }
+
+    var results: [ActionPath] = []
+    for (switchCase, patternGuard) in zip(cases, patternGuards) {
+        var casePath = path
+        if let patternGuard {
+            if !path.terminated { casePath.guards.append(patternGuard) }
+        } else if !covered.isEmpty {
+            // default: none of the other patterns matched.
+            let equalities = covered.map { value in
+                Expr(.binary(.equal, resolvedSubject, Expr(.literal(value), line: line)), line: line)
+            }
+            if !path.terminated { casePath.guards.append(negated(disjunction(equalities))) }
+        }
+        results.append(contentsOf: try expandBody(switchCase.body, into: casePath, context: context))
+    }
+    return results
+}
+
+/// The value a switch pattern matches. Only literals, enum cases, and
+/// constants may be patterns; a variable or parameter pattern would be a
+/// value binding in Swift, which is not supported yet.
+private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAError) -> Value {
+    switch pattern.kind {
+    case .literal, .unary(.negate, _):
+        return try evaluate(pattern, environment: context.constantValues)
+    case .identifier(let name):
+        guard let value = context.constantValues[name] else {
+            throw TLAError.semantic(
+                line: pattern.line,
+                message: "switch pattern '\(name)' is not a literal or constant; "
+                    + "value-binding patterns are not supported yet"
+            )
+        }
+        return value
+    case .memberAccess, .unary, .binary:
+        throw TLAError.semantic(
+            line: pattern.line,
+            message: "switch patterns must be literals, enum cases, or constants"
+        )
+    }
+}
+
+private func disjunction(_ expressions: [Expr]) -> Expr {
+    expressions.dropFirst().reduce(expressions[0]) { result, next in
+        Expr(.binary(.or, result, next), line: next.line)
     }
 }
 

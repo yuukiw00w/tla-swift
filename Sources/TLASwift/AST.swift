@@ -116,6 +116,7 @@ struct Stmt: Equatable, Sendable {
         case assign(name: String, value: Expr)
         case ifElse(condition: Expr, thenBody: [Stmt], elseBody: [Stmt])
         case guardElse(conditions: [Expr], elseBody: [Stmt])
+        case switchStmt(subject: Expr, cases: [SwitchCase])
         case returnVoid
         case returnValue(Expr)
         case expression(Expr)
@@ -128,6 +129,13 @@ struct Stmt: Equatable, Sendable {
         self.kind = kind
         self.line = line
     }
+}
+
+/// One `case` of a switch; `patterns` is nil for `default`.
+struct SwitchCase: Equatable, Sendable {
+    let patterns: [Expr]?
+    let body: [Stmt]
+    let line: Int
 }
 
 struct VariableDecl: Equatable, Sendable {

@@ -252,9 +252,14 @@ struct Parser {
         return parameters
     }
 
-    private mutating func parseStatements() throws(TLAError) -> [Stmt] {
+    private mutating func parseStatements(
+        stopAtCaseLabels: Bool = false
+    ) throws(TLAError) -> [Stmt] {
         var statements: [Stmt] = []
         while !isSymbol("}"), current.kind != .endOfFile {
+            if stopAtCaseLabels, isKeyword("case") || isKeyword("default") {
+                break
+            }
             if isSymbol(";") {
                 index += 1
             } else {
@@ -310,6 +315,22 @@ struct Parser {
             try expectSymbol("}")
             return Stmt(.guardElse(conditions: conditions, elseBody: elseBody), line: line)
         }
+        if isKeyword("switch") {
+            return try parseSwitch()
+        }
+        if isKeyword("fallthrough") {
+            throw TLAError.parse(
+                line: line,
+                message: "'fallthrough' is not supported; repeat the statements "
+                    + "or combine the cases ('case .alice, .bob:')"
+            )
+        }
+        if isKeyword("break") {
+            throw TLAError.parse(
+                line: line,
+                message: "'break' is not supported yet; a switch case ends at the next case"
+            )
+        }
         if isKeyword("return") {
             index += 1
             // A bare `return` ends the statement: `}`/`;`/end of file, or
@@ -350,6 +371,60 @@ struct Parser {
         }
         let expression = try parseExpression()
         return Stmt(.expression(expression), line: line)
+    }
+
+    /// `switch subject { case pattern, pattern: ... default: ... }`.
+    /// Patterns are expressions here; analysis restricts them to literals,
+    /// enum cases, and constants, and checks exhaustiveness.
+    private mutating func parseSwitch() throws(TLAError) -> Stmt {
+        let line = advance().line // switch
+        let subject = try parseExpression()
+        try expectSymbol("{")
+        var cases: [SwitchCase] = []
+        while !isSymbol("}"), current.kind != .endOfFile {
+            if isSymbol(";") {
+                index += 1
+            } else if isKeyword("case") {
+                let caseLine = advance().line
+                if isKeyword("let") || isKeyword("var") {
+                    throw TLAError.parse(
+                        line: caseLine,
+                        message: "value-binding switch patterns ('case let value') "
+                            + "are not supported yet"
+                    )
+                }
+                var patterns = [try parseExpression()]
+                while isSymbol(",") {
+                    index += 1
+                    patterns.append(try parseExpression())
+                }
+                if isKeyword("where") {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'where' clauses in switch cases are not supported yet; "
+                            + "use a 'guard' inside the case instead"
+                    )
+                }
+                try expectSymbol(":")
+                let body = try parseStatements(stopAtCaseLabels: true)
+                cases.append(SwitchCase(patterns: patterns, body: body, line: caseLine))
+            } else if isKeyword("default") {
+                let caseLine = advance().line
+                try expectSymbol(":")
+                let body = try parseStatements(stopAtCaseLabels: true)
+                cases.append(SwitchCase(patterns: nil, body: body, line: caseLine))
+            } else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected 'case' or 'default' in switch, found \(current.description)"
+                )
+            }
+        }
+        try expectSymbol("}")
+        guard !cases.isEmpty else {
+            throw TLAError.parse(line: line, message: "'switch' must have at least one case")
+        }
+        return Stmt(.switchStmt(subject: subject, cases: cases), line: line)
     }
 
     private mutating func parseExpression() throws(TLAError) -> Expr {
