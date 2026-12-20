@@ -421,6 +421,9 @@ public struct CheckOptions: Equatable, Sendable {
     /// `-coverage N`: `TLCGet("spec")` action records gain a
     /// `coverage` count field.
     public var coverage = false
+    /// `-inv EXPR`: runtime invariants given as TLA+ expressions,
+    /// checked like .cfg invariants (TLA+ frontend only).
+    public var runtimeInvariants: [String] = []
 
     public init() {}
 

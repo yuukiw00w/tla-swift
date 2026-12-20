@@ -251,6 +251,77 @@ struct Slice21Tests {
                 "\(result)")
     }
 
+    // MARK: Lexer / parser spellings and operator definitions
+
+    @Test func numeralAndOperatorSpellings() throws {
+        try expectHolds(
+            "Test == \\h7FFFFFFF = 2147483647 /\\ \\H1f = 31"
+                + " /\\ \\o17 = 15 /\\ \\b101 = 5"
+                + " /\\ 1 \\leq 1 /\\ 1 =< 1 /\\ 1 <= 1 /\\ ~(2 =< 1)",
+            extends: "Integers"
+        )
+        try expectHolds(
+            "Test == <<1>> \\circ <<2>> = <<1, 2>>"
+                + " /\\ PrintT(\"a\\fb\")",
+            extends: "Sequences, Naturals, TLC"
+        )
+    }
+
+    @Test func negOperatorByName() throws {
+        try expectHolds(
+            "Apply(Op(_), a) == Op(a)\nTest == Apply(-., 3) = -3",
+            extends: "Integers"
+        )
+        try expectHolds(
+            "M == INSTANCE Integers\n"
+                + "Test == M!-.(3) = 0 - 3 /\\ 3 \\in M!Int",
+            extends: "Naturals"
+        )
+    }
+
+    @Test func builtinAndByNameShortCircuits() throws {
+        try expectHolds(
+            "Apply2(f(_, _), a, b) == f(a, b)\n"
+                + "Test == Apply2(/\\, FALSE, 1 \\div 0 = 0) = FALSE",
+            extends: "Integers"
+        )
+    }
+
+    @Test func userInfixAndPostfixDefinitions() throws {
+        try expectHolds(
+            "a + b == 7\nTest == 1 + 2 = 7",
+            extends: "TLC"
+        )
+        try expectHolds(
+            "a ^+ == a + 1\nTest == 1^+ = 2",
+            extends: "Integers"
+        )
+    }
+
+    @Test func recursiveFunctionInLet() throws {
+        try expectHolds(
+            "Test == LET F[n \\in Nat] == IF n = 0 THEN 0"
+                + " ELSE F[n - 1] + 1 IN F[3] = 3",
+            extends: "Integers"
+        )
+    }
+
+    @Test func undefinedAliasIsDisplayOnly() throws {
+        // TLC only evaluates ALIAS when printing a trace; an
+        // undefined alias does not stop a clean run, and a
+        // violation is still the outcome when there is one.
+        let clean = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x
+            """,
+            config: "INIT Init\nNEXT Next\nALIAS Nope\n"
+        )
+        #expect(clean == .noViolationExhausted(exploredStates: 1),
+                "\(clean)")
+    }
+
     @Test func randomSetOfSubsetsBoundaries() throws {
         // n = 0 or k beyond the subsets available collapse, as in
         // TLC: the picks are all the empty set / the whole set.

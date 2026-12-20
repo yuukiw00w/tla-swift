@@ -185,7 +185,7 @@ struct AnalyzedModel: Sendable {
     let constantValues: [String: Value]
     let constantTypes: [String: ValueType]
     let actions: [AnalyzedAction]
-    let invariants: [AnalyzedInvariant]
+    var invariants: [AnalyzedInvariant]
     let temporalProperties: [AnalyzedTemporalProperty]
     /// Names of `@constraint` predicates, in declaration order.
     let constraints: [String]
@@ -4293,7 +4293,10 @@ private func evaluatePrimary(
         // Standard-module identifiers (TLCExt, Bags, _Possible),
         // unless the model defines its own.
         if operators[name] == nil {
-            switch name {
+            // A qualified standard identifier: M!Int.
+            let plainName = name.split(separator: "!").last
+                .map(String.init) ?? name
+            switch plainName {
             case "Trace":
                 let trace = TLCRuntime.shared.trace
                 return .array(
@@ -6699,6 +6702,17 @@ private func evaluateBuiltin(
                 })
             }
         ))
+    case "-.":
+        // Integers' Neg, reached qualified (M!-.) or by name.
+        guard case .int(let value) = try argument(0) else {
+            throw TLAError.evaluation(
+                message: "the argument of -. should be an integer")
+        }
+        if value == Int(Int32.min) {
+            throw TLAError.evaluation(
+                message: "Overflow when computing -\(value)")
+        }
+        return .int(-value)
     case "PrintT":
         _ = try argument(0)
         return .bool(true)
@@ -7063,7 +7077,11 @@ private func evaluateBuiltin(
             )
         }
         let elements = try finiteSetArgument(2, name: name)
-        guard number >= 0, count >= 0 else {
+        // TLC's bounds: k <= 2^|S| (checked first) and n <= |S|.
+        let maxPicks = elements.count >= 31
+            ? Int.max : 1 << elements.count
+        guard number >= 0, number <= maxPicks,
+              count >= 0, count <= elements.count else {
             throw TLAError.evaluation(
                 message: "RandomSetOfSubsets(\(number), \(count), S) "
                     + "where S has \(elements.count) element(s)"

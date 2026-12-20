@@ -172,6 +172,7 @@ private struct TLALexer {
                         case "n": value.append("\n")
                         case "t": value.append("\t")
                         case "r": value.append("\r")
+                        case "f": value.append("\u{0C}")
                         case "\"": value.append("\"")
                         case "\\": value.append("\\")
                         case let other?:
@@ -232,6 +233,36 @@ private struct TLALexer {
                 ))
                 continue
             }
+            // Based numerals: \h7FFFFFFF, \o17, \b101 (\o is
+            // also concatenation, so only before a digit).
+            if character == "\\", let next = peek(1),
+               "hHoObB".contains(next),
+               let after = peek(2),
+               after.isNumber || (next == "h" || next == "H")
+                   && after.isHexDigit {
+                let radix: Int
+                switch next {
+                case "h", "H": radix = 16
+                case "o", "O": radix = 8
+                default: radix = 2
+                }
+                advance()
+                advance()
+                var digits = ""
+                while let inner = current, inner.isHexDigit {
+                    digits.append(inner)
+                    advance()
+                }
+                guard let value = Int(digits, radix: radix),
+                      value <= Int(Int32.max) else {
+                    throw TLAError.parse(
+                        line: tokenLine,
+                        message: "TLC can't handle a number this big: "
+                            + "\\\(next)\(digits)")
+                }
+                tokens.append(token(.number(value)))
+                continue
+            }
             // Backslash operators: \in, \cup, \X, \div, \o, ...
             if character == "\\", let next = peek(1), next.isLetter {
                 var name = "\\"
@@ -253,6 +284,12 @@ private struct TLALexer {
                 advance()
                 advance()
                 tokens.append(token(.symbol("=>")))
+                continue
+            }
+            if character == "=", peek(1) == "<" {
+                advance()
+                advance()
+                tokens.append(token(.symbol("=<")))
                 continue
             }
             // Runs of - or =: ---- (module rule) and ==== (end) versus
@@ -299,7 +336,7 @@ private struct TLALexer {
                 continue
             }
             if ["=>", "~>", "..", "->", "<<", ">>", "[]", "<>", "/\\", "\\/",
-                "<=", ">=", "/=", ":>", "@@", "<-"].contains(two) {
+                "<=", ">=", "/=", ":>", "@@", "<-", "=<"].contains(two) {
                 advance()
                 advance()
                 tokens.append(token(.symbol(two)))
@@ -347,6 +384,7 @@ struct TLAParser {
     /// User-defined infix operators (`a \\oplus b == ...`), by
     /// symbol, as their definitions are parsed.
     var userInfixOperators: [String: Int] = [:]
+    var userPostfixOperators: Set<String> = []
     /// User-defined prefix operators (`-. a == ...`), by symbol.
     var userPrefixOperators: Set<String> = []
     /// Named instances seen so far, so `M!Op` parses as a
@@ -612,20 +650,43 @@ struct TLAParser {
                 line: line
             )
         }
-        // Infix operator definition: `a \\oplus b == body` or
-        // `a (+) b == body`.
+        // Infix operator definition: `a \\oplus b == body`,
+        // `a (+) b == body`, or redefining a builtin: `a + b == 7`
+        // (without EXTENDS Naturals, + is the user's to define).
         if case .symbol(let symbol) = current.kind,
-           symbol.hasPrefix("\\") || symbol == "(+)" || symbol == "(-)",
+           symbol != "==", symbol != "(",
            case .identifier = peek(1).kind, isSymbol("==", at: 2) {
             advance()
             let right = try expectIdentifier().name
             try expectSymbol("==")
             let body = try parseExpr(minPrecedence: 0, bullet: nil)
-            userInfixOperators[symbol] = 11
+            userInfixOperators[symbol] =
+                Self.binaryOperators[symbol]?.1 ?? 11
             return TLAModule.Definition(
                 name: symbol, parameters: [name, right], body: body,
                 line: line
             )
+        }
+        // Postfix operator definition: `a ^+ == a + 1`. The symbol
+        // may lex as two tokens (^ then +); join them.
+        if case .symbol(let first) = current.kind, first != "==" {
+            var symbol = first
+            var width = 1
+            if case .symbol(let second) = peek(1).kind,
+               second != "==", isSymbol("==", at: 2) {
+                symbol += second
+                width = 2
+            }
+            if isSymbol("==", at: width) {
+                for _ in 0..<width { advance() }
+                try expectSymbol("==")
+                let body = try parseExpr(minPrecedence: 0, bullet: nil)
+                userPostfixOperators.insert(symbol)
+                return TLAModule.Definition(
+                    name: symbol, parameters: [name], body: body,
+                    line: line
+                )
+            }
         }
         var parameters: [String] = []
         var operatorParameters: [String: Int] = [:]
@@ -700,6 +761,8 @@ struct TLAParser {
         "*": (.multiply, 12, false),
         "\\div": (.tlaDivide, 12, false),
         "\\o": (.concat, 12, false),
+        "\\circ": (.concat, 12, false),
+        "=<": (.lessOrEqual, 5, false),
         "^": (.power, 13, true),
         "(+)": (.bagCup, 11, false),
         "(-)": (.bagDiff, 11, false),
@@ -712,6 +775,22 @@ struct TLAParser {
         minPrecedence: Int, bullet: Int?
     ) throws(TLAError) -> Expr {
         var left = try parsePrefix(bullet: bullet)
+        // A user postfix operator binds tightest: `1^+`.
+        while case .symbol(let first) = current.kind {
+            var symbol = first
+            var width = 1
+            if case .symbol(let second) = peek(1).kind,
+               userPostfixOperators.contains(first + second) {
+                symbol = first + second
+                width = 2
+            }
+            guard userPostfixOperators.contains(symbol) else { break }
+            let line = current.line
+            for _ in 0..<width { advance() }
+            left = Expr(.functionCall(name: symbol, arguments: [
+                CallArgument(label: nil, value: left),
+            ]), line: line)
+        }
         while case .symbol(let symbol) = current.kind,
               let precedence = userInfixOperators[symbol],
               precedence >= minPrecedence {
@@ -752,7 +831,31 @@ struct TLAParser {
     mutating func parsePrefix(bullet: Int?) throws(TLAError) -> Expr {
         let token = current
         if isSymbol("/\\") || isSymbol("\\/") {
+            // Passed by name as an operator argument: Apply2(/\, ...)
+            if isSymbol(",", at: 1) || isSymbol(")", at: 1) {
+                let symbol = current.text
+                advance()
+                let left = Expr(.identifier("_op_a"), line: token.line)
+                let right = Expr(.identifier("_op_b"), line: token.line)
+                return Expr(
+                    .lambda(parameters: ["_op_a", "_op_b"], body: Expr(
+                        .binary(
+                            symbol == "/\\" ? .and : .or, left, right),
+                        line: token.line)),
+                    line: token.line)
+            }
             return try parseBulletList()
+        }
+        // Prefix minus passed by name: Apply(-., 3).
+        if isSymbol("-"), isSymbol(".", at: 1),
+           isSymbol(",", at: 2) || isSymbol(")", at: 2) {
+            advance()
+            advance()
+            let operand = Expr(.identifier("_op_a"), line: token.line)
+            return Expr(
+                .lambda(parameters: ["_op_a"], body: Expr(
+                    .unary(.negate, operand), line: token.line)),
+                line: token.line)
         }
         if isSymbol("~") {
             advance()
@@ -916,6 +1019,24 @@ struct TLAParser {
                     continue
                 }
                 let name = try expectIdentifier().name
+                // Recursive function in a LET: F[x \in S] == body.
+                if isSymbol("[") {
+                    advance()
+                    let binders = try parseBinders()
+                    try expectSymbol("]")
+                    try expectSymbol("==")
+                    let body = try parseExpr(
+                        minPrecedence: 0, bullet: bullet)
+                    bindings.append(TLALetBinding(
+                        name: name, parameters: [],
+                        value: Expr(
+                            .functionConstructor(
+                                binders: binders, body: body),
+                            line: token.line),
+                        operatorParameters: [:]
+                    ))
+                    continue
+                }
                 var parameters: [String] = []
                 var operatorParameters: [String: Int] = [:]
                 if isSymbol("(") {
@@ -1219,11 +1340,20 @@ struct TLAParser {
             advance()
             var qualifiedName = name
             while instanceNames.contains(qualifiedName),
-                  isSymbol("!"),
-                  case .identifier(let member) = peek(1).kind {
-                advance()
-                advance()
-                qualifiedName += "!" + member
+                  isSymbol("!") {
+                if case .identifier(let member) = peek(1).kind {
+                    advance()
+                    advance()
+                    qualifiedName += "!" + member
+                } else if isSymbol("-", at: 1), isSymbol(".", at: 2) {
+                    // M!-. : the Neg operator of an Integers instance.
+                    advance()
+                    advance()
+                    advance()
+                    qualifiedName += "!-."
+                } else {
+                    break
+                }
             }
             if isSymbol("(") {
                 advance()

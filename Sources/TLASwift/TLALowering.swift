@@ -193,7 +193,7 @@ private let tlaBundledModules: [String: String] = [
 private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "Len": 1...1, "Head": 1...1, "Tail": 1...1, "Append": 2...2,
     "SubSeq": 3...3, "Cardinality": 1...1, "IsFiniteSet": 1...1,
-    "PrintT": 1...1, "Print": 2...2, "Assert": 2...2, "Seq": 1...1,
+    "PrintT": 1...1, "-.": 1...1, "Print": 2...2, "Assert": 2...2, "Seq": 1...1,
     "SelectSeq": 2...2, "SortSeq": 2...2, "ToString": 1...1,
     "Permutations": 1...1,
     // TLC registers.
@@ -293,7 +293,14 @@ private func checkTLAImpl(
     }
     var lowering = TLALowering(
         module: module, config: parsedConfig, moduleSources: modules)
-    let model = try lowering.lower()
+    var model = try lowering.lower()
+    for text in options.runtimeInvariants {
+        var expressionParser = try TLAParser(source: text)
+        let expression = try expressionParser.parseExpr(
+            minPrecedence: 0, bullet: nil)
+        model.invariants.append(AnalyzedInvariant(
+            name: "-inv", expression: expression, line: 0))
+    }
     return try runCheck(
         model: model, maxStates: maxStates,
         checkDeadlock: checkDeadlock || (parsedConfig?.checkDeadlock ?? false),
@@ -731,8 +738,12 @@ private struct TLALowering {
                     .trap("ALIAS '\(aliasName)' is not an operator"),
                     line: 0)
             } else {
-                throw semanticError(
-                    ".cfg ALIAS '\(aliasName)' is not defined in the module")
+                // An undefined ALIAS only matters when TLC prints a
+                // trace; the verdict is unaffected (corpus
+                // checker/alias/error_undefined*).
+                model.aliasExpression = Expr(
+                    .trap("ALIAS '\(aliasName)' is not defined"),
+                    line: 0)
             }
         }
         model.viewName = viewName

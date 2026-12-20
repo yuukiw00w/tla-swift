@@ -144,6 +144,8 @@ while !arguments.isEmpty {
         options.coverage = nextInteger("-coverage") > 0
     case "-workers", "-fp", "-aril":
         _ = nextInteger(argument)
+    case "-inv":
+        options.runtimeInvariants.append(nextValue("-inv"))
     case "-invlevel":
         _ = nextInteger("-invlevel")
     case "-lncheck", "-metadir":
