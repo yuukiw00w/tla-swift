@@ -54,6 +54,8 @@ struct Parser {
         while current.kind != .endOfFile {
             if isSymbol(";") {
                 index += 1
+            } else if isKeyword("enum") {
+                model.enums.append(try parseEnum())
             } else if isKeyword("var") {
                 model.variables.append(try parseVariable())
             } else if isKeyword("let") {
@@ -63,25 +65,97 @@ struct Parser {
             } else {
                 throw TLAError.parse(
                     line: current.line,
-                    message: "expected 'var', 'let', or 'func' at top level, found \(current.description). "
-                        + "Only top-level state, constants, actions, and invariants are supported yet."
+                    message: "expected 'enum', 'var', 'let', or 'func' at top level, found \(current.description). "
+                        + "Only top-level enums, state, constants, actions, and invariants are supported yet."
                 )
             }
         }
         return model
     }
 
-    private mutating func parseAnnotation() throws(TLAError) -> ValueType? {
+    /// The annotation as written. Whether it names Int / Bool / String or
+    /// a model enum is decided during analysis, so declarations may appear
+    /// in any order.
+    private mutating func parseAnnotation() throws(TLAError) -> String? {
         guard isSymbol(":") else { return nil }
         index += 1
-        let (name, line) = try expectIdentifier(what: "a type name")
-        guard let type = ValueType(swiftName: name) else {
-            throw TLAError.parse(
-                line: line,
-                message: "unsupported type '\(name)'; only Int, Bool, and String are supported yet"
-            )
+        return try expectIdentifier(what: "a type name").name
+    }
+
+    /// `enum Account { case alice, bob }`, several `case` lines allowed.
+    /// A raw type (`enum E: String`), raw values (`case a = "a"`), and
+    /// associated values (`case deposit(amount: Int)`) are recorded in
+    /// `unsupported` so analysis rejects them as a semantic error.
+    /// `CaseIterable` conformance is accepted and ignored: the domain is
+    /// the cases either way.
+    private mutating func parseEnum() throws(TLAError) -> EnumDecl {
+        let line = advance().line // enum
+        let (name, _) = try expectIdentifier(what: "an enum name")
+        var unsupported: String?
+        if isSymbol(":") {
+            index += 1
+            while true {
+                let (inherited, _) = try expectIdentifier(what: "an inherited type")
+                if inherited != "CaseIterable", unsupported == nil {
+                    unsupported = "enum '\(name)' has raw type '\(inherited)'; "
+                        + "raw values are not supported yet"
+                }
+                if isSymbol(",") { index += 1 } else { break }
+            }
         }
-        return type
+        try expectSymbol("{")
+        var cases: [String] = []
+        while !isSymbol("}"), current.kind != .endOfFile {
+            if isSymbol(";") {
+                index += 1
+                continue
+            }
+            guard isKeyword("case") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "only 'case' declarations are supported in an enum, "
+                        + "found \(current.description)"
+                )
+            }
+            index += 1
+            while true {
+                let (caseName, _) = try expectIdentifier(what: "a case name")
+                cases.append(caseName)
+                if isSymbol("(") {
+                    if unsupported == nil {
+                        unsupported = "enum case '\(caseName)' has associated values; "
+                            + "associated values are not supported yet"
+                    }
+                    try skipBalancedParentheses()
+                }
+                if isSymbol("=") {
+                    if unsupported == nil {
+                        unsupported = "enum case '\(caseName)' has a raw value; "
+                            + "raw values are not supported yet"
+                    }
+                    index += 1
+                    _ = try parseUnary()
+                }
+                if isSymbol(",") { index += 1 } else { break }
+            }
+        }
+        try expectSymbol("}")
+        return EnumDecl(name: name, cases: cases, unsupported: unsupported, line: line)
+    }
+
+    private mutating func skipBalancedParentheses() throws(TLAError) {
+        var depth = 0
+        while current.kind != .endOfFile {
+            if isSymbol("(") { depth += 1 }
+            if isSymbol(")") {
+                depth -= 1
+                index += 1
+                if depth == 0 { return }
+                continue
+            }
+            index += 1
+        }
+        throw TLAError.parse(line: current.line, message: "unterminated '(' in enum case")
     }
 
     private mutating func parseVariable() throws(TLAError) -> VariableDecl {
@@ -156,18 +230,11 @@ struct Parser {
                 throw TLAError.parse(
                     line: current.line,
                     message: "parameter '\(name)' needs a type annotation "
-                        + "(Int, Bool, or String); its domain comes from the type"
+                        + "(Int, Bool, String, or an enum); its domain comes from the type"
                 )
             }
             index += 1
-            let (typeName, typeLine) = try expectIdentifier(what: "a parameter type")
-            guard let type = ValueType(swiftName: typeName) else {
-                throw TLAError.parse(
-                    line: typeLine,
-                    message: "unsupported parameter type '\(typeName)'; "
-                        + "only Int, Bool, and String are supported yet"
-                )
-            }
+            let (typeName, _) = try expectIdentifier(what: "a parameter type")
             if isSymbol("=") {
                 throw TLAError.parse(
                     line: current.line,
@@ -175,7 +242,7 @@ struct Parser {
                         + "the type already says which values a caller may pass"
                 )
             }
-            parameters.append(ParameterDecl(label: label, name: name, type: type, line: line))
+            parameters.append(ParameterDecl(label: label, name: name, typeName: typeName, line: line))
             if isSymbol(",") {
                 index += 1
             } else {
@@ -344,7 +411,15 @@ struct Parser {
         case .identifier("false"):
             return Expr(.literal(.bool(false)), line: token.line)
         case .identifier(let name):
+            if isSymbol(".") {
+                index += 1
+                let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
+                return Expr(.memberAccess(typeName: name, caseName: caseName), line: token.line)
+            }
             return Expr(.identifier(name), line: token.line)
+        case .symbol("."):
+            let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
+            return Expr(.memberAccess(typeName: nil, caseName: caseName), line: token.line)
         case .symbol("("):
             let expression = try parseExpression()
             try expectSymbol(")")

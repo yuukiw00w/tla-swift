@@ -16,9 +16,18 @@ struct ActionPath: Equatable, Sendable {
     }
 }
 
+/// An action parameter with its type resolved (an enum parameter's domain
+/// is the enum's cases).
+struct AnalyzedParameter: Equatable, Sendable {
+    let label: String?
+    let name: String
+    let type: ValueType
+    let line: Int
+}
+
 struct AnalyzedAction: Equatable, Sendable {
     let name: String
-    let parameters: [ParameterDecl]
+    let parameters: [AnalyzedParameter]
     let paths: [ActionPath]
     let line: Int
 
@@ -41,6 +50,7 @@ struct AnalyzedInvariant: Equatable, Sendable {
 
 /// A validated model, ready for code generation and checking.
 struct AnalyzedModel: Sendable {
+    let enums: [EnumDecl]
     let variables: [VariableDecl]
     let variableTypes: [String: ValueType]
     let initialValues: [Value]
@@ -75,42 +85,92 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         }
         declared[name] = line
     }
+    for enumDecl in model.enums { try declare(name: enumDecl.name, line: enumDecl.line) }
     for variable in model.variables { try declare(name: variable.name, line: variable.line) }
     for constant in model.constants { try declare(name: constant.name, line: constant.line) }
     for function in model.functions { try declare(name: function.name, line: function.line) }
 
+    var enums: [String: EnumDecl] = [:]
+    for enumDecl in model.enums {
+        if ["Int", "Bool", "String"].contains(enumDecl.name) {
+            throw TLAError.semantic(
+                line: enumDecl.line,
+                message: "enum '\(enumDecl.name)' shadows the built-in type of the same name"
+            )
+        }
+        if let unsupported = enumDecl.unsupported {
+            throw TLAError.semantic(line: enumDecl.line, message: unsupported)
+        }
+        if enumDecl.cases.isEmpty {
+            throw TLAError.semantic(
+                line: enumDecl.line,
+                message: "enum '\(enumDecl.name)' has no cases; its domain would be empty"
+            )
+        }
+        var seenCases: Set<String> = []
+        for caseName in enumDecl.cases where !seenCases.insert(caseName).inserted {
+            throw TLAError.semantic(
+                line: enumDecl.line,
+                message: "enum '\(enumDecl.name)' declares case '\(caseName)' twice"
+            )
+        }
+        enums[enumDecl.name] = enumDecl
+    }
+
     // Constants may refer to earlier constants only.
     var constantValues: [String: Value] = [:]
     var constantTypes: [String: ValueType] = [:]
+    var resolvedConstants: [ConstantDecl] = []
     for constant in model.constants {
-        let type = try inferType(of: constant.value, types: constantTypes)
-        if let annotation = constant.annotation, let type, annotation != type {
+        var annotation: ValueType?
+        if let annotationName = constant.annotation {
+            annotation = try resolveType(named: annotationName, line: constant.line, enums: enums)
+        }
+        let resolved = try resolveEnumLiterals(
+            constant.value, expected: annotation, types: constantTypes, enums: enums
+        )
+        let type = try inferType(of: resolved, types: constantTypes, enums: enums)
+        if let annotation, let type, annotation != type {
             throw TLAError.semantic(
                 line: constant.line,
                 message: "'\(constant.name)' is annotated \(annotation.swiftName) "
                     + "but its value is \(type.swiftName)"
             )
         }
-        let value = try evaluate(constant.value, environment: constantValues)
+        let value = try evaluate(resolved, environment: constantValues)
         constantValues[constant.name] = value
-        constantTypes[constant.name] = constant.annotation ?? type ?? valueType(of: value)
+        constantTypes[constant.name] = annotation ?? type ?? valueType(of: value, enums: enums)
+        resolvedConstants.append(ConstantDecl(
+            name: constant.name, annotation: constant.annotation, value: resolved, line: constant.line
+        ))
     }
 
     // Initial values may refer to constants, not to other variables.
     var variableTypes: [String: ValueType] = [:]
     var initialValues: [Value] = []
+    var resolvedVariables: [VariableDecl] = []
     for variable in model.variables {
-        let type = try inferType(of: variable.initial, types: constantTypes)
-        if let annotation = variable.annotation, let type, annotation != type {
+        var annotation: ValueType?
+        if let annotationName = variable.annotation {
+            annotation = try resolveType(named: annotationName, line: variable.line, enums: enums)
+        }
+        let resolved = try resolveEnumLiterals(
+            variable.initial, expected: annotation, types: constantTypes, enums: enums
+        )
+        let type = try inferType(of: resolved, types: constantTypes, enums: enums)
+        if let annotation, let type, annotation != type {
             throw TLAError.semantic(
                 line: variable.line,
                 message: "'\(variable.name)' is annotated \(annotation.swiftName) "
                     + "but its initial value is \(type.swiftName)"
             )
         }
-        let value = try evaluate(variable.initial, environment: constantValues)
+        let value = try evaluate(resolved, environment: constantValues)
         initialValues.append(value)
-        variableTypes[variable.name] = variable.annotation ?? type ?? valueType(of: value)
+        variableTypes[variable.name] = annotation ?? type ?? valueType(of: value, enums: enums)
+        resolvedVariables.append(VariableDecl(
+            name: variable.name, annotation: variable.annotation, initial: resolved, line: variable.line
+        ))
     }
 
     let allTypes = variableTypes.merging(constantTypes) { _, constant in constant }
@@ -118,17 +178,20 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     var invariants: [AnalyzedInvariant] = []
     for function in model.functions {
         if function.returnsBool {
-            invariants.append(try analyzeInvariant(function, types: allTypes))
+            invariants.append(try analyzeInvariant(function, types: allTypes, enums: enums))
         } else {
-            actions.append(try analyzeAction(function, model: model, types: allTypes))
+            actions.append(try analyzeAction(
+                function, model: model, types: allTypes, enums: enums, constantValues: constantValues
+            ))
         }
     }
 
     return AnalyzedModel(
-        variables: model.variables,
+        enums: model.enums,
+        variables: resolvedVariables,
         variableTypes: variableTypes,
         initialValues: initialValues,
-        constants: model.constants,
+        constants: resolvedConstants,
         constantValues: constantValues,
         constantTypes: constantTypes,
         actions: actions,
@@ -138,7 +201,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
 
 private func analyzeInvariant(
     _ function: FunctionDecl,
-    types: [String: ValueType]
+    types: [String: ValueType],
+    enums: [String: EnumDecl]
 ) throws(TLAError) -> AnalyzedInvariant {
     guard function.parameters.isEmpty else {
         throw TLAError.semantic(
@@ -162,20 +226,34 @@ private func analyzeInvariant(
             message: "invariant '\(function.name)' must be a single Bool expression, not statements"
         )
     }
-    let type = try inferType(of: expression, types: types)
+    let resolved = try resolveEnumLiterals(expression, expected: .bool, types: types, enums: enums)
+    let type = try inferType(of: resolved, types: types, enums: enums)
     if let type, type != .bool {
         throw TLAError.semantic(
             line: expression.line,
             message: "invariant '\(function.name)' must be Bool, found \(type.swiftName)"
         )
     }
-    return AnalyzedInvariant(name: function.name, expression: expression, line: function.line)
+    return AnalyzedInvariant(name: function.name, expression: resolved, line: function.line)
+}
+
+/// What statement expansion needs to know about the model. One value, so
+/// new statement forms do not grow the parameter list further.
+struct AnalysisContext {
+    let variableNames: Set<String>
+    let constantNames: Set<String>
+    let parameterNames: Set<String>
+    let types: [String: ValueType]
+    let enums: [String: EnumDecl]
+    let constantValues: [String: Value]
 }
 
 private func analyzeAction(
     _ function: FunctionDecl,
     model: Model,
-    types: [String: ValueType]
+    types: [String: ValueType],
+    enums: [String: EnumDecl],
+    constantValues: [String: Value]
 ) throws(TLAError) -> AnalyzedAction {
     let variableNames = Set(model.variables.map(\.name))
     let constantNames = Set(model.constants.map(\.name))
@@ -183,6 +261,7 @@ private func analyzeAction(
     // they would be the same identifier. The same parameter name in
     // different actions is fine; each definition binds its own.
     var parameterTypes: [String: ValueType] = [:]
+    var analyzedParameters: [AnalyzedParameter] = []
     for parameter in function.parameters {
         if reservedNames.contains(parameter.name) {
             throw TLAError.semantic(
@@ -191,6 +270,7 @@ private func analyzeAction(
             )
         }
         if variableNames.contains(parameter.name) || constantNames.contains(parameter.name)
+            || enums[parameter.name] != nil
             || model.functions.contains(where: { $0.name == parameter.name }) {
             throw TLAError.semantic(
                 line: parameter.line,
@@ -204,21 +284,25 @@ private func analyzeAction(
                 message: "parameter '\(parameter.name)' is declared twice in '\(function.name)'"
             )
         }
-        parameterTypes[parameter.name] = parameter.type
+        let type = try resolveType(named: parameter.typeName, line: parameter.line, enums: enums)
+        parameterTypes[parameter.name] = type
+        analyzedParameters.append(AnalyzedParameter(
+            label: parameter.label, name: parameter.name, type: type, line: parameter.line
+        ))
     }
-    let types = types.merging(parameterTypes) { _, parameter in parameter }
+    let context = AnalysisContext(
+        variableNames: variableNames,
+        constantNames: constantNames,
+        parameterNames: Set(parameterTypes.keys),
+        types: types.merging(parameterTypes) { _, parameter in parameter },
+        enums: enums,
+        constantValues: constantValues
+    )
     var paths = [ActionPath()]
     for statement in function.body {
         var next: [ActionPath] = []
         for path in paths {
-            next.append(contentsOf: try expand(
-                statement,
-                into: path,
-                variableNames: variableNames,
-                constantNames: constantNames,
-                parameterNames: Set(parameterTypes.keys),
-                types: types
-            ))
+            next.append(contentsOf: try expand(statement, into: path, context: context))
         }
         paths = next
     }
@@ -230,7 +314,7 @@ private func analyzeAction(
     }
     return AnalyzedAction(
         name: function.name,
-        parameters: function.parameters,
+        parameters: analyzedParameters,
         paths: paths,
         line: function.line
     )
@@ -239,27 +323,29 @@ private func analyzeAction(
 private func expand(
     _ statement: Stmt,
     into path: ActionPath,
-    variableNames: Set<String>,
-    constantNames: Set<String>,
-    parameterNames: Set<String>,
-    types: [String: ValueType]
+    context: AnalysisContext
 ) throws(TLAError) -> [ActionPath] {
+    let types = context.types
+    let enums = context.enums
     switch statement.kind {
     case .assign(let name, let value):
-        if constantNames.contains(name) {
+        if context.constantNames.contains(name) {
             throw TLAError.semantic(line: statement.line, message: "cannot assign to constant '\(name)'")
         }
-        if parameterNames.contains(name) {
+        if context.parameterNames.contains(name) {
             throw TLAError.semantic(line: statement.line, message: "cannot assign to parameter '\(name)'")
         }
-        guard variableNames.contains(name) else {
+        guard context.variableNames.contains(name) else {
             throw TLAError.semantic(
                 line: statement.line,
                 message: "cannot assign to undeclared name '\(name)'; declare it with 'var' at top level"
             )
         }
-        let substituted = substituting(value, assignments: path.assignments)
-        let type = try inferType(of: substituted, types: types)
+        let substituted = try resolveEnumLiterals(
+            substituting(value, assignments: path.assignments),
+            expected: types[name], types: types, enums: enums
+        )
+        let type = try inferType(of: substituted, types: types, enums: enums)
         if let type, let expected = types[name], type != expected {
             throw TLAError.semantic(
                 line: statement.line,
@@ -277,8 +363,11 @@ private func expand(
         }
         return [result]
     case .ifElse(let condition, let thenBody, let elseBody):
-        let substituted = substituting(condition, assignments: path.assignments)
-        let type = try inferType(of: substituted, types: types)
+        let substituted = try resolveEnumLiterals(
+            substituting(condition, assignments: path.assignments),
+            expected: .bool, types: types, enums: enums
+        )
+        let type = try inferType(of: substituted, types: types, enums: enums)
         if let type, type != .bool {
             throw TLAError.semantic(
                 line: condition.line,
@@ -295,14 +384,7 @@ private func expand(
             for inner in body {
                 var next: [ActionPath] = []
                 for branchPath in branchPaths {
-                    next.append(contentsOf: try expand(
-                        inner,
-                        into: branchPath,
-                        variableNames: variableNames,
-                        constantNames: constantNames,
-                        parameterNames: parameterNames,
-                        types: types
-                    ))
+                    next.append(contentsOf: try expand(inner, into: branchPath, context: context))
                 }
                 branchPaths = next
             }
@@ -319,8 +401,11 @@ private func expand(
         }
         var result = path
         for condition in conditions {
-            let substituted = substituting(condition, assignments: path.assignments)
-            let type = try inferType(of: substituted, types: types)
+            let substituted = try resolveEnumLiterals(
+                substituting(condition, assignments: path.assignments),
+                expected: .bool, types: types, enums: enums
+            )
+            let type = try inferType(of: substituted, types: types, enums: enums)
             if let type, type != .bool {
                 throw TLAError.semantic(
                     line: condition.line,
@@ -343,7 +428,8 @@ private func expand(
                 + "actions return nothing (invariants return their Bool expression)"
         )
     case .expression(let expression):
-        _ = try inferType(of: expression, types: types)
+        let resolved = try resolveEnumLiterals(expression, expected: nil, types: types, enums: enums)
+        _ = try inferType(of: resolved, types: types, enums: enums)
         throw TLAError.semantic(
             line: statement.line,
             message: "expression statements in actions are not supported; "
@@ -357,7 +443,7 @@ private func expand(
 /// subtrees are not re-substituted: they already refer to the pre-state.
 func substituting(_ expression: Expr, assignments: [(name: String, value: Expr)]) -> Expr {
     switch expression.kind {
-    case .literal:
+    case .literal, .memberAccess:
         return expression
     case .identifier(let name):
         if let assignment = assignments.first(where: { $0.name == name }) {
@@ -388,28 +474,166 @@ func negated(_ expression: Expr) -> Expr {
     return Expr(.unary(.not, expression), line: expression.line)
 }
 
-func valueType(of value: Value) -> ValueType {
+func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
     switch value {
     case .int: return .int
     case .bool: return .bool
     case .string: return .string
+    case .enumeration(let typeName, let caseName):
+        return .enumeration(name: typeName, cases: enums[typeName]?.cases ?? [caseName])
     }
+}
+
+/// Resolves a type annotation as written: a built-in, or a model enum.
+func resolveType(
+    named name: String,
+    line: Int,
+    enums: [String: EnumDecl]
+) throws(TLAError) -> ValueType {
+    if let builtIn = ValueType(swiftName: name) { return builtIn }
+    if let enumDecl = enums[name] {
+        return .enumeration(name: enumDecl.name, cases: enumDecl.cases)
+    }
+    throw TLAError.semantic(
+        line: line,
+        message: "unsupported type '\(name)'; only Int, Bool, String, "
+            + "and enums declared in the model are supported yet"
+    )
+}
+
+/// Rewrites `.alice` / `Account.alice` to enum literals. An unqualified
+/// case needs an expected type (assignment target, annotation, the other
+/// side of an equality, a switch subject); without one it is a semantic
+/// error rather than a guess, as in Swift.
+func resolveEnumLiterals(
+    _ expression: Expr,
+    expected: ValueType?,
+    types: [String: ValueType],
+    enums: [String: EnumDecl]
+) throws(TLAError) -> Expr {
+    func resolve(_ inner: Expr, _ expected: ValueType?) throws(TLAError) -> Expr {
+        try resolveEnumLiterals(inner, expected: expected, types: types, enums: enums)
+    }
+    switch expression.kind {
+    case .literal, .identifier:
+        return expression
+    case .memberAccess(let typeName, let caseName):
+        let enumDecl: EnumDecl
+        if let typeName {
+            guard let found = enums[typeName] else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(typeName)' is not an enum declared in the model"
+                )
+            }
+            enumDecl = found
+            if let expected, expected != .enumeration(name: enumDecl.name, cases: enumDecl.cases) {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "cannot use '\(typeName).\(caseName)' where "
+                        + "\(expected.swiftName) is expected"
+                )
+            }
+        } else {
+            guard let expected else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "cannot infer the enum type of '.\(caseName)'; "
+                        + "write the qualified case or add a type annotation"
+                )
+            }
+            guard case .enumeration(let name, _) = expected, let found = enums[name] else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'.\(caseName)' is not a \(expected.swiftName)"
+                )
+            }
+            enumDecl = found
+        }
+        guard enumDecl.cases.contains(caseName) else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "enum '\(enumDecl.name)' has no case '\(caseName)' "
+                    + "(cases: \(enumDecl.cases.joined(separator: ", ")))"
+            )
+        }
+        return Expr(
+            .literal(.enumeration(typeName: enumDecl.name, caseName: caseName)),
+            line: expression.line
+        )
+    case .unary(.not, let inner):
+        return Expr(.unary(.not, try resolve(inner, .bool)), line: expression.line)
+    case .unary(.negate, let inner):
+        return Expr(.unary(.negate, try resolve(inner, .int)), line: expression.line)
+    case .binary(let binaryOperator, let left, let right):
+        switch binaryOperator {
+        case .and, .or:
+            return Expr(
+                .binary(binaryOperator, try resolve(left, .bool), try resolve(right, .bool)),
+                line: expression.line
+            )
+        case .equal, .notEqual:
+            // Each side's type is the other side's expected type, so
+            // `owner == .alice` and `.alice == owner` both resolve.
+            let resolvedLeft = try resolve(left, typeHint(of: right, types: types, enums: enums))
+            let resolvedRight = try resolve(
+                right, typeHint(of: resolvedLeft, types: types, enums: enums)
+            )
+            return Expr(.binary(binaryOperator, resolvedLeft, resolvedRight), line: expression.line)
+        case .add:
+            return Expr(
+                .binary(binaryOperator, try resolve(left, expected), try resolve(right, expected)),
+                line: expression.line
+            )
+        case .subtract, .multiply, .less, .lessOrEqual, .greater, .greaterOrEqual:
+            return Expr(
+                .binary(binaryOperator, try resolve(left, .int), try resolve(right, .int)),
+                line: expression.line
+            )
+        }
+    }
+}
+
+/// The type an expression is already known to have, for resolving an
+/// unqualified enum case on the other side of an equality. `nil` when not
+/// yet known; real errors (unknown names) are left for `inferType`.
+private func typeHint(
+    of expression: Expr,
+    types: [String: ValueType],
+    enums: [String: EnumDecl]
+) -> ValueType? {
+    try? inferType(of: expression, types: types, enums: enums)
 }
 
 /// Lightweight type inference over the subset. Returns `nil` only when the
 /// type genuinely cannot be known yet; throws on unknown names and on
 /// operand mismatches that are already decidable.
-func inferType(of expression: Expr, types: [String: ValueType]) throws(TLAError) -> ValueType? {
+func inferType(
+    of expression: Expr,
+    types: [String: ValueType],
+    enums: [String: EnumDecl] = [:]
+) throws(TLAError) -> ValueType? {
     switch expression.kind {
     case .literal(let value):
-        return valueType(of: value)
+        return valueType(of: value, enums: enums)
+    case .memberAccess(let typeName, _):
+        // Normally resolved to a literal before inference; a qualified
+        // case still has a known type, an unqualified one does not yet.
+        guard let typeName else { return nil }
+        guard let enumDecl = enums[typeName] else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "'\(typeName)' is not an enum declared in the model"
+            )
+        }
+        return .enumeration(name: enumDecl.name, cases: enumDecl.cases)
     case .identifier(let name):
         guard let type = types[name] else {
             throw TLAError.semantic(line: expression.line, message: "unknown name '\(name)'")
         }
         return type
     case .unary(.not, let inner):
-        let innerType = try inferType(of: inner, types: types)
+        let innerType = try inferType(of: inner, types: types, enums: enums)
         if let innerType, innerType != .bool {
             throw TLAError.semantic(
                 line: expression.line,
@@ -418,7 +642,7 @@ func inferType(of expression: Expr, types: [String: ValueType]) throws(TLAError)
         }
         return .bool
     case .unary(.negate, let inner):
-        let innerType = try inferType(of: inner, types: types)
+        let innerType = try inferType(of: inner, types: types, enums: enums)
         if let innerType, innerType != .int {
             throw TLAError.semantic(
                 line: expression.line,
@@ -427,8 +651,8 @@ func inferType(of expression: Expr, types: [String: ValueType]) throws(TLAError)
         }
         return .int
     case .binary(let binaryOperator, let left, let right):
-        let leftType = try inferType(of: left, types: types)
-        let rightType = try inferType(of: right, types: types)
+        let leftType = try inferType(of: left, types: types, enums: enums)
+        let rightType = try inferType(of: right, types: types, enums: enums)
         func require(_ expected: ValueType, _ symbol: String) throws(TLAError) {
             for type in [leftType, rightType] {
                 if let type, type != expected {
@@ -483,6 +707,8 @@ func evaluate(_ expression: Expr, environment: [String: Value]) throws(TLAError)
             throw TLAError.evaluation(message: "unknown name '\(name)'")
         }
         return value
+    case .memberAccess(_, let caseName):
+        throw TLAError.evaluation(message: "unresolved enum case '.\(caseName)'")
     case .unary(.not, let inner):
         guard case .bool(let value) = try evaluate(inner, environment: environment) else {
             throw TLAError.evaluation(message: "'!' requires Bool")

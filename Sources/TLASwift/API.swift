@@ -3,12 +3,17 @@ public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     case int(Int)
     case bool(Bool)
     case string(String)
+    /// A case of a model `enum`, e.g. `Account.alice`. Printed Swift-like
+    /// (`.alice`) in traces; in TLA+ it is the string `"alice"`, as tla-ts
+    /// prints a literal union.
+    case enumeration(typeName: String, caseName: String)
 
     public var description: String {
         switch self {
         case .int(let value): return String(value)
         case .bool(let value): return value ? "true" : "false"
         case .string(let value): return "\"\(value)\""
+        case .enumeration(_, let caseName): return ".\(caseName)"
         }
     }
 }

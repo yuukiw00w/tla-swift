@@ -2,12 +2,17 @@ enum ValueType: Equatable, Sendable {
     case int
     case bool
     case string
+    /// A model `enum` type; the domain is exactly its cases. This is the
+    /// Swift analogue of a tla-ts literal union, and how a parameter
+    /// domain is narrowed in the source frontend.
+    case enumeration(name: String, cases: [String])
 
     var swiftName: String {
         switch self {
         case .int: return "Int"
         case .bool: return "Bool"
         case .string: return "String"
+        case .enumeration(let name, _): return name
         }
     }
 
@@ -19,6 +24,8 @@ enum ValueType: Equatable, Sendable {
         case .int: return (-3...3).map(Value.int)
         case .bool: return [.bool(true), .bool(false)]
         case .string: return [.string(""), .string("a"), .string("b")]
+        case .enumeration(let name, let cases):
+            return cases.map { .enumeration(typeName: name, caseName: $0) }
         }
     }
 
@@ -28,6 +35,10 @@ enum ValueType: Equatable, Sendable {
         case .int: return "-3..3"
         case .bool: return "BOOLEAN"
         case .string: return "{\"\", \"a\", \"b\"}"
+        case .enumeration(_, let cases):
+            // As tla-ts prints a literal union: {"red", "green"}.
+            let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
+            return "{" + quoted + "}"
         }
     }
 
@@ -84,6 +95,9 @@ struct Expr: Equatable, Sendable {
     indirect enum Kind: Equatable, Sendable {
         case literal(Value)
         case identifier(String)
+        /// `.alice` (typeName nil) or `Account.alice`. Resolved to an enum
+        /// literal during analysis, where the expected type is known.
+        case memberAccess(typeName: String?, caseName: String)
         case unary(UnaryOperator, Expr)
         case binary(BinaryOperator, Expr, Expr)
     }
@@ -118,14 +132,14 @@ struct Stmt: Equatable, Sendable {
 
 struct VariableDecl: Equatable, Sendable {
     let name: String
-    let annotation: ValueType?
+    let annotation: String?
     let initial: Expr
     let line: Int
 }
 
 struct ConstantDecl: Equatable, Sendable {
     let name: String
-    let annotation: ValueType?
+    let annotation: String?
     let value: Expr
     let line: Int
 }
@@ -135,7 +149,19 @@ struct ConstantDecl: Equatable, Sendable {
 struct ParameterDecl: Equatable, Sendable {
     let label: String?
     let name: String
-    let type: ValueType
+    /// The type annotation as written; resolved against the model's enum
+    /// declarations during analysis (an enum may be declared later).
+    let typeName: String
+    let line: Int
+}
+
+/// A top-level `enum` declaration. `unsupported` records a raw type, raw
+/// values, or associated values so analysis can reject them as a semantic
+/// error with a precise message.
+struct EnumDecl: Equatable, Sendable {
+    let name: String
+    let cases: [String]
+    let unsupported: String?
     let line: Int
 }
 
@@ -148,6 +174,7 @@ struct FunctionDecl: Equatable, Sendable {
 }
 
 struct Model: Equatable, Sendable {
+    var enums: [EnumDecl] = []
     var variables: [VariableDecl] = []
     var constants: [ConstantDecl] = []
     var functions: [FunctionDecl] = []

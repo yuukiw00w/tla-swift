@@ -128,7 +128,7 @@ private func successors(
 
 /// Every combination of parameter values, in domain order (Int -3 first),
 /// so traces are deterministic.
-private func argumentCombinations(_ parameters: [ParameterDecl]) -> [[Value]] {
+private func argumentCombinations(_ parameters: [AnalyzedParameter]) -> [[Value]] {
     parameters.reduce([[]]) { combinations, parameter in
         combinations.flatMap { combination in
             parameter.type.domain.map { combination + [$0] }

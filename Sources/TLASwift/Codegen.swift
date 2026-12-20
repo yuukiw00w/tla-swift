@@ -127,7 +127,13 @@ private func print(
         case .int(let int): return String(int)
         case .bool(let bool): return bool ? "TRUE" : "FALSE"
         case .string(let string): return "\"\(escapeTLAString(string))\""
+        case .enumeration(_, let caseName):
+            // Cases are strings in TLA+, as tla-ts prints a literal union.
+            return "\"\(escapeTLAString(caseName))\""
         }
+    case .memberAccess(_, let caseName):
+        // Resolved to a literal during analysis; this is only a fallback.
+        return "\"\(escapeTLAString(caseName))\""
     case .identifier(let name):
         return name
     case .unary(.not, let inner):
