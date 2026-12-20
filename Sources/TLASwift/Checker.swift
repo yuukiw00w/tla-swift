@@ -11,6 +11,10 @@ struct GraphEdge: Equatable, Sendable {
     let to: Int
     let instance: ActionInstance
     let call: String
+    /// Fair instances this edge takes: its own concrete instance,
+    /// plus any abstract `@refines` fair instances the mapped
+    /// step takes.
+    var fairInstances: Set<ActionInstance> = []
 }
 
 /// The explored state graph, with everything liveness checking needs:
@@ -134,7 +138,10 @@ func runCheck(
                 message: "-dfid \(depth) enters no iteration "
                     + "(TLC exits 255); the depth must be at least 2")
         }
-        guard model.temporalProperties.isEmpty else {
+        guard model.temporalProperties.isEmpty,
+              !refinementContexts(for: model).contains(
+                  where: { $0.hasTemporalProperties })
+        else {
             throw TLAError.semantic(
                 line: nil,
                 message: "-dfid does not support liveness properties")
@@ -412,6 +419,9 @@ private func runCheckSearch(
     // dominated the conformance benchmarks.
     let operators = model.operatorsByName
     let variableNames = model.variables.map(\.name)
+    let refinements = refinementContexts(for: model)
+    let hasTemporal = !model.temporalProperties.isEmpty
+        || refinements.contains { $0.hasTemporalProperties }
     let trackTrace = modelReadsRuntimeTrace(model)
     let combinationsByAction = model.actions.map {
         argumentCombinations($0.parameters)
@@ -631,11 +641,13 @@ private func runCheckSearch(
                 exploredStates: graph.states.count
             ))
         }
-        if !model.temporalProperties.isEmpty {
+        if hasTemporal {
             return .temporalUndecidedWithinBound(
                 exploredStates: graph.states.count,
                 bound: maxStates,
                 properties: model.temporalProperties.map(\.name)
+                    + refinements.filter { $0.hasTemporalProperties }
+                        .map { $0.refinement.name }
             )
         }
         return .noViolationWithinBound(
@@ -657,6 +669,24 @@ private func runCheckSearch(
         runtime.distinctStates = graph.states.count
         runtime.diameter = max(runtime.diameter, graph.depths[index] + 1)
         runtime.queueStates = graph.states.count - index
+    }
+
+    /// An `@refines` violation as a temporal violation (the
+    /// abstract specification is a property of the concrete
+    /// model, as tla-ts reports it), with the concrete trace and
+    /// a stuttering step in the offending state.
+    func refinementViolation(
+        _ context: RefinementContext, trace: [TraceStep],
+        exploredStates: Int
+    ) -> CheckResult {
+        var trace = trace
+        if let last = trace.last {
+            trace.append(TraceStep(action: "Stuttering", state: last.state))
+        }
+        return .temporalViolated(TemporalViolation(
+            property: context.refinement.name, kind: .refines,
+            trace: trace, loopBackToState: nil, loopAction: nil,
+            exploredStates: exploredStates))
     }
 
     // Seed every initial state in Init's domain order. TLC checks
@@ -711,6 +741,26 @@ private func runCheckSearch(
                exploredStates: graph.states.count + 1,
                isProperty: false
            ))) { return outcome }
+        for context in refinements {
+            let mapped = context.mapped(initialState, model: model)
+            if let crash = mapped.crash,
+               let outcome = report(.crashed(Crash(
+                   message: crash, trace: initialTrace,
+                   exploredStates: graph.states.count + 1
+               ))) { return outcome }
+            guard let mappedState = mapped.state else { continue }
+            let check = context.checkInitial(mappedState)
+            if let crash = check.crash,
+               let outcome = report(.crashed(Crash(
+                   message: crash, trace: initialTrace,
+                   exploredStates: graph.states.count + 1
+               ))) { return outcome }
+            if check.violation != nil,
+               let outcome = report(refinementViolation(
+                   context, trace: initialTrace,
+                   exploredStates: graph.states.count + 1
+               )) { return outcome }
+        }
         let initialConstraint = constraintHolds(in: initialState)
         if let crash = initialConstraint.crash {
             if let outcome = report(.crashed(Crash(
@@ -756,6 +806,33 @@ private func runCheckSearch(
         let state = graph.states[frontier]
         setRuntimeContext(to: frontier)
         if expandable[frontier] {
+            // Abstract fair instances enabled in the mapped state
+            // join the liveness graph's fairness.
+            for context in refinements where context.hasTemporal {
+                let mapped = context.mapped(state, model: model)
+                if let crash = mapped.crash,
+                   let outcome = report(.crashed(Crash(
+                       message: crash,
+                       trace: graph.traceSteps(to: frontier, model: model),
+                       exploredStates: graph.states.count
+                   ))) { return outcome }
+                guard let mappedState = mapped.state else { continue }
+                let enabled = context.enabledFairInstances(in: mappedState)
+                if let crash = enabled.crash,
+                   let outcome = report(.crashed(Crash(
+                       message: crash,
+                       trace: graph.traceSteps(to: frontier, model: model),
+                       exploredStates: graph.states.count
+                   ))) { return outcome }
+                for (instance, fairness) in enabled.instances {
+                    if graph.enabledFairInstances[frontier] == nil {
+                        graph.enabledFairInstances[frontier] = [instance]
+                    } else {
+                        graph.enabledFairInstances[frontier]?.insert(instance)
+                    }
+                    graph.fairnessByInstance[instance] = fairness
+                }
+            }
             let baseEnvironment = environment(for: state, model: model)
             for (actionIndex, action) in model.actions.enumerated() {
                 for step in successors(
@@ -1013,6 +1090,40 @@ private func runCheckSearch(
                             }
                         }
                     }
+                    // `@refines`: the mapped step must be an
+                    // abstract step (or stuttering), checked on
+                    // every generated successor, seen or not: the
+                    // step relation depends on the before state.
+                    for context in refinements {
+                        let mappedBefore = context.mapped(
+                            state, model: model)
+                        let mappedAfter = context.mapped(
+                            successor, model: model)
+                        if let crash = mappedBefore.crash
+                            ?? mappedAfter.crash,
+                           let outcome = report(.crashed(Crash(
+                               message: crash,
+                               trace: traceToSuccessor(),
+                               exploredStates: graph.states.count
+                           ))) { return outcome }
+                        guard let before = mappedBefore.state,
+                              let after = mappedAfter.state
+                        else { continue }
+                        let check = context.checkStep(
+                            before: before, after: after)
+                        if let crash = check.crash,
+                           let outcome = report(.crashed(Crash(
+                               message: crash,
+                               trace: traceToSuccessor(),
+                               exploredStates: graph.states.count
+                           ))) { return outcome }
+                        if check.violation != nil,
+                           let outcome = report(refinementViolation(
+                               context, trace: traceToSuccessor(),
+                               exploredStates: graph.states.count
+                                   + (isNewIdentity ? 1 : 0)
+                           )) { return outcome }
+                    }
                     if isNewIdentity,
                        let infiniteName = infiniteSetName(in: successor) {
                         if let outcome = report(.crashed(Crash(
@@ -1046,11 +1157,24 @@ private func runCheckSearch(
                     // Edges are only read by liveness checking; a
                     // safety-only search (the benchmark shape) does
                     // not store the graph.
-                    if !model.temporalProperties.isEmpty {
+                    if hasTemporal {
+                        var fairInstances: Set<ActionInstance> = [instance]
+                        for context in refinements
+                        where context.hasTemporal {
+                            if let before = context.mapped(
+                                state, model: model).state,
+                               let after = context.mapped(
+                                successor, model: model).state {
+                                fairInstances.formUnion(
+                                    context.takenFairInstances(
+                                        before: before, after: after))
+                            }
+                        }
                         let edge = GraphEdge(
                             to: successorIndex, instance: instance,
                             call: action.callDescription(
-                                arguments: step.arguments)
+                                arguments: step.arguments),
+                            fairInstances: fairInstances
                         )
                         if !graph.edges[frontier].contains(edge) {
                             graph.edges[frontier].append(edge)
@@ -1084,7 +1208,8 @@ private func runCheckSearch(
     // -dfid reaching its level limit is a successful run in TLC
     // (exit 0, with or without levels remaining), not a bound
     // report; liveness properties were refused up front.
-    if let temporal = checkTemporalProperties(model: model, graph: graph) {
+    if let temporal = checkTemporalProperties(
+        model: model, graph: graph, refinements: refinements) {
         return temporal
     }
     // Under -continue the recorded violation is only a fallback:
@@ -1198,6 +1323,7 @@ private func runSimulation(
         }
     )
     let variableNames = model.variables.map(\.name)
+    let refinements = refinementContexts(for: model)
     var rngState = UInt64(bitPattern: Int64(options.seed)) &* 2_654_435_761 + 1
     func nextRandom(_ bound: Int) -> Int {
         rngState = rngState &* 6_364_136_223_846_793_005
@@ -1354,6 +1480,33 @@ private func runSimulation(
                 invariant: invariant.name, trace: trace,
                 exploredStates: explored,
                 isProperty: invariant.isProperty))
+        }
+        if outcome == nil {
+            for context in refinements {
+                let mapped = context.mapped(state, model: model)
+                if let crash = mapped.crash {
+                    outcome = .crashed(Crash(
+                        message: crash, trace: trace,
+                        exploredStates: explored))
+                    break
+                }
+                guard let mappedState = mapped.state else { continue }
+                let check = context.checkInitial(mappedState)
+                if let crash = check.crash {
+                    outcome = .crashed(Crash(
+                        message: crash, trace: trace,
+                        exploredStates: explored))
+                    break
+                }
+                if check.violation != nil {
+                    outcome = .temporalViolated(TemporalViolation(
+                        property: context.refinement.name,
+                        kind: .refines, trace: trace,
+                        loopBackToState: nil, loopAction: nil,
+                        exploredStates: explored))
+                    break
+                }
+            }
         }
         for name in model.possiblePredicates
         where !witnessedPossible.contains(name) {
@@ -1549,6 +1702,40 @@ private func runSimulation(
                     }
                     if outcome != nil { break }
                 }
+                // `@refines` safety along the simulated trace, as
+                // in the exhaustive search.
+                for context in refinements {
+                    let mappedBefore = context.mapped(state, model: model)
+                    let mappedAfter = context.mapped(
+                        successor, model: model)
+                    if let crash = mappedBefore.crash
+                        ?? mappedAfter.crash {
+                        outcome = .crashed(Crash(
+                            message: crash, trace: successorTrace,
+                            exploredStates: explored + 1))
+                        break
+                    }
+                    guard let before = mappedBefore.state,
+                          let after = mappedAfter.state
+                    else { continue }
+                    let check = context.checkStep(
+                        before: before, after: after)
+                    if let crash = check.crash {
+                        outcome = .crashed(Crash(
+                            message: crash, trace: successorTrace,
+                            exploredStates: explored + 1))
+                        break
+                    }
+                    if check.violation != nil {
+                        outcome = .temporalViolated(TemporalViolation(
+                            property: context.refinement.name,
+                            kind: .refines, trace: successorTrace,
+                            loopBackToState: nil, loopAction: nil,
+                            exploredStates: explored + 1))
+                        break
+                    }
+                }
+                if outcome != nil { break }
                 for name in model.possiblePredicates
                 where !witnessedPossible.contains(name) {
                     if let predicate = operators[name],
@@ -1697,7 +1884,7 @@ func environment(for state: [Value], model: AnalyzedModel) -> [String: Value] {
 /// out-of-bounds subscript, `removeFirst()` on an empty array, overflow)
 /// is reported as a crash for that call, never as a disabled action:
 /// silently disabling it would let a buggy model pass.
-private func successors(
+func successors(
     of state: [Value],
     action: AnalyzedAction,
     model: AnalyzedModel,
@@ -1842,7 +2029,7 @@ private func successors(
 
 /// Every combination of parameter values, in domain order (Int -3 first),
 /// so traces are deterministic.
-private func argumentCombinations(_ parameters: [AnalyzedParameter]) -> [[Value]] {
+func argumentCombinations(_ parameters: [AnalyzedParameter]) -> [[Value]] {
     parameters.reduce([[]]) { combinations, parameter in
         combinations.flatMap { combination in
             parameter.domain.map { combination + [$0] }

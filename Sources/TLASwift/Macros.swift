@@ -116,6 +116,15 @@ public macro Constraint() =
 public macro View() =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
+/// Marks a method or computed property returning the refinement
+/// mapping (`[String: Any]`, one field per abstract variable) as
+/// refining the abstract contract in the named `.tla` or `.swift`
+/// file (`@refines`). The contract files are supplied to `check`
+/// as `files:`.
+@attached(peer)
+public macro Refines(_ target: String, spec: String? = nil) =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
 /// Narrows an action parameter to an explicit finite domain, the
 /// bound the source frontend cannot spell:
 /// `@Bounded("amount", 1...2)` on the action.

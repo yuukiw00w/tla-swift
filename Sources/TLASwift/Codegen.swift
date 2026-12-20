@@ -138,6 +138,51 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     let propertyCounts = Dictionary(
         grouping: model.temporalProperties, by: \.name
     ).mapValues(\.count)
+    // `@refines` mappings: the mapping record, an INSTANCE of the
+    // abstract module with each abstract variable substituted by
+    // the mapped field (and `.cfg` constants by their values), and
+    // the refinement property over it, as tla-ts prints it. The
+    // REFINES comment is read back by the TLA+ frontend, as VIEW
+    // and SYMMETRY comments are, so the generated module
+    // round-trips beside the abstract module. (For TLC, name the
+    // property in the .cfg PROPERTIES.)
+    for (index, refinement) in model.refinements.enumerated() {
+        guard let abstract = refinement.abstract else { continue }
+        let fields = abstract.variables.map { variable in
+            let field = refinement.fields.first { $0.name == variable }
+            let expression = field.map {
+                tlaExpression($0.expression, types: modelTypes(model))
+            } ?? "Null"
+            return "\(variable) |-> \(expression)"
+        }
+        lines.append(
+            "\(refinement.name) == [\(fields.joined(separator: ", "))]")
+        let instanceName = "RefinementInstance\(index + 1)"
+        let substitutions = abstract.variables.map {
+            "\($0) <- \(refinement.name).\($0)"
+        } + abstract.constantSubstitutions.map {
+            "\($0.name) <- \(tlaExpression($0.value, types: [:]))"
+        }
+        lines.append(
+            "\(instanceName) == INSTANCE \(abstract.moduleName) "
+                + "WITH \(substitutions.joined(separator: ", "))")
+        let propertyBody: String
+        if let specName = abstract.specName {
+            propertyBody = "\(instanceName)!\(specName)"
+        } else {
+            let mappedVars = abstract.variables
+                .map { "\(refinement.name).\($0)" }
+                .joined(separator: ", ")
+            propertyBody = "\(instanceName)!\(abstract.initName) "
+                + "/\\ [][\(instanceName)!\(abstract.nextName)]"
+                + "_<<\(mappedVars)>>"
+        }
+        lines.append("\(refinement.name)Property == \(propertyBody)")
+        let hintSpec = abstract.specName.map { " \($0)" } ?? ""
+        lines.append(
+            "\\* REFINES \(refinement.name) \(refinement.target)"
+                + hintSpec)
+    }
     for property in model.temporalProperties {
         let definitionName = property.definitionName(
             siblingCount: propertyCounts[property.name] ?? 1

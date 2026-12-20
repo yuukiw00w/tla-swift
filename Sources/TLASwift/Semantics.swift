@@ -173,6 +173,55 @@ struct OperatorSignature: Equatable, Sendable {
     let returnType: ValueType
 }
 
+/// One `@refines` mapping: the tagged function returns a dictionary
+/// literal whose string keys are the abstract module's variables
+/// and whose values are expressions over the concrete state, as
+/// tla-ts's mapping function returns an object. `abstract` is
+/// filled in by resolution against the supplied files
+/// (Refinement.swift); analysis alone does not read files.
+struct AnalyzedRefinement: Sendable {
+    let name: String
+    let target: String
+    let specName: String?
+    let fields: [(name: String, expression: Expr, type: ValueType?)]
+    let line: Int
+    var abstract: ResolvedRefinement?
+}
+
+/// The abstract contract a refinement maps to, resolved from a
+/// `.tla` module (with its sibling `.cfg` constants) or a `.swift`
+/// model. For a `.tla` target the specification is the named
+/// `Spec` operator when one is given (its fairness and temporal
+/// conjuncts transfer to the concrete graph), otherwise the
+/// `Init` / `Next` pair. For a `.swift` target the abstract model
+/// is checked on its own and the concrete model must refine its
+/// reachable-state graph (the tla-ts `.tla.ts` semantics), so
+/// `temporalProperties` and fairness do not transfer; a `@view`
+/// on the abstract model makes the view's record fields the
+/// abstract variables, with the step relation taken from the
+/// explored graph.
+struct ResolvedRefinement: Sendable {
+    let moduleName: String
+    /// Abstract variables in mapping order (the abstract model's
+    /// declaration order).
+    let variables: [String]
+    let initName: String
+    let nextName: String
+    let specName: String?
+    let model: AnalyzedModel
+    /// Whether mapped values are normalised to TLA+ representation
+    /// (enum cases become strings, `nil` becomes the `Null` model
+    /// value), for a `.tla` target.
+    let isTLA: Bool
+    /// Constant substitutions for the generated `INSTANCE ... WITH`
+    /// (a `.tla` target's `.cfg` constants), in declaration order.
+    let constantSubstitutions: [(name: String, value: Expr)]
+    /// For a `.swift` target with `@view`: the explored abstract
+    /// graph's step relation over view states, as
+    /// (before, after) pairs. Nil otherwise.
+    var viewEdges: [(before: [Value], after: [Value])]?
+}
+
 /// A validated model, ready for code generation and checking.
 struct AnalyzedModel: Sendable {
     let enums: [EnumDecl]
@@ -217,6 +266,9 @@ struct AnalyzedModel: Sendable {
     /// `.cfg _RL_REWARD` operator, evaluated per simulated state
     /// under `sched=rl`.
     var rewardName: String?
+    /// `@refines` mappings, in declaration order. Resolved against
+    /// the supplied files before checking or code generation.
+    var refinements: [AnalyzedRefinement] = []
     /// An ASSUME-only module: the assumptions were evaluated in
     /// lowering and there is no state graph to explore (TLC runs
     /// it as a complete, successful check with no states).
@@ -371,8 +423,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     + "predicate (@eventually, @alwaysEventually, "
                     + "@eventuallyAlways, @leadsTo, @constraint, "
                     + "@always, @actionConstraint), a parameterless "
-                    + "function or computed property (@view), or an "
-                    + "enum (@symmetric)"
+                    + "function or computed property (@view, "
+                    + "@refines), or an enum (@symmetric)"
             )
         }
     }
@@ -425,12 +477,14 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     message: "duplicate tag '@\(tag.name)' on '\(name)'"
                 )
             }
-            if tag.name == "view" || tag.name == "symmetric" {
+            if tag.name == "view" || tag.name == "symmetric"
+                || tag.name == "refines" {
                 throw TLAError.semantic(
                     line: tag.line,
                     message: "@\(tag.name) cannot combine with a predicate "
                         + "tag on '\(name)'; a view projects the state "
-                        + "for deduplication and @symmetric goes above "
+                        + "for deduplication, @refines maps it to an "
+                        + "abstract contract, and @symmetric goes above "
                         + "an enum"
                 )
             }
@@ -494,6 +548,15 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                         + "'\(function.name)' is an action"
                 )
             }
+            if tag.name == "refines" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@refines can only annotate a parameterless "
+                        + "function or computed property returning the "
+                        + "refinement mapping as [String: Any]; "
+                        + "'\(function.name)' is an action"
+                )
+            }
             if temporalTagNames.contains(tag.name) || tag.name == "constraint" {
                 throw TLAError.semantic(
                     line: tag.line,
@@ -527,6 +590,21 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             && stepTag(of: function) == nil
             && !function.tags.contains { $0.name == "view" }
     }
+    /// The mapping return type: a dictionary literal keyed by the
+    /// abstract variables' names, as tla-ts's mapping function
+    /// returns an object. `[String: Any]` is the Swift spelling
+    /// that admits heterogeneous field types (and a single field,
+    /// which a labelled tuple cannot spell).
+    func isMappingAnnotation(_ annotation: TypeAnnotation?) -> Bool {
+        annotation == .dictionary(key: .named("String"), value: .named("Any"))
+    }
+    /// A `@refines` mapping function: parameterless, returning the
+    /// mapping dictionary.
+    func isRefinementFunction(_ function: FunctionDecl) -> Bool {
+        function.parameters.isEmpty
+            && function.tags.count == 1 && function.tags[0].name == "refines"
+            && isMappingAnnotation(function.returnAnnotation)
+    }
     /// A `@view` function: parameterless, returning the projected
     /// state (any type, Bool included).
     func isViewFunction(_ function: FunctionDecl) -> Bool {
@@ -547,9 +625,19 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     for function in model.functions {
         if isAction(function) {
             _ = try fairness(of: function)
-        } else if isViewFunction(function) {
-            // Nothing to validate beyond the shape isViewFunction
+        } else if isViewFunction(function) || isRefinementFunction(function) {
+            // Nothing to validate beyond the shape the classifier
             // already pins; duplicates are caught below.
+        } else if function.tags.contains(where: { $0.name == "refines" }) {
+            let tag = function.tags.first { $0.name == "refines" }!
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "@refines on '\(function.name)' must annotate a "
+                    + "parameterless function returning the refinement "
+                    + "mapping as [String: Any], e.g. 'func "
+                    + "\(function.name)() -> [String: Any] { "
+                    + "[\"count\": count] }'"
+            )
         } else if isStepPredicate(function) {
             try validatePredicateTags(function.tags, name: function.name)
         } else if isTaggedPredicate(function) {
@@ -593,7 +681,18 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     // when the bodies are analysed).
     var definitions: [String: OperatorDefinition] = [:]
     var signatures: [String: OperatorSignature] = [:]
-    for function in model.functions where !isAction(function) {
+    for function in model.functions
+    where !isAction(function) && !isRefinementFunction(function) {
+        if isViewFunction(function),
+           isMappingAnnotation(function.returnAnnotation) {
+            // A record view: extracted below like a refinement
+            // mapping. The signature is a placeholder so other
+            // declarations can name it.
+            signatures[function.name] = OperatorSignature(
+                parameters: [],
+                returnType: .dictionary(key: .string, value: .int, keys: []))
+            continue
+        }
         let returnType = try resolveAnnotation(
             function.returnAnnotation!, line: function.line, enums: enums
         )
@@ -644,6 +743,32 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     }
     var computedTypes: [String: ValueType] = [:]
     for computed in model.computed {
+        if computed.tags.count == 1, computed.tags[0].name == "refines" {
+            guard isMappingAnnotation(computed.annotation) else {
+                throw TLAError.semantic(
+                    line: computed.tags[0].line,
+                    message: "@refines on '\(computed.name)' must annotate "
+                        + "a computed property returning the refinement "
+                        + "mapping as [String: Any]"
+                )
+            }
+            continue
+        }
+        if computed.tags.contains(where: { $0.name == "refines" }) {
+            throw TLAError.semantic(
+                line: computed.tags.first { $0.name == "refines" }!.line,
+                message: "@refines cannot combine with another tag on "
+                    + "'\(computed.name)'"
+            )
+        }
+        if computed.tags.count == 1, computed.tags[0].name == "view",
+           isMappingAnnotation(computed.annotation) {
+            computedTypes[computed.name] = .dictionary(key: .string, value: .int, keys: [])
+            signatures[computed.name] = OperatorSignature(
+                parameters: [],
+                returnType: .dictionary(key: .string, value: .int, keys: []))
+            continue
+        }
         let type = try resolveAnnotation(computed.annotation, line: computed.line, enums: enums)
         computedTypes[computed.name] = type
         let kind: AnalyzedOperator.Kind
@@ -702,15 +827,195 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         .merging(invariantTypes) { _, invariant in invariant }
         .merging(viewTypes) { _, view in view }
 
-    let allOperators = try analyzeOperators(
+    var allOperators = try analyzeOperators(
         definitions: definitions, signatures: signatures,
         stateTypes: stateTypes, constantTypes: constantTypes,
         variableNames: variableNames, constantNames: constantNames,
         computedNames: computedNames, functionNames: functionNames, enums: enums
     )
+    // Record views (`@view` returning [String: Any]): the
+    // dictionary literal is the projected state, field by field,
+    // as tla-ts's view returns an object. This is also the shape
+    // an abstract `.swift` refinement target's view takes.
+    let recordViewDecls: [(name: String, body: [Stmt], line: Int)] =
+        model.functions.filter {
+            isViewFunction($0) && isMappingAnnotation($0.returnAnnotation)
+        }.map { ($0.name, $0.body, $0.line) }
+        + model.computed.filter {
+            $0.tags.count == 1 && $0.tags[0].name == "view"
+                && isMappingAnnotation($0.annotation)
+        }.map { ($0.name, $0.body, $0.line) }
+    for decl in recordViewDecls {
+        var bindings: [(name: String, value: Expr)] = []
+        var literal: [DictionaryLiteralEntry]?
+        for (index, statement) in decl.body.enumerated() {
+            let isLast = index == decl.body.count - 1
+            switch statement.kind {
+            case .localDecl(let localName, _, let value, _):
+                bindings.append((name: localName, value: try resolveEnumLiterals(
+                    substituting(value, assignments: bindings),
+                    expected: nil, types: stateTypes, enums: enums,
+                    operators: signatures)))
+            case .expression(let value), .returnValue(let value):
+                guard isLast,
+                      case .dictionaryLiteral(let entries) = value.kind
+                else {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "@view '\(decl.name)' returning "
+                            + "[String: Any] must return a dictionary "
+                            + "literal keyed by the projected fields")
+                }
+                literal = entries
+            default:
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "@view '\(decl.name)' returning "
+                        + "[String: Any] must be local bindings then "
+                        + "a returned dictionary literal")
+            }
+        }
+        guard let literal, !literal.isEmpty else {
+            throw TLAError.semantic(
+                line: decl.line,
+                message: "@view '\(decl.name)' returning [String: Any] "
+                    + "must return a non-empty dictionary literal")
+        }
+        var entries: [DictionaryLiteralEntry] = []
+        for entry in literal {
+            guard case .literal(.string) = entry.key.kind else {
+                throw TLAError.semantic(
+                    line: entry.key.line,
+                    message: "@view '\(decl.name)' keys must be "
+                        + "string literals naming the projected fields")
+            }
+            entries.append(DictionaryLiteralEntry(
+                key: entry.key,
+                value: try resolveEnumLiterals(
+                    substituting(entry.value, assignments: bindings),
+                    expected: nil, types: stateTypes, enums: enums,
+                    operators: signatures)))
+        }
+        allOperators.append(AnalyzedOperator(
+            name: decl.name, kind: .view, parameters: [],
+            returnType: .dictionary(key: .string, value: .int, keys: []),
+            expression: Expr(.dictionaryLiteral(entries), line: decl.line),
+            line: decl.line))
+    }
+
     let invariants = allOperators
         .filter { $0.kind == .invariant }
         .map { AnalyzedInvariant(name: $0.name, expression: $0.expression, line: $0.line) }
+
+    // `@refines` mappings: a dictionary literal keyed by the
+    // abstract variables' names. Field expressions are analysed
+    // like a computed property's body (state, constants, computed
+    // properties, and helpers are in scope).
+    var refinements: [AnalyzedRefinement] = []
+    let refinementDecls: [(name: String, body: [Stmt], tags: [DeclTag], line: Int)] =
+        model.functions.filter(isRefinementFunction)
+            .map { ($0.name, $0.body, $0.tags, $0.line) }
+        + model.computed.filter {
+            $0.tags.count == 1 && $0.tags[0].name == "refines"
+        }.map { ($0.name, $0.body, $0.tags, $0.line) }
+    for decl in refinementDecls.sorted(by: { $0.line < $1.line }) {
+        let tag = decl.tags[0]
+        let parts = (tag.argument ?? "").split(separator: " ")
+        guard parts.count == 1 || parts.count == 2 else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "@refines must name an abstract .tla or .swift "
+                    + "file, e.g. '/// @refines ./AbstractBank.tla'"
+            )
+        }
+        if declared[decl.name + "Property"] != nil {
+            throw TLAError.semantic(
+                line: decl.line,
+                message: "'\(decl.name)Property' is already declared, "
+                    + "and @refines on '\(decl.name)' generates a TLA+ "
+                    + "definition of that name; rename one of them"
+            )
+        }
+        // Local bindings, then the returned dictionary literal;
+        // locals substitute into the fields, as in a pure body.
+        var bindings: [(name: String, value: Expr)] = []
+        var literal: [DictionaryLiteralEntry]?
+        for (index, statement) in decl.body.enumerated() {
+            let isLast = index == decl.body.count - 1
+            switch statement.kind {
+            case .localDecl(let localName, _, let value, _):
+                let resolved = try resolveEnumLiterals(
+                    substituting(value, assignments: bindings),
+                    expected: nil, types: stateTypes, enums: enums,
+                    operators: signatures
+                )
+                bindings.append((name: localName, value: resolved))
+            case .expression(let value), .returnValue(let value):
+                guard isLast,
+                      case .dictionaryLiteral(let entries) = value.kind
+                else {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "@refines mapping '\(decl.name)' must "
+                            + "return a dictionary literal keyed by the "
+                            + "abstract variables, e.g. "
+                            + "'[\"balances\": balances]'"
+                    )
+                }
+                literal = entries
+            default:
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "@refines mapping '\(decl.name)' must be "
+                        + "local bindings then a returned dictionary "
+                        + "literal keyed by the abstract variables"
+                )
+            }
+        }
+        guard let literal, !literal.isEmpty else {
+            throw TLAError.semantic(
+                line: decl.line,
+                message: "@refines mapping '\(decl.name)' must return "
+                    + "a dictionary literal with one field per "
+                    + "abstract variable"
+            )
+        }
+        var fields: [(name: String, expression: Expr, type: ValueType?)] = []
+        for entry in literal {
+            guard case .literal(.string(let fieldName)) = entry.key.kind
+            else {
+                throw TLAError.semantic(
+                    line: entry.key.line,
+                    message: "@refines mapping '\(decl.name)' keys must "
+                        + "be string literals naming the abstract "
+                        + "variables"
+                )
+            }
+            guard !fields.contains(where: { $0.name == fieldName }) else {
+                throw TLAError.semantic(
+                    line: entry.key.line,
+                    message: "@refines mapping '\(decl.name)' maps "
+                        + "'\(fieldName)' twice"
+                )
+            }
+            let resolved = try resolveEnumLiterals(
+                substituting(entry.value, assignments: bindings),
+                expected: nil, types: stateTypes, enums: enums,
+                operators: signatures
+            )
+            let type = try inferType(
+                of: resolved, types: stateTypes, enums: enums,
+                operators: signatures
+            )
+            fields.append((name: fieldName, expression: resolved, type: type))
+        }
+        refinements.append(AnalyzedRefinement(
+            name: decl.name,
+            target: String(parts[0]),
+            specName: parts.count == 2 ? String(parts[1]) : nil,
+            fields: fields, line: decl.line
+        ))
+    }
 
     var temporalProperties: [AnalyzedTemporalProperty] = []
     var viewNames: [(name: String, line: Int)] = []
@@ -858,6 +1163,16 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             }
         }
     }
+    for refinement in refinements {
+        for field in refinement.fields {
+            var calls: Set<String> = []
+            var identifiers: Set<String> = []
+            collectNames(
+                in: field.expression, calls: &calls,
+                identifiers: &identifiers)
+            referenced.formUnion(calls.union(identifiers))
+        }
+    }
     let emittedOperators = allOperators.filter {
         ($0.kind != .invariant && $0.kind != .temporal && $0.kind != .constraint
             && $0.kind != .actionProperty && $0.kind != .actionConstraint
@@ -913,6 +1228,7 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     )
     analyzed.viewName = viewNames.first?.name
     analyzed.symmetryPermutations = symmetryPermutations
+    analyzed.refinements = refinements
     return analyzed
 }
 

@@ -1192,6 +1192,52 @@ public func Symmetric<E: ModelEnum>(
     return ModelComponent(kind: .declare, refs: [.enumDecl(decl)])
 }
 
+/// One field of a `Refines` mapping: an abstract variable's name
+/// and the concrete term it maps from. Fields are heterogeneous,
+/// so each erases its term's type.
+public struct MappingField: Sendable {
+    let name: String
+    let expr: Expr
+    let refs: [DeclRef]
+
+    public init<A: TermConvertible>(_ name: String, _ value: A) {
+        self.name = name
+        expr = value.term.expr
+        refs = value.term.refs
+    }
+}
+
+/// A refinement mapping (`@refines`): the concrete model refines
+/// the abstract contract in `target` (a `.tla` module, optionally
+/// naming its specification operator, or a `.swift` model),
+/// through the given fields, one per abstract variable. The
+/// contract files are supplied to `check` / `compile` as `files:`.
+public func Refines(
+    _ name: String, _ target: String, spec: String? = nil,
+    fields: [MappingField], line: Int = #line
+) -> ModelComponent {
+    let literal = Expr(
+        .dictionaryLiteral(fields.map {
+            DictionaryLiteralEntry(
+                key: Expr(.literal(.string($0.name)), line: line),
+                value: $0.expr)
+        }),
+        line: line)
+    let argument = spec.map { "\(target) \($0)" } ?? target
+    let decl = FunctionDecl(
+        name: name, parameters: [],
+        returnAnnotation: .dictionary(
+            key: .named("String"), value: .named("Any")),
+        isMutating: false, inStruct: false,
+        body: [Stmt(.returnValue(literal), line: line)],
+        line: line,
+        tags: [DeclTag(name: "refines", argument: argument, line: line)]
+    )
+    return ModelComponent(
+        kind: .predicate(decl),
+        refs: mergedRefs(fields.map(\.refs)))
+}
+
 /// Pins a variable's declaration (and its place in declaration
 /// order) explicitly, instead of collecting it from first
 /// reference. Also how an otherwise unreferenced variable enters
@@ -1224,7 +1270,10 @@ public struct TLAModel: Sendable {
         self.components = components
     }
 
-    func analyzed(moduleName: String) throws(TLAError) -> AnalyzedModel {
+    func analyzed(
+        moduleName: String, files: [String: String] = [:],
+        checkAbstract: Bool = false, maxStates: Int = 100_000
+    ) throws(TLAError) -> AnalyzedModel {
         guard isValidModuleName(moduleName) else {
             throw TLAError.invalidModuleName(moduleName)
         }
@@ -1266,6 +1315,9 @@ public struct TLAModel: Sendable {
             analyzed.actions[actionIndex].parameters[parameterIndex]
                 .domainOverride = bound.domain
         }
+        try resolveRefinements(
+            in: &analyzed, files: files,
+            checkAbstract: checkAbstract, maxStates: maxStates)
         return analyzed
     }
 }
@@ -1273,9 +1325,14 @@ public struct TLAModel: Sendable {
 /// Transpiles a DSL model to a TLA+ module with the given name:
 /// the same output the source frontend produces for the same
 /// model.
-public func compile(_ model: TLAModel, moduleName: String) throws(TLAError) -> String {
+public func compile(
+    _ model: TLAModel, moduleName: String,
+    files: [String: String] = [:]
+) throws(TLAError) -> String {
     try runWithLargeStack { () throws(TLAError) -> String in
-        generateTLA(model: try model.analyzed(moduleName: moduleName), moduleName: moduleName)
+        generateTLA(
+            model: try model.analyzed(moduleName: moduleName, files: files),
+            moduleName: moduleName)
     }
 }
 
@@ -1286,7 +1343,8 @@ public func check(
     moduleName: String,
     maxStates: Int = 10_000,
     checkDeadlock: Bool = false,
-    options: CheckOptions = CheckOptions()
+    options: CheckOptions = CheckOptions(),
+    files: [String: String] = [:]
 ) throws(TLAError) -> CheckResult {
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
@@ -1296,7 +1354,9 @@ public func check(
         defer { TLCRuntime.shared.runLock.unlock() }
         TLCRuntime.shared.reset()
         return try runCheck(
-            model: try model.analyzed(moduleName: moduleName),
+            model: try model.analyzed(
+                moduleName: moduleName, files: files,
+                checkAbstract: true, maxStates: maxStates),
             maxStates: maxStates, checkDeadlock: checkDeadlock,
             options: options
         )

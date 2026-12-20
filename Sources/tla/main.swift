@@ -234,12 +234,20 @@ do {
         let siblings = (try? FileManager.default.contentsOfDirectory(
             atPath: directory.isEmpty ? "." : directory)) ?? []
         for sibling in siblings
-        where sibling.hasSuffix(".tla") && sibling != fileName {
+        where sibling != fileName
+            && (sibling.hasSuffix(".tla") || sibling.hasSuffix(".cfg")
+                || sibling.hasSuffix(".swift")) {
             let path = directory.isEmpty
                 ? sibling : "\(directory)/\(sibling)"
             if let text = try? String(
                 contentsOfFile: path, encoding: .utf8) {
-                modules[String(sibling.dropLast(".tla".count))] = text
+                // EXTENDS / INSTANCE load by module name; a
+                // generated module's REFINES hint loads its
+                // abstract contract (and .cfg) by file name.
+                if sibling.hasSuffix(".tla") {
+                    modules[String(sibling.dropLast(".tla".count))] = text
+                }
+                modules[sibling] = text
             }
         }
         result = try checkTLA(
@@ -248,12 +256,30 @@ do {
             options: options, modules: modules
         )
     } else if filePath.hasSuffix(".swift") {
-        let tla = try compile(source: source, moduleName: module)
+        // Sibling files, for `@refines` abstract contracts (and
+        // their .cfg / .tla siblings), keyed by file name.
+        var files: [String: String] = [:]
+        let directory = (filePath as NSString).deletingLastPathComponent
+        let siblings = (try? FileManager.default.contentsOfDirectory(
+            atPath: directory.isEmpty ? "." : directory)) ?? []
+        for sibling in siblings
+        where sibling != fileName
+            && (sibling.hasSuffix(".tla") || sibling.hasSuffix(".cfg")
+                || sibling.hasSuffix(".swift")) {
+            let path = directory.isEmpty
+                ? sibling : "\(directory)/\(sibling)"
+            if let text = try? String(
+                contentsOfFile: path, encoding: .utf8) {
+                files[sibling] = text
+            }
+        }
+        let tla = try compile(
+            source: source, moduleName: module, files: files)
         print(tla, terminator: "")
         result = try check(
             source: source, moduleName: module,
             maxStates: maxStates, checkDeadlock: checkDeadlock,
-            options: options
+            options: options, files: files
         )
     } else {
         fail("expected a .swift model or a .tla module, got \(fileName)")

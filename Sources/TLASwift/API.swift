@@ -209,6 +209,11 @@ public enum TemporalPropertyKind: Equatable, Sendable {
     case alwaysEventually
     case eventuallyAlways
     case leadsTo(target: String)
+    /// An `@refines` mapping whose mapped behavior is not a
+    /// behavior of the abstract contract (tla-ts reports this as
+    /// a temporal property violation, the abstract specification
+    /// being a property of the concrete model).
+    case refines
 }
 
 /// A violated temporal (liveness) property. The trace is a lasso: a
@@ -477,15 +482,28 @@ public func lastSimulatedTraces() -> [[TraceStep]] {
 }
 
 /// Transpiles a Swift model (the supported subset; see README) to a TLA+
-/// module with the given name.
-public func compile(source: String, moduleName: String) throws(TLAError) -> String {
+/// module with the given name. `files` supplies the abstract
+/// contract files an `@refines` mapping names (and their sibling
+/// `.cfg` / `.tla` files), keyed by path; the CLI reads the files
+/// beside the model file.
+public func compile(
+    source: String, moduleName: String,
+    files: [String: String] = [:]
+) throws(TLAError) -> String {
     try runWithLargeStack { () throws(TLAError) -> String in
-        let model = try parseAndAnalyze(source: source, moduleName: moduleName)
+        let model = try parseAndAnalyze(
+            source: source, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
         return generateTLA(model: model, moduleName: moduleName)
     }
 }
 
-func parseAndAnalyze(source: String, moduleName: String) throws(TLAError) -> AnalyzedModel {
+func parseAndAnalyze(
+    source: String, moduleName: String,
+    files: [String: String] = [:],
+    checkAbstract: Bool = false,
+    maxStates: Int = 100_000
+) throws(TLAError) -> AnalyzedModel {
     guard isValidModuleName(moduleName) else {
         throw TLAError.invalidModuleName(moduleName)
     }
@@ -493,7 +511,11 @@ func parseAndAnalyze(source: String, moduleName: String) throws(TLAError) -> Ana
     let tokens = try lexer.tokenize()
     var parser = Parser(tokens: tokens)
     let model = try parser.parseModel()
-    return try analyze(model)
+    var analyzed = try analyze(model)
+    try resolveRefinements(
+        in: &analyzed, files: files, checkAbstract: checkAbstract,
+        maxStates: maxStates)
+    return analyzed
 }
 
 func isValidModuleName(_ name: String) -> Bool {
@@ -534,7 +556,8 @@ public func check(
     moduleName: String,
     maxStates: Int = 10_000,
     checkDeadlock: Bool = false,
-    options: CheckOptions = CheckOptions()
+    options: CheckOptions = CheckOptions(),
+    files: [String: String] = [:]
 ) throws(TLAError) -> CheckResult {
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
@@ -543,7 +566,9 @@ public func check(
         TLCRuntime.shared.runLock.lock()
         defer { TLCRuntime.shared.runLock.unlock() }
         TLCRuntime.shared.reset()
-        let model = try parseAndAnalyze(source: source, moduleName: moduleName)
+        let model = try parseAndAnalyze(
+            source: source, moduleName: moduleName, files: files,
+            checkAbstract: true, maxStates: maxStates)
         return try runCheck(
             model: model, maxStates: maxStates,
             checkDeadlock: checkDeadlock, options: options

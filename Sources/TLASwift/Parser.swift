@@ -91,14 +91,12 @@ struct Parser {
     private static let supportedTags: Set<String> = [
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
         "fair", "strongFair", "constraint", "always", "actionConstraint",
-        "view", "symmetric",
+        "view", "symmetric", "refines",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
     /// gives a precise error instead of "unknown".
-    private static let unsupportedTags: Set<String> = [
-        "refines",
-    ]
+    private static let unsupportedTags: Set<String> = []
 
     private static func tags(
         inDocComment text: String, startingLine: Int
@@ -145,11 +143,28 @@ struct Parser {
                         message: "unknown tag '@\(name)'; supported tags are "
                             + "@eventually, @alwaysEventually, @eventuallyAlways, "
                             + "@leadsTo, @fair, @strongFair, @constraint, "
-                            + "@always, @actionConstraint, @view, and "
-                            + "@symmetric"
+                            + "@always, @actionConstraint, @view, "
+                            + "@symmetric, and @refines"
                     )
                 }
-                if name == "leadsTo" {
+                if name == "refines" {
+                    // `@refines ./AbstractBank.tla [Spec]`, as in
+                    // tla-ts: the abstract file, and optionally the
+                    // specification operator to refine against.
+                    let parts = argumentText.split(separator: " ")
+                    guard parts.count == 1 || parts.count == 2 else {
+                        throw TLAError.semantic(
+                            line: tagLine,
+                            message: "@refines must name an abstract .tla "
+                                + "or .swift file, optionally followed by "
+                                + "a specification name, e.g. "
+                                + "'/// @refines ./AbstractBank.tla' or "
+                                + "'/// @refines ./AbstractBank.tla Spec'"
+                        )
+                    }
+                    tags.append(DeclTag(
+                        name: name, argument: argumentText, line: tagLine))
+                } else if name == "leadsTo" {
                     let parts = argumentText.split(separator: " ")
                     guard parts.count == 1 else {
                         throw TLAError.semantic(

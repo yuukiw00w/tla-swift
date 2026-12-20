@@ -271,6 +271,12 @@ struct ModelMembers {
                     )
                 }
                 let body = try computedBody(accessorBlock, name: name)
+                if let refines = tags.refines {
+                    components.append([try refinementComponent(
+                        name: name, refines: refines, body: body,
+                        context: context, line: line)])
+                    continue
+                }
                 let term = try predicateTerm(body, context: context)
                 let view = tags.view ? ", view: true" : ""
                 handles.append(Handle(
@@ -359,6 +365,19 @@ struct ModelMembers {
         let returnType = decl.signature.returnClause?.type.trimmedDescription
         let parameters = Array(decl.signature.parameterClause.parameters)
 
+        if let refines = tags.refines {
+            guard parameters.isEmpty, !isMutating else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "@Refines mapping '\(name)' takes no "
+                        + "parameters and is not mutating"
+                )
+            }
+            components.append([try refinementComponent(
+                name: name, refines: refines, body: body.statements,
+                context: context, line: line)])
+            return
+        }
         let isPredicate = tags.predicateKind != nil || tags.invariant
             || (!isMutating && !tags.action && returnType == "Bool")
         if isPredicate {
@@ -535,6 +554,8 @@ struct Tags {
     var always = false
     var actionConstraint = false
     var predicateKind: PredicateKind?
+    /// `@Refines("./AbstractBank.tla", spec: "Spec")`.
+    var refines: (target: String, spec: String?)?
     /// `@Bounded("amount", 1...2)`: parameter name to domain text.
     var bounds: [String: String] = [:]
 
@@ -568,6 +589,24 @@ struct Tags {
                     )
                 }
                 predicateKind = .leadsTo(target)
+            case "Refines":
+                guard case .argumentList(let arguments) = attribute.arguments,
+                      let first = arguments.first,
+                      let target = stringLiteral(first.expression)
+                else {
+                    throw ModelDiagnostic(
+                        node: Syntax(attribute),
+                        message: "@Refines takes the abstract contract "
+                            + "file, as @Refines(\"./AbstractBank.tla\")"
+                    )
+                }
+                var spec: String?
+                if arguments.count == 2,
+                   let second = arguments.last,
+                   second.label?.text == "spec" {
+                    spec = stringLiteral(second.expression)
+                }
+                refines = (target: target, spec: spec)
             case "Bounded":
                 guard case .argumentList(let arguments) = attribute.arguments,
                       arguments.count == 2,
@@ -865,6 +904,80 @@ func translateSequence(
 }
 
 // MARK: - Predicate bodies
+
+/// A `@Refines` mapping body as a DSL `Refines` component: local
+/// `let`s inlined, then a dictionary literal keyed by the
+/// abstract variables' names.
+func refinementComponent(
+    name: String, refines: (target: String, spec: String?),
+    body: CodeBlockItemListSyntax, context: ExprContext, line: Int
+) throws -> String {
+    var context = context
+    var fields: [String] = []
+    var sawMapping = false
+    for item in body {
+        if case .decl(let decl) = item.item {
+            guard let variable = decl.as(VariableDeclSyntax.self),
+                  variable.bindingSpecifier.text == "let",
+                  variable.bindings.count == 1,
+                  let binding = variable.bindings.first,
+                  let localName = binding.pattern
+                      .as(IdentifierPatternSyntax.self)?.identifier.text,
+                  let value = binding.initializer?.value
+            else {
+                throw unsupported(decl, "this declaration in a mapping")
+            }
+            context.substitutions[localName] = try translateExpr(
+                value, context: context)
+            continue
+        }
+        let expression: ExprSyntax?
+        switch item.item {
+        case .expr(let expr):
+            expression = expr
+        case .stmt(let stmt):
+            expression = stmt.as(ReturnStmtSyntax.self)?.expression
+        case .decl:
+            expression = nil
+        }
+        guard let expression, !sawMapping,
+              let dictionary = expression.as(DictionaryExprSyntax.self),
+              case .elements(let elements) = dictionary.content
+        else {
+            throw ModelDiagnostic(
+                node: Syntax(item),
+                message: "@Refines mapping '\(name)' must return "
+                    + "a dictionary literal keyed by the abstract "
+                    + "variables, e.g. '[\"balances\": balances]'"
+            )
+        }
+        sawMapping = true
+        for element in elements {
+            guard let field = stringLiteral(element.key) else {
+                throw ModelDiagnostic(
+                    node: Syntax(element.key),
+                    message: "@Refines mapping '\(name)' keys "
+                        + "must be string literals naming the "
+                        + "abstract variables"
+                )
+            }
+            let term = try translateExpr(element.value, context: context)
+            fields.append("TLASwift.MappingField(\"\(field)\", \(term))")
+        }
+    }
+    guard sawMapping, !fields.isEmpty else {
+        throw ModelDiagnostic(
+            node: Syntax(body),
+            message: "@Refines mapping '\(name)' must return a "
+                + "dictionary literal with one field per abstract "
+                + "variable"
+        )
+    }
+    let spec = refines.spec.map { ", spec: \"\($0)\"" } ?? ""
+    return "TLASwift.Refines(\"\(name)\", \"\(refines.target)\""
+        + "\(spec), fields: [\(fields.joined(separator: ", "))], "
+        + "line: \(line))"
+}
 
 /// A predicate/computed body as one term: local `let`s inlined
 /// (exact, since nothing mutates), then a single expression or

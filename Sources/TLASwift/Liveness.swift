@@ -28,7 +28,8 @@
 /// instance taken in the component and visits a disabled state for
 /// every weakly fair instance taken nowhere in it is fair.
 func checkTemporalProperties(
-    model: AnalyzedModel, graph: StateGraph
+    model: AnalyzedModel, graph: StateGraph,
+    refinements: [RefinementContext] = []
 ) -> CheckResult? {
     for property in model.temporalProperties {
         switch checkTemporalProperty(property, model: model, graph: graph) {
@@ -40,7 +41,69 @@ func checkTemporalProperties(
             return .crashed(crash)
         }
     }
+    // Abstract temporal properties of a named `.tla`
+    // specification, evaluated over the mapped states.
+    for context in refinements where context.hasTemporalProperties {
+        var mappedStates: [[Value]] = []
+        for (index, state) in graph.states.enumerated() {
+            let mapped = context.mapped(state, model: model)
+            if let crash = mapped.crash {
+                return .crashed(Crash(
+                    message: crash,
+                    trace: graph.traceSteps(to: index, model: model),
+                    exploredStates: graph.states.count))
+            }
+            mappedStates.append(mapped.state ?? [])
+        }
+        for property in context.abstract.model.temporalProperties {
+            let predicate = context.predicateValues(
+                named: property.name, mappedStates: mappedStates)
+            if let crash = predicate.crash {
+                return .crashed(Crash(
+                    message: crash,
+                    trace: graph.traceSteps(to: 0, model: model),
+                    exploredStates: graph.states.count))
+            }
+            guard let values = predicate.values else { continue }
+            var targetValues: [Bool]?
+            if property.kind == .leadsTo,
+               let targetName = property.targetName {
+                let target = context.predicateValues(
+                    named: targetName, mappedStates: mappedStates)
+                if let crash = target.crash {
+                    return .crashed(Crash(
+                        message: crash,
+                        trace: graph.traceSteps(to: 0, model: model),
+                        exploredStates: graph.states.count))
+                }
+                targetValues = target.values
+            }
+            let check = TemporalCheck(
+                name: context.refinement.name,
+                kind: property.kind, values: values,
+                targetName: property.targetName,
+                targetValues: targetValues)
+            switch checkTemporal(check, model: model, graph: graph) {
+            case .holds:
+                continue
+            case .violated(let violation):
+                return .temporalViolated(violation)
+            case .crashed(let crash):
+                return .crashed(crash)
+            }
+        }
+    }
     return nil
+}
+
+/// One temporal property with its predicate values already
+/// evaluated over the graph's states (concrete or mapped).
+struct TemporalCheck {
+    let name: String
+    let kind: TemporalKind
+    let values: [Bool]
+    let targetName: String?
+    let targetValues: [Bool]?
 }
 
 private enum TemporalOutcome {
@@ -94,6 +157,24 @@ private func checkTemporalProperty(
     let predicate = predicateValues(named: property.name)
     if let crash = predicate.crash { return .crashed(crash) }
     guard let values = predicate.values else { return .holds }
+    var targetValues: [Bool]?
+    if property.kind == .leadsTo, let targetName = property.targetName {
+        let target = predicateValues(named: targetName)
+        if let crash = target.crash { return .crashed(crash) }
+        targetValues = target.values
+    }
+    return checkTemporal(
+        TemporalCheck(
+            name: property.name, kind: property.kind, values: values,
+            targetName: property.targetName, targetValues: targetValues),
+        model: model, graph: graph)
+}
+
+private func checkTemporal(
+    _ check: TemporalCheck, model: AnalyzedModel, graph: StateGraph
+) -> TemporalOutcome {
+    let property = check
+    let values = check.values
     let allNodes = Set(graph.states.indices)
 
     let allowed: Set<Int>
@@ -130,9 +211,7 @@ private func checkTemporalProperty(
         guard let targetName = property.targetName else { return .holds }
         kind = .leadsTo(target: targetName)
         designated = nil
-        let target = predicateValues(named: targetName)
-        if let crash = target.crash { return .crashed(crash) }
-        guard let targetValues = target.values else { return .holds }
+        guard let targetValues = check.targetValues else { return .holds }
         let notTarget = Set(allNodes.filter { !targetValues[$0] })
         let sources = allNodes.filter { values[$0] && !targetValues[$0] }.sorted()
         // Prefix: initial -> P state (any path), then within ¬Q.
@@ -250,9 +329,11 @@ private func fairCycle(
             for node in component {
                 enabledInstances.formUnion(graph.enabledFairInstances[node] ?? [])
                 for edge in graph.edges[node]
-                where edge.to != node && componentSet.contains(edge.to)
-                    && graph.fairnessByInstance[edge.instance] != nil {
-                    takenInstances.insert(edge.instance)
+                where edge.to != node && componentSet.contains(edge.to) {
+                    for instance in edge.fairInstances
+                    where graph.fairnessByInstance[instance] != nil {
+                        takenInstances.insert(instance)
+                    }
                 }
             }
             for instance in enabledInstances.union(takenInstances) {
@@ -311,10 +392,12 @@ private func fairCycle(
     for node in component {
         enabledInstances.formUnion(graph.enabledFairInstances[node] ?? [])
         for edge in graph.edges[node]
-        where edge.to != node && componentSet.contains(edge.to)
-            && graph.fairnessByInstance[edge.instance] != nil
-            && takenEdges[edge.instance] == nil {
-            takenEdges[edge.instance] = (node, edge)
+        where edge.to != node && componentSet.contains(edge.to) {
+            for instance in edge.fairInstances
+            where graph.fairnessByInstance[instance] != nil
+                && takenEdges[instance] == nil {
+                takenEdges[instance] = (node, edge)
+            }
         }
     }
     var walk: [(call: String, to: Int)] = []

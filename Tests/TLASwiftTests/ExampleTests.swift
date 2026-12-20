@@ -261,3 +261,16 @@ private func exampleSource(_ name: String) throws -> String {
     // One state per cardinality, not one per subset.
     #expect(result == .noViolationExhausted(exploredStates: 4))
 }
+
+@Test func refinesBankExampleRefinesAbstractBank() throws {
+    let source = try exampleSource("refines-bank.swift")
+    let abstract = try exampleSource("AbstractBank.tla")
+    let files = ["AbstractBank.tla": abstract]
+    let tla = try compile(
+        source: source, moduleName: "RefinesBank", files: files)
+    #expect(tla.contains("RefinementInstance1 == INSTANCE AbstractBank"))
+    let result = try check(
+        source: source, moduleName: "RefinesBank", maxStates: 1_000,
+        files: files)
+    #expect(result == .noViolationExhausted(exploredStates: 156))
+}

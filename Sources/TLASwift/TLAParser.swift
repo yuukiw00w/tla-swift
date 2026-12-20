@@ -28,7 +28,7 @@ struct TLAModule {
     /// `\* PROPERTY name` / `\* CONSTRAINT name` /
     /// `\* ACTION_CONSTRAINT name` comments, as our code generator
     /// emits them. Only used when no .cfg says what to check.
-    var hints: [(kind: String, name: String)] = []
+    var hints: [(kind: String, name: String, argument: String?)] = []
     /// Inner modules (`---- MODULE inner ---- ... ====` inside
     /// this module), by name.
     var innerModules: [String: TLAModule] = [:]
@@ -83,7 +83,7 @@ private struct TLALexer {
     var line = 1
     var column = 1
     var atLineStart = true
-    var hints: [(kind: String, name: String)] = []
+    var hints: [(kind: String, name: String, argument: String?)] = []
 
     init(source: String) {
         characters = Array(source)
@@ -371,9 +371,12 @@ private struct TLALexer {
             .map(String.init)
         guard words.count >= 2,
               ["PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT",
-               "VIEW", "SYMMETRY"].contains(words[0])
+               "VIEW", "SYMMETRY", "REFINES"].contains(words[0])
         else { return }
-        hints.append((kind: words[0], name: words[1]))
+        hints.append((
+            kind: words[0], name: words[1],
+            argument: words.count > 2
+                ? words.dropFirst(2).joined(separator: " ") : nil))
     }
 }
 
@@ -387,7 +390,7 @@ private let tlaKeywords: Set<String> = [
 
 struct TLAParser {
     let tokens: [TLAToken]
-    let hints: [(kind: String, name: String)]
+    let hints: [(kind: String, name: String, argument: String?)]
     var position = 0
     /// User-defined infix operators (`a \\oplus b == ...`), by
     /// symbol, as their definitions are parsed.

@@ -313,7 +313,19 @@ private func checkTLAImpl(
     )
 }
 
-private struct TLALowering {
+/// Lowers a TLA+ module without running a check: the abstract
+/// contract of an `@refines` mapping (Refinement.swift).
+func lowerTLAModule(
+    source: String, config: TLAConfig?, modules: [String: String]
+) throws(TLAError) -> (module: TLAModule, model: AnalyzedModel) {
+    var parser = try TLAParser(source: source)
+    let module = try parser.parseModule()
+    var lowering = TLALowering(
+        module: module, config: config, moduleSources: modules)
+    return (module, try lowering.lower())
+}
+
+struct TLALowering {
     var module: TLAModule
     let config: TLAConfig?
     /// Sibling module sources by name, for EXTENDS / INSTANCE
@@ -900,6 +912,61 @@ private struct TLALowering {
         model.assumeOnly = assumeOnly
         model.hasNextRelation = hasNextRelation
         model.specInitName = initName
+        // Generated `@refines` modules carry a REFINES hint naming
+        // the mapping operator and the abstract contract file;
+        // resolve it against the sibling modules so the generated
+        // module round-trips (a .cfg PROPERTY over the INSTANCE
+        // is the TLC spelling, checked through classifyProperty).
+        if config == nil {
+            let refinementHints = module.hints.filter {
+                $0.kind == "REFINES"
+            }
+            if !refinementHints.isEmpty {
+                var files: [String: String] = [:]
+                for (key, text) in moduleSources {
+                    files[key.contains(".") ? key : key + ".tla"] = text
+                }
+                for hint in refinementHints {
+                    let parts = (hint.argument ?? "")
+                        .split(separator: " ")
+                    guard parts.count == 1 || parts.count == 2,
+                          let definition = definitions[hint.name],
+                          case .dictionaryLiteral(let entries)
+                            = definition.body.kind
+                    else {
+                        throw semanticError(
+                            "REFINES hint for '\(hint.name)' does not "
+                                + "name a mapping record and an "
+                                + "abstract contract file",
+                            line: definitions[hint.name]?.line)
+                    }
+                    var fields: [(
+                        name: String, expression: Expr, type: ValueType?
+                    )] = []
+                    for entry in entries {
+                        guard case .literal(.string(let field))
+                            = entry.key.kind
+                        else {
+                            throw semanticError(
+                                "REFINES mapping '\(hint.name)' keys "
+                                    + "must be field names",
+                                line: entry.key.line)
+                        }
+                        fields.append((
+                            name: field, expression: entry.value,
+                            type: nil))
+                    }
+                    model.refinements.append(AnalyzedRefinement(
+                        name: hint.name, target: String(parts[0]),
+                        specName: parts.count == 2
+                            ? String(parts[1]) : nil,
+                        fields: fields, line: definition.line))
+                }
+                try resolveRefinements(
+                    in: &model, files: files, checkAbstract: true,
+                    maxStates: 100_000)
+            }
+        }
         return model
     }
 
@@ -2966,7 +3033,20 @@ private struct TLALowering {
                 kind: .leadsTo, predicate: predicate, target: target
             )
         case .actionBox(let action, let subscriptExpression, true):
-            try validateSubscript(subscriptExpression, line: body.line)
+            // `[][A]_e` for a general expression e (a refinement
+            // mapping's fields, as INSTANCE prints it): the step
+            // either satisfies A or leaves e unchanged.
+            if (try? validateSubscript(
+                subscriptExpression, line: body.line)) == nil {
+                let unchanged = Expr(
+                    .binary(
+                        .equal,
+                        Expr(.prime(subscriptExpression), line: body.line),
+                        subscriptExpression),
+                    line: body.line)
+                return .actionProperty(predicate: Expr(
+                    .binary(.or, action, unchanged), line: body.line))
+            }
             return .actionProperty(predicate: action)
         case .fairness(let isStrong, let subscriptExpression, let action):
             try validateSubscript(subscriptExpression, line: body.line)
@@ -3480,10 +3560,24 @@ private struct TLALowering {
         ) {
             environment[name] = value
         }
+        let refinementNames = Set(
+            module.hints.filter { $0.kind == "REFINES" }.map(\.name))
+        let instanceNames = Set(module.instances.compactMap(\.name))
         for definition in module.definitions {
             let name = definition.name
             if name == initName || name == nextName || name == specName
                 || name == "vars" || actionNames.contains(name) {
+                continue
+            }
+            // A generated refinement mapping, its property, and
+            // the INSTANCE-expanded abstract definitions are
+            // checked through the REFINES hint, not inferred.
+            if refinementNames.contains(name)
+                || refinementNames.contains(
+                    String(name.dropLast("Property".count)))
+                    && name.hasSuffix("Property")
+                || instanceNames.contains(
+                    String(name.split(separator: "!").first ?? "")) {
                 continue
             }
             if name == viewName {
