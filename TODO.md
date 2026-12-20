@@ -369,25 +369,25 @@ successors of an arbitrary predicate needs variable domains we do
 not have. Unsupported constructs error with a line number and stay
 TODO items below.
 
-- [ ] Lexer/parser: MODULE / EXTENDS / CONSTANTS / VARIABLES,
+- [x] Lexer/parser: MODULE / EXTENDS / CONSTANTS / VARIABLES,
       definitions and operators with parameters, the expression
       language (sets, ranges, tuples, records, functions, EXCEPT,
       IF/CASE/LET, quantifiers, prime, UNCHANGED, temporal [] <>),
       `\*` and `(* *)` comments, bullet-list indentation for /\ \/
-- [ ] Standard modules Integers / Sequences / FiniteSets / TLC
+- [x] Standard modules Integers / Sequences / FiniteSets / TLC
       built-ins (Len, Head, Tail, Append, Cardinality, BOOLEAN);
       Nat / Int as membership only, enumeration is a clear error
-- [ ] Lowering: Init/Next from SPECIFICATION (or INIT/NEXT, or the
+- [x] Lowering: Init/Next from SPECIFICATION (or INIT/NEXT, or the
       Init/Next definitions), INVARIANT / PROPERTY / CONSTRAINT /
       ACTION_CONSTRAINT and CONSTANTS (model values included) from
       .cfg; no .cfg infers invariants/properties from definitions
       (documented deviation from TLC)
-- [ ] CLI `tla Counter.tla` reads `Counter.cfg` beside it; exit
+- [x] CLI `tla Counter.tla` reads `Counter.cfg` beside it; exit
       codes as for .swift input
-- [ ] Round-trip tests: generated modules (counter, bank transfer,
+- [x] Round-trip tests: generated modules (counter, bank transfer,
       job-fair, queue, dictionary, optional) parse and check with
       the same verdict and explored-state count as the Swift source
-- [ ] Hand-written example (two-phase commit, reduced) with .cfg,
+- [x] Hand-written example (two-phase commit, reduced) with .cfg,
       fixed in tests; README / modeling updates, SANY diagnostic
       differences noted; verify on Linux and macOS
 
@@ -494,10 +494,26 @@ then implement smallest-first:
 
 ## TLA+ parser (SANY equivalent)
 
-- [ ] Lexer and parser for TLA+ modules (`.tla` input to the CLI)
-- [ ] Semantic analysis: scoping, operator arity, level checking
-- [ ] `.cfg` file support (CONSTANTS, SPECIFICATION, INVARIANT, PROPERTY)
-- [ ] Match SANY diagnostics where practical; note deviations explicitly
+- [x] Lexer and parser for TLA+ modules (`.tla` input to the CLI),
+      scoped to generated modules plus typical hand-written specs
+      (ninth slice)
+- [x] Semantic analysis: scoping and operator arity (level checking
+      remains below)
+- [x] `.cfg` file support (SPECIFICATION or INIT/NEXT, INVARIANT,
+      PROPERTY, CONSTRAINT, ACTION_CONSTRAINT, CONSTANTS with model
+      values, CHECK_DEADLOCK)
+- [ ] SANY parity beyond the entry point: level checking (a primed
+      variable in an invariant is evaluated, not rejected), module
+      loading and INSTANCE, recursive operators, operator parameters
+      (`Op(_)`), infix operator definitions, theorems and proofs
+      (TLAPM)
+- [ ] Match SANY diagnostics where practical (currently line numbers
+      and own wording; no columns, snippets, or error codes)
+- [ ] TLC parity beyond the entry point: several initial states,
+      relational Next (primed variables constrained, not assigned),
+      state-dependent action binder domains, SYMMETRY, VIEW,
+      POSTCONDITION, ALIAS, constant overrides (`<-`), fairness for a
+      single action instance, subset `[][Next]_<<x>>` subscripts
 
 ## Model checker (TLC equivalent)
 

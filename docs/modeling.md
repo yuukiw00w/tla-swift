@@ -486,7 +486,8 @@ silently become prose. Ordinary `//` comments are always prose.
   outside the search. The initial state is explored and checked even
   if the constraint fails there, but the search does not go past it.
   In TLA+ it is recorded as a `\* CONSTRAINT name` comment: in TLC it
-  is a `.cfg` entry, and `.cfg` support is a later slice. Combining
+  is a `.cfg` entry, and the TLA+ frontend reads the comment back as
+  one (see "The TLA+ frontend" below). Combining
   `@constraint` with liveness cuts executions at the boundary, which
   can make a property pass vacuously; that is the model's promise to
   keep, as it is in TLC.
@@ -515,7 +516,7 @@ silently become prose. Ordinary `//` comments are always prose.
   is not a step of the searched model, the same promise
   `@constraint` already makes for invariants.
   `@actionConstraint` is TLC's `ACTION_CONSTRAINT`, recorded as a
-  comment until `.cfg` support lands, like `@constraint`. A pruned
+  comment like `@constraint` and read back by the TLA+ frontend. A pruned
   transition is not enabled — it does not count against deadlock,
   and fairness does not force it — which is the difference from
   `@constraint`, whose cut successors still leave the action
@@ -544,3 +545,78 @@ reports it before liveness), then temporal properties in tag order.
 If the state bound cuts the search off, liveness is undecided —
 reported as its own result case, never as a proof — because a
 partial graph says nothing about whole executions.
+
+## The TLA+ frontend
+
+The third frontend is TLA+ itself: a `.tla` module (plus its `.cfg`)
+is parsed and lowered to the same common IR, so the checker, liveness
+analysis, and traces are shared with the Swift source frontend. This
+is the SANY/TLC entry point, scoped to the generated module shape
+plus typical hand-written specs; everything outside the scope is a
+clear error with a line number, recorded in TODO.md.
+
+Design decisions:
+
+- **Transitions are constructed, not searched.** TLC enumerates
+  successor states by evaluating `Next` against candidate assignments
+  drawn from the primed equalities; tla-swift extracts transitions
+  from the shape both generated modules and hand-written specs
+  actually use: `Next` is a disjunction of actions (named operators,
+  calls, or inline conjunctions), an action may sit under an
+  existential over a finite constant domain (`\E r \in RM :
+  Prepare(r)`), and each path through an action is a conjunction of
+  guards, primed equalities `x' = e`, and `UNCHANGED`. Disjunctions
+  and `IF` inside an action split into paths; a variable neither
+  assigned nor `UNCHANGED` on a path, assigned twice, or only
+  constrained (`x' > x`) is an error naming the variable. A
+  state-dependent binder domain is an error: the checker needs the
+  action's argument domain up front, as it does for Swift parameters.
+  The general relational `Next` stays a TODO item.
+- **`Init` must determine one initial state**: primed-free equalities
+  (and singleton membership `x \in {v}`) assign each variable once;
+  remaining conjuncts are guards evaluated on that state. Several
+  initial states are an error for now (the IR has one initial state;
+  widening it is a TODO item), where TLC would enumerate them.
+- **The `.cfg` is TLC's**, scoped: `SPECIFICATION` or `INIT`/`NEXT`,
+  `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`,
+  `ACTION_CONSTRAINT(S)`, `CONSTANTS` assignments, `CHECK_DEADLOCK`.
+  Undeclared names in a `CONSTANTS` value are model values, as in TLC.
+  `SYMMETRY`, `VIEW`, `POSTCONDITION`, `ALIAS`, and constant
+  overrides (`<-`) are clear errors. With a `.cfg`, every declared
+  constant must be assigned.
+- **Without a `.cfg`, checks are inferred** — a deliberate deviation
+  from TLC, which checks nothing, so that generated modules
+  round-trip and `tla Counter.tla` does something useful: the
+  specification comes from `Spec` or `Init`/`Next`, fairness and
+  temporal conjuncts of `Spec` are honoured, the generated
+  `\* PROPERTY` / `\* CONSTRAINT` / `\* ACTION_CONSTRAINT`
+  comments and temporal definitions become properties and
+  constraints, and unreferenced parameterless Bool definitions that
+  evaluate to a Bool in the initial state become invariants.
+  Constants become model values of their own name (the generated
+  `CONSTANTS Null`); a constant used as a binder domain needs a
+  `.cfg` assignment and says so. Deadlock stays off unless
+  `-checkDeadlock` or `CHECK_DEADLOCK TRUE`, matching the Swift
+  input default rather than TLC's on-by-default.
+- **Properties** are recognised in the shapes the checker knows:
+  `<>P`, `[]<>P`, `<>[]P`, `P ~> Q`, `[][A]_vars` action properties,
+  and `[]P` / a bare state predicate as an invariant. Fairness
+  `WF_vars(A)` / `SF_vars(A)`, optionally quantified over the
+  action's argument domain, maps to the extracted action of that
+  name; fairness for a single argument instance is an error.
+- **Standard modules** Integers, Naturals, Sequences, FiniteSets,
+  and TLC are built in (`Len`, `Head`, `Tail`, `Append`, `SubSeq`,
+  `Cardinality`, `IsFiniteSet`, `PrintT`, `Assert`, `BOOLEAN`).
+  `Nat`, `Int`, `STRING`, and `Seq(S)` work in membership position
+  only; enumerating them is a clear error. Other `EXTENDS`,
+  `INSTANCE`, and theorems/proofs are errors. There is no level
+  checking: a primed variable in an invariant evaluates against the
+  same state instead of being rejected, which is a known gap.
+- **Diagnostics differ from SANY**: errors carry a 1-based line
+  number and tla-swift's own wording, with no column, source snippet,
+  or error code. The scope/arity validation is a small substitute
+  for SANY's semantic analysis, not a replica.
+- **Round-trip is the contract**: every Swift example, compiled and
+  parsed back, checks with the same verdict and explored-state count
+  as the direct Swift check. The generated comments for properties
+  and constraints exist precisely so this holds without a `.cfg`.

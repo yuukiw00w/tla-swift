@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: seventh vertical slice.** This is the beginning of a port, not a
+> **Status: ninth vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -100,7 +100,7 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 ## CLI
 
 ```shell
-swift run tla [--max-states N] [-checkDeadlock] <file.swift>
+swift run tla [--max-states N] [-checkDeadlock] <file.swift|file.tla>
 swift run tla --help
 ```
 
@@ -114,9 +114,10 @@ The checker is **bounded**: it explores at most `--max-states` distinct
 states (default 10000). If the bound cuts the search off, the output says so
 explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
-Unlike tla-ts, there is no TLC/TLAPM reimplementation yet, so `.tla` input
-and proofs are not supported. Temporal properties and liveness are
-checked over the explored state graph (see below).
+Unlike tla-ts, there is no TLAPM reimplementation yet, so proofs are
+not supported. Temporal properties and liveness are checked over the
+explored state graph (see below). A `.tla` module can also be checked
+directly (see "TLA+ input" below).
 
 ## Temporal properties
 
@@ -299,12 +300,63 @@ checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,
 not the Swift type checker.
 
+## TLA+ input
+
+A `.tla` file is parsed and checked directly, reading the `.cfg` beside
+it when one exists (`Counter.tla` reads `Counter.cfg`, as TLC does):
+
+```shell
+$ swift run tla Examples/TwoPhaseCommit.tla
+Checking TwoPhaseCommit.tla with TwoPhaseCommit.cfg
+Check: no violation; state space exhausted (explored 9 states)
+```
+
+`Examples/TwoPhaseCommit.tla` / `.cfg` is a hand-written reduced
+two-phase commit. The parser covers the module shape tla-swift
+generates plus typical hand-written specs: `EXTENDS` of Integers /
+Naturals / Sequences / FiniteSets / TLC, constants and variables,
+operators with arguments, sets, ranges, tuples, records, functions,
+`EXCEPT`, `IF` / `CASE` / `LET`, quantifiers and `CHOOSE`, bullet
+lists, prime, `UNCHANGED`, and temporal `[]` / `<>` / `~>` with
+`WF_vars` / `SF_vars` fairness. Standard operators (`Len`, `Head`,
+`Tail`, `Append`, `SubSeq`, `Cardinality`, `BOOLEAN`, `Nat` / `Int` /
+`STRING` / `Seq(S)` membership) are built in; enumerating an infinite
+set is a clear error.
+
+Transitions are constructed from the generated / typical shape: `Next`
+as a disjunction of actions, each a conjunction of guards, primed
+equalities, and `UNCHANGED`, possibly under an existential over a
+finite constant domain. A relational `Next` (a primed variable only
+constrained, not assigned), a state-dependent binder domain, or
+several initial states is a clear error, not a guess. The `.cfg`
+supports `SPECIFICATION` or `INIT` / `NEXT`, `INVARIANT`, `PROPERTY`,
+`CONSTRAINT`, `ACTION_CONSTRAINT`, `CONSTANTS` assignments (model
+values included), and `CHECK_DEADLOCK`; `SYMMETRY`, `VIEW`, and
+constant overrides (`<-`) are clear errors for now.
+
+Without a `.cfg`, TLC checks nothing; tla-swift instead infers, so a
+generated module round-trips: `Spec` (or `Init` / `Next`) gives the
+specification, `\* PROPERTY` / `\* CONSTRAINT` /
+`\* ACTION_CONSTRAINT` comments and temporal definitions become
+properties and constraints, and unreferenced Bool definitions become
+invariants. Constants become model values of their own name (that is
+how the generated `CONSTANTS Null` works); a constant used as a set
+needs a `.cfg` assignment. Deadlock is off unless `-checkDeadlock` or
+`CHECK_DEADLOCK TRUE`, matching the Swift-input default rather than
+TLC's. Diagnostics carry line numbers but are not SANY's wording, and
+there is no level checking or module loading (`INSTANCE`, proofs) yet.
+
+Every Swift example round-trips: compiling it, parsing the generated
+module back, and checking it gives the same verdict and explored-state
+count as checking the Swift directly. That is a test, not a hope.
+
 ## API
 
 ```swift
 import TLASwift
 
 let tla = try compile(source: source, moduleName: "Counter")
+let tlaResult = try checkTLA(source: moduleText, config: cfgText) // config optional
 
 let result = try check(source: source, moduleName: "Counter", maxStates: 10_000)
 switch result {
