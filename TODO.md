@@ -54,7 +54,7 @@ we walk it in small, test-first steps.
 - [x] `Examples/counter.swift` plus a guarded, non-violating example
 - [x] README (honest supported / unsupported scope, credit to tla-ts) and
       MIT LICENSE
-- [ ] Verify on Linux (VM) and macOS (Mac mini): `swift test` green on both,
+- [x] Verify on Linux (VM) and macOS (Mac mini): `swift test` green on both,
       CLI run shows the `increment` x3 counterexample with exit code 1
 
 ## Swift -> TLA+ language coverage (grow toward tla-ts)
