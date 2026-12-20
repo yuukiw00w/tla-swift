@@ -55,10 +55,11 @@ import Testing
 }
 
 @Test func unsupportedConstructsFailClearly() {
-    // Parameters, non-Bool returns, and top-level statements are outside the
-    // subset; each must be a parse error, not a silent miscompilation.
+    // Parameter defaults, non-Bool returns, and top-level statements are
+    // outside the subset; each must be a parse error, not a silent
+    // miscompilation. (Plain parameters landed in the second slice.)
     #expect(throws: TLAError.self) {
-        try compile(source: "var count = 0\nfunc add(_ amount: Int) { count += amount }", moduleName: "Counter")
+        try compile(source: "var count = 0\nfunc add(amount: Int = 1) { count += amount }", moduleName: "Counter")
     }
     #expect(throws: TLAError.self) {
         try compile(source: "var count = 0\nfunc value() -> Int { count }", moduleName: "Counter")

@@ -11,6 +11,26 @@ enum ValueType: Equatable, Sendable {
         }
     }
 
+    /// The finite domain a parameter of this type ranges over. These are
+    /// the tla-ts bounds: the domain comes from the type, and no CLI flag
+    /// changes it (docs/modeling.md).
+    var domain: [Value] {
+        switch self {
+        case .int: return (-3...3).map(Value.int)
+        case .bool: return [.bool(true), .bool(false)]
+        case .string: return [.string(""), .string("a"), .string("b")]
+        }
+    }
+
+    /// The domain as a TLA+ set, for the `\E` in `Next`.
+    var tlaDomain: String {
+        switch self {
+        case .int: return "-3..3"
+        case .bool: return "BOOLEAN"
+        case .string: return "{\"\", \"a\", \"b\"}"
+        }
+    }
+
     init?(swiftName: String) {
         switch swiftName {
         case "Int": self = .int
@@ -108,8 +128,18 @@ struct ConstantDecl: Equatable, Sendable {
     let line: Int
 }
 
+/// One action parameter. `label` is the external argument label (`nil` for
+/// `_ amount`); `name` is the identifier used in the body and in TLA+.
+struct ParameterDecl: Equatable, Sendable {
+    let label: String?
+    let name: String
+    let type: ValueType
+    let line: Int
+}
+
 struct FunctionDecl: Equatable, Sendable {
     let name: String
+    let parameters: [ParameterDecl]
     let returnsBool: Bool
     let body: [Stmt]
     let line: Int

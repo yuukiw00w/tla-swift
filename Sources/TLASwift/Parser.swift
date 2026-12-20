@@ -106,13 +106,8 @@ struct Parser {
         let line = advance().line // func
         let (name, _) = try expectIdentifier(what: "a function name")
         try expectSymbol("(")
-        guard isSymbol(")") else {
-            throw TLAError.parse(
-                line: current.line,
-                message: "function parameters are not supported yet"
-            )
-        }
-        index += 1
+        let parameters = try parseParameters()
+        try expectSymbol(")")
         var returnsBool = false
         if isSymbol("->") {
             index += 1
@@ -128,7 +123,66 @@ struct Parser {
         try expectSymbol("{")
         let body = try parseStatements()
         try expectSymbol("}")
-        return FunctionDecl(name: name, returnsBool: returnsBool, body: body, line: line)
+        return FunctionDecl(
+            name: name,
+            parameters: parameters,
+            returnsBool: returnsBool,
+            body: body,
+            line: line
+        )
+    }
+
+    /// `amount: Int`, `_ amount: Int`, and `by amount: Int`. The type
+    /// annotation is required: a parameter's finite domain comes from its
+    /// type. Default values are rejected for the same reason.
+    private mutating func parseParameters() throws(TLAError) -> [ParameterDecl] {
+        var parameters: [ParameterDecl] = []
+        while !isSymbol(")"), current.kind != .endOfFile {
+            let (first, line) = try expectIdentifier(what: "a parameter name")
+            var label: String? = first == "_" ? nil : first
+            var name = first
+            if !isSymbol(":") {
+                // Two names: external label (or `_`) then internal name.
+                let (internalName, _) = try expectIdentifier(what: "a parameter name")
+                name = internalName
+                if first != "_" { label = first }
+            } else if first == "_" {
+                throw TLAError.parse(
+                    line: line,
+                    message: "'_' alone is not a parameter name; write '_ amount: Int'"
+                )
+            }
+            guard isSymbol(":") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "parameter '\(name)' needs a type annotation "
+                        + "(Int, Bool, or String); its domain comes from the type"
+                )
+            }
+            index += 1
+            let (typeName, typeLine) = try expectIdentifier(what: "a parameter type")
+            guard let type = ValueType(swiftName: typeName) else {
+                throw TLAError.parse(
+                    line: typeLine,
+                    message: "unsupported parameter type '\(typeName)'; "
+                        + "only Int, Bool, and String are supported yet"
+                )
+            }
+            if isSymbol("=") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "default parameter values are not supported; "
+                        + "the type already says which values a caller may pass"
+                )
+            }
+            parameters.append(ParameterDecl(label: label, name: name, type: type, line: line))
+            if isSymbol(",") {
+                index += 1
+            } else {
+                break
+            }
+        }
+        return parameters
     }
 
     private mutating func parseStatements() throws(TLAError) -> [Stmt] {

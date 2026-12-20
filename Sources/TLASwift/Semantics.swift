@@ -15,8 +15,19 @@ struct ActionPath: Equatable, Sendable {
 
 struct AnalyzedAction: Equatable, Sendable {
     let name: String
+    let parameters: [ParameterDecl]
     let paths: [ActionPath]
     let line: Int
+
+    /// The call as it appears in a counterexample trace, with Swift argument
+    /// labels: `deposit(amount: -3)`, `deposit(-3)`, `deposit(by: -3)`.
+    func callDescription(arguments: [Value]) -> String {
+        guard !parameters.isEmpty else { return name }
+        let parts = zip(parameters, arguments).map { parameter, value in
+            parameter.label.map { "\($0): \(value)" } ?? "\(value)"
+        }
+        return "\(name)(\(parts.joined(separator: ", ")))"
+    }
 }
 
 struct AnalyzedInvariant: Equatable, Sendable {
@@ -126,6 +137,12 @@ private func analyzeInvariant(
     _ function: FunctionDecl,
     types: [String: ValueType]
 ) throws(TLAError) -> AnalyzedInvariant {
+    guard function.parameters.isEmpty else {
+        throw TLAError.semantic(
+            line: function.line,
+            message: "invariant '\(function.name)' takes no parameters"
+        )
+    }
     guard function.body.count == 1 else {
         throw TLAError.semantic(
             line: function.line,
@@ -159,6 +176,34 @@ private func analyzeAction(
 ) throws(TLAError) -> AnalyzedAction {
     let variableNames = Set(model.variables.map(\.name))
     let constantNames = Set(model.constants.map(\.name))
+    // A parameter must not shadow a top-level name: in the generated TLA+
+    // they would be the same identifier. The same parameter name in
+    // different actions is fine; each definition binds its own.
+    var parameterTypes: [String: ValueType] = [:]
+    for parameter in function.parameters {
+        if reservedNames.contains(parameter.name) {
+            throw TLAError.semantic(
+                line: parameter.line,
+                message: "'\(parameter.name)' is reserved in the generated TLA+ module"
+            )
+        }
+        if variableNames.contains(parameter.name) || constantNames.contains(parameter.name)
+            || model.functions.contains(where: { $0.name == parameter.name }) {
+            throw TLAError.semantic(
+                line: parameter.line,
+                message: "parameter '\(parameter.name)' collides with a top-level declaration "
+                    + "of the same name; rename the parameter"
+            )
+        }
+        if parameterTypes[parameter.name] != nil {
+            throw TLAError.semantic(
+                line: parameter.line,
+                message: "parameter '\(parameter.name)' is declared twice in '\(function.name)'"
+            )
+        }
+        parameterTypes[parameter.name] = parameter.type
+    }
+    let types = types.merging(parameterTypes) { _, parameter in parameter }
     var paths = [ActionPath()]
     for statement in function.body {
         var next: [ActionPath] = []
@@ -168,6 +213,7 @@ private func analyzeAction(
                 into: path,
                 variableNames: variableNames,
                 constantNames: constantNames,
+                parameterNames: Set(parameterTypes.keys),
                 types: types
             ))
         }
@@ -179,7 +225,12 @@ private func analyzeAction(
     if paths.contains(where: { !$0.assignments.isEmpty }) {
         paths.removeAll { $0.assignments.isEmpty }
     }
-    return AnalyzedAction(name: function.name, paths: paths, line: function.line)
+    return AnalyzedAction(
+        name: function.name,
+        parameters: function.parameters,
+        paths: paths,
+        line: function.line
+    )
 }
 
 private func expand(
@@ -187,12 +238,16 @@ private func expand(
     into path: ActionPath,
     variableNames: Set<String>,
     constantNames: Set<String>,
+    parameterNames: Set<String>,
     types: [String: ValueType]
 ) throws(TLAError) -> [ActionPath] {
     switch statement.kind {
     case .assign(let name, let value):
         if constantNames.contains(name) {
             throw TLAError.semantic(line: statement.line, message: "cannot assign to constant '\(name)'")
+        }
+        if parameterNames.contains(name) {
+            throw TLAError.semantic(line: statement.line, message: "cannot assign to parameter '\(name)'")
         }
         guard variableNames.contains(name) else {
             throw TLAError.semantic(
@@ -239,6 +294,7 @@ private func expand(
                         into: branchPath,
                         variableNames: variableNames,
                         constantNames: constantNames,
+                        parameterNames: parameterNames,
                         types: types
                     ))
                 }

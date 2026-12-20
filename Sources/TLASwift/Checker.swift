@@ -53,13 +53,14 @@ func runCheck(model: AnalyzedModel, maxStates: Int) throws(TLAError) -> CheckRes
     while frontier < nodes.count {
         let node = nodes[frontier]
         for action in model.actions {
-            for successor in try successors(of: node.state, action: action, model: model) {
+            for step in try successors(of: node.state, action: action, model: model) {
+                let successor = step.state
                 guard !visited.contains(successor) else { continue }
                 if visited.count >= maxStates {
                     return .noViolationWithinBound(exploredStates: visited.count, bound: maxStates)
                 }
                 visited.insert(successor)
-                nodes.append(Node(state: successor, parent: frontier, action: action.name))
+                nodes.append(Node(state: successor, parent: frontier, action: step.call))
                 if let invariant = try violatedInvariant(in: successor) {
                     return .violated(Violation(
                         invariant: invariant,
@@ -82,39 +83,55 @@ private func environment(for state: [Value], model: AnalyzedModel) -> [String: V
     return environment
 }
 
-/// Successor states of one action. A path whose guards do not hold is
-/// disabled; paths are mutually exclusive by construction (if/else), so in
-/// practice at most one successor is produced.
+/// Successor states of one action, over every combination of parameter
+/// values from their bounded domains. A path whose guards do not hold is
+/// disabled for that combination; paths are mutually exclusive by
+/// construction (if/else), so each combination yields at most one successor.
 private func successors(
     of state: [Value],
     action: AnalyzedAction,
     model: AnalyzedModel
-) throws(TLAError) -> [[Value]] {
-    let environment = environment(for: state, model: model)
-    var results: [[Value]] = []
-    for path in action.paths {
-        var enabled = true
-        for guardExpression in path.guards {
-            let value = try evaluate(guardExpression, environment: environment)
-            guard case .bool(let holds) = value else {
-                throw TLAError.evaluation(
-                    message: "guard in action '\(action.name)' did not evaluate to Bool"
-                )
-            }
-            if !holds {
-                enabled = false
-                break
-            }
+) throws(TLAError) -> [(call: String, state: [Value])] {
+    var results: [(call: String, state: [Value])] = []
+    for arguments in argumentCombinations(action.parameters) {
+        var environment = environment(for: state, model: model)
+        for (parameter, value) in zip(action.parameters, arguments) {
+            environment[parameter.name] = value
         }
-        guard enabled else { continue }
-        var next = state
-        for assignment in path.assignments {
-            guard let index = model.variables.firstIndex(where: { $0.name == assignment.name }) else {
-                throw TLAError.evaluation(message: "unknown variable '\(assignment.name)'")
+        for path in action.paths {
+            var enabled = true
+            for guardExpression in path.guards {
+                let value = try evaluate(guardExpression, environment: environment)
+                guard case .bool(let holds) = value else {
+                    throw TLAError.evaluation(
+                        message: "guard in action '\(action.name)' did not evaluate to Bool"
+                    )
+                }
+                if !holds {
+                    enabled = false
+                    break
+                }
             }
-            next[index] = try evaluate(assignment.value, environment: environment)
+            guard enabled else { continue }
+            var next = state
+            for assignment in path.assignments {
+                guard let index = model.variables.firstIndex(where: { $0.name == assignment.name }) else {
+                    throw TLAError.evaluation(message: "unknown variable '\(assignment.name)'")
+                }
+                next[index] = try evaluate(assignment.value, environment: environment)
+            }
+            results.append((call: action.callDescription(arguments: arguments), state: next))
         }
-        results.append(next)
     }
     return results
+}
+
+/// Every combination of parameter values, in domain order (Int -3 first),
+/// so traces are deterministic.
+private func argumentCombinations(_ parameters: [ParameterDecl]) -> [[Value]] {
+    parameters.reduce([[]]) { combinations, parameter in
+        combinations.flatMap { combination in
+            parameter.type.domain.map { combination + [$0] }
+        }
+    }
 }

@@ -19,8 +19,16 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     }
     if model.actions.isEmpty {
         lines.append("Next == FALSE")
-    } else {
+    } else if model.actions.count == 1 {
+        lines.append("Next == \(nextDisjunct(model.actions[0]))")
+    } else if model.actions.allSatisfy({ $0.parameters.isEmpty }) {
         lines.append("Next == \(model.actions.map(\.name).joined(separator: " \\/ "))")
+    } else {
+        // A bullet list, so each \E binds only its own action call; in
+        // `\E amount \in -3..3 : deposit(amount) \/ reset` the existential
+        // would scope over the whole disjunction.
+        let body = model.actions.map { "    \\/ \(nextDisjunct($0))" }.joined(separator: "\n")
+        lines.append("Next ==\n\(body)")
     }
     lines.append("Spec == /\\ Init")
     lines.append("        /\\ [][Next]_vars")
@@ -44,10 +52,24 @@ private func definition(name: String, conjuncts: [String], empty: String) -> Str
     }
 }
 
+/// One disjunct of `Next`: the action name, or an existential over each
+/// parameter's bounded domain, as in tla-ts's printed frame.
+private func nextDisjunct(_ action: AnalyzedAction) -> String {
+    guard !action.parameters.isEmpty else { return action.name }
+    let binders = action.parameters
+        .map { "\($0.name) \\in \($0.type.tlaDomain)" }
+        .joined(separator: ", ")
+    let arguments = action.parameters.map(\.name).joined(separator: ", ")
+    return "\\E \(binders) : \(action.name)(\(arguments))"
+}
+
 private func actionDefinition(_ action: AnalyzedAction, model: AnalyzedModel) -> String {
-    let paths = action.paths.map { pathConjuncts($0, model: model) }
+    let paths = action.paths.map { pathConjuncts($0, action: action, model: model) }
+    let name = action.parameters.isEmpty
+        ? action.name
+        : "\(action.name)(\(action.parameters.map(\.name).joined(separator: ", ")))"
     if paths.count == 1 {
-        return definition(name: action.name, conjuncts: paths[0], empty: "UNCHANGED vars")
+        return definition(name: name, conjuncts: paths[0], empty: "UNCHANGED vars")
     }
     let body = paths.map { conjuncts -> String in
         if conjuncts.count == 1 {
@@ -56,11 +78,20 @@ private func actionDefinition(_ action: AnalyzedAction, model: AnalyzedModel) ->
         let inner = conjuncts.map { "       /\\ \($0)" }.joined(separator: "\n")
         return "    \\/\n\(inner)"
     }.joined(separator: "\n")
-    return "\(action.name) ==\n\(body)"
+    return "\(name) ==\n\(body)"
 }
 
-private func pathConjuncts(_ path: ActionPath, model: AnalyzedModel) -> [String] {
-    var conjuncts = path.guards.map { tlaExpression($0, types: model.types) }
+private func pathConjuncts(
+    _ path: ActionPath,
+    action: AnalyzedAction,
+    model: AnalyzedModel
+) -> [String] {
+    // Parameter types join the model types so string concatenation through
+    // a String parameter still prints as \o.
+    let types = model.types.merging(
+        Dictionary(uniqueKeysWithValues: action.parameters.map { ($0.name, $0.type) })
+    ) { _, parameter in parameter }
+    var conjuncts = path.guards.map { tlaExpression($0, types: types) }
     let variableOrder = Dictionary(
         uniqueKeysWithValues: model.variables.enumerated().map { ($0.element.name, $0.offset) }
     )
@@ -68,7 +99,7 @@ private func pathConjuncts(_ path: ActionPath, model: AnalyzedModel) -> [String]
         (variableOrder[$0.name] ?? 0) < (variableOrder[$1.name] ?? 0)
     }
     for assignment in assignments {
-        conjuncts.append("\(assignment.name)' = \(tlaExpression(assignment.value, types: model.types))")
+        conjuncts.append("\(assignment.name)' = \(tlaExpression(assignment.value, types: types))")
     }
     let assignedNames = Set(path.assignments.map(\.name))
     let unchanged = model.variables.map(\.name).filter { !assignedNames.contains($0) }
