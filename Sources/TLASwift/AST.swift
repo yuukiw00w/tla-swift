@@ -310,11 +310,21 @@ indirect enum TypeAnnotation: Equatable, Sendable {
     case set(element: TypeAnnotation)
 }
 
+/// A tag in a doc comment above a declaration, mirroring a tla-ts
+/// JSDoc tag: `/// @eventually`, `/// @fair`, `/// @leadsTo isDone`.
+/// The attribute spelling is left to the macros frontend.
+struct DeclTag: Equatable, Sendable {
+    let name: String
+    let argument: String?
+    let line: Int
+}
+
 struct VariableDecl: Equatable, Sendable {
     let name: String
     let annotation: TypeAnnotation?
     let initial: Expr
     let line: Int
+    var tags: [DeclTag] = []
 }
 
 struct ConstantDecl: Equatable, Sendable {
@@ -322,6 +332,7 @@ struct ConstantDecl: Equatable, Sendable {
     let annotation: TypeAnnotation?
     let value: Expr
     let line: Int
+    var tags: [DeclTag] = []
 }
 
 /// One action parameter. `label` is the external argument label (`nil` for
@@ -341,6 +352,7 @@ struct EnumDecl: Equatable, Sendable {
     let cases: [String]
     let unsupported: String?
     let line: Int
+    var tags: [DeclTag] = []
 }
 
 struct FunctionDecl: Equatable, Sendable {
@@ -354,6 +366,7 @@ struct FunctionDecl: Equatable, Sendable {
     let inStruct: Bool
     let body: [Stmt]
     let line: Int
+    var tags: [DeclTag] = []
 
     var returnsBool: Bool { returnAnnotation == .named("Bool") }
 }
@@ -365,6 +378,7 @@ struct ComputedDecl: Equatable, Sendable {
     let annotation: TypeAnnotation
     let body: [Stmt]
     let line: Int
+    var tags: [DeclTag] = []
 }
 
 struct Model: Equatable, Sendable {

@@ -47,13 +47,65 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         let body = model.actions.map { "    \\/ \(nextDisjunct($0))" }.joined(separator: "\n")
         lines.append("Next ==\n\(body)")
     }
-    lines.append("Spec == /\\ Init")
-    lines.append("        /\\ [][Next]_vars")
+    // Fairness is per argument instance, as tla-ts prints it:
+    // `\\A amount \\in -3..3 : WF_vars(deposit(amount))`.
+    var specLines = ["Spec == /\\ Init", "        /\\ [][Next]_vars"]
+    for action in model.actions {
+        guard let fairness = action.fairness else { continue }
+        let operatorName = fairness == .strong ? "SF_vars" : "WF_vars"
+        if action.parameters.isEmpty {
+            specLines.append("        /\\ \(operatorName)(\(action.name))")
+        } else {
+            let binders = action.parameters
+                .map { "\($0.name) \\in \($0.type.tlaDomain(binder: $0.name))" }
+                .joined(separator: ", ")
+            let arguments = action.parameters.map(\.name).joined(separator: ", ")
+            specLines.append(
+                "        /\\ \\A \(binders) : \(operatorName)(\(action.name)(\(arguments)))"
+            )
+        }
+    }
+    lines.append(contentsOf: specLines)
     let emittedNames = Set(model.operators.map(\.name))
-    for invariant in model.invariants where !emittedNames.contains(invariant.name) {
+    // Predicate definitions first (invariants, temporal predicates,
+    // constraints), then the temporal properties over them. A
+    // constraint is a .cfg CONSTRAINT in TLC; .cfg support is a later
+    // slice, so it is recorded as a comment naming the predicate.
+    for analyzedOperator in model.allOperators
+    where (analyzedOperator.kind == .invariant
+        || analyzedOperator.kind == .temporal
+        || analyzedOperator.kind == .constraint)
+        && !emittedNames.contains(analyzedOperator.name) {
         lines.append(
-            "\(invariant.name) == \(tlaExpression(invariant.expression, types: modelTypes(model)))"
+            "\(analyzedOperator.name) == "
+                + tlaExpression(analyzedOperator.expression, types: modelTypes(model))
         )
+        if analyzedOperator.kind == .constraint {
+            lines.append(
+                "\\* CONSTRAINT \(analyzedOperator.name)"
+                    + " (a .cfg entry, once .cfg support lands)"
+            )
+        }
+    }
+    let propertyCounts = Dictionary(
+        grouping: model.temporalProperties, by: \.name
+    ).mapValues(\.count)
+    for property in model.temporalProperties {
+        let definitionName = property.definitionName(
+            siblingCount: propertyCounts[property.name] ?? 1
+        )
+        let body: String
+        switch property.kind {
+        case .eventually:
+            body = "<>\(property.name)"
+        case .alwaysEventually:
+            body = "[]<>\(property.name)"
+        case .eventuallyAlways:
+            body = "<>[]\(property.name)"
+        case .leadsTo:
+            body = "\(property.name) ~> \(property.targetName ?? "")"
+        }
+        lines.append("\(definitionName) == \(body)")
     }
     lines.append("====")
     return lines.joined(separator: "\n") + "\n"

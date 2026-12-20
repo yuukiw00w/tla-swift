@@ -1,26 +1,85 @@
-/// Breadth-first search over reachable states. BFS order means the first
-/// violation found has a shortest counterexample trace.
-func runCheck(model: AnalyzedModel, maxStates: Int) throws(TLAError) -> CheckResult {
-    struct Node {
-        let state: [Value]
-        let parent: Int?
-        let action: String?
-    }
+/// One action instance: an action with specific argument values.
+/// Fairness is per instance, as tla-ts prints it
+/// (`\\A amount \\in -3..3 : WF_vars(deposit(amount))`).
+struct ActionInstance: Equatable, Hashable, Sendable {
+    let actionIndex: Int
+    let arguments: [Value]
+}
 
-    func trace(to nodeIndex: Int, in nodes: [Node]) -> [TraceStep] {
+/// One edge of the explored state graph.
+struct GraphEdge: Equatable, Sendable {
+    let to: Int
+    let instance: ActionInstance
+    let call: String
+}
+
+/// The explored state graph, with everything liveness checking needs:
+/// edges, the fair action instances enabled (with a variable-changing
+/// step) in each state, and whether any action is enabled at all.
+struct StateGraph {
+    var states: [[Value]] = []
+    var parents: [Int?] = []
+    var parentCalls: [String?] = []
+    var edges: [[GraphEdge]] = []
+    var enabledFairInstances: [Set<ActionInstance>] = []
+    var hasEnabledAction: [Bool] = []
+    var fairnessByInstance: [ActionInstance: Fairness] = [:]
+
+    func traceSteps(
+        to nodeIndex: Int, model: AnalyzedModel
+    ) -> [TraceStep] {
         var steps: [TraceStep] = []
         var current: Int? = nodeIndex
         while let index = current {
-            let node = nodes[index]
             steps.append(TraceStep(
-                action: node.action,
-                state: zip(model.variables, node.state).map {
+                action: parentCalls[index],
+                state: zip(model.variables, states[index]).map {
                     VariableValue(name: $0.name, value: $1)
                 }
             ))
-            current = node.parent
+            current = parents[index]
         }
         return steps.reversed()
+    }
+
+    func traceStep(
+        nodeIndex: Int, action: String?, model: AnalyzedModel
+    ) -> TraceStep {
+        TraceStep(
+            action: action,
+            state: zip(model.variables, states[nodeIndex]).map {
+                VariableValue(name: $0.name, value: $1)
+            }
+        )
+    }
+}
+
+/// Breadth-first search over reachable states, building the state
+/// graph. BFS order means the first safety violation or crash found
+/// has a shortest counterexample trace, and those are reported before
+/// deadlock or liveness, which need the whole graph.
+func runCheck(
+    model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool
+) throws(TLAError) -> CheckResult {
+    func evaluatePredicate(
+        named name: String, in state: [Value]
+    ) -> (holds: Bool?, crash: String?) {
+        guard let predicate = model.operatorsByName[name] else {
+            return (nil, "unknown predicate '\(name)'")
+        }
+        do throws(TLAError) {
+            let value = try evaluate(
+                predicate.expression,
+                environment: environment(for: state, model: model),
+                operators: model.operatorsByName
+            )
+            guard case .bool(let holds) = value else {
+                return (nil, "predicate '\(name)' did not evaluate to Bool")
+            }
+            return (holds, nil)
+        } catch {
+            return (nil, "predicate '\(name)' crashed: \(crashMessage(error))")
+        }
     }
 
     /// The violated invariant's name, or a crash message when evaluating
@@ -46,82 +105,196 @@ func runCheck(model: AnalyzedModel, maxStates: Int) throws(TLAError) -> CheckRes
         return (nil, nil)
     }
 
-    var nodes: [Node] = [Node(state: model.initialValues, parent: nil, action: nil)]
-    var visited: Set<[Value]> = [model.initialValues]
+    /// Whether every `@constraint` holds in a state. A state where one
+    /// fails is outside the search: it is not explored, and invariants
+    /// are not checked there (tla-ts: "a bug that needs count = 3 is
+    /// outside the search").
+    func constraintHolds(in state: [Value]) -> (holds: Bool, crash: String?) {
+        for name in model.constraints {
+            let result = evaluatePredicate(named: name, in: state)
+            if let crash = result.crash { return (false, crash) }
+            if result.holds != true { return (false, nil) }
+        }
+        return (true, nil)
+    }
+
+    var graph = StateGraph()
+    graph.states = [model.initialValues]
+    graph.parents = [nil]
+    graph.parentCalls = [nil]
+    graph.edges = [[]]
+    graph.enabledFairInstances = [[]]
+    graph.hasEnabledAction = [false]
+    var indexByState: [[Value]: Int] = [model.initialValues: 0]
+
     let initialCheck = violatedInvariant(in: model.initialValues)
     if let crash = initialCheck.crash {
         return .crashed(Crash(
             message: crash,
-            trace: trace(to: 0, in: nodes),
+            trace: graph.traceSteps(to: 0, model: model),
             exploredStates: 1
         ))
     }
     if let invariant = initialCheck.invariant {
         return .violated(Violation(
             invariant: invariant,
-            trace: trace(to: 0, in: nodes),
+            trace: graph.traceSteps(to: 0, model: model),
             exploredStates: 1
         ))
     }
+    let initialConstraint = constraintHolds(in: model.initialValues)
+    if let crash = initialConstraint.crash {
+        return .crashed(Crash(
+            message: crash,
+            trace: graph.traceSteps(to: 0, model: model),
+            exploredStates: 1
+        ))
+    }
+    // An initial state that violates a constraint is still the start
+    // of the model: it is explored (and checked above), but the
+    // search does not go past it.
+    var expandable: [Bool] = [initialConstraint.holds]
+    var firstDeadlock: Int?
+
+    func boundReached() -> CheckResult {
+        if checkDeadlock, let firstDeadlock {
+            return .deadlocked(Deadlock(
+                trace: graph.traceSteps(to: firstDeadlock, model: model),
+                exploredStates: graph.states.count
+            ))
+        }
+        if !model.temporalProperties.isEmpty {
+            return .temporalUndecidedWithinBound(
+                exploredStates: graph.states.count,
+                bound: maxStates,
+                properties: model.temporalProperties.map(\.name)
+            )
+        }
+        return .noViolationWithinBound(
+            exploredStates: graph.states.count, bound: maxStates
+        )
+    }
 
     var frontier = 0
-    while frontier < nodes.count {
-        let node = nodes[frontier]
-        for action in model.actions {
-            for step in successors(of: node.state, action: action, model: model) {
-                if let crash = step.crash {
-                    // The crashing call is the last trace step, in the
-                    // state it crashed in (the action did not complete).
-                    var crashTrace = trace(to: frontier, in: nodes)
-                    crashTrace.append(TraceStep(
-                        action: step.call,
-                        state: zip(model.variables, node.state).map {
-                            VariableValue(name: $0.name, value: $1)
+    while frontier < graph.states.count {
+        let state = graph.states[frontier]
+        if expandable[frontier] {
+            for (actionIndex, action) in model.actions.enumerated() {
+                for step in successors(of: state, action: action, model: model) {
+                    if let crash = step.crash {
+                        // The crashing call is the last trace step, in
+                        // the state it crashed in (the action did not
+                        // complete).
+                        var crashTrace = graph.traceSteps(to: frontier, model: model)
+                        crashTrace.append(graph.traceStep(
+                            nodeIndex: frontier, action: step.call, model: model
+                        ))
+                        return .crashed(Crash(
+                            message: crash,
+                            trace: crashTrace,
+                            exploredStates: graph.states.count
+                        ))
+                    }
+                    guard let successor = step.state else { continue }
+                    graph.hasEnabledAction[frontier] = true
+                    let instance = ActionInstance(
+                        actionIndex: actionIndex, arguments: step.arguments
+                    )
+                    if successor != state, let fairness = action.fairness {
+                        // Fairness is WF_vars / SF_vars: only a step
+                        // that changes a variable counts as enabled
+                        // or taken.
+                        graph.enabledFairInstances[frontier].insert(instance)
+                        graph.fairnessByInstance[instance] = fairness
+                    }
+                    let successorConstraint = constraintHolds(in: successor)
+                    if let crash = successorConstraint.crash {
+                        var crashTrace = graph.traceSteps(to: frontier, model: model)
+                        crashTrace.append(TraceStep(
+                            action: step.call,
+                            state: zip(model.variables, successor).map {
+                                VariableValue(name: $0.name, value: $1)
+                            }
+                        ))
+                        return .crashed(Crash(
+                            message: crash,
+                            trace: crashTrace,
+                            exploredStates: graph.states.count
+                        ))
+                    }
+                    guard successorConstraint.holds else { continue }
+                    let successorIndex: Int
+                    if let existing = indexByState[successor] {
+                        successorIndex = existing
+                    } else {
+                        if graph.states.count >= maxStates {
+                            return boundReached()
                         }
-                    ))
-                    return .crashed(Crash(
-                        message: crash,
-                        trace: crashTrace,
-                        exploredStates: visited.count
-                    ))
+                        successorIndex = graph.states.count
+                        indexByState[successor] = successorIndex
+                        graph.states.append(successor)
+                        graph.parents.append(frontier)
+                        graph.parentCalls.append(step.call)
+                        graph.edges.append([])
+                        graph.enabledFairInstances.append([])
+                        graph.hasEnabledAction.append(false)
+                        expandable.append(true)
+                        let successorCheck = violatedInvariant(in: successor)
+                        if let crash = successorCheck.crash {
+                            return .crashed(Crash(
+                                message: crash,
+                                trace: graph.traceSteps(
+                                    to: successorIndex, model: model
+                                ),
+                                exploredStates: graph.states.count
+                            ))
+                        }
+                        if let invariant = successorCheck.invariant {
+                            return .violated(Violation(
+                                invariant: invariant,
+                                trace: graph.traceSteps(
+                                    to: successorIndex, model: model
+                                ),
+                                exploredStates: graph.states.count
+                            ))
+                        }
+                    }
+                    let edge = GraphEdge(
+                        to: successorIndex, instance: instance, call: step.call
+                    )
+                    if !graph.edges[frontier].contains(edge) {
+                        graph.edges[frontier].append(edge)
+                    }
                 }
-                guard let successor = step.state else { continue }
-                guard !visited.contains(successor) else { continue }
-                if visited.count >= maxStates {
-                    return .noViolationWithinBound(exploredStates: visited.count, bound: maxStates)
-                }
-                visited.insert(successor)
-                nodes.append(Node(state: successor, parent: frontier, action: step.call))
-                let successorCheck = violatedInvariant(in: successor)
-                if let crash = successorCheck.crash {
-                    return .crashed(Crash(
-                        message: crash,
-                        trace: trace(to: nodes.count - 1, in: nodes),
-                        exploredStates: visited.count
-                    ))
-                }
-                if let invariant = successorCheck.invariant {
-                    return .violated(Violation(
-                        invariant: invariant,
-                        trace: trace(to: nodes.count - 1, in: nodes),
-                        exploredStates: visited.count
-                    ))
-                }
+            }
+            if checkDeadlock, firstDeadlock == nil,
+               !graph.hasEnabledAction[frontier] {
+                firstDeadlock = frontier
             }
         }
         frontier += 1
     }
-    return .noViolationExhausted(exploredStates: visited.count)
+
+    if checkDeadlock, let firstDeadlock {
+        return .deadlocked(Deadlock(
+            trace: graph.traceSteps(to: firstDeadlock, model: model),
+            exploredStates: graph.states.count
+        ))
+    }
+    if let temporal = checkTemporalProperties(model: model, graph: graph) {
+        return temporal
+    }
+    return .noViolationExhausted(exploredStates: graph.states.count)
 }
 
-private func crashMessage(_ error: TLAError) -> String {
+func crashMessage(_ error: TLAError) -> String {
     if case .evaluation(let message) = error {
         return message
     }
     return error.description
 }
 
-private func environment(for state: [Value], model: AnalyzedModel) -> [String: Value] {
+func environment(for state: [Value], model: AnalyzedModel) -> [String: Value] {
     var environment = model.constantValues
     for (variable, value) in zip(model.variables, state) {
         environment[variable.name] = value
@@ -141,8 +314,8 @@ private func successors(
     of state: [Value],
     action: AnalyzedAction,
     model: AnalyzedModel
-) -> [(call: String, state: [Value]?, crash: String?)] {
-    var results: [(call: String, state: [Value]?, crash: String?)] = []
+) -> [(call: String, arguments: [Value], state: [Value]?, crash: String?)] {
+    var results: [(call: String, arguments: [Value], state: [Value]?, crash: String?)] = []
     for arguments in argumentCombinations(action.parameters) {
         let call = action.callDescription(arguments: arguments)
         var environment = environment(for: state, model: model)
@@ -187,9 +360,9 @@ private func successors(
                         next[index] = assigned
                     }
                 }
-                results.append((call: call, state: next, crash: nil))
+                results.append((call: call, arguments: arguments, state: next, crash: nil))
             } catch {
-                results.append((call: call, state: nil, crash: crashMessage(error)))
+                results.append((call: call, arguments: arguments, state: nil, crash: crashMessage(error)))
             }
         }
     }

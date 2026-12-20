@@ -111,6 +111,72 @@ public struct Crash: Equatable, Sendable {
     }
 }
 
+/// The kind of a temporal property, from its doc-comment tag.
+public enum TemporalPropertyKind: Equatable, Sendable {
+    case eventually
+    case alwaysEventually
+    case eventuallyAlways
+    case leadsTo(target: String)
+}
+
+/// A violated temporal (liveness) property. The trace is a lasso: a
+/// prefix from the initial state, then either a loop back to an
+/// earlier state (`loopBackToState` is the 1-based state number in
+/// the trace, `loopAction` the call that closes the loop) or
+/// stuttering forever in the last state (the last trace step's action
+/// is "Stuttering").
+public struct TemporalViolation: Equatable, Sendable {
+    public let property: String
+    public let kind: TemporalPropertyKind
+    public let trace: [TraceStep]
+    public let loopBackToState: Int?
+    public let loopAction: String?
+    public let exploredStates: Int
+
+    public init(
+        property: String,
+        kind: TemporalPropertyKind,
+        trace: [TraceStep],
+        loopBackToState: Int?,
+        loopAction: String?,
+        exploredStates: Int
+    ) {
+        self.property = property
+        self.kind = kind
+        self.trace = trace
+        self.loopBackToState = loopBackToState
+        self.loopAction = loopAction
+        self.exploredStates = exploredStates
+    }
+
+    public var isStuttering: Bool { loopBackToState == nil }
+
+    /// The action names along the trace, not counting the loop-closing
+    /// call (that is `loopAction`).
+    public var actions: [String] {
+        trace.compactMap(\.action)
+    }
+}
+
+/// A deadlock: a reachable state where no action can run. Only
+/// reported when deadlock checking is asked for (`checkDeadlock`),
+/// as in tla-ts, where a source-file check does not report one by
+/// default and `-checkDeadlock` opts in. A model that is meant to
+/// terminate (a job reaching `done`) relies on that default.
+public struct Deadlock: Equatable, Sendable {
+    public let trace: [TraceStep]
+    public let exploredStates: Int
+
+    public init(trace: [TraceStep], exploredStates: Int) {
+        self.trace = trace
+        self.exploredStates = exploredStates
+    }
+
+    public var actions: [String] {
+        trace.compactMap(\.action)
+    }
+}
+
 /// The outcome of a model check.
 ///
 /// Unlike tla-ts (which reimplements TLC and explores the whole reachable
@@ -121,13 +187,25 @@ public struct Crash: Equatable, Sendable {
 /// reachable state was explored, so the invariants hold for this model.
 public enum CheckResult: Equatable, Sendable {
     case violated(Violation)
+    case temporalViolated(TemporalViolation)
+    case deadlocked(Deadlock)
     case crashed(Crash)
     case noViolationWithinBound(exploredStates: Int, bound: Int)
+    /// The bound cut the search off before liveness could be decided:
+    /// a temporal property is about whole executions, so a partial
+    /// state graph proves nothing either way.
+    case temporalUndecidedWithinBound(
+        exploredStates: Int, bound: Int, properties: [String]
+    )
     case noViolationExhausted(exploredStates: Int)
 
     public var isViolation: Bool {
-        if case .violated = self { return true }
-        return false
+        switch self {
+        case .violated, .temporalViolated, .deadlocked: return true
+        case .crashed, .noViolationWithinBound,
+             .temporalUndecidedWithinBound, .noViolationExhausted:
+            return false
+        }
     }
 
     public var isCrash: Bool {
@@ -138,8 +216,11 @@ public enum CheckResult: Equatable, Sendable {
     public var exploredStates: Int {
         switch self {
         case .violated(let violation): return violation.exploredStates
+        case .temporalViolated(let violation): return violation.exploredStates
+        case .deadlocked(let deadlock): return deadlock.exploredStates
         case .crashed(let crash): return crash.exploredStates
         case .noViolationWithinBound(let exploredStates, _): return exploredStates
+        case .temporalUndecidedWithinBound(let exploredStates, _, _): return exploredStates
         case .noViolationExhausted(let exploredStates): return exploredStates
         }
     }
@@ -220,15 +301,20 @@ public func moduleName(fromFileName fileName: String) -> String {
 }
 
 /// Model checks a Swift model by breadth-first search over reachable states,
-/// exploring at most `maxStates` distinct states.
+/// exploring at most `maxStates` distinct states. Invariants are checked
+/// in every state; temporal properties (doc-comment tags such as
+/// `/// @eventually`) are checked over the whole explored graph, under
+/// the fairness tags on actions. Deadlock is reported only when
+/// `checkDeadlock` is true, as in tla-ts.
 public func check(
     source: String,
     moduleName: String,
-    maxStates: Int = 10_000
+    maxStates: Int = 10_000,
+    checkDeadlock: Bool = false
 ) throws(TLAError) -> CheckResult {
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
     }
     let model = try parseAndAnalyze(source: source, moduleName: moduleName)
-    return try runCheck(model: model, maxStates: maxStates)
+    return try runCheck(model: model, maxStates: maxStates, checkDeadlock: checkDeadlock)
 }

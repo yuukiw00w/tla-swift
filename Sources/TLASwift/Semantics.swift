@@ -42,11 +42,17 @@ struct AnalyzedParameter: Equatable, Sendable {
     let line: Int
 }
 
+enum Fairness: Equatable, Sendable {
+    case weak
+    case strong
+}
+
 struct AnalyzedAction: Equatable, Sendable {
     let name: String
     let parameters: [AnalyzedParameter]
     let paths: [ActionPath]
     let line: Int
+    var fairness: Fairness?
 
     /// The call as it appears in a counterexample trace, with Swift argument
     /// labels: `deposit(amount: -3)`, `deposit(-3)`, `deposit(by: -3)`.
@@ -74,6 +80,12 @@ struct AnalyzedOperator: Equatable, Sendable {
         case helper
         case computed
         case invariant
+        /// A Bool predicate carrying a temporal tag; the predicate is
+        /// an operator, the property is checked over executions.
+        case temporal
+        /// A Bool predicate carrying `@constraint`; it cuts the search
+        /// instead of being checked.
+        case constraint
     }
 
     let name: String
@@ -85,6 +97,32 @@ struct AnalyzedOperator: Equatable, Sendable {
 
     var signature: OperatorSignature {
         OperatorSignature(parameters: parameters, returnType: returnType)
+    }
+}
+
+enum TemporalKind: Equatable, Sendable {
+    case eventually
+    case alwaysEventually
+    case eventuallyAlways
+    case leadsTo
+}
+
+struct AnalyzedTemporalProperty: Equatable, Sendable {
+    let name: String
+    let kind: TemporalKind
+    let targetName: String?
+    let line: Int
+
+    /// The TLA+ definition name for the property itself, distinct from
+    /// the predicate operator of the same base name.
+    func definitionName(siblingCount: Int) -> String {
+        guard siblingCount > 1 else { return "\(name)Property" }
+        switch kind {
+        case .eventually: return "\(name)EventuallyProperty"
+        case .alwaysEventually: return "\(name)AlwaysEventuallyProperty"
+        case .eventuallyAlways: return "\(name)EventuallyAlwaysProperty"
+        case .leadsTo: return "\(name)LeadsTo\(targetName ?? "")Property"
+        }
     }
 }
 
@@ -104,6 +142,9 @@ struct AnalyzedModel: Sendable {
     let constantTypes: [String: ValueType]
     let actions: [AnalyzedAction]
     let invariants: [AnalyzedInvariant]
+    let temporalProperties: [AnalyzedTemporalProperty]
+    /// Names of `@constraint` predicates, in declaration order.
+    let constraints: [String]
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -235,16 +276,122 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     let computedNames = Set(model.computed.map(\.name))
     let functionNames = Set(model.functions.map(\.name))
 
+    // Tags: temporal and constraint tags annotate a parameterless Bool
+    // predicate, fairness tags annotate an action. Anything else is a
+    // semantic error, so a misplaced tag cannot silently do nothing.
+    func rejectTags(_ tags: [DeclTag], on what: String) throws(TLAError) {
+        if let tag = tags.first {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "tag '@\(tag.name)' cannot annotate \(what); tags go "
+                    + "above an action (@fair, @strongFair) or a Bool "
+                    + "predicate (@eventually, @alwaysEventually, "
+                    + "@eventuallyAlways, @leadsTo, @constraint)"
+            )
+        }
+    }
+    for enumDecl in model.enums { try rejectTags(enumDecl.tags, on: "an enum") }
+    for variable in model.variables {
+        try rejectTags(variable.tags, on: "a state variable")
+    }
+    for constant in model.constants { try rejectTags(constant.tags, on: "a constant") }
+    let temporalTagNames: Set<String> = [
+        "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
+    ]
+    func validatePredicateTags(
+        _ tags: [DeclTag], name: String
+    ) throws(TLAError) {
+        var seen: Set<String> = []
+        for tag in tags {
+            let key = tag.name + "/" + (tag.argument ?? "")
+            guard seen.insert(key).inserted else {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "duplicate tag '@\(tag.name)' on '\(name)'"
+                )
+            }
+            if tag.name == "fair" || tag.name == "strongFair" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@\(tag.name) can only annotate an action; "
+                        + "'\(name)' is a Bool predicate"
+                )
+            }
+        }
+        if tags.contains(where: { $0.name == "constraint" }),
+           tags.contains(where: { temporalTagNames.contains($0.name) }) {
+            throw TLAError.semantic(
+                line: tags.first?.line,
+                message: "'\(name)' cannot be both a @constraint and a "
+                    + "temporal property; a constraint cuts the search, "
+                    + "a property is checked over it"
+            )
+        }
+    }
+    func fairness(of function: FunctionDecl) throws(TLAError) -> Fairness? {
+        var seen: Set<String> = []
+        for tag in function.tags {
+            guard seen.insert(tag.name).inserted else {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "duplicate tag '@\(tag.name)' on '\(function.name)'"
+                )
+            }
+            if temporalTagNames.contains(tag.name) || tag.name == "constraint" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@\(tag.name) can only annotate a Bool predicate "
+                        + "without parameters; '\(function.name)' is an action"
+                )
+            }
+        }
+        let hasFair = function.tags.contains { $0.name == "fair" }
+        let hasStrongFair = function.tags.contains { $0.name == "strongFair" }
+        if hasFair && hasStrongFair {
+            throw TLAError.semantic(
+                line: function.line,
+                message: "'\(function.name)' has both @fair and @strongFair; "
+                    + "keep only @strongFair, which is the stronger promise"
+            )
+        }
+        if hasStrongFair { return .strong }
+        if hasFair { return .weak }
+        return nil
+    }
+
     // Classify functions: no return (or `-> Void`) is an action, a
     // parameterless `-> Bool` is an invariant, anything else returning
     // is a pure helper.
     func isInvariant(_ function: FunctionDecl) -> Bool {
-        function.returnsBool && function.parameters.isEmpty
+        function.returnsBool && function.parameters.isEmpty && function.tags.isEmpty
+    }
+    func isTaggedPredicate(_ function: FunctionDecl) -> Bool {
+        function.returnsBool && function.parameters.isEmpty && !function.tags.isEmpty
     }
     func isAction(_ function: FunctionDecl) -> Bool {
         function.returnAnnotation == nil || function.returnAnnotation == .named("Void")
     }
     for function in model.functions {
+        if isAction(function) {
+            _ = try fairness(of: function)
+        } else if isTaggedPredicate(function) {
+            try validatePredicateTags(function.tags, name: function.name)
+        } else if let tag = function.tags.first {
+            if function.returnsBool, !function.parameters.isEmpty {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@\(tag.name) predicate '\(function.name)' cannot "
+                        + "take parameters; a temporal property is about "
+                        + "states, so it reads state directly"
+                )
+            }
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "tag '@\(tag.name)' cannot annotate '\(function.name)'; "
+                    + "tags go above an action or a Bool predicate "
+                    + "without parameters"
+            )
+        }
         if function.isMutating, !isAction(function) {
             throw TLAError.semantic(
                 line: function.line,
@@ -275,7 +422,15 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         let returnType = try resolveAnnotation(
             function.returnAnnotation!, line: function.line, enums: enums
         )
-        let kind: AnalyzedOperator.Kind = isInvariant(function) ? .invariant : .helper
+        let kind: AnalyzedOperator.Kind
+        if isInvariant(function) {
+            kind = .invariant
+        } else if isTaggedPredicate(function) {
+            kind = function.tags.contains { $0.name == "constraint" }
+                ? .constraint : .temporal
+        } else {
+            kind = .helper
+        }
         definitions[function.name] = OperatorDefinition(
             name: function.name, kind: kind, parameters: parameters,
             returnType: returnType, body: function.body, line: function.line
@@ -288,14 +443,32 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     for computed in model.computed {
         let type = try resolveAnnotation(computed.annotation, line: computed.line, enums: enums)
         computedTypes[computed.name] = type
+        let kind: AnalyzedOperator.Kind
+        if computed.tags.isEmpty {
+            kind = .computed
+        } else if type == .bool {
+            try validatePredicateTags(computed.tags, name: computed.name)
+            kind = computed.tags.contains { $0.name == "constraint" }
+                ? .constraint : .temporal
+        } else if let tag = computed.tags.first {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "tag '@\(tag.name)' cannot annotate '\(computed.name)'; "
+                    + "tags go above an action or a Bool predicate"
+            )
+        } else {
+            kind = .computed
+        }
         definitions[computed.name] = OperatorDefinition(
-            name: computed.name, kind: .computed, parameters: [],
+            name: computed.name, kind: kind, parameters: [],
             returnType: type, body: computed.body, line: computed.line
         )
         signatures[computed.name] = OperatorSignature(parameters: [], returnType: type)
     }
     let invariantTypes = Dictionary(uniqueKeysWithValues:
-        definitions.values.filter { $0.kind == .invariant }.map { ($0.name, ValueType.bool) }
+        definitions.values
+            .filter { $0.kind == .invariant || $0.kind == .temporal || $0.kind == .constraint }
+            .map { ($0.name, ValueType.bool) }
     )
     let stateTypes = allTypes
         .merging(computedTypes) { _, computed in computed }
@@ -311,13 +484,89 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         .filter { $0.kind == .invariant }
         .map { AnalyzedInvariant(name: $0.name, expression: $0.expression, line: $0.line) }
 
+    var temporalProperties: [AnalyzedTemporalProperty] = []
+    var constraintNames: [String] = []
+    let taggedDeclarations: [(name: String, tags: [DeclTag])] =
+        model.functions.map { ($0.name, $0.tags) }
+        + model.computed.map { ($0.name, $0.tags) }
+    for declaration in taggedDeclarations {
+        for tag in declaration.tags {
+            switch tag.name {
+            case "eventually":
+                temporalProperties.append(AnalyzedTemporalProperty(
+                    name: declaration.name, kind: .eventually,
+                    targetName: nil, line: tag.line
+                ))
+            case "alwaysEventually":
+                temporalProperties.append(AnalyzedTemporalProperty(
+                    name: declaration.name, kind: .alwaysEventually,
+                    targetName: nil, line: tag.line
+                ))
+            case "eventuallyAlways":
+                temporalProperties.append(AnalyzedTemporalProperty(
+                    name: declaration.name, kind: .eventuallyAlways,
+                    targetName: nil, line: tag.line
+                ))
+            case "leadsTo":
+                guard let target = tag.argument else { continue }
+                guard target != declaration.name else {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "@leadsTo on '\(declaration.name)' names itself; "
+                            + "name the predicate that must eventually hold"
+                    )
+                }
+                guard let targetDefinition = definitions[target],
+                      targetDefinition.parameters.isEmpty,
+                      targetDefinition.returnType == .bool,
+                      targetDefinition.kind == .computed
+                        || targetDefinition.kind == .invariant
+                        || targetDefinition.kind == .temporal else {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "@leadsTo names '\(target)', which is not a "
+                            + "Bool predicate without parameters (a computed "
+                            + "property, an invariant, or a temporal predicate)"
+                    )
+                }
+                temporalProperties.append(AnalyzedTemporalProperty(
+                    name: declaration.name, kind: .leadsTo,
+                    targetName: target, line: tag.line
+                ))
+            case "constraint":
+                constraintNames.append(declaration.name)
+            default:
+                break
+            }
+        }
+    }
+    temporalProperties.sort { $0.line < $1.line }
+    let propertyCounts = Dictionary(
+        grouping: temporalProperties, by: \.name
+    ).mapValues(\.count)
+    for property in temporalProperties {
+        let definitionName = property.definitionName(
+            siblingCount: propertyCounts[property.name] ?? 1
+        )
+        if declared[definitionName] != nil {
+            throw TLAError.semantic(
+                line: property.line,
+                message: "'\(definitionName)' is already declared, and the "
+                    + "temporal property on '\(property.name)' generates a "
+                    + "TLA+ definition of that name; rename one of them"
+            )
+        }
+    }
+
     var actions: [AnalyzedAction] = []
     for function in model.functions where isAction(function) {
-        actions.append(try analyzeAction(
+        var action = try analyzeAction(
             function, model: model, types: stateTypes, enums: enums,
             constantValues: constantValues, signatures: signatures,
             computedNames: computedNames, functionNames: functionNames
-        ))
+        )
+        action.fairness = try fairness(of: function)
+        actions.append(action)
     }
 
     // An invariant something else references must be defined before
@@ -341,7 +590,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         }
     }
     let emittedOperators = allOperators.filter {
-        $0.kind != .invariant || referenced.contains($0.name)
+        ($0.kind != .invariant && $0.kind != .temporal && $0.kind != .constraint)
+            || referenced.contains($0.name)
     }
 
     return AnalyzedModel(
@@ -354,6 +604,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         constantTypes: constantTypes,
         actions: actions,
         invariants: invariants,
+        temporalProperties: temporalProperties,
+        constraints: constraintNames,
         operators: emittedOperators,
         allOperators: allOperators
     )
@@ -628,6 +880,8 @@ private func analyzePureBody(
     case .helper: kindName = "helper"
     case .computed: kindName = "computed property"
     case .invariant: kindName = "invariant"
+    case .temporal: kindName = "temporal predicate"
+    case .constraint: kindName = "constraint predicate"
     }
     var bindings: [(name: String, value: Expr)] = []
     var localTypes: [String: ValueType] = [:]

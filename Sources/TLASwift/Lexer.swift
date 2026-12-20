@@ -4,11 +4,23 @@ struct Token: Equatable, Sendable {
         case intLiteral(Int)
         case stringLiteral(String)
         case symbol(String)
+        /// A doc comment's text (without the `///` or `/** */`), which
+        /// may carry tags. Ordinary comments are discarded.
+        case docComment(String)
         case endOfFile
     }
 
     let kind: Kind
     let line: Int
+    /// The last line the token spans; differs from `line` only for a
+    /// block doc comment. Tag adjacency is checked against it.
+    var endLine: Int = 0
+
+    init(kind: Kind, line: Int, endLine: Int = 0) {
+        self.kind = kind
+        self.line = line
+        self.endLine = endLine == 0 ? line : endLine
+    }
 
     var description: String {
         switch kind {
@@ -16,6 +28,7 @@ struct Token: Equatable, Sendable {
         case .intLiteral(let value): return "'\(value)'"
         case .stringLiteral(let value): return "\"\(value)\""
         case .symbol(let symbol): return "'\(symbol)'"
+        case .docComment: return "a doc comment"
         case .endOfFile: return "end of file"
         }
     }
@@ -33,7 +46,11 @@ struct Lexer {
     mutating func tokenize() throws(TLAError) -> [Token] {
         var tokens: [Token] = []
         while true {
-            try skipWhitespaceAndComments()
+            try skipWhitespaceAndOrdinaryComments()
+            if let doc = try lexDocComment() {
+                tokens.append(doc)
+                continue
+            }
             guard index < characters.count else {
                 tokens.append(Token(kind: .endOfFile, line: line))
                 return tokens
@@ -51,13 +68,18 @@ struct Lexer {
         return position < characters.count ? characters[position] : nil
     }
 
-    private mutating func skipWhitespaceAndComments() throws(TLAError) {
+    /// Whitespace and ordinary comments. Doc comments (`///` and
+    /// `/** */`) stop the skip: they are tokens, because they may
+    /// carry tags.
+    private mutating func skipWhitespaceAndOrdinaryComments() throws(TLAError) {
         while let character = current {
             if character == "\n" {
                 line += 1
                 index += 1
             } else if character == " " || character == "\t" || character == "\r" {
                 index += 1
+            } else if isDocCommentStart {
+                return
             } else if character == "/", peek(1) == "/" {
                 while let inner = current, inner != "\n" { index += 1 }
             } else if character == "/", peek(1) == "*" {
@@ -66,6 +88,39 @@ struct Lexer {
                 return
             }
         }
+    }
+
+    private var isDocCommentStart: Bool {
+        guard current == "/" else { return false }
+        if peek(1) == "/", peek(2) == "/", peek(3) != "/" { return true }
+        // `/** ... */` is a doc comment; `/**/` is an empty ordinary one.
+        return peek(1) == "*" && peek(2) == "*" && peek(3) != "/"
+    }
+
+    private mutating func lexDocComment() throws(TLAError) -> Token? {
+        guard isDocCommentStart else { return nil }
+        let startLine = line
+        if peek(1) == "/" {
+            index += 3
+            var text = ""
+            while let inner = current, inner != "\n" {
+                text.append(inner)
+                index += 1
+            }
+            return Token(kind: .docComment(text), line: startLine)
+        }
+        index += 3
+        var text = ""
+        while let character = current {
+            if character == "*", peek(1) == "/" {
+                index += 2
+                return Token(kind: .docComment(text), line: startLine, endLine: line)
+            }
+            if character == "\n" { line += 1 }
+            text.append(character)
+            index += 1
+        }
+        throw TLAError.parse(line: startLine, message: "unterminated block comment")
     }
 
     private mutating func skipBlockComment() throws(TLAError) {

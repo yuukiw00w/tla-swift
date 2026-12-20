@@ -1,0 +1,440 @@
+/// Liveness checking over the explored state graph.
+///
+/// An execution is an infinite path that may stutter (stay in one
+/// state forever, as `[][Next]_vars` allows) subject to the fairness
+/// tags: a weakly fair action instance that stays enabled forever
+/// must eventually be taken, a strongly fair one that is enabled
+/// infinitely often must eventually be taken. Enabled and taken mean
+/// a step that changes a variable, as in `WF_vars` / `SF_vars`.
+///
+/// Every violated property here has a lasso counterexample: a prefix
+/// into a fair cycle (or a stuttering state no fair action can leave).
+/// Finding one is fair-cycle detection in a subgraph:
+///
+/// - eventually P: a fair cycle in the ¬P states, reached without
+///   passing P;
+/// - alwaysEventually P: a fair cycle in the ¬P states;
+/// - eventuallyAlways P: a fair cycle through a ¬P state;
+/// - leadsTo: a fair cycle in the ¬Q states, reached from a P state
+///   without passing Q.
+///
+/// Fair cycles are found by pruning strongly connected components.
+/// A node where a strongly fair instance is enabled, in a component
+/// where that instance is never taken, lies on no fair cycle. A
+/// component where a weakly fair instance is enabled everywhere and
+/// taken nowhere contains no fair cycle. Removing those and
+/// repeating leaves exactly the components that contain a fair
+/// cycle: a closed walk that traverses one taken edge of every fair
+/// instance taken in the component and visits a disabled state for
+/// every weakly fair instance taken nowhere in it is fair.
+func checkTemporalProperties(
+    model: AnalyzedModel, graph: StateGraph
+) -> CheckResult? {
+    for property in model.temporalProperties {
+        switch checkTemporalProperty(property, model: model, graph: graph) {
+        case .holds:
+            continue
+        case .violated(let violation):
+            return .temporalViolated(violation)
+        case .crashed(let crash):
+            return .crashed(crash)
+        }
+    }
+    return nil
+}
+
+private enum TemporalOutcome {
+    case holds
+    case violated(TemporalViolation)
+    case crashed(Crash)
+}
+
+private func checkTemporalProperty(
+    _ property: AnalyzedTemporalProperty,
+    model: AnalyzedModel,
+    graph: StateGraph
+) -> TemporalOutcome {
+    func predicateValues(named name: String) -> (values: [Bool]?, crash: Crash?) {
+        guard let predicate = model.operatorsByName[name] else {
+            return (nil, Crash(
+                message: "unknown predicate '\(name)'",
+                trace: graph.traceSteps(to: 0, model: model),
+                exploredStates: graph.states.count
+            ))
+        }
+        var values: [Bool] = []
+        for (index, state) in graph.states.enumerated() {
+            do throws(TLAError) {
+                let value = try evaluate(
+                    predicate.expression,
+                    environment: environment(for: state, model: model),
+                    operators: model.operatorsByName
+                )
+                guard case .bool(let holds) = value else {
+                    return (nil, Crash(
+                        message: "predicate '\(name)' did not evaluate to Bool",
+                        trace: graph.traceSteps(to: index, model: model),
+                        exploredStates: graph.states.count
+                    ))
+                }
+                values.append(holds)
+            } catch {
+                return (nil, Crash(
+                    message: "predicate '\(name)' crashed: \(crashMessage(error))",
+                    trace: graph.traceSteps(to: index, model: model),
+                    exploredStates: graph.states.count
+                ))
+            }
+        }
+        return (values, nil)
+    }
+
+    let predicate = predicateValues(named: property.name)
+    if let crash = predicate.crash { return .crashed(crash) }
+    guard let values = predicate.values else { return .holds }
+    let allNodes = Set(graph.states.indices)
+
+    let allowed: Set<Int>
+    let designated: Set<Int>?
+    // How to reach each allowed node, as trace steps from the initial
+    // state, honouring the property's prefix condition.
+    let prefixSteps: [Int: [TraceStep]]
+    let kind: TemporalPropertyKind
+
+    switch property.kind {
+    case .eventually:
+        kind = .eventually
+        designated = nil
+        let notPredicate = Set(allNodes.filter { !values[$0] })
+        prefixSteps = restrictedPrefixes(
+            from: [0], within: notPredicate, graph: graph, model: model
+        )
+        allowed = Set(prefixSteps.keys)
+    case .alwaysEventually:
+        kind = .alwaysEventually
+        designated = nil
+        allowed = Set(allNodes.filter { !values[$0] })
+        prefixSteps = Dictionary(uniqueKeysWithValues: allowed.map {
+            ($0, graph.traceSteps(to: $0, model: model))
+        })
+    case .eventuallyAlways:
+        kind = .eventuallyAlways
+        allowed = allNodes
+        designated = Set(allNodes.filter { !values[$0] })
+        prefixSteps = Dictionary(uniqueKeysWithValues: allowed.map {
+            ($0, graph.traceSteps(to: $0, model: model))
+        })
+    case .leadsTo:
+        guard let targetName = property.targetName else { return .holds }
+        kind = .leadsTo(target: targetName)
+        designated = nil
+        let target = predicateValues(named: targetName)
+        if let crash = target.crash { return .crashed(crash) }
+        guard let targetValues = target.values else { return .holds }
+        let notTarget = Set(allNodes.filter { !targetValues[$0] })
+        let sources = allNodes.filter { values[$0] && !targetValues[$0] }.sorted()
+        // Prefix: initial -> P state (any path), then within ¬Q.
+        var steps: [Int: [TraceStep]] = [:]
+        var queue: [Int] = []
+        for source in sources {
+            steps[source] = graph.traceSteps(to: source, model: model)
+            queue.append(source)
+        }
+        var head = 0
+        while head < queue.count {
+            let node = queue[head]
+            head += 1
+            for edge in graph.edges[node]
+            where notTarget.contains(edge.to) && steps[edge.to] == nil {
+                steps[edge.to] = (steps[node] ?? []) + [
+                    graph.traceStep(nodeIndex: edge.to, action: edge.call, model: model)
+                ]
+                queue.append(edge.to)
+            }
+        }
+        prefixSteps = steps
+        allowed = Set(steps.keys)
+    }
+
+    guard let cycle = fairCycle(
+        within: allowed, designated: designated, graph: graph
+    ) else {
+        return .holds
+    }
+    var trace = prefixSteps[cycle.start] ?? graph.traceSteps(to: cycle.start, model: model)
+    let loopStartState = trace.count
+    for step in cycle.steps.dropLast() {
+        trace.append(graph.traceStep(
+            nodeIndex: step.to, action: step.call, model: model
+        ))
+    }
+    if let closing = cycle.steps.last {
+        return .violated(TemporalViolation(
+            property: property.name,
+            kind: kind,
+            trace: trace,
+            loopBackToState: loopStartState,
+            loopAction: closing.call,
+            exploredStates: graph.states.count
+        ))
+    }
+    trace.append(graph.traceStep(
+        nodeIndex: cycle.start, action: "Stuttering", model: model
+    ))
+    return .violated(TemporalViolation(
+        property: property.name,
+        kind: kind,
+        trace: trace,
+        loopBackToState: nil,
+        loopAction: nil,
+        exploredStates: graph.states.count
+    ))
+}
+
+/// Trace steps from a source to every node reachable within `allowed`,
+/// by breadth-first search. The first step is the initial state, so a
+/// source other than the initial state still needs its own prefix;
+/// callers here only pass the initial state.
+private func restrictedPrefixes(
+    from sources: [Int],
+    within allowed: Set<Int>,
+    graph: StateGraph,
+    model: AnalyzedModel
+) -> [Int: [TraceStep]] {
+    var steps: [Int: [TraceStep]] = [:]
+    var queue: [Int] = []
+    for source in sources where allowed.contains(source) && steps[source] == nil {
+        steps[source] = graph.traceSteps(to: source, model: model)
+        queue.append(source)
+    }
+    var head = 0
+    while head < queue.count {
+        let node = queue[head]
+        head += 1
+        for edge in graph.edges[node]
+        where allowed.contains(edge.to) && steps[edge.to] == nil {
+            steps[edge.to] = (steps[node] ?? []) + [
+                graph.traceStep(nodeIndex: edge.to, action: edge.call, model: model)
+            ]
+            queue.append(edge.to)
+        }
+    }
+    return steps
+}
+
+private struct FairCycle {
+    let start: Int
+    /// The closed walk: each step's target, the last back at `start`.
+    /// Empty means stuttering in `start` forever.
+    let steps: [(call: String, to: Int)]
+}
+
+/// A fair cycle within `allowed`, through a `designated` node when
+/// given, or nil when every fair execution leaves the subgraph.
+private func fairCycle(
+    within allowed: Set<Int>,
+    designated: Set<Int>?,
+    graph: StateGraph
+) -> FairCycle? {
+    var remaining = allowed
+    var components: [[Int]] = []
+    while true {
+        components = stronglyConnectedComponents(within: remaining, graph: graph)
+        var removals: Set<Int> = []
+        for component in components {
+            let componentSet = Set(component)
+            var takenInstances: Set<ActionInstance> = []
+            var enabledInstances: Set<ActionInstance> = []
+            for node in component {
+                enabledInstances.formUnion(graph.enabledFairInstances[node])
+                for edge in graph.edges[node]
+                where edge.to != node && componentSet.contains(edge.to)
+                    && graph.fairnessByInstance[edge.instance] != nil {
+                    takenInstances.insert(edge.instance)
+                }
+            }
+            for instance in enabledInstances.union(takenInstances) {
+                guard let fairness = graph.fairnessByInstance[instance],
+                      !takenInstances.contains(instance) else { continue }
+                let enabledNodes = component.filter {
+                    graph.enabledFairInstances[$0].contains(instance)
+                }
+                switch fairness {
+                case .strong:
+                    // Enabled here, taken nowhere in the component:
+                    // no fair cycle passes through these nodes.
+                    removals.formUnion(enabledNodes)
+                case .weak:
+                    // Enabled everywhere in the component and taken
+                    // nowhere in it: every cycle here is unfair.
+                    if enabledNodes.count == component.count {
+                        removals.formUnion(component)
+                    }
+                }
+            }
+        }
+        if removals.isEmpty { break }
+        remaining.subtract(removals)
+        if remaining.isEmpty { return nil }
+    }
+
+    let component: [Int]
+    if let designated {
+        guard let found = components.first(where: {
+            $0.contains(where: designated.contains)
+        }) else { return nil }
+        component = found
+    } else {
+        guard let found = components.min(by: {
+            ($0.min() ?? 0) < ($1.min() ?? 0)
+        }) else { return nil }
+        component = found
+    }
+    let componentSet = Set(component)
+    let start = designated.flatMap { designatedSet in
+        component.filter(designatedSet.contains).min()
+    } ?? component.min() ?? 0
+
+    if component.count == 1 {
+        // Only stuttering closes a walk here, and pruning has already
+        // established that no fair instance is enabled in this state.
+        return FairCycle(start: start, steps: [])
+    }
+
+    // Requirements for the closed walk: traverse one taken edge of
+    // every fair instance taken in the component, and visit a state
+    // where every weakly fair instance taken nowhere is disabled.
+    var takenEdges: [ActionInstance: (from: Int, edge: GraphEdge)] = [:]
+    var enabledInstances: Set<ActionInstance> = []
+    for node in component {
+        enabledInstances.formUnion(graph.enabledFairInstances[node])
+        for edge in graph.edges[node]
+        where edge.to != node && componentSet.contains(edge.to)
+            && graph.fairnessByInstance[edge.instance] != nil
+            && takenEdges[edge.instance] == nil {
+            takenEdges[edge.instance] = (node, edge)
+        }
+    }
+    var walk: [(call: String, to: Int)] = []
+    var current = start
+    func walkTo(_ target: Int) {
+        for step in shortestPath(
+            from: current, to: target, within: componentSet, graph: graph
+        ) {
+            walk.append(step)
+            current = step.to
+        }
+    }
+    for instance in takenEdges.keys.sorted(by: {
+        ($0.actionIndex, "\($0.arguments)") < ($1.actionIndex, "\($1.arguments)")
+    }) {
+        guard let (from, edge) = takenEdges[instance] else { continue }
+        walkTo(from)
+        walk.append((call: edge.call, to: edge.to))
+        current = edge.to
+    }
+    for instance in enabledInstances.sorted(by: {
+        ($0.actionIndex, "\($0.arguments)") < ($1.actionIndex, "\($1.arguments)")
+    }) where takenEdges[instance] == nil
+        && graph.fairnessByInstance[instance] == .weak {
+        if let disabled = component.first(where: {
+            !graph.enabledFairInstances[$0].contains(instance)
+        }) {
+            walkTo(disabled)
+        }
+    }
+    walkTo(start)
+    return FairCycle(start: start, steps: walk)
+}
+
+private func shortestPath(
+    from source: Int,
+    to target: Int,
+    within allowed: Set<Int>,
+    graph: StateGraph
+) -> [(call: String, to: Int)] {
+    if source == target { return [] }
+    var parent: [Int: (from: Int, call: String)] = [:]
+    var queue = [source]
+    var head = 0
+    while head < queue.count {
+        let node = queue[head]
+        head += 1
+        for edge in graph.edges[node]
+        where edge.to != node && allowed.contains(edge.to)
+            && parent[edge.to] == nil && edge.to != source {
+            parent[edge.to] = (node, edge.call)
+            if edge.to == target {
+                var steps: [(call: String, to: Int)] = []
+                var current = target
+                while current != source, let step = parent[current] {
+                    steps.append((call: step.call, to: current))
+                    current = step.from
+                }
+                return steps.reversed()
+            }
+            queue.append(edge.to)
+        }
+    }
+    return []
+}
+
+/// Tarjan's algorithm, iterative so a deep graph cannot overflow the
+/// stack. Self-loop edges are ignored: stuttering is handled by the
+/// fairness pruning, not by graph structure.
+private func stronglyConnectedComponents(
+    within allowed: Set<Int>, graph: StateGraph
+) -> [[Int]] {
+    var indexByNode: [Int: Int] = [:]
+    var lowLink: [Int: Int] = [:]
+    var onStack: Set<Int> = []
+    var stack: [Int] = []
+    var nextIndex = 0
+    var components: [[Int]] = []
+
+    for root in allowed.sorted() where indexByNode[root] == nil {
+        var work: [(node: Int, edgeIndex: Int)] = [(root, 0)]
+        indexByNode[root] = nextIndex
+        lowLink[root] = nextIndex
+        nextIndex += 1
+        stack.append(root)
+        onStack.insert(root)
+        while let frame = work.last {
+            let node = frame.node
+            let edges = graph.edges[node].filter {
+                $0.to != node && allowed.contains($0.to)
+            }
+            if frame.edgeIndex < edges.count {
+                work[work.count - 1].edgeIndex += 1
+                let target = edges[frame.edgeIndex].to
+                if indexByNode[target] == nil {
+                    indexByNode[target] = nextIndex
+                    lowLink[target] = nextIndex
+                    nextIndex += 1
+                    stack.append(target)
+                    onStack.insert(target)
+                    work.append((target, 0))
+                } else if onStack.contains(target) {
+                    lowLink[node] = min(lowLink[node] ?? 0, indexByNode[target] ?? 0)
+                }
+            } else {
+                work.removeLast()
+                if let parent = work.last?.node {
+                    lowLink[parent] = min(
+                        lowLink[parent] ?? 0, lowLink[node] ?? 0
+                    )
+                }
+                if lowLink[node] == indexByNode[node] {
+                    var component: [Int] = []
+                    while let member = stack.popLast() {
+                        onStack.remove(member)
+                        component.append(member)
+                        if member == node { break }
+                    }
+                    components.append(component.sorted())
+                }
+            }
+        }
+    }
+    return components
+}

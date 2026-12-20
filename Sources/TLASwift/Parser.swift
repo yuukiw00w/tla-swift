@@ -49,6 +49,128 @@ struct Parser {
         return (name, line)
     }
 
+    /// Doc-comment tags above a declaration. A tag must sit in a doc
+    /// comment immediately above the declaration it annotates, as a
+    /// tla-ts JSDoc tag sits above the exported function. Prose doc
+    /// comments are discarded; an unknown `@tag` is an error, so a
+    /// typo cannot silently become prose.
+    private mutating func parseDocTags() throws(TLAError) -> (tags: [DeclTag], lastDocLine: Int?) {
+        var tags: [DeclTag] = []
+        var lastDocLine: Int?
+        while case .docComment(let text) = current.kind {
+            let token = advance()
+            if let lastDocLine, token.line != lastDocLine + 1 {
+                if let tag = tags.first {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "tag '@\(tag.name)' must be in a doc comment "
+                            + "immediately above the declaration it annotates"
+                    )
+                }
+                tags = []
+            }
+            tags.append(contentsOf: try Self.tags(inDocComment: text, startingLine: token.line))
+            lastDocLine = token.endLine
+        }
+        return (tags, lastDocLine)
+    }
+
+    private func checkTagAdjacency(
+        tags: [DeclTag], lastDocLine: Int?, declarationLine: Int
+    ) throws(TLAError) {
+        guard let tag = tags.first, let lastDocLine else { return }
+        guard declarationLine == lastDocLine + 1 else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "tag '@\(tag.name)' must be in a doc comment "
+                    + "immediately above the declaration it annotates"
+            )
+        }
+    }
+
+    private static let supportedTags: Set<String> = [
+        "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
+        "fair", "strongFair", "constraint",
+    ]
+
+    /// tla-ts tags this slice does not implement yet; naming them
+    /// gives a precise error instead of "unknown".
+    private static let unsupportedTags: Set<String> = [
+        "always", "actionConstraint", "view", "symmetric", "refines",
+    ]
+
+    private static func tags(
+        inDocComment text: String, startingLine: Int
+    ) throws(TLAError) -> [DeclTag] {
+        var tags: [DeclTag] = []
+        for (offset, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            var line = rawLine
+            // Block doc comments prefix continuation lines with `*`.
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            if trimmed.first == "*" {
+                line = trimmed.dropFirst()
+            }
+            let characters = Array(line)
+            var index = 0
+            while index < characters.count {
+                let isTagStart = characters[index] == "@"
+                    && (index == 0 || characters[index - 1] == " " || characters[index - 1] == "\t")
+                    && index + 1 < characters.count
+                    && characters[index + 1].isLetter
+                guard isTagStart else {
+                    index += 1
+                    continue
+                }
+                var end = index + 1
+                while end < characters.count,
+                      characters[end].isLetter || characters[end].isNumber {
+                    end += 1
+                }
+                let name = String(characters[(index + 1)..<end])
+                let argument = String(characters[end...])
+                    .drop(while: { $0 == " " || $0 == "\t" })
+                    .reversed().drop(while: { $0 == " " || $0 == "\t" }).reversed()
+                let argumentText = String(argument)
+                let tagLine = startingLine + offset
+                if unsupportedTags.contains(name) {
+                    throw TLAError.semantic(
+                        line: tagLine,
+                        message: "tag '@\(name)' is not supported yet"
+                    )
+                }
+                guard supportedTags.contains(name) else {
+                    throw TLAError.semantic(
+                        line: tagLine,
+                        message: "unknown tag '@\(name)'; supported tags are "
+                            + "@eventually, @alwaysEventually, @eventuallyAlways, "
+                            + "@leadsTo, @fair, @strongFair, and @constraint"
+                    )
+                }
+                if name == "leadsTo" {
+                    let parts = argumentText.split(separator: " ")
+                    guard parts.count == 1 else {
+                        throw TLAError.semantic(
+                            line: tagLine,
+                            message: "@leadsTo must name exactly one function, "
+                                + "e.g. '/// @leadsTo isDone'"
+                        )
+                    }
+                    tags.append(DeclTag(name: name, argument: String(parts[0]), line: tagLine))
+                } else {
+                    guard argumentText.isEmpty else {
+                        throw TLAError.semantic(
+                            line: tagLine,
+                            message: "tag '@\(name)' takes no argument"
+                        )
+                    }
+                    tags.append(DeclTag(name: name, argument: nil, line: tagLine))
+                }
+                index = characters.count
+            }
+        }
+        return tags
+    }
+
     mutating func parseModel() throws(TLAError) -> Model {
         var model = Model()
         while current.kind != .endOfFile {
@@ -56,6 +178,20 @@ struct Parser {
                 index += 1
                 continue
             }
+            let (tags, lastDocLine) = try parseDocTags()
+            if current.kind == .endOfFile {
+                if let tag = tags.first {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "tag '@\(tag.name)' must be in a doc comment "
+                            + "immediately above the declaration it annotates"
+                    )
+                }
+                break
+            }
+            try checkTagAdjacency(
+                tags: tags, lastDocLine: lastDocLine, declarationLine: current.line
+            )
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
@@ -65,6 +201,13 @@ struct Parser {
                 )
             }
             if isKeyword("struct") {
+                if let tag = tags.first {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "tag '@\(tag.name)' cannot annotate a struct; "
+                            + "put it above the action or predicate inside"
+                    )
+                }
                 if modifiers.isMutating {
                     throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a struct")
                 }
@@ -89,7 +232,9 @@ struct Parser {
                 if modifiers.isMutating {
                     throw TLAError.parse(line: current.line, message: "'mutating' does not apply to an enum")
                 }
-                model.enums.append(try parseEnum())
+                var enumDecl = try parseEnum()
+                enumDecl.tags = tags
+                model.enums.append(enumDecl)
             } else if isKeyword("var") || isKeyword("let") || isKeyword("func") {
                 if modifiers.isMutating {
                     throw TLAError.parse(
@@ -107,13 +252,21 @@ struct Parser {
                 }
                 if isKeyword("var") {
                     switch try parseVarDecl() {
-                    case .stored(let variable): model.variables.append(variable)
-                    case .computed(let computed): model.computed.append(computed)
+                    case .stored(var variable):
+                        variable.tags = tags
+                        model.variables.append(variable)
+                    case .computed(var computed):
+                        computed.tags = tags
+                        model.computed.append(computed)
                     }
                 } else if isKeyword("let") {
-                    model.constants.append(try parseConstant())
+                    var constant = try parseConstant()
+                    constant.tags = tags
+                    model.constants.append(constant)
                 } else {
-                    model.functions.append(try parseFunction(inStruct: false, isMutating: false))
+                    var function = try parseFunction(inStruct: false, isMutating: false)
+                    function.tags = tags
+                    model.functions.append(function)
                 }
             } else {
                 throw TLAError.parse(
@@ -167,6 +320,10 @@ struct Parser {
                 index += 1
                 continue
             }
+            let (tags, lastDocLine) = try parseDocTags()
+            try checkTagAdjacency(
+                tags: tags, lastDocLine: lastDocLine, declarationLine: current.line
+            )
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
@@ -200,18 +357,26 @@ struct Parser {
                     throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a property")
                 }
                 switch try parseVarDecl() {
-                case .stored(let variable): model.variables.append(variable)
-                case .computed(let computed): model.computed.append(computed)
+                case .stored(var variable):
+                    variable.tags = tags
+                    model.variables.append(variable)
+                case .computed(var computed):
+                    computed.tags = tags
+                    model.computed.append(computed)
                 }
             } else if isKeyword("let") {
                 if modifiers.isMutating {
                     throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a property")
                 }
-                model.constants.append(try parseConstant())
+                var constant = try parseConstant()
+                constant.tags = tags
+                model.constants.append(constant)
             } else if isKeyword("func") {
-                model.functions.append(
-                    try parseFunction(inStruct: true, isMutating: modifiers.isMutating)
+                var function = try parseFunction(
+                    inStruct: true, isMutating: modifiers.isMutating
                 )
+                function.tags = tags
+                model.functions.append(function)
             } else {
                 throw TLAError.parse(
                     line: current.line,
@@ -348,6 +513,14 @@ struct Parser {
             if isSymbol(";") {
                 index += 1
                 continue
+            }
+            let (caseTags, _) = try parseDocTags()
+            if let tag = caseTags.first {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "tag '@\(tag.name)' cannot annotate an enum case; "
+                        + "tags go above an action or a Bool predicate"
+                )
             }
             guard isKeyword("case") else {
                 throw TLAError.parse(
@@ -489,6 +662,16 @@ struct Parser {
             }
             if isSymbol(";") {
                 index += 1
+            } else if case .docComment = current.kind {
+                let (tags, _) = try parseDocTags()
+                if let tag = tags.first {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "tag '@\(tag.name)' can only annotate a declaration; "
+                            + "put it in a doc comment immediately above the "
+                            + "action or predicate"
+                    )
+                }
             } else {
                 statements.append(try parseStatement())
             }
