@@ -4470,6 +4470,27 @@ func evaluate(
             }
             return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
         }
+        // Seq(S) is infinite: membership is decided elementwise.
+        if case .functionCall(let name, let arguments) = right.kind,
+           name == "Seq", arguments.count == 1,
+           operators[name] == nil {
+            let member: Bool
+            if case .array(let sequence) = element {
+                let elementDomain = try setElements(
+                    of: evaluate(
+                        arguments[0].value, environment: environment,
+                        operators: operators, depth: depth
+                    ),
+                    context: "Seq element set"
+                )
+                member = sequence.allSatisfy { item in
+                    elementDomain.contains { valuesEqual($0, item) }
+                }
+            } else {
+                member = false
+            }
+            return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
+        }
         let elements = try setElements(
             of: evaluate(right, environment: environment, operators: operators, depth: depth),
             context: "'\\in' right operand"

@@ -209,6 +209,18 @@ private struct TLALexer {
                 tokens.append(token(.symbol(name)))
                 continue
             }
+            if character == "-", peek(1) == ">" {
+                advance()
+                advance()
+                tokens.append(token(.symbol("->")))
+                continue
+            }
+            if character == "=", peek(1) == ">" {
+                advance()
+                advance()
+                tokens.append(token(.symbol("=>")))
+                continue
+            }
             // Runs of - or =: ---- (module rule) and ==== (end) versus
             // the - and == operators.
             if character == "-" || character == "=" {
@@ -245,14 +257,14 @@ private struct TLALexer {
                 tokens.append(token(.symbol(three)))
                 continue
             }
-            if ["=>", "~>", "..", "->", "<<", ">>", "[]", "/\\", "\\/",
+            if ["=>", "~>", "..", "->", "<<", ">>", "[]", "<>", "/\\", "\\/",
                 "<=", ">=", "/="].contains(two) {
                 advance()
                 advance()
                 tokens.append(token(.symbol(two)))
                 continue
             }
-            if "<>+-*%^()[]{},:;.'!@~|#_".contains(character) {
+            if "<>+-*%^()[]{},:;.'!@~|#_\\".contains(character) {
                 advance()
                 tokens.append(token(.symbol(String(character))))
                 continue
@@ -497,6 +509,7 @@ struct TLAParser {
         "..": (.range, 5, false),
         "\\cup": (.union, 6, false),
         "\\cap": (.intersect, 6, false),
+        "\\": (.setMinus, 6, false),
         "\\X": (.product, 6, false),
         "\\o": (.concat, 6, false),
         "+": (.add, 7, false),
@@ -894,6 +907,9 @@ struct TLAParser {
                 )
             }
             return Expr(.identifier(name), line: token.line)
+        case .symbol("@"):
+            advance()
+            return Expr(.identifier("@"), line: token.line)
         case .symbol("("):
             advance()
             let inner = try parseExpr(minPrecedence: 0, bullet: nil)
