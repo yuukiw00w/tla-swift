@@ -201,9 +201,41 @@ instead of TLC's seeded RNG, `TLCFP` is a value-only fingerprint
 without TLC's exact polynomial or pinned values, and the
 `BagOfAll` TLC bug the corpus itself flags as wrong is not
 reproduced (that test counts as a verdict difference here).
-Largest remaining gaps: `Nat`/`Int`/`Seq(S)` as values,
+Largest remaining gaps then: `Nat`/`Int`/`Seq(S)` as values,
 invariant verdict differences, `ALIAS`/`VIEW`/`SYMMETRY`,
 Toolbox/Reals, and harness `args:`/`includes:` support.
+
+The sixteenth slice (2026-12-21) closed the first two as far as
+they were one cause: infinite sets are symbolic values with TLC's
+overridden-value equality, membership, and inclusion, and the
+checker evaluates invariants, constraints, and deadlock in TLC's
+order (invariant on every generated state before constraints
+exclude it, excluded states not distinct, state constraint before
+action constraint, excluded successors not deadlock). Same
+batches, before and after:
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 39/54 (72.2%) | 41/54 (75.9%) |
+| 180 (standard) | 52/69 (75.4%) | 52/69 (75.4%) |
+| 180 (checker) | 33/57 (57.9%) | 35/57 (61.4%) |
+| 180 total | 124/180 (68.9%) | 128/180 (71.1%) |
+| 900 (expressions) | 207/270 (76.7%) | 214/270 (79.3%) |
+| 900 (standard) | 234/346 (67.6%) | 245/346 (70.8%) |
+| 900 (checker) | 163/284 (57.4%) | 168/284 (59.2%) |
+| 900 total | 604/900 (67.1%) | 627/900 (69.7%) |
+
+Harness skips unchanged (18 and 106); no previously matching test
+regressed (23 new matches in the 900 batch). Failure categories
+after, 900 batch: 74 verdict difference (97 before), 57
+parser/semantic gap, 35 unsupported feature, 1 timeout, plus the
+harness skips. Semantics and the one deliberate deviation (no
+invariant recheck for a successor already in the graph) are
+recorded in docs/modeling.md. Largest remaining gaps: the rest of
+the verdict differences (evaluation-failure vs
+safety-violation/success shapes), `ALIAS`/`VIEW`/`SYMMETRY`,
+Toolbox/Reals, infix operator definitions, and harness
+`args:`/`includes:` support.
 
 What the eleventh slice fixed, each pinned by a derived test in
 `CorpusSliceTests`: the TLC function operators `:>` and `@@` (and

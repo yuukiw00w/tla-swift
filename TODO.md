@@ -514,15 +514,28 @@ domain-inference scope and caps).
       to 124/180 (68.9%), 900 tests 482/900 (53.6%) to 604/900
       (67.1%), standard 133/346 to 234/346, no regressions.
       Recorded in Conformance/README.md
-- [ ] Next corpus gaps, re-ranked by the 900-test batch: `Nat` /
-      `Int` / `Seq(S)` as values (infinite-set value semantics,
-      ~13 verdict differences), invariant verdict differences (29
-      at one state), `.cfg` `ALIAS` / `VIEW` / `SYMMETRY`, Toolbox /
-      Reals modules, infix operator definitions and other
-      unknown-operator shapes, recursive function definitions, TLC
-      laziness and 32-bit overflow / value-ordering quirks, the
-      other four expression contexts, harness `args:`/`includes:`
-      support
+- [x] Infinite sets as values (sixteenth slice): `Nat` / `Int` /
+      `STRING` / `Seq(S)` and structural sets over them are symbolic
+      values with TLC's overridden-value equality (only within a
+      kind), membership/inclusion without enumeration, finite-side
+      intersect/difference, and fingerprint failure for a state
+      containing one. Checker order matches TLC: invariants are
+      checked on generated initial/successor states before
+      constraints exclude them, excluded states are not distinct,
+      state constraint runs before action constraint, and excluded
+      successors are not deadlock. Corpus remeasured: 180 tests
+      124/180 (68.9%) to 128/180 (71.1%), 900 tests 604/900 (67.1%)
+      to 627/900 (69.7%), verdict differences 97 to 74, no
+      regressions. Recorded in Conformance/README.md and
+      docs/modeling.md
+- [ ] Next corpus gaps, re-ranked by the 900-test batch: invariant
+      verdict differences (74 remain, mostly evaluation-failure vs
+      safety-violation/success shapes), `.cfg` `ALIAS` / `VIEW` /
+      `SYMMETRY`, Toolbox / Reals modules, infix operator
+      definitions and other unknown-operator shapes, recursive
+      function definitions, TLC laziness and 32-bit overflow /
+      value-ordering quirks, the other four expression contexts,
+      harness `args:`/`includes:` support (102 of 106 skips)
 - [x] Verify the thirteenth slice on macOS (bundle sync; the
       `String.contains` macOS 13 availability fix is in), together
       with the ninth to twelfth slices' owed verification

@@ -663,8 +663,8 @@ Design decisions:
 - **Standard modules** Integers, Naturals, Sequences, FiniteSets,
   and TLC are built in (`Len`, `Head`, `Tail`, `Append`, `SubSeq`,
   `Cardinality`, `IsFiniteSet`, `PrintT`, `Assert`, `BOOLEAN`).
-  `Nat`, `Int`, `STRING`, and `Seq(S)` work in membership position
-  only; enumerating them is a clear error. Other `EXTENDS`,
+  `Nat`, `Int`, `STRING`, and `Seq(S)` are values (sixteenth
+  slice, below); enumerating them is a clear error. Other `EXTENDS`,
   `INSTANCE`, and theorems/proofs are errors. There is no level
   checking: a primed variable in an invariant evaluates against the
   same state instead of being rejected, which is a known gap.
@@ -734,3 +734,58 @@ committed as touched). The API stays synchronous, errors
 propagate unchanged, and the run-global TLC lock is taken inside
 the worker, so concurrent checks serialise as before. Regression
 tests (`StackTests`) pin depths that crashed the old code.
+
+## Infinite sets as values; invariant/constraint order (sixteenth slice)
+
+`Nat`, `Int`, `STRING`, `Seq(S)`, and structural sets over them
+(`SUBSET S`, `[S -> T]`, record sets, `\X`, `\cup`, `\cap`, `\`,
+`UNION`) are symbolic values (`Value.infiniteSet`), following TLC's
+overridden-value semantics as the corpus pins it:
+
+- **Equality only within a kind.** `Nat = Nat`, `Nat # Int`,
+  `Seq({1}) = Seq({1})`, and `[Nat -> Nat] = [Nat -> Nat]` decide
+  by parts; `Seq({1}) = Nat`, `Seq({1}) = {}`, and `Nat = 1` are
+  evaluation failures. `Seq({})` is the finite `{<<>>}`; `[{} -> T]`
+  is the singleton empty function and `[S -> {}]` is empty, even
+  over `Nat`. In canonical set order `Nat` sorts before `Int`
+  (`CHOOSE s \in {Int, Nat} : TRUE` is `Nat`).
+- **Membership and inclusion without enumeration**, including
+  through a variable holding an infinite set. A wrong-typed element
+  (`"a" \in Nat`, `TRUE \in Int`, `1 \in STRING`) is an evaluation
+  failure, as in TLC; a model value is simply not a member. Union
+  membership consults an enumerated side first, so
+  `1 \in Nat \cup {"a"}` fails on the string. Intersection and
+  difference with a finite side enumerate that side
+  (`Nat \cap {1, 2}` is `{1, 2}`, `Nat \ Nat` is `{}`).
+  `Cardinality` of an infinite set fails; `IsFiniteSet` decides by
+  value. Inclusion shapes TLC does not decide structurally are
+  reported as not included rather than guessed — a deviation risk
+  the corpus batch measures.
+- **A state containing an infinite set cannot be fingerprinted**:
+  `Init == x = Nat` and `Next == x' = Nat` are evaluation
+  failures, as in TLC, including nested (`x = {Nat}`).
+
+Checker evaluation order now matches TLC's, which the corpus
+constraint cases pin down:
+
+- **Invariants are checked on every generated state**, initial or
+  successor, *before* state/action constraints exclude it. A
+  constraint therefore does not shield an invariant: with
+  `CONSTRAINT count < 3` and invariant `count # 3`, the generated
+  `count = 3` successor violates. (This changed three earlier
+  tests that encoded the opposite order.)
+- **Excluded states are not distinct states**: an initial state a
+  constraint excludes is invariant-checked but never added or
+  counted; if all are excluded the search ends with 0 distinct.
+- **State constraint before action constraint**: a false state
+  constraint means the action constraint is not evaluated.
+- **Excluded successors are not deadlock**: generating a successor
+  that a constraint then excludes still counts as an enabled step
+  for deadlock (but not for fairness or `@always`, which see only
+  steps of the searched model).
+- An invariant reading `TLCGet("level")` sees the generated
+  state's level. One deliberate deviation: a successor already in
+  the graph is not invariant-rechecked (it passed when first
+  generated), where TLC rechecks excluded states it regenerates —
+  observable only through side effects such as `PrintT`, and kept
+  for benchmark performance.
