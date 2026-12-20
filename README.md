@@ -102,13 +102,14 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 
 ```shell
 swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
+swift run tla lint [-config FILE] <file.swift|file.tla>
 swift run tla --help
 ```
 
 | Exit code | Meaning |
 |---|---|
 | 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound (a temporal property left undecided by the bound says so) |
-| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed |
+| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed. For `lint`, at least one warning was printed |
 | 2 | Usage, file, parse, or semantic error |
 
 The checker is **bounded**: it explores at most `--max-states` distinct
@@ -119,6 +120,45 @@ Unlike tla-ts, there is no TLAPM reimplementation yet, so proofs are
 not supported. Temporal properties and liveness are checked over the
 explored state graph (see below). A `.tla` module can also be checked
 directly (see "TLA+ input" below).
+
+### Lint
+
+`tla lint <file>` statically reports model smells that are
+decidable without exploring the state space. (The tla-ts
+lint-plugin is a code-style plugin for that repository's own
+TypeScript; this is the model-file analogue.) Rules are
+deliberately conservative — each fires only on a shape that is
+a mistake or dead weight in essentially every model containing
+it, so there are no suppressions to configure:
+
+- `no-invariant` — nothing is checked: no invariant, temporal
+  or action property, or refinement
+- `liveness-without-fairness` — a temporal property with no
+  `@fair` / `@strongFair` action, so stuttering forever is legal
+- `no-actions` — state but no actions, so nothing moves
+- `unused-variable` / `unused-constant` / `unused-helper` /
+  `unused-parameter` — declared but never read or called
+- `never-assigned-variable` — read, but no action assigns it;
+  a constant in effect
+- `stuttering-action` — assigns nothing on any path
+- `never-enabled-action` — a literally false guard on every path
+- `wide-parameter-bounds` — over 10,000 argument combinations
+  enumerated per step
+- `duplicate-action-path` — two paths assign identically
+- `trivial-invariant` — literally `true`
+
+Output is one `file:line: warning: [rule] message` per finding;
+exit 0 when clean, 1 with warnings, 2 on a parse or semantic
+error. `.tla` input gets the subset whose shapes the lowering
+preserves (TLA+ definitions all lower to helper operators, so
+the unused-helper/constant/parameter, wide-bounds, and
+duplicate-path rules are Swift-input only). The library entry
+points are `lint(source:moduleName:)` and
+`lintTLA(source:config:)`, returning `[LintDiagnostic]`.
+`Examples/job.swift` trips `liveness-without-fairness` on
+purpose — that is the example's point — and
+`Examples/view-nonce.swift` trips `unused-variable` for the
+nonce the view projects away.
 
 ## Temporal properties
 
@@ -521,8 +561,9 @@ counts in the regular test run; the full models are opt-in
 tla-ts's wider conformance corpus (not vendored; the harness in
 [Conformance/run_corpus.py](Conformance/run_corpus.py) takes an
 external checkout), a 900-test batch over expressions / standard /
-checker currently matches the declared outcome on 889 tests
-(98.8%, no skips) and a wider 3000-test batch on 2841 (94.7%);
+checker currently matches the declared outcome on 893 tests
+(99.2%, no skips), and the full eligible corpus of 3280 tests
+on 3244 (98.9%);
 the ranked gaps are recorded in
 [Conformance/README.md](Conformance/README.md).
 
@@ -572,8 +613,18 @@ swift test
 swift run tla Examples/counter.swift
 ```
 
-Swift 6 language mode, warnings treated as errors, no external
-dependencies.
+Swift 6 language mode, warnings treated as errors. The only
+external dependency is swift-syntax (pinned to the toolchain's
+major version), used by the macro plugin alone.
+
+CI is prepared in
+[.github/workflows/ci.yml](.github/workflows/ci.yml): `swift
+test` on Linux (the `swift:6.4` container) and macOS, plus a
+Linux release build with CLI smoke checks (check and lint exit
+codes on the examples). The workflow's YAML and its Linux
+commands are validated locally; it has not run on GitHub yet —
+the repository does not exist there — and the macOS job's
+toolchain setup in particular is unverified.
 
 ## Credit and license
 

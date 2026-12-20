@@ -1119,3 +1119,42 @@ then implement smallest-first:
       unchanged at 893/900 (99.2%), and identical at
       `-workers 4` through the harness; macOS pending (Mac
       unreachable; slices 20-28 await macOS verification)
+
+## Twenty-ninth slice: CI and lint
+
+- [x] Surveyed the original: tla-ts's lint-plugin is a
+      code-style plugin for that repository's own TypeScript
+      (no-mocks, no-module-state, ...), not a model linter, and
+      its CI is plan/checks/tests/conformance-shards on Ubuntu.
+      The Swift analogues are a model linter and a
+      Linux+macOS test workflow
+- [x] `tla lint <file.swift|file.tla>` and library
+      `lint(source:moduleName:)` / `lintTLA(source:config:)`
+      over the analysed model, conservative rules with no
+      suppressions: no-invariant, liveness-without-fairness,
+      no-actions, unused-variable / -constant / -helper /
+      -parameter, never-assigned-variable, stuttering-action,
+      never-enabled-action (literally false guard),
+      wide-parameter-bounds (>10,000 argument combinations),
+      duplicate-action-path, trivial-invariant. Output
+      `file:line: warning: [rule] message`; exit 0 clean,
+      1 warnings, 2 parse/semantic error. `.tla` input gets
+      the subset whose shapes lowering preserves (definitions
+      lower to helper operators, so unused-helper/-constant/
+      -parameter, wide-bounds, and duplicate-path are
+      Swift-input only). Slice29Tests, 16 tests; every Swift
+      example lints clean except job.swift
+      (liveness-without-fairness, the example's point) and
+      view-nonce.swift (the projected-away nonce is unread)
+- [x] GitHub Actions workflow (.github/workflows/ci.yml):
+      push-to-main / pull-request, concurrency-cancelled,
+      `swift test` on Linux (swift:6.4 container) and macOS
+      (setup-swift 6.4), plus a Linux release build with CLI
+      smoke checks pinning check/lint exit codes on the
+      examples. YAML validated locally and the Linux commands
+      run locally; the workflow has not run on GitHub (the
+      repository does not exist there yet) and the macOS job's
+      toolchain setup is unverified
+- [x] Verify on Linux (481 tests green); corpus 900 batch
+      unchanged at 893/900 (99.2%); macOS pending (Mac
+      unreachable; slices 20-29 await macOS verification)
