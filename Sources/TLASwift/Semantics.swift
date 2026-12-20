@@ -3014,13 +3014,14 @@ func substituting(
             line: expression.line
         )
     case .quantified(let isUniversal, let binders, let body):
-        let shadowed = Set(binders.map(\.name))
+        let shadowed = Set(binders.flatMap(\.boundNames))
         return Expr(.quantified(
             isUniversal: isUniversal,
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming)
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming),
+                    tupleNames: $0.tupleNames
                 )
             },
             body: substituting(
@@ -3029,25 +3030,27 @@ func substituting(
             )
         ), line: expression.line)
     case .setBuilder(let element, let binders, let predicate):
-        let shadowed = Set(binders.map(\.name))
+        let shadowed = Set(binders.flatMap(\.boundNames))
         let inner = assignments.filter { !shadowed.contains($0.name) }
         return Expr(.setBuilder(
             element: substituting(element, assignments: inner, renaming: renaming),
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming)
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming),
+                    tupleNames: $0.tupleNames
                 )
             },
             predicate: predicate.map { substituting($0, assignments: inner, renaming: renaming) }
         ), line: expression.line)
     case .functionConstructor(let binders, let body):
-        let shadowed = Set(binders.map(\.name))
+        let shadowed = Set(binders.flatMap(\.boundNames))
         return Expr(.functionConstructor(
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming)
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming),
+                    tupleNames: $0.tupleNames
                 )
             },
             body: substituting(
@@ -3095,7 +3098,8 @@ func substituting(
         return Expr(.choose(
             binder: TLABinder(
                 name: binder.name,
-                domain: substituting(binder.domain, assignments: assignments, renaming: renaming)
+                domain: substituting(binder.domain, assignments: assignments, renaming: renaming),
+                tupleNames: binder.tupleNames
             ),
             body: substituting(
                 body,
@@ -5266,6 +5270,12 @@ private func evaluateUnary(
             }) {
                 return .infiniteSet(.product(domains))
             }
+            // A multi-bound constructor over finite domains is
+            // built eagerly in TLC, so DOMAIN still evaluates the
+            // body (a div-by-zero there fails).
+            _ = try evaluate(
+                constructor, environment: environment,
+                operators: operators, depth: depth, variables: variables)
             var tuples: [[Value]] = [[]]
             for domain in domains {
                 let elements = try setElements(
@@ -6476,7 +6486,12 @@ func cardinalityOfSetExpression(
                 depth: depth, variables: variables) else {
             return nil
         }
-        return max(0, highValue - lowValue + 1)
+        let size = highValue - lowValue + 1
+        guard size <= Int(Int32.max) else {
+            throw TLAError.evaluation(
+                message: "Overflow when computing the number of elements")
+        }
+        return max(0, size)
     case .binary(.product, let left, let right):
         var product = try count(of: left)
         if product == 0 { return 0 }

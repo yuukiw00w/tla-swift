@@ -547,7 +547,15 @@ private struct TLALowering {
         let (initExpr, nextExpr) = try resolveSpec()
         let initialStates = try solveInit(initExpr)
         var actions: [AnalyzedAction]
-        if case .literal(.bool(false)) = nextExpr.kind {
+        if case .trap(let marker) = nextExpr.kind, marker == "no-box-spec" {
+            guard initialStates.isEmpty else {
+                throw semanticError(
+                    "the specification has no next-state relation "
+                        + "(no [][Next]_vars conjunct)",
+                    line: nextExpr.line)
+            }
+            actions = []
+        } else if case .literal(.bool(false)) = nextExpr.kind {
             actions = []
         } else {
             actions = try extractActions(nextExpr)
@@ -1564,6 +1572,12 @@ private struct TLALowering {
                     ))
                 }
             case .always, .eventually, .leadsTo:
+                if containsPrime(conjunct) {
+                    throw semanticError(
+                        "a temporal conjunct in Spec mentions primed "
+                            + "variables outside an [A]_vars form",
+                        line: conjunct.line)
+                }
                 specProperties.append((
                     name: uniqueName("SpecProperty"), body: conjunct
                 ))
@@ -1591,10 +1605,11 @@ private struct TLALowering {
                 line: specDefinition.line
             )
         }
-        // A Spec with no box is just an initial predicate; the
-        // queue drains and the run succeeds, as in TLC.
+        // A Spec with no box: TLC computes initial states first
+        // (none means success with an empty queue), then refuses
+        // the missing next-state relation as a config error.
         return (initExpr, nextExpr
-            ?? Expr(.literal(.bool(false)), line: specDefinition.line))
+            ?? Expr(.trap("no-box-spec"), line: specDefinition.line))
     }
 
     func fairnessActionName(_ action: Expr) throws(TLAError) -> String {
@@ -2125,6 +2140,18 @@ private struct TLALowering {
            case .functionConstructor(let binders, let body)
                = definition.body.kind,
            binders.count == 1 {
+            if let keyValue = try? evaluate(
+                key, environment: constantValues,
+                operators: definitionOperators()),
+               let member = try? isMember(
+                keyValue, ofSetExpression: binders[0].domain,
+                environment: constantValues,
+                operators: definitionOperators(), depth: 0),
+               !member {
+                throw semanticError(
+                    "function applied outside its domain at \(keyValue)",
+                    line: conjunct.line)
+            }
             expanded = substituting(body, assignments: [
                 (name: binders[0].name, value: key),
             ])
@@ -2184,17 +2211,35 @@ private struct TLALowering {
             // matching arm means no successor, not an unconstrained
             // one.
             if case .trap = elseExpr.kind {
-                return try processConjuncts(
+                let matched = try processConjuncts(
                     [condition] + flatten(thenExpr, operator: .and),
                     into: builders
                 )
+                // No true guard is an evaluation failure at that
+                // state, with the trace leading there.
+                let crashed = builders.map { builder in
+                    var builder = builder
+                    builder.guards.append(negated(condition))
+                    builder.unchanged.formUnion(module.variables)
+                    builder.primeConstraints.append(elseExpr)
+                    return builder
+                }
+                return matched + crashed
             }
             if case .trap = thenExpr.kind {
-                return try processConjuncts(
+                let matched = try processConjuncts(
                     [negated(condition)]
                         + flatten(elseExpr, operator: .and),
                     into: builders
                 )
+                let crashed = builders.map { builder in
+                    var builder = builder
+                    builder.guards.append(condition)
+                    builder.unchanged.formUnion(module.variables)
+                    builder.primeConstraints.append(thenExpr)
+                    return builder
+                }
+                return matched + crashed
             }
             let thenBuilders = try processConjuncts(
                 [condition] + flatten(thenExpr, operator: .and),
