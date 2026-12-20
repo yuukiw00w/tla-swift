@@ -389,7 +389,10 @@ TODO items below.
       the same verdict and explored-state count as the Swift source
 - [x] Hand-written example (two-phase commit, reduced) with .cfg,
       fixed in tests; README / modeling updates, SANY diagnostic
-      differences noted; verify on Linux and macOS
+      differences noted; verified on Linux (194 tests)
+- [ ] Verify the ninth slice on macOS (build Mac unreachable over
+      Tailscale on 2026-12-20 late evening; sync and `swift test`
+      plus the .tla CLI check still owed)
 
 ## Future frontends over the same IR (not this slice)
 
