@@ -29,6 +29,10 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
     /// A set, in canonical order so state equality does not depend on
     /// insertion order. Printed Swift-like: `[.a, .b]`.
     case set([Value])
+    /// A TLA+ model value, from a `.cfg` constant assignment such as
+    /// `CONSTANTS Null = Null` or `RM = {rm1, rm2}`. Distinct from the
+    /// string of the same spelling, as in TLC.
+    case modelValue(String)
 
     public var description: String {
         switch self {
@@ -44,6 +48,8 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
             return wrapped.map { "\($0)" } ?? "nil"
         case .array(let elements), .set(let elements):
             return "[\(elements.map { "\($0)" }.joined(separator: ", "))]"
+        case .modelValue(let name):
+            return name
         }
     }
 }

@@ -40,6 +40,12 @@ struct AnalyzedParameter: Equatable, Sendable {
     let name: String
     let type: ValueType
     let line: Int
+    /// An explicit finite domain, from a TLA+ action's
+    /// `\E x \in S : ...` binder. The Swift frontend leaves this nil
+    /// and the domain comes from the type (the tla-ts bounds).
+    var domainOverride: [Value]?
+
+    var domain: [Value] { domainOverride ?? type.domain }
 }
 
 enum Fairness: Equatable, Sendable {
@@ -999,6 +1005,8 @@ private func rewritingBeforeAccesses(
             }), line: expression.line)
         case .identifier:
             return expression
+        case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+            return expression
         }
     }
     func rewriteBody(_ statements: [Stmt]) throws(TLAError) -> [Stmt] {
@@ -1183,6 +1191,60 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
         collectNames(in: base, calls: &calls, identifiers: &identifiers)
         collectNames(in: key, calls: &calls, identifiers: &identifiers)
         collectNames(in: value, calls: &calls, identifiers: &identifiers)
+    case .quantified(_, let binders, let body),
+         .functionConstructor(let binders, let body):
+        for binder in binders {
+            collectNames(in: binder.domain, calls: &calls, identifiers: &identifiers)
+        }
+        collectNames(in: body, calls: &calls, identifiers: &identifiers)
+    case .setBuilder(let element, let binders, let predicate):
+        collectNames(in: element, calls: &calls, identifiers: &identifiers)
+        for binder in binders {
+            collectNames(in: binder.domain, calls: &calls, identifiers: &identifiers)
+        }
+        if let predicate {
+            collectNames(in: predicate, calls: &calls, identifiers: &identifiers)
+        }
+    case .functionSet(let domain, let codomain), .leadsTo(let domain, let codomain):
+        collectNames(in: domain, calls: &calls, identifiers: &identifiers)
+        collectNames(in: codomain, calls: &calls, identifiers: &identifiers)
+    case .recordSet(let fields):
+        for field in fields {
+            collectNames(in: field.domain, calls: &calls, identifiers: &identifiers)
+        }
+    case .except(let base, let updates):
+        collectNames(in: base, calls: &calls, identifiers: &identifiers)
+        for update in updates {
+            for component in update.path {
+                if case .key(let key) = component {
+                    collectNames(in: key, calls: &calls, identifiers: &identifiers)
+                }
+            }
+            collectNames(in: update.value, calls: &calls, identifiers: &identifiers)
+        }
+    case .tlaIndex(let base, let key):
+        collectNames(in: base, calls: &calls, identifiers: &identifiers)
+        collectNames(in: key, calls: &calls, identifiers: &identifiers)
+    case .choose(let binder, let body):
+        collectNames(in: binder.domain, calls: &calls, identifiers: &identifiers)
+        collectNames(in: body, calls: &calls, identifiers: &identifiers)
+    case .letIn(let bindings, let body):
+        for binding in bindings {
+            collectNames(in: binding.value, calls: &calls, identifiers: &identifiers)
+        }
+        collectNames(in: body, calls: &calls, identifiers: &identifiers)
+    case .prime(let inner), .unchanged(let inner), .always(let inner),
+         .eventually(let inner):
+        collectNames(in: inner, calls: &calls, identifiers: &identifiers)
+    case .actionBox(let body, let subscriptExpression, _),
+         .actionDiamond(let body, let subscriptExpression):
+        collectNames(in: body, calls: &calls, identifiers: &identifiers)
+        collectNames(in: subscriptExpression, calls: &calls, identifiers: &identifiers)
+    case .fairness(_, let subscriptExpression, let action):
+        collectNames(in: subscriptExpression, calls: &calls, identifiers: &identifiers)
+        collectNames(in: action, calls: &calls, identifiers: &identifiers)
+    case .trap:
+        break
     }
 }
 
@@ -2607,7 +2669,8 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
     case .memberAccess, .unary, .binary, .dictionaryLiteral, .index,
          .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap,
          .arrayLiteral, .setLiteral, .member, .call, .append, .tail,
-         .arrayUpdate, .setInsert, .setRemove, .conditional, .functionCall:
+         .arrayUpdate, .setInsert, .setRemove, .conditional, .functionCall,
+         .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
         throw TLAError.semantic(
             line: pattern.line,
             message: "switch patterns must be literals, enum cases, or constants"
@@ -2762,6 +2825,150 @@ func substituting(_ expression: Expr, assignments: [(name: String, value: Expr)]
             ),
             line: expression.line
         )
+    case .quantified(let isUniversal, let binders, let body):
+        let shadowed = Set(binders.map(\.name))
+        return Expr(.quantified(
+            isUniversal: isUniversal,
+            binders: binders.map {
+                TLABinder(
+                    name: $0.name,
+                    domain: substituting($0.domain, assignments: assignments)
+                )
+            },
+            body: substituting(
+                body,
+                assignments: assignments.filter { !shadowed.contains($0.name) }
+            )
+        ), line: expression.line)
+    case .setBuilder(let element, let binders, let predicate):
+        let shadowed = Set(binders.map(\.name))
+        let inner = assignments.filter { !shadowed.contains($0.name) }
+        return Expr(.setBuilder(
+            element: substituting(element, assignments: inner),
+            binders: binders.map {
+                TLABinder(
+                    name: $0.name,
+                    domain: substituting($0.domain, assignments: assignments)
+                )
+            },
+            predicate: predicate.map { substituting($0, assignments: inner) }
+        ), line: expression.line)
+    case .functionConstructor(let binders, let body):
+        let shadowed = Set(binders.map(\.name))
+        return Expr(.functionConstructor(
+            binders: binders.map {
+                TLABinder(
+                    name: $0.name,
+                    domain: substituting($0.domain, assignments: assignments)
+                )
+            },
+            body: substituting(
+                body,
+                assignments: assignments.filter { !shadowed.contains($0.name) }
+            )
+        ), line: expression.line)
+    case .functionSet(let domain, let codomain):
+        return Expr(.functionSet(
+            domain: substituting(domain, assignments: assignments),
+            codomain: substituting(codomain, assignments: assignments)
+        ), line: expression.line)
+    case .recordSet(let fields):
+        return Expr(.recordSet(fields: fields.map {
+            TLARecordField(
+                name: $0.name,
+                domain: substituting($0.domain, assignments: assignments)
+            )
+        }), line: expression.line)
+    case .except(let base, let updates):
+        return Expr(.except(
+            base: substituting(base, assignments: assignments),
+            updates: updates.map { update in
+                TLAExceptUpdate(
+                    path: update.path.map { component in
+                        switch component {
+                        case .key(let key):
+                            return .key(substituting(key, assignments: assignments))
+                        case .field:
+                            return component
+                        }
+                    },
+                    // `@` is not an assignable name; substitution of
+                    // other names inside the value is still right.
+                    value: substituting(update.value, assignments: assignments)
+                )
+            }
+        ), line: expression.line)
+    case .tlaIndex(let base, let key):
+        return Expr(.tlaIndex(
+            base: substituting(base, assignments: assignments),
+            key: substituting(key, assignments: assignments)
+        ), line: expression.line)
+    case .choose(let binder, let body):
+        return Expr(.choose(
+            binder: TLABinder(
+                name: binder.name,
+                domain: substituting(binder.domain, assignments: assignments)
+            ),
+            body: substituting(
+                body,
+                assignments: assignments.filter { $0.name != binder.name }
+            )
+        ), line: expression.line)
+    case .letIn(let bindings, let body):
+        let shadowed = Set(bindings.map(\.name))
+        return Expr(.letIn(
+            bindings: bindings.map { binding in
+                TLALetBinding(
+                    name: binding.name,
+                    parameters: binding.parameters,
+                    value: substituting(
+                        binding.value,
+                        assignments: assignments.filter {
+                            !shadowed.contains($0.name)
+                                && !binding.parameters.contains($0.name)
+                        }
+                    )
+                )
+            },
+            body: substituting(
+                body,
+                assignments: assignments.filter { !shadowed.contains($0.name) }
+            )
+        ), line: expression.line)
+    case .prime(let inner):
+        return Expr(.prime(substituting(inner, assignments: assignments)), line: expression.line)
+    case .unchanged(let inner):
+        return Expr(
+            .unchanged(substituting(inner, assignments: assignments)), line: expression.line
+        )
+    case .always(let inner):
+        return Expr(.always(substituting(inner, assignments: assignments)), line: expression.line)
+    case .eventually(let inner):
+        return Expr(
+            .eventually(substituting(inner, assignments: assignments)), line: expression.line
+        )
+    case .leadsTo(let left, let right):
+        return Expr(.leadsTo(
+            substituting(left, assignments: assignments),
+            substituting(right, assignments: assignments)
+        ), line: expression.line)
+    case .actionBox(let body, let subscriptExpression, let isAlways):
+        return Expr(.actionBox(
+            body: substituting(body, assignments: assignments),
+            subscript: subscriptExpression, isAlways: isAlways
+        ), line: expression.line)
+    case .actionDiamond(let body, let subscriptExpression):
+        return Expr(.actionDiamond(
+            body: substituting(body, assignments: assignments),
+            subscript: subscriptExpression
+        ), line: expression.line)
+    case .fairness(let isStrong, let subscriptExpression, let action):
+        return Expr(.fairness(
+            isStrong: isStrong, subscript: subscriptExpression,
+            action: substituting(action, assignments: assignments)
+        ), line: expression.line)
+    case .trap:
+        return expression
     }
 }
 
@@ -2798,6 +3005,10 @@ func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
         return .array(element: elements.first.map { valueType(of: $0, enums: enums) } ?? .int)
     case .set(let elements):
         return .set(element: elements.first.map { valueType(of: $0, enums: enums) } ?? .int)
+    case .modelValue:
+        // A TLA+ model value has no Swift type; .string is a dummy
+        // that only the TLA+ frontend's dummy types ever see.
+        return .string
     }
 }
 
@@ -3305,6 +3516,8 @@ func resolveEnumLiterals(
         return Expr(.unary(.not, try resolve(inner, .bool)), line: expression.line)
     case .unary(.negate, let inner):
         return Expr(.unary(.negate, try resolve(inner, .int)), line: expression.line)
+    case .unary(.domain, _), .unary(.subset, _), .unary(.unionSet, _):
+        return expression
     case .binary(let binaryOperator, let left, let right):
         switch binaryOperator {
         case .and, .or:
@@ -3331,7 +3544,16 @@ func resolveEnumLiterals(
                 .binary(binaryOperator, try resolve(left, .int), try resolve(right, .int)),
                 line: expression.line
             )
+        case .implies, .iff, .membership, .notMembership, .subsetEq,
+             .union, .intersect, .setMinus, .range, .product, .concat,
+             .tlaDivide, .tlaRemainder:
+            return Expr(
+                .binary(binaryOperator, try resolve(left, nil), try resolve(right, nil)),
+                line: expression.line
+            )
         }
+    case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+        return expression
     }
 }
 
@@ -3762,7 +3984,18 @@ func inferType(
                 )
             }
             return .bool
+        case .implies, .iff, .membership, .notMembership, .subsetEq:
+            return .bool
+        case .tlaDivide, .tlaRemainder:
+            try require(.int, "\\div")
+            return .int
+        case .union, .intersect, .setMinus, .range, .product, .concat:
+            return leftType
         }
+    case .unary(.domain, _), .unary(.subset, _), .unary(.unionSet, _):
+        return nil
+    case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+        return nil
     }
 }
 
@@ -3944,7 +4177,12 @@ func evaluate(
         )
     case .functionCall(let name, let arguments):
         guard let analyzedOperator = operators[name] else {
-            throw TLAError.evaluation(message: "unknown function '\(name)'")
+            // Standard-module operators (Sequences, FiniteSets, TLC)
+            // from the TLA+ frontend.
+            return try evaluateBuiltin(
+                name: name, arguments: arguments.map(\.value),
+                environment: environment, operators: operators, depth: depth
+            )
         }
         guard depth < 100 else {
             throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
@@ -3966,6 +4204,214 @@ func evaluate(
             ),
             as: analyzedOperator.returnType
         )
+    case .quantified(let isUniversal, let binders, let body):
+        for binding in try binderCombinations(
+            binders, environment: environment, operators: operators, depth: depth
+        ) {
+            var inner = environment
+            for (name, value) in binding { inner[name] = value }
+            let value = try evaluate(
+                body, environment: inner, operators: operators, depth: depth
+            )
+            guard case .bool(let holds) = value else {
+                throw TLAError.evaluation(
+                    message: "quantifier body did not evaluate to Bool"
+                )
+            }
+            if isUniversal, !holds { return .bool(false) }
+            if !isUniversal, holds { return .bool(true) }
+        }
+        return .bool(isUniversal)
+    case .setBuilder(let element, let binders, let predicate):
+        var elements: [Value] = []
+        for binding in try binderCombinations(
+            binders, environment: environment, operators: operators, depth: depth
+        ) {
+            var inner = environment
+            for (name, value) in binding { inner[name] = value }
+            if let predicate {
+                let value = try evaluate(
+                    predicate, environment: inner, operators: operators, depth: depth
+                )
+                guard case .bool(let holds) = value else {
+                    throw TLAError.evaluation(
+                        message: "set-builder predicate did not evaluate to Bool"
+                    )
+                }
+                guard holds else { continue }
+            }
+            elements.append(try evaluate(
+                element, environment: inner, operators: operators, depth: depth
+            ))
+            guard elements.count <= 100_000 else {
+                throw TLAError.evaluation(message: "set builder is too large to enumerate")
+            }
+        }
+        return .set(canonicalSetElements(elements))
+    case .functionConstructor(let binders, let body):
+        var entries: [DictionaryEntry] = []
+        for binding in try binderCombinations(
+            binders, environment: environment, operators: operators, depth: depth
+        ) {
+            var inner = environment
+            for (name, value) in binding { inner[name] = value }
+            let key = binding.count == 1
+                ? binding[0].value
+                : .array(binding.map(\.value))
+            entries.append(DictionaryEntry(
+                key: key,
+                value: try evaluate(
+                    body, environment: inner, operators: operators, depth: depth
+                )
+            ))
+            guard entries.count <= 100_000 else {
+                throw TLAError.evaluation(
+                    message: "function constructor domain is too large to enumerate"
+                )
+            }
+        }
+        return .dictionary(entries)
+    case .functionSet(let domain, let codomain):
+        let domainValues = try setElements(
+            of: evaluate(domain, environment: environment, operators: operators, depth: depth),
+            context: "function-set domain"
+        )
+        let codomainValues = try setElements(
+            of: evaluate(codomain, environment: environment, operators: operators, depth: depth),
+            context: "function-set codomain"
+        )
+        var functions: [[DictionaryEntry]] = [[]]
+        for key in domainValues {
+            functions = functions.flatMap { prefix in
+                codomainValues.map { prefix + [DictionaryEntry(key: key, value: $0)] }
+            }
+            guard functions.count <= 100_000 else {
+                throw TLAError.evaluation(
+                    message: "function set is too large to enumerate"
+                )
+            }
+        }
+        return .set(canonicalSetElements(functions.map(Value.dictionary)))
+    case .recordSet(let fields):
+        var records: [[DictionaryEntry]] = [[]]
+        for field in fields {
+            let values = try setElements(
+                of: evaluate(
+                    field.domain, environment: environment,
+                    operators: operators, depth: depth
+                ),
+                context: "record-set field '\(field.name)'"
+            )
+            records = records.flatMap { prefix in
+                values.map { prefix + [DictionaryEntry(key: .string(field.name), value: $0)] }
+            }
+            guard records.count <= 100_000 else {
+                throw TLAError.evaluation(message: "record set is too large to enumerate")
+            }
+        }
+        return .set(canonicalSetElements(records.map(Value.dictionary)))
+    case .except(let base, let updates):
+        var result = try evaluate(
+            base, environment: environment, operators: operators, depth: depth
+        )
+        for update in updates {
+            result = try applyingExcept(
+                update, to: result,
+                environment: environment, operators: operators, depth: depth
+            )
+        }
+        return result
+    case .tlaIndex(let base, let key):
+        let baseValue = try evaluate(
+            base, environment: environment, operators: operators, depth: depth
+        )
+        let keyValue = try evaluate(
+            key, environment: environment, operators: operators, depth: depth
+        )
+        return try tlaApply(baseValue, key: keyValue)
+    case .choose(let binder, let body):
+        for binding in try binderCombinations(
+            [binder], environment: environment, operators: operators, depth: depth
+        ) {
+            var inner = environment
+            inner[binder.name] = binding[0].value
+            let value = try evaluate(
+                body, environment: inner, operators: operators, depth: depth
+            )
+            guard case .bool(let holds) = value else {
+                throw TLAError.evaluation(message: "CHOOSE body did not evaluate to Bool")
+            }
+            if holds { return binding[0].value }
+        }
+        throw TLAError.evaluation(
+            message: "CHOOSE has no witness in its domain (undefined in TLA+)"
+        )
+    case .letIn(let bindings, let body):
+        var innerOperators = operators
+        for binding in bindings {
+            innerOperators[binding.name] = AnalyzedOperator(
+                name: binding.name,
+                kind: .helper,
+                parameters: binding.parameters.map {
+                    AnalyzedParameter(label: nil, name: $0, type: .int, line: expression.line)
+                },
+                returnType: .int,
+                expression: binding.value,
+                line: expression.line
+            )
+        }
+        return try evaluate(
+            body, environment: environment, operators: innerOperators, depth: depth
+        )
+    case .prime:
+        throw TLAError.evaluation(
+            message: "primed expression outside an action or step predicate"
+        )
+    case .unchanged:
+        throw TLAError.evaluation(message: "UNCHANGED outside an action")
+    case .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness:
+        throw TLAError.evaluation(
+            message: "temporal formula where a state predicate was expected"
+        )
+    case .trap(let message):
+        throw TLAError.evaluation(message: message)
+    case .unary(.domain, let inner):
+        let value = try evaluate(
+            inner, environment: environment, operators: operators, depth: depth
+        )
+        switch value {
+        case .dictionary(let entries):
+            return .set(canonicalSetElements(entries.map(\.key)))
+        case .array(let elements):
+            return .set(elements.indices.map { .int($0 + 1) })
+        default:
+            throw TLAError.evaluation(message: "DOMAIN of a non-function value \(value)")
+        }
+    case .unary(.subset, let inner):
+        let elements = try setElements(
+            of: evaluate(inner, environment: environment, operators: operators, depth: depth),
+            context: "SUBSET operand"
+        )
+        guard elements.count <= 17 else {
+            throw TLAError.evaluation(
+                message: "SUBSET of \(elements.count) elements is too large to enumerate"
+            )
+        }
+        var subsets: [[Value]] = [[]]
+        for element in elements {
+            subsets += subsets.map { $0 + [element] }
+        }
+        return .set(canonicalSetElements(subsets.map { .set(canonicalSetElements($0)) }))
+    case .unary(.unionSet, let inner):
+        let sets = try setElements(
+            of: evaluate(inner, environment: environment, operators: operators, depth: depth),
+            context: "UNION operand"
+        )
+        var elements: [Value] = []
+        for set in sets {
+            elements += try setElements(of: set, context: "UNION element")
+        }
+        return .set(canonicalSetElements(elements))
     case .unary(.not, let inner):
         guard case .bool(let value) = try evaluate(inner, environment: environment, operators: operators, depth: depth) else {
             throw TLAError.evaluation(message: "'!' requires Bool")
@@ -3997,6 +4443,39 @@ func evaluate(
             throw TLAError.evaluation(message: "'||' requires Bool")
         }
         return .bool(rightValue)
+    case .binary(.implies, let left, let right):
+        guard case .bool(let leftValue) = try evaluate(left, environment: environment, operators: operators, depth: depth) else {
+            throw TLAError.evaluation(message: "'=>' requires Bool operands")
+        }
+        if !leftValue { return .bool(true) }
+        guard case .bool(let rightValue) = try evaluate(right, environment: environment, operators: operators, depth: depth) else {
+            throw TLAError.evaluation(message: "'=>' requires Bool operands")
+        }
+        return .bool(rightValue)
+    case .binary(.membership, let left, let right),
+         .binary(.notMembership, let left, let right):
+        let element = try evaluate(left, environment: environment, operators: operators, depth: depth)
+        // Nat / Int / STRING are infinite: membership is decided
+        // without enumerating them. Enumerating one (a quantifier
+        // domain, SUBSET, ...) is a clear error in setElements.
+        if case .identifier(let name) = right.kind,
+           ["Nat", "Int", "STRING"].contains(name),
+           environment[name] == nil, operators[name] == nil {
+            let member: Bool
+            switch (name, element) {
+            case ("Nat", .int(let value)): member = value >= 0
+            case ("Int", .int): member = true
+            case ("STRING", .string): member = true
+            default: member = false
+            }
+            return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
+        }
+        let elements = try setElements(
+            of: evaluate(right, environment: environment, operators: operators, depth: depth),
+            context: "'\\in' right operand"
+        )
+        let member = elements.contains { valuesEqual($0, element) }
+        return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
     case .binary(let binaryOperator, let left, let right):
         let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth)
         let rightValue = try evaluate(right, environment: environment, operators: operators, depth: depth)
@@ -4004,6 +4483,10 @@ func evaluate(
         case .add:
             if case .string(let leftString) = leftValue, case .string(let rightString) = rightValue {
                 return .string(leftString + rightString)
+            }
+            if case .array(let leftElements) = leftValue,
+               case .array(let rightElements) = rightValue {
+                return .array(leftElements + rightElements)
             }
             return .int(try intOperation(leftValue, rightValue, "+") { $0.addingReportingOverflow($1) })
         case .subtract:
@@ -4054,9 +4537,291 @@ func evaluate(
             return .bool(valuesEqual(leftValue, rightValue))
         case .notEqual:
             return .bool(!valuesEqual(leftValue, rightValue))
-        case .and, .or:
+        case .iff:
+            guard case .bool(let leftBool) = leftValue,
+                  case .bool(let rightBool) = rightValue else {
+                throw TLAError.evaluation(message: "'<=>' requires Bool operands")
+            }
+            return .bool(leftBool == rightBool)
+        case .subsetEq:
+            let leftElements = try setElements(of: leftValue, context: "'\\subseteq' left operand")
+            let rightElements = try setElements(of: rightValue, context: "'\\subseteq' right operand")
+            return .bool(leftElements.allSatisfy { element in
+                rightElements.contains { valuesEqual($0, element) }
+            })
+        case .union:
+            let leftElements = try setElements(of: leftValue, context: "'\\cup' left operand")
+            let rightElements = try setElements(of: rightValue, context: "'\\cup' right operand")
+            return .set(canonicalSetElements(leftElements + rightElements))
+        case .intersect:
+            let leftElements = try setElements(of: leftValue, context: "'\\cap' left operand")
+            let rightElements = try setElements(of: rightValue, context: "'\\cap' right operand")
+            return .set(canonicalSetElements(leftElements.filter { element in
+                rightElements.contains { valuesEqual($0, element) }
+            }))
+        case .setMinus:
+            let leftElements = try setElements(of: leftValue, context: "'\\' left operand")
+            let rightElements = try setElements(of: rightValue, context: "'\\' right operand")
+            return .set(canonicalSetElements(leftElements.filter { element in
+                !rightElements.contains { valuesEqual($0, element) }
+            }))
+        case .range:
+            let pair = try intPair(leftValue, rightValue, "..")
+            guard pair.1 - pair.0 <= 1_000_000 else {
+                throw TLAError.evaluation(
+                    message: "range \(pair.0)..\(pair.1) is too large to enumerate"
+                )
+            }
+            return .set(pair.0 <= pair.1 ? (pair.0...pair.1).map(Value.int) : [])
+        case .product:
+            let leftElements = try setElements(of: leftValue, context: "'\\X' left operand")
+            let rightElements = try setElements(of: rightValue, context: "'\\X' right operand")
+            guard leftElements.count * rightElements.count <= 100_000 else {
+                throw TLAError.evaluation(message: "Cartesian product is too large to enumerate")
+            }
+            return .set(canonicalSetElements(leftElements.flatMap { leftElement in
+                rightElements.map { .array([leftElement, $0]) }
+            }))
+        case .concat:
+            switch (leftValue, rightValue) {
+            case (.string(let leftString), .string(let rightString)):
+                return .string(leftString + rightString)
+            case (.array(let leftElements), .array(let rightElements)):
+                return .array(leftElements + rightElements)
+            default:
+                throw TLAError.evaluation(
+                    message: "'\\o' requires two sequences or two strings"
+                )
+            }
+        case .tlaDivide, .tlaRemainder:
+            // TLA+ \div and % floor: -7 \div 2 = -4, -7 % 2 = 1.
+            let symbol = binaryOperator == .tlaDivide ? "\\div" : "%"
+            let pair = try intPair(leftValue, rightValue, symbol)
+            guard pair.1 != 0 else {
+                throw TLAError.evaluation(
+                    message: "division by zero computing \(pair.0) \(symbol) 0 (undefined in TLA+)"
+                )
+            }
+            guard !(pair.0 == Int.min && pair.1 == -1) else {
+                throw TLAError.evaluation(
+                    message: "integer overflow computing \(pair.0) \(symbol) -1"
+                )
+            }
+            var quotient = pair.0 / pair.1
+            var remainder = pair.0 % pair.1
+            if remainder != 0, (remainder < 0) != (pair.1 < 0) {
+                quotient -= 1
+                remainder += pair.1
+            }
+            return .int(binaryOperator == .tlaDivide ? quotient : remainder)
+        case .and, .or, .implies, .membership, .notMembership:
             throw TLAError.evaluation(message: "unreachable")
         }
+    }
+}
+
+/// The elements of a set value. Anything else is an evaluation error:
+/// in TLA+ the operand would be undefined, and silently treating it
+/// as empty could let a buggy spec pass.
+func setElements(of value: Value, context: String) throws(TLAError) -> [Value] {
+    guard case .set(let elements) = value else {
+        throw TLAError.evaluation(message: "\(context) is not a set: \(value)")
+    }
+    return elements
+}
+
+/// Every combination of binder values, in domain order, so traces
+/// and CHOOSE witnesses are deterministic. A binder domain must
+/// evaluate to a finite set; `Nat` and friends fail here because
+/// they are not values the evaluator can enumerate.
+func binderCombinations(
+    _ binders: [TLABinder],
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int
+) throws(TLAError) -> [[(name: String, value: Value)]] {
+    var combinations: [[(name: String, value: Value)]] = [[]]
+    for binder in binders {
+        if case .identifier(let name) = binder.domain.kind,
+           ["Nat", "Int", "STRING"].contains(name),
+           environment[name] == nil, operators[name] == nil {
+            throw TLAError.evaluation(
+                message: "cannot enumerate the infinite set \(name) "
+                    + "for binder '\(binder.name)'; bound it with a finite set"
+            )
+        }
+        let domain = try setElements(
+            of: evaluate(
+                binder.domain, environment: environment,
+                operators: operators, depth: depth
+            ),
+            context: "domain of binder '\(binder.name)'"
+        )
+        combinations = combinations.flatMap { combination in
+            domain.map { combination + [(name: binder.name, value: $0)] }
+        }
+        guard combinations.count <= 1_000_000 else {
+            throw TLAError.evaluation(message: "binder domains are too large to enumerate")
+        }
+    }
+    return combinations
+}
+
+/// TLA+ function application `f[x]`: a record/function lookup by
+/// key, or a sequence index (1-based).
+func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
+    switch base {
+    case .array(let elements):
+        guard case .int(let position) = key else {
+            throw TLAError.evaluation(message: "sequence index is not an integer: \(key)")
+        }
+        guard (1...elements.count).contains(position) else {
+            throw TLAError.evaluation(
+                message: "sequence index \(position) out of bounds (length \(elements.count))"
+            )
+        }
+        return elements[position - 1]
+    case .dictionary(let entries):
+        guard let entry = entries.first(where: { valuesEqual($0.key, key) }) else {
+            throw TLAError.evaluation(
+                message: "function has no value for key \(key) (outside its domain)"
+            )
+        }
+        return entry.value
+    default:
+        throw TLAError.evaluation(message: "applying a non-function value \(base)")
+    }
+}
+
+private func applyingExcept(
+    _ update: TLAExceptUpdate,
+    to base: Value,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int
+) throws(TLAError) -> Value {
+    guard let component = update.path.first else {
+        // `@` reads the old value at this path.
+        var inner = environment
+        inner["@"] = base
+        return try evaluate(
+            update.value, environment: inner, operators: operators, depth: depth
+        )
+    }
+    let key: Value
+    switch component {
+    case .key(let keyExpression):
+        key = try evaluate(
+            keyExpression, environment: environment, operators: operators, depth: depth
+        )
+    case .field(let name):
+        key = .string(name)
+    }
+    let rest = TLAExceptUpdate(path: Array(update.path.dropFirst()), value: update.value)
+    switch base {
+    case .array(var elements):
+        guard case .int(let position) = key,
+              (1...elements.count).contains(position) else {
+            throw TLAError.evaluation(
+                message: "EXCEPT index \(key) out of bounds (length \(elements.count))"
+            )
+        }
+        elements[position - 1] = try applyingExcept(
+            rest, to: elements[position - 1],
+            environment: environment, operators: operators, depth: depth
+        )
+        return .array(elements)
+    case .dictionary(var entries):
+        guard let index = entries.firstIndex(where: { valuesEqual($0.key, key) }) else {
+            throw TLAError.evaluation(
+                message: "EXCEPT key \(key) is outside the function's domain"
+            )
+        }
+        entries[index] = DictionaryEntry(
+            key: entries[index].key,
+            value: try applyingExcept(
+                rest, to: entries[index].value,
+                environment: environment, operators: operators, depth: depth
+            )
+        )
+        return .dictionary(entries)
+    default:
+        throw TLAError.evaluation(message: "EXCEPT on a non-function value \(base)")
+    }
+}
+
+/// Standard-module operators the TLA+ frontend recognises:
+/// Sequences (`Len`, `Head`, `Tail`, `Append`, `SubSeq`, `SelectSeq`
+/// is higher-order and unsupported), FiniteSets (`Cardinality`,
+/// `IsFiniteSet`), TLC (`PrintT` is a no-op returning TRUE, as in
+/// TLC; `Assert` fails the check when its condition is false).
+private func evaluateBuiltin(
+    name: String,
+    arguments: [Expr],
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int
+) throws(TLAError) -> Value {
+    func argument(_ index: Int) throws(TLAError) -> Value {
+        guard arguments.indices.contains(index) else {
+            throw TLAError.evaluation(
+                message: "'\(name)' takes \(arguments.count) argument(s) here"
+            )
+        }
+        return try evaluate(
+            arguments[index], environment: environment,
+            operators: operators, depth: depth
+        )
+    }
+    switch name {
+    case "Len":
+        guard case .array(let elements) = try argument(0) else {
+            throw TLAError.evaluation(message: "Len of a non-sequence value")
+        }
+        return .int(elements.count)
+    case "Head":
+        guard case .array(let elements) = try argument(0), let first = elements.first else {
+            throw TLAError.evaluation(message: "Head of an empty or non-sequence value")
+        }
+        return first
+    case "Tail":
+        guard case .array(let elements) = try argument(0), !elements.isEmpty else {
+            throw TLAError.evaluation(message: "Tail of an empty or non-sequence value")
+        }
+        return .array(Array(elements.dropFirst()))
+    case "Append":
+        guard case .array(let elements) = try argument(0) else {
+            throw TLAError.evaluation(message: "Append to a non-sequence value")
+        }
+        return .array(elements + [try argument(1)])
+    case "SubSeq":
+        guard case .array(let elements) = try argument(0),
+              case .int(let from) = try argument(1),
+              case .int(let to) = try argument(2) else {
+            throw TLAError.evaluation(message: "SubSeq requires a sequence and two integers")
+        }
+        let lower = max(from, 1)
+        let upper = min(to, elements.count)
+        guard lower <= upper else { return .array([]) }
+        return .array(Array(elements[(lower - 1)..<upper]))
+    case "Cardinality":
+        return .int(try setElements(of: argument(0), context: "Cardinality operand").count)
+    case "IsFiniteSet":
+        _ = try setElements(of: argument(0), context: "IsFiniteSet operand")
+        return .bool(true)
+    case "PrintT":
+        _ = try argument(0)
+        return .bool(true)
+    case "Assert":
+        guard case .bool(let holds) = try argument(0) else {
+            throw TLAError.evaluation(message: "Assert condition is not Bool")
+        }
+        guard holds else {
+            throw TLAError.evaluation(message: "Assert failed: \(try argument(1))")
+        }
+        return .bool(true)
+    default:
+        throw TLAError.evaluation(message: "unknown function '\(name)'")
     }
 }
 

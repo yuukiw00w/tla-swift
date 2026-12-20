@@ -149,15 +149,29 @@ enum BinaryOperator: Equatable, Sendable {
     case less, lessOrEqual, greater, greaterOrEqual
     case equal, notEqual
     case and, or
+    // TLA+ operators, from the TLA+ frontend. `tlaDivide` /
+    // `tlaRemainder` floor, where Swift's `/` and `%` truncate; the
+    // generated module's correction formula relies on the flooring
+    // reading, so the two must not be conflated.
+    case implies, iff
+    case membership, notMembership, subsetEq
+    case union, intersect, setMinus
+    case range, product, concat
+    case tlaDivide, tlaRemainder
 
     var precedence: Int {
         switch self {
-        case .or: return 1
+        case .iff: return 0
+        case .or, .implies: return 1
         case .and: return 2
-        case .equal, .notEqual: return 3
+        case .equal, .notEqual, .membership, .notMembership, .subsetEq:
+            return 3
         case .less, .lessOrEqual, .greater, .greaterOrEqual: return 4
-        case .add, .subtract: return 5
-        case .multiply, .divide, .remainder: return 6
+        case .add, .subtract, .union, .intersect, .setMinus, .range,
+             .product, .concat:
+            return 5
+        case .multiply, .divide, .remainder, .tlaDivide, .tlaRemainder:
+            return 6
         }
     }
 
@@ -178,6 +192,19 @@ enum BinaryOperator: Equatable, Sendable {
         case .notEqual: return "/="
         case .and: return "/\\"
         case .or: return "\\/"
+        case .implies: return "=>"
+        case .iff: return "<=>"
+        case .membership: return "\\in"
+        case .notMembership: return "\\notin"
+        case .subsetEq: return "\\subseteq"
+        case .union: return "\\cup"
+        case .intersect: return "\\cap"
+        case .setMinus: return "\\"
+        case .range: return ".."
+        case .product: return "\\X"
+        case .concat: return "\\o"
+        case .tlaDivide: return "\\div"
+        case .tlaRemainder: return "%"
         }
     }
 }
@@ -185,6 +212,10 @@ enum BinaryOperator: Equatable, Sendable {
 enum UnaryOperator: Equatable, Sendable {
     case not
     case negate
+    // TLA+ prefix operators: `DOMAIN f`, `SUBSET S`, `UNION S`.
+    case domain
+    case subset
+    case unionSet
 }
 
 struct Expr: Equatable, Sendable {
@@ -239,6 +270,50 @@ struct Expr: Equatable, Sendable {
         /// application `fee(amount)`. Labels are checked during analysis
         /// and do not appear in TLA+.
         case functionCall(name: String, arguments: [CallArgument])
+        // TLA+ constructs, from the TLA+ frontend. The Swift frontend
+        // never builds these; code generation prints them only if a
+        // future frontend asks.
+        /// `\E x \in S, y \in T : P` / `\A x \in S : P`.
+        case quantified(isUniversal: Bool, binders: [TLABinder], body: Expr)
+        /// `{x \in S : P}` (element is the bound identifier) and
+        /// `{e : x \in S}` (predicate nil).
+        case setBuilder(element: Expr, binders: [TLABinder], predicate: Expr?)
+        /// `[x \in S |-> e]`: a function over the binders' domains.
+        case functionConstructor(binders: [TLABinder], body: Expr)
+        /// `[S -> T]`: the set of functions from S to T.
+        case functionSet(domain: Expr, codomain: Expr)
+        /// `[a : S, b : T]`: the set of records with those fields.
+        case recordSet(fields: [TLARecordField])
+        /// `[f EXCEPT ![k] = v, !.a = @ + 1]`; `@` in a value reads
+        /// the old value at that path.
+        case except(base: Expr, updates: [TLAExceptUpdate])
+        /// `f[x]` in TLA+: a function/record lookup by key, or a
+        /// sequence index (1-based, unlike the Swift frontend's
+        /// 0-based `index`).
+        case tlaIndex(base: Expr, key: Expr)
+        /// `CHOOSE x \in S : P`.
+        case choose(binder: TLABinder, body: Expr)
+        /// `LET Op(x) == e  y == e IN body`.
+        case letIn(bindings: [TLALetBinding], body: Expr)
+        /// `x'`; only meaningful in an action or a step predicate,
+        /// where lowering rewrites it.
+        case prime(Expr)
+        /// `UNCHANGED x` / `UNCHANGED <<x, y>>` / `UNCHANGED vars`.
+        case unchanged(Expr)
+        /// `[]P` / `<>P` temporal operators.
+        case always(Expr)
+        case eventually(Expr)
+        /// `P ~> Q`.
+        case leadsTo(Expr, Expr)
+        /// `[A]_vars`, and with `isAlways` the `[][A]_vars` form.
+        case actionBox(body: Expr, subscript: Expr, isAlways: Bool)
+        /// `<<A>>_vars`.
+        case actionDiamond(body: Expr, subscript: Expr)
+        /// `WF_vars(A)` / `SF_vars(A)`.
+        case fairness(isStrong: Bool, subscript: Expr, action: Expr)
+        /// An evaluation trap with a message: a CASE with no matching
+        /// arm, a CHOOSE with no witness.
+        case trap(String)
     }
 
     let kind: Kind
@@ -252,6 +327,34 @@ struct Expr: Equatable, Sendable {
 
 struct CallArgument: Equatable, Sendable {
     let label: String?
+    let value: Expr
+}
+
+/// One `x \in S` binder in a TLA+ quantifier, set builder, or
+/// function constructor.
+struct TLABinder: Equatable, Sendable {
+    let name: String
+    let domain: Expr
+}
+
+struct TLARecordField: Equatable, Sendable {
+    let name: String
+    let domain: Expr
+}
+
+struct TLAExceptUpdate: Equatable, Sendable {
+    enum Component: Equatable, Sendable {
+        case key(Expr)
+        case field(String)
+    }
+
+    let path: [Component]
+    let value: Expr
+}
+
+struct TLALetBinding: Equatable, Sendable {
+    let name: String
+    let parameters: [String]
     let value: Expr
 }
 
@@ -432,6 +535,7 @@ private func setElementSortKey(_ value: Value) -> String {
     case .string(let string): return "2\(string)"
     case .enumeration(let typeName, let caseName): return "3\(typeName).\(caseName)"
     case .optional(let wrapped): return wrapped.map { "4" + setElementSortKey($0) } ?? "4"
+    case .modelValue(let name): return "45\(name)"
     case .dictionary, .array, .set: return "5\(value)"
     }
 }

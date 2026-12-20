@@ -461,7 +461,7 @@ private func successors(
 private func argumentCombinations(_ parameters: [AnalyzedParameter]) -> [[Value]] {
     parameters.reduce([[]]) { combinations, parameter in
         combinations.flatMap { combination in
-            parameter.type.domain.map { combination + [$0] }
+            parameter.domain.map { combination + [$0] }
         }
     }
 }

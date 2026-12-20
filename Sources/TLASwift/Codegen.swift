@@ -249,6 +249,8 @@ private func print(
             return "<<\(elements.map(tlaLiteralValue).joined(separator: ", "))>>"
         case .set(let elements):
             return "{\(elements.map(tlaLiteralValue).joined(separator: ", "))}"
+        case .modelValue(let name):
+            return name
         }
     case .memberAccess(_, let caseName):
         // Resolved to a literal during analysis; this is only a fallback.
@@ -365,6 +367,117 @@ private func print(
         return "\(name)(\(argumentText))"
     case .identifier(let name):
         return name
+    case .quantified(let isUniversal, let binders, let body):
+        let binderText = binders.map {
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+        }.joined(separator: ", ")
+        let symbol = isUniversal ? "\\A" : "\\E"
+        let text = "\(symbol) \(binderText) : "
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+        return parentPrecedence > 0 ? "(\(text))" : text
+    case .setBuilder(let element, let binders, let predicate):
+        let binderText = binders.map {
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+        }.joined(separator: ", ")
+        if let predicate {
+            return "{\(binderText) : "
+                + print(predicate, types: types, parentPrecedence: 0, isRightChild: false) + "}"
+        }
+        return "{"
+            + print(element, types: types, parentPrecedence: 0, isRightChild: false)
+            + " : \(binderText)}"
+    case .functionConstructor(let binders, let body):
+        let binderText = binders.map {
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+        }.joined(separator: ", ")
+        return "[\(binderText) |-> "
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false) + "]"
+    case .functionSet(let domain, let codomain):
+        return "["
+            + print(domain, types: types, parentPrecedence: 0, isRightChild: false)
+            + " -> "
+            + print(codomain, types: types, parentPrecedence: 0, isRightChild: false) + "]"
+    case .recordSet(let fields):
+        let body = fields.map {
+            "\($0.name) : \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+        }.joined(separator: ", ")
+        return "[\(body)]"
+    case .except(let base, let updates):
+        let updateText = updates.map { update in
+            let path = update.path.map { component in
+                switch component {
+                case .key(let key):
+                    return "![\(print(key, types: types, parentPrecedence: 0, isRightChild: false))]"
+                case .field(let name):
+                    return "!.\(name)"
+                }
+            }.joined()
+            return "\(path) = "
+                + print(update.value, types: types, parentPrecedence: 0, isRightChild: false)
+        }.joined(separator: ", ")
+        return "["
+            + print(base, types: types, parentPrecedence: 0, isRightChild: false)
+            + " EXCEPT \(updateText)]"
+    case .tlaIndex(let base, let key):
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false)
+            + "[\(print(key, types: types, parentPrecedence: 0, isRightChild: false))]"
+    case .choose(let binder, let body):
+        return "(CHOOSE \(binder.name) \\in "
+            + print(binder.domain, types: types, parentPrecedence: 0, isRightChild: false)
+            + " : " + print(body, types: types, parentPrecedence: 0, isRightChild: false) + ")"
+    case .letIn(let bindings, let body):
+        let bindingText = bindings.map { binding in
+            let parameters = binding.parameters.isEmpty
+                ? ""
+                : "(\(binding.parameters.joined(separator: ", ")))"
+            return "\(binding.name)\(parameters) == "
+                + print(binding.value, types: types, parentPrecedence: 0, isRightChild: false)
+        }.joined(separator: " ")
+        let text = "LET \(bindingText) IN "
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+        return parentPrecedence > 0 ? "(\(text))" : text
+    case .prime(let inner):
+        return print(inner, types: types, parentPrecedence: 8, isRightChild: false) + "'"
+    case .unchanged(let inner):
+        return "UNCHANGED "
+            + print(inner, types: types, parentPrecedence: 8, isRightChild: false)
+    case .always(let inner):
+        return "[]"
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+    case .eventually(let inner):
+        return "<>"
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+    case .leadsTo(let left, let right):
+        let text = print(left, types: types, parentPrecedence: 1, isRightChild: false)
+            + " ~> " + print(right, types: types, parentPrecedence: 1, isRightChild: true)
+        return parentPrecedence > 1 ? "(\(text))" : text
+    case .actionBox(let body, let subscriptExpression, let isAlways):
+        let prefix = isAlways ? "[][" : "["
+        return "\(prefix)"
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + "]_"
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false)
+    case .actionDiamond(let body, let subscriptExpression):
+        return "<<"
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + ">>_"
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false)
+    case .fairness(let isStrong, let subscriptExpression, let action):
+        let name = isStrong ? "SF" : "WF"
+        return "\(name)_"
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false)
+            + "(" + print(action, types: types, parentPrecedence: 0, isRightChild: false) + ")"
+    case .trap:
+        return "FALSE"
+    case .unary(.domain, let inner):
+        return "DOMAIN "
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+    case .unary(.subset, let inner):
+        return "SUBSET "
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+    case .unary(.unionSet, let inner):
+        return "UNION "
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
     case .unary(.not, let inner):
         let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true)
         return "~\(innerText)"
@@ -429,9 +542,11 @@ private func print(
 
 private func isAssociative(_ binaryOperator: BinaryOperator) -> Bool {
     switch binaryOperator {
-    case .add, .multiply, .and, .or: return true
+    case .add, .multiply, .and, .or, .union, .intersect, .concat: return true
     case .subtract, .divide, .remainder, .less, .lessOrEqual, .greater,
-        .greaterOrEqual, .equal, .notEqual: return false
+        .greaterOrEqual, .equal, .notEqual, .implies, .iff, .membership,
+        .notMembership, .subsetEq, .setMinus, .range, .product,
+        .tlaDivide, .tlaRemainder: return false
     }
 }
 
@@ -560,6 +675,42 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
                 || expressionUsesNull(elseExpr)
         case .functionCall(_, let arguments):
             return arguments.contains { expressionUsesNull($0.value) }
+        case .quantified(_, let binders, let body):
+            return binders.contains { expressionUsesNull($0.domain) }
+                || expressionUsesNull(body)
+        case .setBuilder(let element, let binders, let predicate):
+            return expressionUsesNull(element)
+                || binders.contains { expressionUsesNull($0.domain) }
+                || (predicate.map(expressionUsesNull) ?? false)
+        case .functionConstructor(let binders, let body):
+            return binders.contains { expressionUsesNull($0.domain) }
+                || expressionUsesNull(body)
+        case .functionSet(let domain, let codomain):
+            return expressionUsesNull(domain) || expressionUsesNull(codomain)
+        case .recordSet(let fields):
+            return fields.contains { expressionUsesNull($0.domain) }
+        case .except(let base, let updates):
+            return expressionUsesNull(base) || updates.contains {
+                expressionUsesNull($0.value)
+            }
+        case .tlaIndex(let base, let key):
+            return expressionUsesNull(base) || expressionUsesNull(key)
+        case .choose(let binder, let body):
+            return expressionUsesNull(binder.domain) || expressionUsesNull(body)
+        case .letIn(let bindings, let body):
+            return bindings.contains { expressionUsesNull($0.value) }
+                || expressionUsesNull(body)
+        case .prime(let inner), .unchanged(let inner), .always(let inner),
+             .eventually(let inner):
+            return expressionUsesNull(inner)
+        case .leadsTo(let left, let right):
+            return expressionUsesNull(left) || expressionUsesNull(right)
+        case .actionBox(let body, _, _), .actionDiamond(let body, _):
+            return expressionUsesNull(body)
+        case .fairness(_, _, let action):
+            return expressionUsesNull(action)
+        case .trap:
+            return false
         }
     }
     if model.variables.contains(where: { expressionUsesNull($0.initial) }) { return true }
@@ -675,6 +826,13 @@ private func primed(
             return Expr(.functionCall(name: name, arguments: arguments.map {
                 CallArgument(label: $0.label, value: rewrite($0.value))
             }), line: inner.line)
+        case .quantified, .setBuilder, .functionConstructor, .functionSet,
+             .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
+             .unchanged, .always, .eventually, .leadsTo, .actionBox,
+             .actionDiamond, .fairness, .trap:
+            // TLA+ frontend constructs never reach a Swift step
+            // predicate; leave them as written.
+            return inner
         }
     }
     return rewrite(expression)

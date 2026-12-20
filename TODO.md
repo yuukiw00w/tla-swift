@@ -355,6 +355,42 @@ front:
       and macOS (183 tests green on both; never-decreases CLI exit 1,
       small-step exit 0)
 
+## Ninth slice: TLA+ parser and .cfg (SANY/TLC entry point)
+
+Scope decision recorded up front: check our own generated modules plus
+typical hand-written specs. The parsed module lowers to the common IR
+(`AnalyzedModel`), so the existing checker and liveness engine are
+reused; the TLA+ frontend is a third frontend over the same IR.
+Transitions are constructed from the generated/typical shape — a
+disjunction of actions, each an existential over finite domains of a
+conjunction of guards, primed equalities, and `UNCHANGED`. A `Next`
+outside that shape is a clear error, not a guess: enumerating
+successors of an arbitrary predicate needs variable domains we do
+not have. Unsupported constructs error with a line number and stay
+TODO items below.
+
+- [ ] Lexer/parser: MODULE / EXTENDS / CONSTANTS / VARIABLES,
+      definitions and operators with parameters, the expression
+      language (sets, ranges, tuples, records, functions, EXCEPT,
+      IF/CASE/LET, quantifiers, prime, UNCHANGED, temporal [] <>),
+      `\*` and `(* *)` comments, bullet-list indentation for /\ \/
+- [ ] Standard modules Integers / Sequences / FiniteSets / TLC
+      built-ins (Len, Head, Tail, Append, Cardinality, BOOLEAN);
+      Nat / Int as membership only, enumeration is a clear error
+- [ ] Lowering: Init/Next from SPECIFICATION (or INIT/NEXT, or the
+      Init/Next definitions), INVARIANT / PROPERTY / CONSTRAINT /
+      ACTION_CONSTRAINT and CONSTANTS (model values included) from
+      .cfg; no .cfg infers invariants/properties from definitions
+      (documented deviation from TLC)
+- [ ] CLI `tla Counter.tla` reads `Counter.cfg` beside it; exit
+      codes as for .swift input
+- [ ] Round-trip tests: generated modules (counter, bank transfer,
+      job-fair, queue, dictionary, optional) parse and check with
+      the same verdict and explored-state count as the Swift source
+- [ ] Hand-written example (two-phase commit, reduced) with .cfg,
+      fixed in tests; README / modeling updates, SANY diagnostic
+      differences noted; verify on Linux and macOS
+
 ## Future frontends over the same IR (not this slice)
 
 Result-builder DSL: see the next section. Swift Macros are the other
