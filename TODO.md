@@ -164,33 +164,33 @@ Test list, from the tla-ts bounds table (`T[]` is every array up to 3
 long), its queue benchmark (`Append` / `Head` / `Tail` / `Len`), and its
 error model (an engine-raised error fails the run with a trace):
 
-- [ ] Array state `var queue: [Int] = []` / `[1, 2]`: `append(x)`,
+- [x] Array state `var queue: [Int] = []` / `[1, 2]`: `append(x)`,
       `removeFirst()` as a statement (its return value is not supported;
       read `queue.first` first), subscript read/write `queue[i]`,
       `queue.count`, `queue.isEmpty`, `queue.first` (Optional), equality.
       TLA+ is a sequence: `<<1, 2>>`, `Append`, `Tail`, `Head`, `Len`,
       subscript `queue[i + 1]`
-  - [ ] A trap is a crash, not a disabled action: out-of-bounds subscript
+  - [x] A trap is a crash, not a disabled action: out-of-bounds subscript
         and `removeFirst()` on an empty array fail the check with the
         trace to the crashing call, as tla-ts fails a run on an
         engine-raised error. Guarding with `queue.count` / `isEmpty`
         (short-circuit `&&`) is the way to write the safe version
-  - [ ] Array parameters range over every array up to 3 long (15 for
+  - [x] Array parameters range over every array up to 3 long (15 for
         `[Bool]`, 400 for `[Int]`), with the tla-ts domain in `Next`:
         `UNION {[1..length -> (BOOLEAN)] : length \in 0..3}`. An action
         whose argument combinations exceed 1,000,000 is a semantic error
         (tla-ts skips the function and reports it; matching that report
         is a TODO item)
-- [ ] Set state `var seen: Set<Account> = []`: `insert(x)`, `remove(x)`,
+- [x] Set state `var seen: Set<Account> = []`: `insert(x)`, `remove(x)`,
       `contains(x)`, `seen.count`, `seen.isEmpty`, equality. TLA+ is a
       set: `seen \cup {x}`, `seen \ {x}`, `x \in seen`, `Cardinality`.
       Set parameters range over every subset when the element domain is
       small (at most 1024 subsets); larger is a clear semantic error
-- [ ] Examples: a bounded queue (produce/consume, the tla-ts benchmark
+- [x] Examples: a bounded queue (produce/consume, the tla-ts benchmark
       in miniature) and duplicate delivery prevented by a set, each with
       a violating and a guarded version fixed in ExampleTests
-- [ ] README / modeling updates (bounds table gains array/set rows);
-      verify on Linux and macOS
+- [x] README / modeling updates (bounds table gains array/set rows)
+- [ ] Verify on Linux and macOS
 
 ## Future frontends over the same IR (not this slice)
 
@@ -248,10 +248,11 @@ then implement smallest-first:
       third
 - [ ] Enums with associated values and raw values (plain enums landed in
       the third slice), tuples. Optionals landed in the fourth slice
-- [ ] Arrays and sets: literals, indexing, mutation, iteration; map to
-      TLA+ sequences / sets. Dictionaries (total functions over a finite
-      key domain) landed in the fourth slice; dictionary parameters,
-      nested dictionaries, and iteration remain
+- [x] Arrays and sets: literals, indexing, mutation; sequences / sets
+      in TLA+ (fifth slice). Iteration and nested collections remain.
+      Dictionaries (total functions over a finite key domain) landed in
+      the fourth slice; dictionary parameters, nested dictionaries, and
+      iteration remain
 - [ ] String operations beyond equality and concatenation; interpolation
 - [ ] `/`, `%`, floating point (decide: reject, or map to Reals)
 - [ ] Helper functions (pure, inlined or emitted as TLA+ operators),
@@ -272,6 +273,9 @@ then implement smallest-first:
       no spelling yet. The tla-ts bounds themselves (Int -3..3, Bool,
       String {"", "a", "b"}) landed with action parameters; no CLI flag
       changes them
+- [ ] Match tla-ts's skip report for an action over the 1,000,000
+      argument-combination cap (today: a semantic error; tla-ts skips
+      the function, prints why, and checks the rest)
 - [ ] Type invariants generated from declared types
 - [ ] Decide how the remaining Swift types map to TLA+ sets (collections);
       Int / Bool / String / enum cases are documented in docs/modeling.md

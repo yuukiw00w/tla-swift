@@ -100,6 +100,8 @@ bounds:
 | `String` | `""`, `"a"`, `"b"` | `{"", "a", "b"}` |
 | an `enum` | every case | `{"alice", "bob"}` |
 | `T?` | nil, plus `T`'s values | `{Null} \cup -3..3` for `Int?` |
+| `[T]` | every array up to 3 long (15 for `[Bool]`, 400 for `[Int]`) | `UNION {[1..length_xs -> (BOOLEAN)] : length_xs \in 0..3}` for `[Bool]` |
+| `Set<T>` | every subset, when that is at most 1024 subsets | `SUBSET {"alice", "bob"}` |
 
 So `deposit` above compiles to an operator with a parameter, and `Next`
 quantifies over the domain:
@@ -310,3 +312,63 @@ Force unwrap `pending!` is a parse error. A model that can crash is a
 model whose crash the checker would have to report as a state; refusing
 the spelling keeps every reachable state a value. Arithmetic on an
 optional without unwrapping is a semantic error, as in Swift.
+
+## Arrays and sets
+
+An array is a TLA+ sequence and a set is a TLA+ set:
+
+```swift
+enum Item { case a, b }
+var queue: [Item] = []
+var received: [Item] = []
+
+func produce(item: Item) {
+    guard queue.count < 2 else { return }
+    queue.append(item)
+}
+
+func consume() {
+    guard let head = queue.first else { return }
+    received.append(head)
+    queue.removeFirst()
+}
+```
+
+`append` is `Append`, `removeFirst()` is `Tail`, an unwrapped
+`queue.first` is `Head`, `queue.count` is `Len`, `queue.isEmpty` is
+`queue = <<>>`, and a subscript `queue[i]` is `queue[i + 1]` (TLA+
+sequences are 1-based); a subscript write is `EXCEPT` as with
+dictionaries. A set literal is written as Swift writes it (`[.a, .b]`,
+`[]` for empty) and prints as a TLA+ set; `insert` is `\cup {x}`,
+`remove` is `\ {x}`, `contains` is `\in`, `count` is `Cardinality`.
+Set values are kept in canonical order, so states that differ only in
+insertion order are the same state. The mutating calls are statements
+only: `removeFirst()`'s return value is not supported (read
+`queue.first` first, as above), and neither are nested collections.
+
+An array parameter ranges over every array up to 3 long — the tla-ts
+bound for `T[]`, printed in `Next` in its frame shape
+(`UNION {[1..length_xs -> (BOOLEAN)] : length_xs \in 0..3}`) — and a
+set parameter over every subset when that is at most 1024 subsets.
+An action whose argument combinations exceed 1,000,000 is a semantic
+error; tla-ts skips such a function and reports the skip, and matching
+that report (instead of refusing) is a TODO item.
+
+## Crashes
+
+A trap is a check failure, not a disabled action. An out-of-bounds
+subscript, `removeFirst()` on an empty array, and integer overflow
+fail the check with the trace to the crashing call, mirroring tla-ts,
+where an engine-raised error (`TypeError`, `RangeError`, ...) fails
+the run and shows how it was reached. The alternative — treating the
+action as disabled where it would trap — would silently let a buggy
+model pass, which is exactly what the checker exists to prevent.
+Writing the safe version is the guard idiom: `guard !queue.isEmpty
+else { return }`, or a short-circuit condition
+(`!queue.isEmpty && queue[0] == 1` reads the subscript only when it is
+in bounds, in the checker and in TLC's left-to-right `/\`).
+
+The generated TLA+ does not encode the trap: `Tail(<<>>)` and
+`queue[1]` on an empty sequence are errors in TLC too, so the module
+and the checker agree that the model is wrong there, and the checker
+reports it first with a Swift-level message and trace.

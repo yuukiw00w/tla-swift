@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: fourth vertical slice.** This is the beginning of a port, not a
+> **Status: fifth vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -84,7 +84,11 @@ transfer in the tla-ts shape -- `enum Account { case alice, bob }` with
 `from` / `to` parameters and `switch` dispatch -- and its guarded twin
 exhausts too, and `Examples/bank-transfer-dict.swift` is the full
 tla-ts shape with a dictionary state variable (`balances[from]`); its
-guarded twin exhausts in five states. [docs/modeling.md](docs/modeling.md)
+guarded twin exhausts in five states. `Examples/bounded-queue.swift` is the
+tla-ts queue benchmark in miniature (arrays as TLA+ sequences), and
+`Examples/duplicate-delivery-guarded.swift` prevents duplicate delivery
+with a set; each has a violating and a guarded version.
+[docs/modeling.md](docs/modeling.md)
 records the design:
 a common IR with a source frontend (this one) and planned result-builder
 DSL and Swift Macros frontends, the bounds table, and guard semantics.
@@ -103,7 +107,7 @@ swift run tla --help
 | Exit code | Meaning |
 |---|---|
 | 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound |
-| 1 | An invariant is violated; a counterexample trace is printed |
+| 1 | An invariant is violated, or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed |
 | 2 | Usage, file, parse, or semantic error |
 
 The checker is **bounded**: it explores at most `--max-states` distinct
@@ -143,6 +147,22 @@ temporal properties, liveness, and proofs are not supported.
   null to a union. In TLA+, nil is the model value `Null`
   (`CONSTANTS Null` is declared when a model uses optionals). Force
   unwrap `!` is a clear error: a model must not crash.
+- Arrays: `var queue: [Int] = []` / `[1, 2]`, `append(x)`,
+  `removeFirst()` as a statement (read `queue.first` for the value),
+  subscript read/write `queue[i]`, `queue.count`, `queue.isEmpty`,
+  `queue.first`, and equality. In TLA+ an array is a sequence
+  (`<<1, 2>>`, `Append`, `Tail`, `Head`, `Len`, `queue[i + 1]`). An
+  array parameter ranges over every array up to 3 long, the tla-ts
+  bound for `T[]` (15 values for `[Bool]`, 400 for `[Int]`).
+- Sets: `var seen: Set<Account> = []`, `insert(x)`, `remove(x)`,
+  `contains(x)`, `seen.count`, `seen.isEmpty`, and equality, printed
+  as a TLA+ set (`seen \cup {x}`, `x \in seen`, `Cardinality`). A set
+  parameter ranges over every subset when that is at most 1024 subsets.
+- Crashes: an out-of-bounds subscript, `removeFirst()` on an empty
+  array, or integer overflow fails the check with the trace to the
+  crashing call (exit code 1), as tla-ts fails a run on an
+  engine-raised error. A trap is never silently treated as a disabled
+  action; guard with `queue.count` / `isEmpty` instead.
 - Constants: top-level `let limit = 3`.
 - Actions: `func increment() { ... }` or with parameters,
   `func deposit(amount: Int) { balance += amount }` (also `_ amount` and
@@ -173,8 +193,9 @@ temporal properties, liveness, and proofs are not supported.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): loops, enum raw / associated values, arrays / sets, dictionary
-parameters and iteration, helper functions and closures, multiple files and
+item): loops, enum raw / associated values, nested collections,
+dictionary parameters and iteration, helper functions and closures,
+multiple files and
 imports, `/` and `%`, string interpolation, temporal property tags,
 checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,
@@ -192,6 +213,8 @@ switch result {
 case .violated(let violation):
     print(violation.invariant, violation.actions) // e.g. "small", ["increment", ...]
     // Parameterised actions appear as calls: "transfer(amount: -3)"
+case .crashed(let crash):
+    print(crash.message, crash.actions) // a trap, with the trace to it
 case .noViolationWithinBound(let explored, let bound):
     print("no violation within \(bound) states (\(explored) explored)")
 case .noViolationExhausted(let explored):
