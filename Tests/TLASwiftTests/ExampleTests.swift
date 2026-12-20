@@ -154,3 +154,17 @@ private func exampleSource(_ name: String) throws -> String {
     )
     #expect(result == .noViolationExhausted(exploredStates: 4))
 }
+
+@Test func structCounterExampleViolatesAfterThreeIncrements() throws {
+    let source = try exampleSource("struct-counter.swift")
+    let tla = try compile(source: source, moduleName: "StructCounter")
+    #expect(tla.contains("small == count < 3"))
+    #expect(tla.contains("staysSmall == small"))
+    let result = try check(source: source, moduleName: "StructCounter", maxStates: 100)
+    guard case .violated(let violation) = result else {
+        Issue.record("expected violation, got \(result)")
+        return
+    }
+    #expect(violation.invariant == "staysSmall")
+    #expect(violation.actions == ["increment", "increment", "increment"])
+}

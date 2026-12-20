@@ -229,6 +229,12 @@ struct Expr: Equatable, Sendable {
         case setInsert(base: Expr, element: Expr)
         /// `seen \ {x}`, built by analysis from `remove`.
         case setRemove(base: Expr, element: Expr)
+        /// `condition ? a : b`, printed as TLA+ `IF ... THEN ... ELSE ...`.
+        case conditional(condition: Expr, then: Expr, else: Expr)
+        /// A call to a pure helper function, emitted as a TLA+ operator
+        /// application `fee(amount)`. Labels are checked during analysis
+        /// and do not appear in TLA+.
+        case functionCall(name: String, arguments: [CallArgument])
     }
 
     let kind: Kind
@@ -238,6 +244,11 @@ struct Expr: Equatable, Sendable {
         self.kind = kind
         self.line = line
     }
+}
+
+struct CallArgument: Equatable, Sendable {
+    let label: String?
+    let value: Expr
 }
 
 struct DictionaryLiteralEntry: Equatable, Sendable {
@@ -256,6 +267,10 @@ struct Stmt: Equatable, Sendable {
         /// `guard let value = pending else { return }`
         case guardLet(name: String, value: Expr, elseBody: [Stmt])
         case switchStmt(subject: Expr, cases: [SwitchCase])
+        /// A local `let` / `var` binding inside a body. Substituted away
+        /// during analysis; `isMutable` distinguishes `var` from `let`.
+        case localDecl(name: String, annotation: TypeAnnotation?, value: Expr, isMutable: Bool)
+        case forIn(name: String, iterable: ForIterable, body: [Stmt])
         case returnVoid
         case returnValue(Expr)
         case expression(Expr)
@@ -268,6 +283,14 @@ struct Stmt: Equatable, Sendable {
         self.kind = kind
         self.line = line
     }
+}
+
+/// What a `for` loop iterates over, as written. A range's bounds are
+/// expressions so constants can be bounds; analysis requires them to be
+/// statically known.
+enum ForIterable: Equatable, Sendable {
+    case expression(Expr)
+    case range(lower: Expr, upper: Expr, inclusive: Bool)
 }
 
 /// One `case` of a switch; `patterns` is nil for `default`.
@@ -323,7 +346,23 @@ struct EnumDecl: Equatable, Sendable {
 struct FunctionDecl: Equatable, Sendable {
     let name: String
     let parameters: [ParameterDecl]
-    let returnsBool: Bool
+    /// The `-> T` annotation as written; nil for an action. A `-> Bool`
+    /// function without parameters is an invariant; any other returning
+    /// function is a pure helper.
+    let returnAnnotation: TypeAnnotation?
+    let isMutating: Bool
+    let inStruct: Bool
+    let body: [Stmt]
+    let line: Int
+
+    var returnsBool: Bool { returnAnnotation == .named("Bool") }
+}
+
+/// A computed property `var total: Int { ... }`: a derived operator that
+/// reads state. It is not an invariant, even when it returns Bool.
+struct ComputedDecl: Equatable, Sendable {
+    let name: String
+    let annotation: TypeAnnotation
     let body: [Stmt]
     let line: Int
 }
@@ -333,6 +372,11 @@ struct Model: Equatable, Sendable {
     var variables: [VariableDecl] = []
     var constants: [ConstantDecl] = []
     var functions: [FunctionDecl] = []
+    var computed: [ComputedDecl] = []
+    /// The single top-level `struct` the declarations were desugared
+    /// from, if any. Enums may accompany it; top-level state, constants,
+    /// and functions may not (the parser enforces this).
+    var structName: String?
 }
 
 /// A set's elements deduplicated and in canonical order, so two states

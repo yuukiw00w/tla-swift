@@ -54,23 +54,224 @@ struct Parser {
         while current.kind != .endOfFile {
             if isSymbol(";") {
                 index += 1
+                continue
+            }
+            let modifiers = try parseModifiers()
+            if modifiers.isStatic {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'static' declarations are not supported; "
+                        + "declare state and actions at top level or in one struct"
+                )
+            }
+            if isKeyword("struct") {
+                if modifiers.isMutating {
+                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a struct")
+                }
+                guard model.structName == nil else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "only one top-level struct is supported; "
+                            + "several structs (several model objects) are not supported yet"
+                    )
+                }
+                guard model.variables.isEmpty, model.constants.isEmpty,
+                      model.functions.isEmpty, model.computed.isEmpty else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "a struct model cannot be mixed with top-level state, "
+                            + "constants, or functions; put them in the struct "
+                            + "(enum declarations may stay at top level)"
+                    )
+                }
+                try parseStruct(into: &model)
             } else if isKeyword("enum") {
+                if modifiers.isMutating {
+                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to an enum")
+                }
                 model.enums.append(try parseEnum())
-            } else if isKeyword("var") {
-                model.variables.append(try parseVariable())
-            } else if isKeyword("let") {
-                model.constants.append(try parseConstant())
-            } else if isKeyword("func") {
-                model.functions.append(try parseFunction())
+            } else if isKeyword("var") || isKeyword("let") || isKeyword("func") {
+                if modifiers.isMutating {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'mutating' is only for methods in a struct model"
+                    )
+                }
+                guard model.structName == nil else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "a struct model cannot be mixed with top-level state, "
+                            + "constants, or functions; put them in the struct "
+                            + "(enum declarations may stay at top level)"
+                    )
+                }
+                if isKeyword("var") {
+                    switch try parseVarDecl() {
+                    case .stored(let variable): model.variables.append(variable)
+                    case .computed(let computed): model.computed.append(computed)
+                    }
+                } else if isKeyword("let") {
+                    model.constants.append(try parseConstant())
+                } else {
+                    model.functions.append(try parseFunction(inStruct: false, isMutating: false))
+                }
             } else {
                 throw TLAError.parse(
                     line: current.line,
-                    message: "expected 'enum', 'var', 'let', or 'func' at top level, found \(current.description). "
-                        + "Only top-level enums, state, constants, actions, and invariants are supported yet."
+                    message: "expected 'enum', 'var', 'let', 'func', or 'struct' at top level, "
+                        + "found \(current.description). Only top-level enums, state, constants, "
+                        + "computed properties, actions, invariants, helpers, and one struct "
+                        + "model are supported yet."
                 )
             }
         }
         return model
+    }
+
+    /// Access control and `final` are accepted and ignored (they do not
+    /// change the model); `mutating` and `static` are recorded because
+    /// they do.
+    private mutating func parseModifiers() throws(TLAError) -> (isMutating: Bool, isStatic: Bool) {
+        var isMutating = false
+        var isStatic = false
+        while case .identifier(let word) = current.kind,
+              ["public", "private", "internal", "fileprivate", "open", "final",
+               "mutating", "static", "class", "nonisolated"].contains(word) {
+            if word == "mutating" { isMutating = true }
+            if word == "static" || word == "class" { isStatic = true }
+            index += 1
+        }
+        return (isMutating, isStatic)
+    }
+
+    /// One struct model desugars to the same declarations as the
+    /// top-level spelling: stored properties are state, `mutating`
+    /// methods are actions, computed properties are derived operators,
+    /// `-> Bool` methods are invariants, other returning methods are
+    /// pure helpers.
+    private mutating func parseStruct(into model: inout Model) throws(TLAError) {
+        index += 1 // struct
+        let (name, _) = try expectIdentifier(what: "a struct name")
+        model.structName = name
+        if isSymbol(":") {
+            // Protocol conformances do not change the model.
+            index += 1
+            while true {
+                _ = try expectIdentifier(what: "a protocol name")
+                if isSymbol(",") { index += 1 } else { break }
+            }
+        }
+        try expectSymbol("{")
+        while !isSymbol("}"), current.kind != .endOfFile {
+            if isSymbol(";") {
+                index += 1
+                continue
+            }
+            let modifiers = try parseModifiers()
+            if modifiers.isStatic {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'static' members are not supported in a struct model"
+                )
+            }
+            if isKeyword("struct") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "nested structs are not supported yet; "
+                        + "declare state directly in '\(name)'"
+                )
+            }
+            if isKeyword("enum") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "nested enums are not supported yet; "
+                        + "declare the enum at top level, next to '\(name)'"
+                )
+            }
+            if isKeyword("init") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'init' is not supported in a struct model; "
+                        + "stored property initial values are the model's Init"
+                )
+            }
+            if isKeyword("var") {
+                if modifiers.isMutating {
+                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a property")
+                }
+                switch try parseVarDecl() {
+                case .stored(let variable): model.variables.append(variable)
+                case .computed(let computed): model.computed.append(computed)
+                }
+            } else if isKeyword("let") {
+                if modifiers.isMutating {
+                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a property")
+                }
+                model.constants.append(try parseConstant())
+            } else if isKeyword("func") {
+                model.functions.append(
+                    try parseFunction(inStruct: true, isMutating: modifiers.isMutating)
+                )
+            } else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected a stored or computed property, a constant, "
+                        + "or a method in struct '\(name)', found \(current.description)"
+                )
+            }
+        }
+        try expectSymbol("}")
+    }
+
+    private enum VarDecl {
+        case stored(VariableDecl)
+        case computed(ComputedDecl)
+    }
+
+    /// `var count = 0` (state) or `var total: Int { ... }` (computed).
+    /// A computed property needs its type annotation: references to it
+    /// are typed before its body is analysed.
+    private mutating func parseVarDecl() throws(TLAError) -> VarDecl {
+        let line = advance().line // var
+        let (name, _) = try expectIdentifier(what: "a variable name")
+        let annotation = try parseAnnotation()
+        if isSymbol("{") {
+            guard let annotation else {
+                throw TLAError.parse(
+                    line: line,
+                    message: "computed property '\(name)' needs a type annotation, "
+                        + "e.g. 'var \(name): Int { ... }'"
+                )
+            }
+            index += 1
+            if isKeyword("get") {
+                index += 1
+                try expectSymbol("{")
+                let body = try parseStatements()
+                try expectSymbol("}")
+                try expectSymbol("}")
+                return .computed(ComputedDecl(
+                    name: name, annotation: annotation, body: body, line: line
+                ))
+            }
+            let body = try parseStatements()
+            try expectSymbol("}")
+            return .computed(ComputedDecl(
+                name: name, annotation: annotation, body: body, line: line
+            ))
+        }
+        guard isSymbol("=") else {
+            throw TLAError.parse(
+                line: current.line,
+                message: "state variable '\(name)' needs an initial value "
+                    + "(it is the model's Init), found \(current.description)"
+            )
+        }
+        index += 1
+        let initial = try parseExpression()
+        return .stored(VariableDecl(
+            name: name, annotation: annotation, initial: initial, line: line
+        ))
     }
 
     /// The annotation as written. Whether it names Int / Bool / String or
@@ -196,15 +397,6 @@ struct Parser {
         throw TLAError.parse(line: current.line, message: "unterminated '(' in enum case")
     }
 
-    private mutating func parseVariable() throws(TLAError) -> VariableDecl {
-        let line = advance().line // var
-        let (name, _) = try expectIdentifier(what: "a variable name")
-        let annotation = try parseAnnotation()
-        try expectSymbol("=")
-        let initial = try parseExpression()
-        return VariableDecl(name: name, annotation: annotation, initial: initial, line: line)
-    }
-
     private mutating func parseConstant() throws(TLAError) -> ConstantDecl {
         let line = advance().line // let
         let (name, _) = try expectIdentifier(what: "a constant name")
@@ -214,23 +406,18 @@ struct Parser {
         return ConstantDecl(name: name, annotation: annotation, value: value, line: line)
     }
 
-    private mutating func parseFunction() throws(TLAError) -> FunctionDecl {
+    private mutating func parseFunction(
+        inStruct: Bool, isMutating: Bool
+    ) throws(TLAError) -> FunctionDecl {
         let line = advance().line // func
         let (name, _) = try expectIdentifier(what: "a function name")
         try expectSymbol("(")
         let parameters = try parseParameters()
         try expectSymbol(")")
-        var returnsBool = false
+        var returnAnnotation: TypeAnnotation?
         if isSymbol("->") {
             index += 1
-            let (typeName, typeLine) = try expectIdentifier(what: "a return type")
-            guard typeName == "Bool" else {
-                throw TLAError.parse(
-                    line: typeLine,
-                    message: "only '-> Bool' invariants are supported yet, found '-> \(typeName)'"
-                )
-            }
-            returnsBool = true
+            returnAnnotation = try parseType()
         }
         try expectSymbol("{")
         let body = try parseStatements()
@@ -238,7 +425,9 @@ struct Parser {
         return FunctionDecl(
             name: name,
             parameters: parameters,
-            returnsBool: returnsBool,
+            returnAnnotation: returnAnnotation,
+            isMutating: isMutating,
+            inStruct: inStruct,
             body: body,
             line: line
         )
@@ -309,6 +498,63 @@ struct Parser {
 
     private mutating func parseStatement() throws(TLAError) -> Stmt {
         let line = current.line
+        if isKeyword("let") || isKeyword("var") {
+            let isMutable = isKeyword("var")
+            index += 1
+            let (name, _) = try expectIdentifier(what: "a local binding name")
+            let annotation = try parseAnnotation()
+            guard isSymbol("=") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "local binding '\(name)' needs a value, found \(current.description)"
+                )
+            }
+            index += 1
+            let value = try parseExpression()
+            return Stmt(
+                .localDecl(name: name, annotation: annotation, value: value, isMutable: isMutable),
+                line: line
+            )
+        }
+        if isKeyword("for") {
+            index += 1
+            let (name, _) = try expectIdentifier(what: "a loop variable name")
+            guard isKeyword("in") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected 'in' after the loop variable, found \(current.description)"
+                )
+            }
+            index += 1
+            let first = try parseExpression()
+            let iterable: ForIterable
+            if isSymbol("...") || isSymbol("..<") {
+                let inclusive = isSymbol("...")
+                index += 1
+                let upper = try parseExpression()
+                iterable = .range(lower: first, upper: upper, inclusive: inclusive)
+            } else {
+                iterable = .expression(first)
+            }
+            if isKeyword("where") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'where' clauses in for loops are not supported yet; "
+                        + "use a 'guard' or 'if' inside the loop instead"
+                )
+            }
+            try expectSymbol("{")
+            let body = try parseStatements()
+            try expectSymbol("}")
+            return Stmt(.forIn(name: name, iterable: iterable, body: body), line: line)
+        }
+        if isKeyword("while") {
+            throw TLAError.parse(
+                line: line,
+                message: "'while' loops are not supported yet; "
+                    + "use 'for' over a finite sequence (allCases, a literal, a range, a set)"
+            )
+        }
         if isKeyword("if") {
             index += 1
             if isKeyword("let") {
@@ -417,7 +663,15 @@ struct Parser {
         if isKeyword("break") {
             throw TLAError.parse(
                 line: line,
-                message: "'break' is not supported yet; a switch case ends at the next case"
+                message: "'break' is not supported yet; a switch case ends at the next case, "
+                    + "and a for loop runs over its whole finite sequence"
+            )
+        }
+        if isKeyword("continue") {
+            throw TLAError.parse(
+                line: line,
+                message: "'continue' is not supported yet; wrap the rest of the "
+                    + "loop body in an 'if' instead"
             )
         }
         if isKeyword("return") {
@@ -430,6 +684,12 @@ struct Parser {
             }
             let value = try parseExpression()
             return Stmt(.returnValue(value), line: line)
+        }
+        if isKeyword("self"), isSymbol(".", at: 1),
+           case .identifier = peek(2).kind,
+           isSymbol("=", at: 3) || isSymbol("+=", at: 3) || isSymbol("-=", at: 3)
+               || isSymbol("[", at: 3) {
+            index += 2 // self.
         }
         if case .identifier(let name) = current.kind, isSymbol("[", at: 1),
            let operatorOffset = subscriptAssignmentOperatorOffset() {
@@ -571,12 +831,27 @@ struct Parser {
     }
 
     private mutating func parseExpression() throws(TLAError) -> Expr {
-        let left = try parseBinary(minimumPrecedence: 1)
+        var left = try parseBinary(minimumPrecedence: 1)
         if isSymbol("??") {
             let line = current.line
             index += 1
             let right = try parseExpression()
-            return Expr(.coalesce(left, right), line: line)
+            left = Expr(.coalesce(left, right), line: line)
+        }
+        if isSymbol("?") {
+            let line = current.line
+            // Note: `cond ? .bob : .alice` and optional chaining
+            // `pending?.count` are token-identical at the '?'; the
+            // ternary reading wins, and optional chaining then fails
+            // at the missing ':' with a parse error.
+            index += 1
+            let thenExpr = try parseExpression()
+            try expectSymbol(":")
+            let elseExpr = try parseExpression()
+            return Expr(
+                .conditional(condition: left, then: thenExpr, else: elseExpr),
+                line: line
+            )
         }
         return left
     }
@@ -638,6 +913,25 @@ struct Parser {
         case .identifier("false"):
             return Expr(.literal(.bool(false)), line: token.line)
         case .identifier(let name):
+            if name == "self", isSymbol(".") {
+                index += 1
+                let (member, _) = try expectIdentifier(what: "a member name after 'self.'")
+                if isSymbol("(") {
+                    let arguments = try parseCallArguments()
+                    return try parsePostfix(Expr(
+                        .functionCall(name: member, arguments: arguments),
+                        line: token.line
+                    ))
+                }
+                return try parsePostfix(Expr(.identifier(member), line: token.line))
+            }
+            if isSymbol("(") {
+                let arguments = try parseCallArguments()
+                return try parsePostfix(Expr(
+                    .functionCall(name: name, arguments: arguments),
+                    line: token.line
+                ))
+            }
             if isSymbol(".") {
                 // `Account.alice` is an enum case; `queue.count`,
                 // `queue.append(x)` are members of a value. The member
@@ -676,6 +970,31 @@ struct Parser {
                 message: "expected an expression, found \(token.description)"
             )
         }
+    }
+
+    /// `(amount: 1, 2)` after a helper name. A label is an identifier
+    /// directly followed by ':'; labels are checked against the
+    /// helper's parameters during analysis.
+    private mutating func parseCallArguments() throws(TLAError) -> [CallArgument] {
+        try expectSymbol("(")
+        var arguments: [CallArgument] = []
+        if !isSymbol(")") {
+            while true {
+                var label: String?
+                if case .identifier(let candidate) = current.kind, isSymbol(":", at: 1) {
+                    label = candidate
+                    index += 2
+                }
+                arguments.append(CallArgument(label: label, value: try parseExpression()))
+                if isSymbol(",") {
+                    index += 1
+                } else {
+                    break
+                }
+            }
+        }
+        try expectSymbol(")")
+        return arguments
     }
 
     /// Subscript reads and collection members after a primary:

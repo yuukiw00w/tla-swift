@@ -29,7 +29,10 @@ func runCheck(model: AnalyzedModel, maxStates: Int) throws(TLAError) -> CheckRes
         let environment = environment(for: state, model: model)
         for invariant in model.invariants {
             do throws(TLAError) {
-                let value = try evaluate(invariant.expression, environment: environment)
+                let value = try evaluate(
+                    invariant.expression, environment: environment,
+                    operators: model.operatorsByName
+                )
                 guard case .bool(let holds) = value else {
                     return (nil, "invariant '\(invariant.name)' did not evaluate to Bool")
                 }
@@ -150,7 +153,10 @@ private func successors(
             do throws(TLAError) {
                 var enabled = true
                 for guardExpression in path.guards {
-                    let value = try evaluate(guardExpression, environment: environment)
+                    let value = try evaluate(
+                        guardExpression, environment: environment,
+                        operators: model.operatorsByName
+                    )
                     guard case .bool(let holds) = value else {
                         throw TLAError.evaluation(
                             message: "guard in action '\(action.name)' did not evaluate to Bool"
@@ -171,7 +177,10 @@ private func successors(
                             message: "unknown variable '\(assignment.name)'"
                         )
                     }
-                    let assigned = try evaluate(assignment.value, environment: environment)
+                    let assigned = try evaluate(
+                        assignment.value, environment: environment,
+                        operators: model.operatorsByName
+                    )
                     if let type = model.variableTypes[assignment.name] {
                         next[index] = normalized(assigned, as: type)
                     } else {

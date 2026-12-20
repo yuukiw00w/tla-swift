@@ -114,6 +114,11 @@ struct Lexer {
         if character == "\"" {
             return Token(kind: .stringLiteral(try lexString(startLine: tokenLine)), line: tokenLine)
         }
+        let threeCharacters = String([character, peek(1) ?? " ", peek(2) ?? " "])
+        if threeCharacters == "..." || threeCharacters == "..<" {
+            index += 3
+            return Token(kind: .symbol(threeCharacters), line: tokenLine)
+        }
         let twoCharacters = String([character, peek(1) ?? " "])
         let twoCharacterSymbols = ["+=", "-=", "==", "!=", "<=", ">=", "&&", "||", "->", "??"]
         if twoCharacterSymbols.contains(twoCharacters) {

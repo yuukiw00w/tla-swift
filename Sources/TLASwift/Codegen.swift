@@ -15,6 +15,18 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     for constant in model.constants {
         lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types))")
     }
+    // Helpers and computed properties are operators, defined before
+    // Init in dependency order. A referenced invariant is promoted
+    // here too, so every use follows its definition.
+    for analyzedOperator in model.operators {
+        let types = modelTypes(model).merging(
+            Dictionary(uniqueKeysWithValues: analyzedOperator.parameters.map { ($0.name, $0.type) })
+        ) { _, parameter in parameter }
+        let name = analyzedOperator.parameters.isEmpty
+            ? analyzedOperator.name
+            : "\(analyzedOperator.name)(\(analyzedOperator.parameters.map(\.name).joined(separator: ", ")))"
+        lines.append("\(name) == \(tlaExpression(analyzedOperator.expression, types: types))")
+    }
     let initialConjuncts = zip(model.variables, model.initialValues).map { variable, _ in
         "\(variable.name) = \(tlaExpression(variable.initial, types: model.types))"
     }
@@ -37,8 +49,11 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     }
     lines.append("Spec == /\\ Init")
     lines.append("        /\\ [][Next]_vars")
-    for invariant in model.invariants {
-        lines.append("\(invariant.name) == \(tlaExpression(invariant.expression, types: model.types))")
+    let emittedNames = Set(model.operators.map(\.name))
+    for invariant in model.invariants where !emittedNames.contains(invariant.name) {
+        lines.append(
+            "\(invariant.name) == \(tlaExpression(invariant.expression, types: modelTypes(model)))"
+        )
     }
     lines.append("====")
     return lines.joined(separator: "\n") + "\n"
@@ -93,7 +108,7 @@ private func pathConjuncts(
 ) -> [String] {
     // Parameter types join the model types so string concatenation through
     // a String parameter still prints as \o.
-    let types = model.types.merging(
+    let types = modelTypes(model).merging(
         Dictionary(uniqueKeysWithValues: action.parameters.map { ($0.name, $0.type) })
     ) { _, parameter in parameter }
     var conjuncts = path.guards.map { tlaExpression($0, types: types) }
@@ -114,6 +129,17 @@ private func pathConjuncts(
         conjuncts.append("UNCHANGED <<\(unchanged.joined(separator: ", "))>>")
     }
     return conjuncts
+}
+
+/// Model types plus computed-property and invariant types, so a
+/// reference to one prints with the right operators (e.g. string
+/// concatenation through a computed String).
+private func modelTypes(_ model: AnalyzedModel) -> [String: ValueType] {
+    model.types.merging(
+        Dictionary(uniqueKeysWithValues: model.allOperators
+            .filter { $0.parameters.isEmpty }
+            .map { ($0.name, $0.returnType) })
+    ) { _, derived in derived }
 }
 
 func tlaExpression(_ expression: Expr, types: [String: ValueType]) -> String {
@@ -247,6 +273,18 @@ private func print(
             return "Head(\(baseText))"
         }
         return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild)
+    case .conditional(let condition, let thenExpr, let elseExpr):
+        let conditionText = print(condition, types: types, parentPrecedence: 0, isRightChild: false)
+        let thenText = print(thenExpr, types: types, parentPrecedence: 0, isRightChild: false)
+        let elseText = print(elseExpr, types: types, parentPrecedence: 0, isRightChild: false)
+        let text = "IF \(conditionText) THEN \(thenText) ELSE \(elseText)"
+        return parentPrecedence > 0 ? "(\(text))" : text
+    case .functionCall(let name, let arguments):
+        guard !arguments.isEmpty else { return name }
+        let argumentText = arguments
+            .map { print($0.value, types: types, parentPrecedence: 0, isRightChild: false) }
+            .joined(separator: ", ")
+        return "\(name)(\(argumentText))"
     case .identifier(let name):
         return name
     case .unary(.not, let inner):
@@ -406,11 +444,23 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
                 || expressionUsesNull(value)
         case .call(let base, _, let arguments):
             return expressionUsesNull(base) || arguments.contains(where: expressionUsesNull)
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return expressionUsesNull(condition) || expressionUsesNull(thenExpr)
+                || expressionUsesNull(elseExpr)
+        case .functionCall(_, let arguments):
+            return arguments.contains { expressionUsesNull($0.value) }
         }
     }
     if model.variables.contains(where: { expressionUsesNull($0.initial) }) { return true }
     if model.constants.contains(where: { expressionUsesNull($0.value) }) { return true }
     if model.invariants.contains(where: { expressionUsesNull($0.expression) }) { return true }
+    if model.allOperators.contains(where: {
+        typeUsesNull($0.returnType)
+            || $0.parameters.contains { typeUsesNull($0.type) }
+            || expressionUsesNull($0.expression)
+    }) {
+        return true
+    }
     return model.actions.contains { action in
         action.paths.contains { path in
             path.guards.contains(where: expressionUsesNull)
