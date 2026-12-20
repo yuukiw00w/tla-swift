@@ -1,0 +1,274 @@
+struct Parser {
+    private let tokens: [Token]
+    private var index = 0
+
+    init(tokens: [Token]) {
+        self.tokens = tokens
+    }
+
+    private var current: Token {
+        tokens[min(index, tokens.count - 1)]
+    }
+
+    private func peek(_ offset: Int) -> Token {
+        tokens[min(index + offset, tokens.count - 1)]
+    }
+
+    private mutating func advance() -> Token {
+        defer { index += 1 }
+        return current
+    }
+
+    private func isSymbol(_ symbol: String, at offset: Int = 0) -> Bool {
+        peek(offset).kind == .symbol(symbol)
+    }
+
+    private func isKeyword(_ keyword: String, at offset: Int = 0) -> Bool {
+        peek(offset).kind == .identifier(keyword)
+    }
+
+    private mutating func expectSymbol(_ symbol: String) throws(TLAError) {
+        guard isSymbol(symbol) else {
+            throw TLAError.parse(
+                line: current.line,
+                message: "expected '\(symbol)', found \(current.description)"
+            )
+        }
+        index += 1
+    }
+
+    private mutating func expectIdentifier(what: String) throws(TLAError) -> (name: String, line: Int) {
+        guard case .identifier(let name) = current.kind else {
+            throw TLAError.parse(
+                line: current.line,
+                message: "expected \(what), found \(current.description)"
+            )
+        }
+        let line = current.line
+        index += 1
+        return (name, line)
+    }
+
+    mutating func parseModel() throws(TLAError) -> Model {
+        var model = Model()
+        while current.kind != .endOfFile {
+            if isSymbol(";") {
+                index += 1
+            } else if isKeyword("var") {
+                model.variables.append(try parseVariable())
+            } else if isKeyword("let") {
+                model.constants.append(try parseConstant())
+            } else if isKeyword("func") {
+                model.functions.append(try parseFunction())
+            } else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected 'var', 'let', or 'func' at top level, found \(current.description). "
+                        + "Only top-level state, constants, actions, and invariants are supported yet."
+                )
+            }
+        }
+        return model
+    }
+
+    private mutating func parseAnnotation() throws(TLAError) -> ValueType? {
+        guard isSymbol(":") else { return nil }
+        index += 1
+        let (name, line) = try expectIdentifier(what: "a type name")
+        guard let type = ValueType(swiftName: name) else {
+            throw TLAError.parse(
+                line: line,
+                message: "unsupported type '\(name)'; only Int, Bool, and String are supported yet"
+            )
+        }
+        return type
+    }
+
+    private mutating func parseVariable() throws(TLAError) -> VariableDecl {
+        let line = advance().line // var
+        let (name, _) = try expectIdentifier(what: "a variable name")
+        let annotation = try parseAnnotation()
+        try expectSymbol("=")
+        let initial = try parseExpression()
+        return VariableDecl(name: name, annotation: annotation, initial: initial, line: line)
+    }
+
+    private mutating func parseConstant() throws(TLAError) -> ConstantDecl {
+        let line = advance().line // let
+        let (name, _) = try expectIdentifier(what: "a constant name")
+        let annotation = try parseAnnotation()
+        try expectSymbol("=")
+        let value = try parseExpression()
+        return ConstantDecl(name: name, annotation: annotation, value: value, line: line)
+    }
+
+    private mutating func parseFunction() throws(TLAError) -> FunctionDecl {
+        let line = advance().line // func
+        let (name, _) = try expectIdentifier(what: "a function name")
+        try expectSymbol("(")
+        guard isSymbol(")") else {
+            throw TLAError.parse(
+                line: current.line,
+                message: "function parameters are not supported yet"
+            )
+        }
+        index += 1
+        var returnsBool = false
+        if isSymbol("->") {
+            index += 1
+            let (typeName, typeLine) = try expectIdentifier(what: "a return type")
+            guard typeName == "Bool" else {
+                throw TLAError.parse(
+                    line: typeLine,
+                    message: "only '-> Bool' invariants are supported yet, found '-> \(typeName)'"
+                )
+            }
+            returnsBool = true
+        }
+        try expectSymbol("{")
+        let body = try parseStatements()
+        try expectSymbol("}")
+        return FunctionDecl(name: name, returnsBool: returnsBool, body: body, line: line)
+    }
+
+    private mutating func parseStatements() throws(TLAError) -> [Stmt] {
+        var statements: [Stmt] = []
+        while !isSymbol("}"), current.kind != .endOfFile {
+            if isSymbol(";") {
+                index += 1
+            } else {
+                statements.append(try parseStatement())
+            }
+        }
+        return statements
+    }
+
+    private mutating func parseStatement() throws(TLAError) -> Stmt {
+        let line = current.line
+        if isKeyword("if") {
+            index += 1
+            let condition = try parseExpression()
+            try expectSymbol("{")
+            let thenBody = try parseStatements()
+            try expectSymbol("}")
+            var elseBody: [Stmt] = []
+            if isKeyword("else") {
+                index += 1
+                if isKeyword("if") {
+                    elseBody = [try parseStatement()]
+                } else {
+                    try expectSymbol("{")
+                    elseBody = try parseStatements()
+                    try expectSymbol("}")
+                }
+            }
+            return Stmt(.ifElse(condition: condition, thenBody: thenBody, elseBody: elseBody), line: line)
+        }
+        if isKeyword("return") {
+            index += 1
+            let value = try parseExpression()
+            return Stmt(.returnValue(value), line: line)
+        }
+        if case .identifier(let name) = current.kind,
+           isSymbol("=", at: 1) || isSymbol("+=", at: 1) || isSymbol("-=", at: 1) {
+            let operatorSymbol: String
+            if case .symbol(let symbol) = peek(1).kind {
+                operatorSymbol = symbol
+            } else {
+                operatorSymbol = "="
+            }
+            index += 2
+            let value = try parseExpression()
+            let assigned: Expr
+            switch operatorSymbol {
+            case "+=":
+                assigned = Expr(
+                    .binary(.add, Expr(.identifier(name), line: line), value),
+                    line: line
+                )
+            case "-=":
+                assigned = Expr(
+                    .binary(.subtract, Expr(.identifier(name), line: line), value),
+                    line: line
+                )
+            default:
+                assigned = value
+            }
+            return Stmt(.assign(name: name, value: assigned), line: line)
+        }
+        let expression = try parseExpression()
+        return Stmt(.expression(expression), line: line)
+    }
+
+    private mutating func parseExpression() throws(TLAError) -> Expr {
+        try parseBinary(minimumPrecedence: 1)
+    }
+
+    private mutating func parseBinary(minimumPrecedence: Int) throws(TLAError) -> Expr {
+        var left = try parseUnary()
+        while let binaryOperator = currentBinaryOperator(),
+              binaryOperator.precedence >= minimumPrecedence {
+            let line = current.line
+            index += 1
+            let right = try parseBinary(minimumPrecedence: binaryOperator.precedence + 1)
+            left = Expr(.binary(binaryOperator, left, right), line: line)
+        }
+        return left
+    }
+
+    private func currentBinaryOperator() -> BinaryOperator? {
+        guard case .symbol(let symbol) = current.kind else { return nil }
+        switch symbol {
+        case "+": return .add
+        case "-": return .subtract
+        case "*": return .multiply
+        case "<": return .less
+        case "<=": return .lessOrEqual
+        case ">": return .greater
+        case ">=": return .greaterOrEqual
+        case "==": return .equal
+        case "!=": return .notEqual
+        case "&&": return .and
+        case "||": return .or
+        default: return nil
+        }
+    }
+
+    private mutating func parseUnary() throws(TLAError) -> Expr {
+        let line = current.line
+        if isSymbol("!") {
+            index += 1
+            return Expr(.unary(.not, try parseUnary()), line: line)
+        }
+        if isSymbol("-") {
+            index += 1
+            return Expr(.unary(.negate, try parseUnary()), line: line)
+        }
+        return try parsePrimary()
+    }
+
+    private mutating func parsePrimary() throws(TLAError) -> Expr {
+        let token = advance()
+        switch token.kind {
+        case .intLiteral(let value):
+            return Expr(.literal(.int(value)), line: token.line)
+        case .stringLiteral(let value):
+            return Expr(.literal(.string(value)), line: token.line)
+        case .identifier("true"):
+            return Expr(.literal(.bool(true)), line: token.line)
+        case .identifier("false"):
+            return Expr(.literal(.bool(false)), line: token.line)
+        case .identifier(let name):
+            return Expr(.identifier(name), line: token.line)
+        case .symbol("("):
+            let expression = try parseExpression()
+            try expectSymbol(")")
+            return expression
+        default:
+            throw TLAError.parse(
+                line: token.line,
+                message: "expected an expression, found \(token.description)"
+            )
+        }
+    }
+}

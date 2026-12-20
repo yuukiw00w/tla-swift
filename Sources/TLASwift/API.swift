@@ -1,0 +1,170 @@
+/// A value a state variable can hold in the supported Swift subset.
+public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
+    case int(Int)
+    case bool(Bool)
+    case string(String)
+
+    public var description: String {
+        switch self {
+        case .int(let value): return String(value)
+        case .bool(let value): return value ? "true" : "false"
+        case .string(let value): return "\"\(value)\""
+        }
+    }
+}
+
+/// One variable's value in a counterexample trace step.
+public struct VariableValue: Equatable, Sendable {
+    public let name: String
+    public let value: Value
+
+    public init(name: String, value: Value) {
+        self.name = name
+        self.value = value
+    }
+}
+
+/// One step of a counterexample trace: the state reached, and the action
+/// that led to it (`nil` for the initial state).
+public struct TraceStep: Equatable, Sendable {
+    public let action: String?
+    public let state: [VariableValue]
+
+    public init(action: String?, state: [VariableValue]) {
+        self.action = action
+        self.state = state
+    }
+}
+
+/// A violated invariant with the shortest counterexample trace found.
+public struct Violation: Equatable, Sendable {
+    public let invariant: String
+    public let trace: [TraceStep]
+    public let exploredStates: Int
+
+    public init(invariant: String, trace: [TraceStep], exploredStates: Int) {
+        self.invariant = invariant
+        self.trace = trace
+        self.exploredStates = exploredStates
+    }
+
+    /// The action names that lead from the initial state to the violation.
+    public var actions: [String] {
+        trace.compactMap(\.action)
+    }
+}
+
+/// The outcome of a model check.
+///
+/// Unlike tla-ts (which reimplements TLC and explores the whole reachable
+/// state space), this checker is bounded: `maxStates` caps how many distinct
+/// states are explored. The two non-violation cases keep that honest.
+/// `noViolationWithinBound` means the search was cut off and says nothing
+/// about states beyond the bound; `noViolationExhausted` means every
+/// reachable state was explored, so the invariants hold for this model.
+public enum CheckResult: Equatable, Sendable {
+    case violated(Violation)
+    case noViolationWithinBound(exploredStates: Int, bound: Int)
+    case noViolationExhausted(exploredStates: Int)
+
+    public var isViolation: Bool {
+        if case .violated = self { return true }
+        return false
+    }
+
+    public var exploredStates: Int {
+        switch self {
+        case .violated(let violation): return violation.exploredStates
+        case .noViolationWithinBound(let exploredStates, _): return exploredStates
+        case .noViolationExhausted(let exploredStates): return exploredStates
+        }
+    }
+}
+
+/// Errors thrown by `compile` and `check`.
+public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
+    /// The source is not in the supported Swift subset. Line is 1-based.
+    case parse(line: Int, message: String)
+    /// The source parses but is not a valid model (unknown name, assignment
+    /// to a constant, type mismatch, ...). Line is 1-based when known.
+    case semantic(line: Int?, message: String)
+    /// Evaluating an expression failed during checking (overflow, ...).
+    case evaluation(message: String)
+    case invalidModuleName(String)
+    case invalidBound(Int)
+
+    public var description: String {
+        switch self {
+        case .parse(let line, let message):
+            return "line \(line): \(message)"
+        case .semantic(let line, let message):
+            if let line { return "line \(line): \(message)" }
+            return message
+        case .evaluation(let message):
+            return message
+        case .invalidModuleName(let name):
+            return "invalid module name: \(name)"
+        case .invalidBound(let bound):
+            return "maxStates must be positive, got \(bound)"
+        }
+    }
+}
+
+/// Transpiles a Swift model (the supported subset; see README) to a TLA+
+/// module with the given name.
+public func compile(source: String, moduleName: String) throws(TLAError) -> String {
+    let model = try parseAndAnalyze(source: source, moduleName: moduleName)
+    return generateTLA(model: model, moduleName: moduleName)
+}
+
+func parseAndAnalyze(source: String, moduleName: String) throws(TLAError) -> AnalyzedModel {
+    guard isValidModuleName(moduleName) else {
+        throw TLAError.invalidModuleName(moduleName)
+    }
+    var lexer = Lexer(source: source)
+    let tokens = try lexer.tokenize()
+    var parser = Parser(tokens: tokens)
+    let model = try parser.parseModel()
+    return try analyze(model)
+}
+
+func isValidModuleName(_ name: String) -> Bool {
+    guard let first = name.first, first.isLetter else { return false }
+    return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+}
+
+/// Derives a TLA+ module name from a model file name:
+/// `counter.swift` and `counter.tla.swift` both become `Counter`,
+/// `bounded-counter.swift` becomes `BoundedCounter`.
+func moduleName(fromFileName fileName: String) -> String {
+    var base = fileName
+    if base.hasSuffix(".swift") {
+        base = String(base.dropLast(".swift".count))
+    }
+    if base.hasSuffix(".tla") {
+        base = String(base.dropLast(".tla".count))
+    }
+    let parts = base.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+    let joined = parts.map { part -> String in
+        guard let first = part.first else { return "" }
+        return first.uppercased() + part.dropFirst()
+    }.joined()
+    if joined.isEmpty || joined.first?.isNumber == true {
+        return "Main"
+    }
+    return joined
+}
+
+/// Model checks a Swift model by breadth-first search over reachable states,
+/// exploring at most `maxStates` distinct states.
+public func check(
+    source: String,
+    moduleName: String,
+    maxStates: Int = 10_000
+) throws(TLAError) -> CheckResult {
+    guard maxStates > 0 else {
+        throw TLAError.invalidBound(maxStates)
+    }
+    let model = try parseAndAnalyze(source: source, moduleName: moduleName)
+    return try runCheck(model: model, maxStates: maxStates)
+}
