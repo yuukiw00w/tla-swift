@@ -899,3 +899,32 @@ then implement smallest-first:
 - [x] Verify on Linux (410 tests green); macOS pending (Mac
       unreachable; slices 20-22 await macOS verification)
 
+
+## Twenty-third slice: performance
+
+- [x] Remeasured the benchmarks at HEAD 80647fd on the VM
+      (release, single worker): queue 2.53 s, philosophers
+      61.1 s, commit >320 s (killed) — semantic additions since
+      the tenth slice had regressed all three
+- [x] Runtime behavior trace built only when the model mentions
+      `Trace` / `PickSuccessor` (it was O(depth) per state and
+      per new successor); Slice23Tests pin Trace through a
+      helper operator and PickSuccessor's guard semantics
+- [x] Set membership evaluates the set once per check instead of
+      per element (function-set codomain, record fields, SUBSET
+      base, `\\subseteq` right side) when the shape has no
+      expression-level membership semantics; quantifiers iterate
+      binder domains recursively instead of materialising
+      combinations; membership/resolution deep `Expr` equality
+      removed; set canonicalisation decorates sort keys once;
+      scalar comparable fast path in linear searches
+- [x] Per-successor overheads: cached variable names, one
+      identity hash lookup, one shared successor environment,
+      call descriptions built only when displayed
+- [x] After: queue 1.26 s, philosophers 23.9 s, commit 121.8 s;
+      state counts unchanged (44,044 / 128,889 / 282,251);
+      corpus 900 batch unchanged at 893/900 (99.2%)
+- [x] Verify on Linux (414 tests green); macOS pending (Mac
+      unreachable; slices 20-23 await macOS verification)
+- [ ] Next performance steps: name interning / compiled
+      guards, parallel checking with deterministic results

@@ -59,6 +59,43 @@ correctness gap — the state counts and verdicts match.
 Peak memory (release, VM): commit ~121 MB, philosophers ~70 MB,
 queue ~32 MB.
 
+The twenty-third slice (2026-12-21) remeasured on the same VM
+class (x86_64, Swift 6.4.3, release, single worker, wall time
+including startup; the VM's shared-CPU cap makes absolute times
+not comparable with the table above, so the before column is the
+same session's pre-slice HEAD `80647fd`). Semantic additions
+since the tenth slice had regressed the benchmarks well past
+the table; the slice found and removed the repeated work:
+
+| Model | Before (80647fd) | After |
+| --- | ---: | ---: |
+| Two-phase commit | >320 s (killed) | 121.8 s |
+| Dining philosophers | 61.1 s | 23.9 s |
+| Bounded queue | 2.53 s | 1.26 s |
+
+Peak memory after: commit ~125 MB, philosophers ~72 MB,
+queue ~34 MB. State counts unchanged (282,251 / 128,889 /
+44,044, no violation), and the 900-test corpus batch stayed at
+893/900 (99.2%).
+
+What dominated, in rough order: building the runtime behavior
+trace (`Trace`) for every state and every new successor —
+O(depth) each — even when nothing in the model can read it
+(now built only when `Trace`/`PickSuccessor` is mentioned);
+re-evaluating a set expression per element in function-set /
+record-set / `SUBSET` / `\\subseteq` membership (the codomain
+and `Messages` are now evaluated once when the shape has no
+expression-level membership semantics); materialising binder
+combinations per quantifier evaluation; deep `Expr` equality
+comparisons in the membership operator and operator-set
+resolution; sort keys rebuilt per comparison in set
+canonicalisation; and per-successor overheads (variable-name
+arrays, duplicate identity hash lookups, repeated successor
+environments, call-description strings for already-seen
+successors). The evaluator is still a tree-walking interpreter
+over string-keyed environments; name interning / compiled
+guards and parallel checking remain the next steps.
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 
