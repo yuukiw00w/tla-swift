@@ -148,7 +148,9 @@ ACCEPTED = {
     "evaluation-failure": {"evaluation-failure", "rejected"},
     "parse-error": {"rejected"},
     "config-error": {"rejected"},
-    "assumption-violation": {"evaluation-failure", "rejected"},
+    "assumption-violation": {
+        "assumption-violation", "evaluation-failure", "rejected",
+    },
     "assertion-failure": {"evaluation-failure", "rejected"},
     "state-space-too-large": {"bound-exceeded"},
     "any": {
