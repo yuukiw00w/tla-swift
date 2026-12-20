@@ -100,7 +100,7 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 ## CLI
 
 ```shell
-swift run tla [--max-states N] [-checkDeadlock] <file.swift|file.tla>
+swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
 swift run tla --help
 ```
 
@@ -378,7 +378,13 @@ how the generated `CONSTANTS Null` works); a constant used as a set
 needs a `.cfg` assignment. Deadlock is off unless `-checkDeadlock` or
 `CHECK_DEADLOCK TRUE`, matching the Swift-input default rather than
 TLC's. Diagnostics carry line numbers but are not SANY's wording, and
-there is no level checking or module loading (proofs) yet.
+there is no level checking (proofs) yet. `EXTENDS` and `INSTANCE`
+load sibling `.tla` modules beside the checked file, and TLC's CLI
+flags are accepted: `-config`, `-continue`, `-dfid N`, `-simulate` /
+`-generate` with `-depth` and `-seed`, `-deadlock`, `-Dkey=value`,
+`-coverage`, and the display-only flags (`-view`, `-difftrace`,
+`-terse`, `-nowarning`, `-workers`, `-invlevel`), which do not
+change the verdict.
 
 Every Swift example round-trips: compiling it, parsing the generated
 module back, and checking it gives the same verdict and explored-state
@@ -395,8 +401,8 @@ counts in the regular test run; the full models are opt-in
 tla-ts's wider conformance corpus (not vendored; the harness in
 [Conformance/run_corpus.py](Conformance/run_corpus.py) takes an
 external checkout), a 900-test batch over expressions / standard /
-checker currently matches the declared outcome on 604 tests
-(67.1%); the ranked gaps are recorded in
+checker currently matches the declared outcome on 881 tests
+(97.9%, 4 harness-context skips); the ranked gaps are recorded in
 [Conformance/README.md](Conformance/README.md).
 
 ## API

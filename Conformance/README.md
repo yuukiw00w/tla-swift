@@ -363,3 +363,35 @@ harness `args:`/`includes:` support (102 of the 106 skips),
 the Reals/Toolbox modules, and the remaining verdict
 differences (mostly TLC conjunct-order evaluation failures we
 deliberately do not reproduce).
+
+Twentieth slice (harness args/includes). `args:` pass through to
+the CLI, `includes:` are copied beside the module, `files:` must
+be produced, and a `correct:` recording overrides the declared
+outcome where TLC has a flagged bug. Skips fell 106 -> 4 (the
+non-invariant expression contexts). The modes the args name are
+implemented: module loading for EXTENDS/INSTANCE, the
+TransitiveClosure/IOUtils/AnySet override modules,
+RandomSubsetSet, `-continue`, `-dfid`, `-simulate`/`-generate`,
+`-config`, `-deadlock`, `-D`, `-coverage`, display-only flags,
+`.cfg _POSSIBLE`/`_RL_REWARD`.
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 52/54 (96.3%) | 53/54 (98.1%) |
+| 180 (standard) | 58/69 (84.1%) | 67/69 (97.1%) |
+| 180 (checker) | 44/57 (77.2%) | 53/57 (93.0%) |
+| 180 total | 154/180 (85.6%) | 173/180 (96.1%) |
+| 900 (expressions) | 263/270 (97.4%) | 268/270 (99.3%) |
+| 900 (standard) | 293/346 (84.7%) | 335/346 (96.8%) |
+| 900 (checker) | 211/284 (74.3%) | 278/284 (97.9%) |
+| 900 total | 767/900 (85.2%) | 881/900 (97.9%) |
+
+Per-test comparison against the pre-slice run: 114 gained, 0
+regressed. Remaining failures, 900 batch: 8 verdict differences
+(mostly TLC evaluation-order failures deliberately not
+reproduced, plus the runtime-string CHOOSE order), 6
+parser/semantic gaps (Reals/RealTime/Toolbox EXTENDS), 1
+bound-exceeded (`-dfid 1`, a TLC bug), 4 harness-context skips.
+Semantics are recorded in docs/modeling.md ("Twentieth slice").
+Largest remaining gaps: the Reals/Toolbox modules and the
+non-invariant expression contexts in the harness.

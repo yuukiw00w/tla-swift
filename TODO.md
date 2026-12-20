@@ -785,5 +785,28 @@ then implement smallest-first:
 - [x] Corpus remeasured: 180 batch 143→153 (79.4%→85.0%), 900
       batch 698→767 (77.6%→85.2%), parser/semantic gap 59→5,
       unsupported 25→9, 69 gained and 0 regressed per-test
-- [ ] Verify on Linux and macOS (318 tests; macOS result recorded
-      in the slice report)
+- [x] Verify on Linux and macOS (318 tests green on both)
+
+## Twentieth slice: harness args/includes
+
+- [x] Harness `args:` pass through to the CLI, `includes:` copy
+      sibling files beside the module, `files:` must be produced,
+      and a `correct:` recording overrides the declared outcome
+      where TLC has a flagged bug (skips 106 -> 4, the remaining
+      non-invariant expression contexts)
+- [x] CLI/checker modes the args name: module loading for
+      EXTENDS/INSTANCE of a sibling `.tla`, the TransitiveClosure
+      (Warshall) / IOUtils (Serialize) / AnySet override modules,
+      RandomSubsetSet, `-continue`, `-dfid`, `-simulate` /
+      `-generate` with `-depth`/`-seed`/`stats=`/`sched=rl`,
+      `-config`, `-deadlock`, `-Dkey=value`, `-coverage`, and the
+      display-only flags; `.cfg _POSSIBLE` / `_RL_REWARD`;
+      state-level PROPERTY checked in the initial state only
+- [x] Corpus remeasured: 180 batch 154->173 (85.6%->96.1%), 900
+      batch 767->881 (85.2%->97.9%), 114 gained and 0 regressed
+      per-test; remaining failures are 8 verdict differences
+      (mostly TLC evaluation-order failures we deliberately do
+      not reproduce), 6 parser/semantic gaps (Reals/RealTime/
+      Toolbox), 1 bound-exceeded (-dfid 1, a TLC bug), 4
+      harness-context skips
+- [ ] Verify on Linux and macOS

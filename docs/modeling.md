@@ -984,3 +984,54 @@ from the corpus cases:
   updates a two-argument function. Strings are sequences for
   `Head`/`Tail` as well as `Len`/`SubSeq`, and `\o` accepts a
   function-form sequence.
+
+## Twentieth slice: harness args/includes and CLI modes
+
+The corpus harness now passes `args:` through to the `tla` CLI,
+copies `includes:` beside the module, requires `files:` outputs,
+and honours a `correct:` recording over the declared outcome
+where TLC has a flagged bug. That exposed the modes the args
+name, now implemented in `CheckOptions` and the CLI:
+
+- **Module loading**: `EXTENDS` / `INSTANCE` of a sibling `.tla`
+  file (the CLI reads the directory; the API takes
+  `modules: [name: source]`, parsed on demand). Extended
+  declarations come into scope recursively; a name the main
+  module also declares wins. The corpus's override stubs are
+  standard modules instead: TransitiveClosure (`Warshall`),
+  IOUtils (`Serialize` / `Deserialize`, NDJSON only, other
+  formats fall back to the definition's `<<"fallback">>`), and
+  AnySet (`ANY`). `RandomSubsetSet(k, p, S)` is deterministic
+  like `RandomSubset`: p = 0 keeps nothing, p = 1 everything,
+  anything between (NaN included, which passes TLC's range
+  check) keeps the canonical first element.
+- **`-continue`** keeps searching after a violation or crash;
+  the first is still the reported outcome and a deadlock still
+  stops the search. Deviation from TLC: TLC prints continued
+  violations but never records them, exiting 0.
+- **`-dfid N`** bounds the search at level N. Exhausting the
+  graph above the limit is a proof; reaching it reports no
+  violation within the bound. Deviation from TLC: `-dfid 1`
+  checks the initial states and reports the bound, where TLC
+  enters no iteration and exits 255.
+- **`-simulate` / `-generate`** run seeded random traces
+  (deterministic LCG over enabled successors), checking
+  invariants before a constraint can remove a successor, action
+  properties (a failure is a temporal violation, TLC exit 13),
+  and deadlock when asked. No initial state is an evaluation
+  failure, as in TLC's simulator. `stats=` writes the
+  `<module>_actions.dot` file; `sched=rl` evaluates the `.cfg`
+  `_RL_REWARD` operator per state. In simulation the search
+  statistics registers (`generated`, `distinct`, ...) are
+  undefined, as in TLC; `TLCGet("config")` / `TLCGet("all")`
+  read the mode record / per-worker register tuples.
+- **`.cfg _POSSIBLE`** predicates must hold in some generated
+  state (a constant predicate is a config error, as in TLC);
+  unwitnessed at the end is a postcondition-style failure.
+- A **state-level `.cfg PROPERTY`** is checked only in the
+  initial state and reported as a temporal violation, as TLC
+  does; `[]P` is checked in every state.
+- `PickSuccessor` in Next defers until the finished successor
+  is known: a seen successor skips the guard, a new one
+  evaluates it. A tuple binder destructures a function over
+  `1..n`, which equals the tuple (TLC rejects it; flagged bug).
