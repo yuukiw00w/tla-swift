@@ -6,34 +6,62 @@ Design notes for how a Swift model maps to TLA+. The reference is
 (`packages/website/docs/`) rather than guessed. Deviations forced by Swift
 are called out explicitly.
 
-## Top-level declarations are the canonical form
+## The common IR is canonical; there are two frontends
 
-A model is a file of top-level declarations:
+The canonical form of a model is neither Swift syntax nor a DSL: it is the
+common intermediate representation (IR) that both frontends lower to, and
+that the TLA+ generator and the checker consume. Today that IR is the
+analysed model in `Semantics.swift` — state variables, constants, actions
+(parameters, guard conditions, and pre-state assignments per execution
+path), and invariants. Everything below this section (bounds, guards,
+traces) is a statement about the IR, whichever frontend produced it.
 
-| Swift | Meaning | tla-ts equivalent |
-|---|---|---|
-| `var count = 0` | a state variable | `let count = 0;` |
-| `let limit = 3` | a constant | a `const` |
-| `func increment() { count += 1 }` | an action | `export const increment = () => { count += 1; }` |
-| `func small() -> Bool { count < 3 }` | an invariant | `export const small = () => count < 3;` |
+There are two frontends, because they serve different purposes:
 
-This is the form the transpiler and checker understand, and it keeps the
-correspondence with tla-ts one-to-one: state, constants, actions, and
-invariants are all top-level, and an action is exactly a function that
-assigns to state variables.
+1. **Source frontend** (implemented): parse existing Swift code — top-level
+   declarations in the supported subset — and lower it to the IR.
+
+   | Swift | Meaning | tla-ts equivalent |
+   |---|---|---|
+   | `var count = 0` | a state variable | `let count = 0;` |
+   | `let limit = 3` | a constant | a `const` |
+   | `func increment() { count += 1 }` | an action | `export const increment = () => { count += 1; }` |
+   | `func small() -> Bool { count < 3 }` | an invariant | `export const small = () => count < 3;` |
+
+   This is where tla-ts's core value lives: verifying code that already
+   exists, written as ordinary host-language code, rather than a separate
+   specification. It also keeps the correspondence with tla-ts one-to-one,
+   which is what parity work (examples, bounds, trace shape) maps onto.
+
+2. **Result-builder DSL frontend** (designed, not yet implemented): declare
+   the model with Swift result builders and symbolic expressions, and build
+   the same IR directly. What this buys that parsing source cannot:
+
+   - The Swift type checker checks the model: an `Expr<Int>` cannot be
+     assigned to a `Var<Bool>`, and mistakes are compile errors in the
+     editor instead of semantic errors from our parser.
+   - Models become values, so they can be parameterised and composed: a
+     function can return a model fragment (say, one bank account), and a
+     larger model can instantiate it several times or combine fragments.
+     The source frontend, reading one file of declarations, cannot do this.
+   - Bounds can be expressed in types. An `enum` conforming to
+     `CaseIterable` is a finite domain (`allCases`), which is the
+     Swift-native analogue of tla-ts's literal unions for narrowing a
+     parameter (see "Narrowing a domain" below).
+
+Both frontends lower to the same IR and therefore to the same TLA+ module
+and the same check result. The equivalence test for the DSL slice is
+exactly that: write the same model both ways and require identical
+generated TLA+ (and identical check outcomes). Neither frontend is "the
+real one" that the other imitates; the IR is the contract, and a feature
+that only one frontend can express is a gap to close or document, not a
+reason to fork the semantics.
 
 A `struct` that holds state and actions as stored properties and methods is
-**not** supported yet. If it is added later, it will be syntactic sugar that
-desugars into the top-level form above, not a second core representation.
-Reasons for doing it in that order:
-
-- The desugaring target has to exist and be stable first; the top-level form
-  is that target.
-- Parity work against tla-ts (examples, bounds, trace shape) maps directly
-  onto top-level declarations. A struct form would need its own mapping for
-  every one of those.
-- Nothing is lost by waiting: any struct model can be written in the
-  top-level form today, just less encapsulated.
+not supported yet. If it is added, it is an extension of the source
+frontend that desugars into the IR — not a third representation. The same
+goes for any other surface syntax: new spellings lower to the IR, they do
+not grow parallel semantics.
 
 ## Action parameters and bounds
 
@@ -94,10 +122,11 @@ Parameter naming rules:
 
 In tla-ts you narrow a parameter by writing a union of literals, e.g.
 `amount: 1 | 2`, and that is also how you reach values outside the bounds
-(`amount: 0 | 5 | 100`). Swift has no literal union types, so there is no
-direct spelling of that yet. The Swift-native candidate is an `enum` with
-raw values (or a future bounds annotation); that decision belongs to the
-enum slice and is tracked in TODO.md. Until then, the way to exclude values
+(`amount: 0 | 5 | 100`). Swift has no literal union types, so the source frontend has no direct
+spelling of that yet. The Swift-native candidates are an `enum` in the
+source frontend and a `Domain` type in the DSL frontend (an enum's
+`allCases` as the finite domain); that decision belongs to the enum/DSL
+slices and is tracked in TODO.md. Until then, the way to exclude values
 is a guard (below), which says something different: "any caller may pass
 this, and the action refuses it", rather than "callers only ever pass
 these". The bank-transfer example shows why the distinction matters.

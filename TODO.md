@@ -61,8 +61,9 @@ we walk it in small, test-first steps.
 
 Test list, from the tla-ts "types and bounds" and "state and actions" docs:
 
-- [ ] `docs/modeling.md`: top-level declarations are canonical (struct form
-      is future sugar that desugars), bounds table, guard semantics
+- [x] `docs/modeling.md`: the common IR is canonical, with a source
+      frontend (top-level declarations, implemented) and a result-builder
+      DSL frontend (designed); bounds table, guard semantics
 - [ ] Action parameters `func deposit(amount: Int)`, also `_ amount` and
       `by amount` label forms; type annotation required, no defaults
   - [ ] Compile: `deposit(amount) == balance' = balance + amount`,
@@ -84,11 +85,35 @@ Test list, from the tla-ts "types and bounds" and "state and actions" docs:
       `amount = -3`; the guarded version exhausts with no violation
 - [ ] README supported-scope update; verify on Linux and macOS
 
+## Next slice candidate: result-builder DSL frontend
+
+Same IR, second frontend (docs/modeling.md). Design from call sites first,
+then implement smallest-first:
+
+- [ ] Symbolic expressions: `Expr<T>` / `Var<T>` with operator overloads
+      (`+ - *`, comparisons, `&& || !`) building expression trees instead
+      of evaluating; decide assignment spelling inside an action
+- [ ] `Domain` type for parameter bounds: the tla-ts bounds as values
+      (Int -3..3, Bool, String {"", "a", "b"}), plus an enum's `allCases`
+      (`CaseIterable`) as a finite domain — the literal-union analogue
+- [ ] Action declaration with a statement result builder: assignments,
+      `Guard(...)` as the enabling condition, parameter declarations with
+      their domains
+- [ ] Model builder: state variables, constants, actions, invariants as
+      builder components; models as values that can be parameterised and
+      composed (e.g. a function returning one account fragment)
+- [ ] Equivalence tests: the same model written in the source frontend and
+      the DSL produces identical TLA+ output and identical check results
+      (counter, guarded counter, bank transfer)
+- [ ] Decide the public API shape (what is exported, naming) before
+      freezing it; keep the source frontend's `compile` / `check` as-is
+
 ## Swift -> TLA+ language coverage (grow toward tla-ts)
 
-- [x] Decide the modelling surface: top-level declarations are canonical;
-      a `struct` form, if added, desugars into them (docs/modeling.md)
-- [ ] Struct sugar for state + actions, desugaring to top-level declarations
+- [x] Decide the modelling surface: the common IR is canonical; source and
+      DSL frontends both lower to it (docs/modeling.md)
+- [ ] Struct sugar for state + actions in the source frontend, desugaring
+      to the IR
 - [ ] Action parameters and nondeterministic inputs (finite domains) for
       Int / Bool / String; other types arrive with their own slices
 - [ ] `switch`, `for` / `while` loops (bounded unrolling vs. TLA+
