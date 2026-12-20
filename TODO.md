@@ -833,8 +833,8 @@ then implement smallest-first:
       not reproduce), 6 parser/semantic gaps (Reals/RealTime/
       Toolbox), 1 bound-exceeded (-dfid 1, a TLC bug), 4
       harness-context skips
-- [ ] Verify on Linux and macOS (Mac unreachable during slices
-      20-21; VM-only, macOS verification pending)
+- [x] Verify on Linux and macOS (Mac unreachable during slices
+      20-21; closed 2026-12-21, see thirty-second slice)
 
 ## Twenty-first slice: 3000-test corpus batch
 
@@ -1291,5 +1291,8 @@ then implement smallest-first:
       69.14 s against slice 31's recorded 76.0 s (not
       remeasured pre-slice this session), peak RSS ~92 MB
       unchanged; philosophers `-workers 2` 7.94 s, same
-      result. macOS verification of slices 20-32 follows
-      in this slice (Mac permitted 2026-12-21)
+      result
+- [x] macOS verification of slices 20-32 closed 2026-12-21
+      (Mac permitted that day; bundle sync to the Mac mini,
+      511 tests green on macOS 27 as on Linux, CLI smoke
+      checks passed: counter exit 1, TwoPhaseCommit exit 0)
