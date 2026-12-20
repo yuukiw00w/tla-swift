@@ -87,6 +87,7 @@ final class TLCRuntime: @unchecked Sendable {
     /// Action call counts for `-simulate stats=...` reporting.
     var actionCounts: [String: Int] = [:]
     var coverage = false
+    var toolMode = false
     /// `TLCSet("exit", TRUE)` was evaluated: stop with success.
     var exitRequested = false
 
@@ -129,6 +130,7 @@ final class TLCRuntime: @unchecked Sendable {
         defines = [:]
         actionCounts = [:]
         coverage = false
+        toolMode = false
         exitRequested = false
     }
 
@@ -457,6 +459,15 @@ private func jsonObjectText(entries: [DictionaryEntry]) throws(TLAError) -> Stri
 
 func jsonArrayText(of value: Value) throws(TLAError) -> String {
     switch value {
+    case .dictionary(let entries)
+        where sequenceElements(of: value) == nil
+            && entries.allSatisfy({
+                if case .string = $0.key { return true }
+                return false
+            }):
+        // A record is no array.
+        throw TLAError.evaluation(
+            message: "Cannot convert value: a record is not an array")
     case .array, .set, .dictionary:
         return try jsonText(of: value)
     default:
@@ -529,7 +540,12 @@ struct JSONReader {
 
     mutating func read() throws(TLAError) -> Value {
         let value = try readValue()
-        skipWhitespace()
+        // Gson checks the end strictly: a trailing comment is
+        // not skipped here, unlike inside the document.
+        while index < characters.count,
+              " \n\r\t".contains(characters[index]) {
+            index += 1
+        }
         guard index == characters.count else {
             throw TLAError.evaluation(message: "trailing characters in JSON input")
         }

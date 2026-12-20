@@ -158,7 +158,9 @@ while !arguments.isEmpty {
         options.invariantLevel = nextInteger("-invlevel")
     case "-lncheck", "-metadir":
         _ = nextValue(argument)
-    case "-view", "-difftrace", "-terse", "-nowarning", "-tool",
+    case "-tool":
+        options.toolMode = true
+    case "-view", "-difftrace", "-terse", "-nowarning",
          "-noGenerateSpecTE", "-generateSpecTE":
         break
     case "--max-states":

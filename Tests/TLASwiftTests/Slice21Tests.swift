@@ -132,7 +132,7 @@ struct Slice21Tests {
     @Test func statsRetries() throws {
         try expectHolds(
             "Test == TLCGet(\"stats\").retries = -1",
-            extends: "TLC, Naturals"
+            extends: "TLC, Integers"
         )
     }
 

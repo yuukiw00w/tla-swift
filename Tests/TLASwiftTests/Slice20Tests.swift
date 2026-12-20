@@ -173,21 +173,39 @@ struct Slice20Tests {
     }
 
     @Test func randomSubsetSet() throws {
+        // Slice 22: the shipped Randomization.tla does not
+        // declare RandomSubsetSet; a stub beside the module
+        // licenses it (as the corpus includes one).
+        let stub = ["Randomization": """
+            ---- MODULE Randomization ----
+            RandomSubsetSet(k, p, S) == {}
+            ====
+            """]
         try expectHolds(
             "Test == RandomSubsetSet(0, \"0.5\", {1, 2}) = {}",
-            extends: "Randomization, FiniteSets, Naturals")
+            extends: "Randomization, FiniteSets, Naturals",
+            modules: stub)
         try expectHolds(
             "Test == RandomSubsetSet(3, \"0\", {1, 2}) = {{}}",
-            extends: "Randomization, FiniteSets, Naturals")
+            extends: "Randomization, FiniteSets, Naturals",
+            modules: stub)
         try expectHolds(
             "Test == RandomSubsetSet(1, \"NaN\", {1}) \\subseteq {{}, {1}}",
-            extends: "Randomization, FiniteSets, Naturals")
+            extends: "Randomization, FiniteSets, Naturals",
+            modules: stub)
     }
 
     @Test func anySetExtends() throws {
+        // Slice 22: AnySet.tla does not ship; the corpus stub
+        // beside the module licenses EXTENDS AnySet.
         try expectHolds(
             "Test == 1 \\in ANY /\\ \"a\" \\in ANY",
-            extends: "AnySet, TLC")
+            extends: "AnySet, TLC",
+            modules: ["AnySet": """
+                ---- MODULE AnySet ----
+                ANY == {}
+                ====
+                """])
     }
 
     // MARK: -continue

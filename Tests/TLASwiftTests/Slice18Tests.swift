@@ -127,7 +127,7 @@ struct Slice18Tests {
         try expectHolds("Test == [<<1>> EXCEPT ![5] = 0] = <<1>>")
         try expectHolds(
             "Test == [[x \\in Nat |-> x] EXCEPT ![-1] = 0][1] = 1",
-            extends: "Naturals")
+            extends: "Integers")
     }
 
     @Test func exceptOnLazyFunction() throws {
@@ -150,7 +150,7 @@ struct Slice18Tests {
             extends: "Naturals")
         try expectHolds(
             "Test == ~ (-1 \\in DOMAIN [x \\in Nat |-> x])",
-            extends: "Naturals")
+            extends: "Integers")
     }
 
     @Test func subsetEqStopsAtFirstMiss() throws {

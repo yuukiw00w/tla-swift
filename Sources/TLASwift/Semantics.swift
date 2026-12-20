@@ -4620,6 +4620,39 @@ private func evaluateCallAndSet(
             as: analyzedOperator.returnType
         )
     case .quantified(let isUniversal, let binders, let body):
+        if binders.count == 1, let tupleNames = binders[0].tupleNames {
+            // Destructure lazily: a deciding element before a
+            // malformed one stops the search, as in TLC.
+            let domain = try setElements(
+                of: evaluate(
+                    binders[0].domain, environment: environment,
+                    operators: operators, depth: depth,
+                    variables: variables),
+                context: "domain of binder '\(binders[0].name)'")
+            try validateComparableElements(domain)
+            for element in canonicalSetElements(domain) {
+                guard let components = sequenceElements(of: element),
+                      components.count == tupleNames.count else {
+                    throw TLAError.evaluation(
+                        message: "tuple binder '\(binders[0].name)' "
+                            + "cannot destructure \(element)")
+                }
+                var inner = environment
+                for (name, component) in zip(tupleNames, components) {
+                    inner[name] = component
+                }
+                guard case .bool(let holds) = try evaluate(
+                    body, environment: inner, operators: operators,
+                    depth: depth, variables: variables
+                ) else {
+                    throw TLAError.evaluation(
+                        message: "quantifier body did not evaluate to Bool")
+                }
+                if isUniversal, !holds { return .bool(false) }
+                if !isUniversal, holds { return .bool(true) }
+            }
+            return .bool(isUniversal)
+        }
         for binding in try binderCombinations(
             binders, environment: environment, operators: operators, depth: depth, variables: variables
         ) {
@@ -5420,6 +5453,10 @@ private func evaluateUnary(
             of: evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables),
             context: "UNION operand"
         )
+        // UNION {{1}, Nat}: normalizing the outer set compares
+        // an overridden value with a set and fails (unlike the
+        // binary \cup, which stays lazy).
+        try validateComparableElements(sets)
         if sets.contains(where: {
             if case .infiniteSet = $0 { return true }
             return false
@@ -5600,18 +5637,37 @@ private func evaluateBinary(
                 DictionaryEntry(key: leftValue, value: rightValue)
             ])
         case .functionMerge:
-            guard case .dictionary(let leftEntries) = leftValue,
-                  case .dictionary(let rightEntries) = rightValue else {
-                throw TLAError.evaluation(
-                    message: "'@@' requires two functions"
-                )
+            func mergeEntries(
+                _ value: Value
+            ) throws(TLAError) -> [DictionaryEntry] {
+                switch value {
+                case .dictionary(let entries):
+                    return entries
+                case .array(let elements):
+                    return elements.enumerated().map {
+                        DictionaryEntry(
+                            key: .int($0.offset + 1), value: $0.element)
+                    }
+                default:
+                    throw TLAError.evaluation(
+                        message: "'@@' requires two functions")
+                }
             }
+            let leftEntries = try mergeEntries(leftValue)
+            let rightEntries = try mergeEntries(rightValue)
             // f @@ g keeps f's entries first (f wins on overlap),
             // then g's remaining entries, as in TLC's domain order.
             var merged = leftEntries
-            for entry in rightEntries
-            where !merged.contains(where: { valuesEqual($0.key, entry.key) }) {
-                merged.append(entry)
+            for entry in rightEntries {
+                var found = false
+                for existing in merged {
+                    try checkComparable(existing.key, entry.key)
+                    if valuesEqual(existing.key, entry.key) {
+                        found = true
+                        break
+                    }
+                }
+                if !found { merged.append(entry) }
             }
             return .dictionary(merged)
         case .subsetEq:
@@ -5736,6 +5792,10 @@ private func evaluateBinary(
                 throw TLAError.evaluation(
                     message: "integer overflow computing \(pair.0) \(symbol) -1"
                 )
+            }
+            if binaryOperator == .tlaRemainder, pair.1 < 0 {
+                throw TLAError.evaluation(
+                    message: "The second argument of % is negative.")
             }
             var quotient = pair.0 / pair.1
             var remainder = pair.0 % pair.1
@@ -5887,6 +5947,7 @@ func structuredSetMembership(
         }
         return true
     case .recordSet(let fields):
+        if element == .array([]) { return false }
         guard case .dictionary(let entries) = element else {
             if case .modelValue(let name) = element,
                !isTypedModelValue(name) {
@@ -6652,6 +6713,11 @@ func isFiniteSetValue(_ value: Value) throws(TLAError) -> Bool {
         case .functionSet(let domain, let codomain):
             if domain == .set([]) { return true }
             if codomain == .set([]) { return true }
+            // One possible value: exactly one function, however
+            // large the domain.
+            if case .set(let values) = codomain, values.count == 1 {
+                return true
+            }
             if try !isFiniteSetValue(domain) { return false }
             return try isFiniteSetValue(codomain)
         case .recordSet(let fields):
@@ -6885,6 +6951,27 @@ private func evaluateBuiltin(
         )
     }
     switch name {
+    case "+", "-", "*", "\\div", "%", "^", "..":
+        // A named INSTANCE's arithmetic operator applied as a
+        // function: N!+(1, 2).
+        let binaryOperator: BinaryOperator = switch name {
+        case "+": .add
+        case "-": .subtract
+        case "*": .multiply
+        case "\\div": .tlaDivide
+        case "%": .tlaRemainder
+        case "^": .power
+        default: .range
+        }
+        guard arguments.count == 2 else {
+            throw TLAError.evaluation(
+                message: "'\(name)' takes 2 arguments")
+        }
+        return try evaluate(
+            Expr(.binary(binaryOperator, arguments[0], arguments[1]),
+                 line: 0),
+            environment: environment, operators: operators,
+            depth: depth, variables: variables)
     case "Seq":
         guard arguments.count == 1 else {
             throw TLAError.evaluation(message: "'Seq' takes 1 argument")
@@ -7083,6 +7170,17 @@ private func evaluateBuiltin(
         }
         return .array(sorted)
     case "ToString":
+        // An interval keeps its .. form, but only when written
+        // as one: ToString(1..3) is "1..3".
+        if case .binary(.range, let low, let high) = arguments[0].kind,
+           case .int(let lowValue) = try evaluate(
+               low, environment: environment, operators: operators,
+               depth: depth, variables: variables),
+           case .int(let highValue) = try evaluate(
+               high, environment: environment, operators: operators,
+               depth: depth, variables: variables) {
+            return .string("\(lowValue)..\(highValue)")
+        }
         let value = try argument(0)
         if case .set(let elements) = value {
             try validateComparableElements(elements)
@@ -7130,7 +7228,9 @@ private func evaluateBuiltin(
         }
         return .int(-value)
     case "PrintT":
-        _ = try argument(0)
+        // PrintT deep-normalizes a copy: a set of incomparable
+        // values, or a union with Nat, fails instead of printing.
+        try deepNormalize(try argument(0))
         return .bool(true)
     case "Print":
         _ = try argument(0)
@@ -7218,6 +7318,9 @@ private func evaluateBuiltin(
             )
             return .bool(false)
         } catch {
+            // Under -tool the message carries tool markup and
+            // never equals the plain expected string.
+            if TLCRuntime.shared.toolMode { return .bool(false) }
             return .bool(crashMessage(error) == expected)
         }
     case "TLCCache":
@@ -7338,6 +7441,18 @@ private func evaluateBuiltin(
     case "JsonSerialize":
         let path = try jsonPath(of: argument(0), operatorName: name)
         let value = try argument(1)
+        // A function on integers not starting at 1 is neither a
+        // sequence nor a record.
+        if case .dictionary(let entries) = value,
+           sequenceElements(of: value) == nil,
+           !entries.allSatisfy({
+               if case .string = $0.key { return true }
+               return false
+           }) {
+            throw TLAError.evaluation(
+                message: "the second argument of JsonSerialize should be "
+                    + "a sequence or record, but instead it is: \(value)")
+        }
         guard sequenceElements(of: value) != nil || value.isDictionary else {
             throw TLAError.evaluation(
                 message: "the second argument of JsonSerialize should be "
@@ -7399,17 +7514,20 @@ private func evaluateBuiltin(
                     // Unchecked merge: non-integer counts pass
                     // through; integer counts add with 32-bit
                     // overflow as an evaluation failure.
-                    if case .int(let left) = totals[index].value,
-                       case .int(let right) = entry.value {
-                        let sum = left + right
-                        guard sum <= Int(Int32.max),
-                              sum >= Int(Int32.min) else {
-                            throw TLAError.evaluation(
-                                message: "Overflow when computing "
-                                    + "BagUnion counts")
-                        }
-                        totals[index].value = .int(sum)
+                    guard case .int(let left) = totals[index].value,
+                          case .int(let right) = entry.value else {
+                        throw TLAError.evaluation(
+                            message: "BagUnion counts for "
+                                + "\(entry.key) are not both integers")
                     }
+                    let sum = left + right
+                    guard sum <= Int(Int32.max),
+                          sum >= Int(Int32.min) else {
+                        throw TLAError.evaluation(
+                            message: "Overflow when computing "
+                                + "BagUnion counts")
+                    }
+                    totals[index].value = .int(sum)
                 } else {
                     totals.append((entry.key, entry.value))
                 }
@@ -7429,6 +7547,10 @@ private func evaluateBuiltin(
                 )
             }
             total += count
+            guard total <= Int(Int32.max) else {
+                throw TLAError.evaluation(
+                    message: "Overflow when computing BagCardinality")
+            }
         }
         return .int(total)
     case "CopiesIn":
@@ -7483,15 +7605,18 @@ private func evaluateBuiltin(
             if let index = totals.firstIndex(where: {
                 valuesEqual($0.key, image)
             }) {
-                if case .int(let left) = totals[index].count,
-                   case .int(let right) = entry.value {
-                    let sum = left + right
-                    guard sum <= Int(Int32.max) else {
-                        throw TLAError.evaluation(
-                            message: "Overflow when computing BagOfAll")
-                    }
-                    totals[index].count = .int(sum)
+                guard case .int(let left) = totals[index].count,
+                      case .int(let right) = entry.value else {
+                    throw TLAError.evaluation(
+                        message: "BagOfAll counts for \(image) "
+                            + "are not both integers")
                 }
+                let sum = left + right
+                guard sum <= Int(Int32.max) else {
+                    throw TLAError.evaluation(
+                        message: "Overflow when computing BagOfAll")
+                }
+                totals[index].count = .int(sum)
             } else {
                 totals.append((image, entry.value))
             }
@@ -7550,11 +7675,26 @@ private func evaluateBuiltin(
         if count >= elements.count {
             return .set([.set(canonicalSetElements(elements))])
         }
-        let subsets = combinations(
-            canonicalSetElements(elements), choose: count
-        )
+        // Generate only the first `number` combinations, lazily:
+        // C(32, 16) must not materialise.
+        let sorted = canonicalSetElements(elements)
+        var subsets: [[Value]] = []
+        var indices = Array(0..<count)
+        while subsets.count < number {
+            subsets.append(indices.map { sorted[$0] })
+            var pivot = count - 1
+            while pivot >= 0,
+                  indices[pivot] == sorted.count - count + pivot {
+                pivot -= 1
+            }
+            if pivot < 0 { break }
+            indices[pivot] += 1
+            for position in (pivot + 1)..<count {
+                indices[position] = indices[position - 1] + 1
+            }
+        }
         return .set(canonicalSetElements(
-            subsets.prefix(number).map { Value.set(canonicalSetElements($0)) }
+            subsets.map { Value.set(canonicalSetElements($0)) }
         ))
     case "RandomElement":
         let elements = try finiteSetArgument(0, name: name)
@@ -7579,7 +7719,11 @@ private func evaluateBuiltin(
             )
         }
         guard case .string(let probabilityText) = try argument(1),
-              let probability = Double(probabilityText),
+              let probability = Double(
+                  probabilityText.hasSuffix("d")
+                      || probabilityText.hasSuffix("f")
+                      ? String(probabilityText.dropLast())
+                      : probabilityText),
               probability.isNaN || (0...1).contains(probability) else {
             throw TLAError.evaluation(
                 message: "the second argument of RandomSubsetSet "
@@ -7588,6 +7732,13 @@ private func evaluateBuiltin(
         }
         let elements = canonicalSetElements(
             try finiteSetArgument(2, name: name))
+        let maxPicks = elements.count >= 31
+            ? Int.max : 1 << elements.count
+        guard count <= maxPicks else {
+            throw TLAError.evaluation(
+                message: "RandomSubsetSet(\(count), p, S) where S "
+                    + "has \(elements.count) element(s)")
+        }
         guard count > 0 else { return .set([]) }
         let picked: [Value]
         if probability == 0 {
@@ -7683,7 +7834,7 @@ private func evaluateBuiltin(
         guard format == "NDJSON" else {
             return .array([.string("fallback")])
         }
-        guard field("charset") != nil,
+        guard case .string(let charset) = field("charset"),
               let openOptions = field("openOptions"),
               let optionElements = sequenceElements(of: openOptions)
         else {
@@ -7697,6 +7848,7 @@ private func evaluateBuiltin(
             "CREATE", "CREATE_NEW", "DELETE_ON_CLOSE", "SPARSE",
             "SYNC", "DSYNC",
         ]
+        var optionNames: Set<String> = []
         for option in optionElements {
             guard case .string(let optionName) = option,
                   knownOptions.contains(optionName) else {
@@ -7704,6 +7856,13 @@ private func evaluateBuiltin(
                     message: "unknown open option \(option)"
                 )
             }
+            optionNames.insert(optionName)
+        }
+        guard ["UTF-8", "US-ASCII", "ISO-8859-1", "UTF-16"]
+            .contains(charset) else {
+            throw TLAError.evaluation(
+                message: "java.nio.charset.UnsupportedCharsetException: "
+                    + charset)
         }
         if name == "Serialize" {
             let value = try argument(0)
@@ -7718,7 +7877,20 @@ private func evaluateBuiltin(
             for element in elements {
                 text += try jsonText(of: element) + "\n"
             }
-            try writeJSONFile(path: path, text: text)
+            let exists = FileManager.default.fileExists(atPath: path)
+            if optionNames.contains("APPEND"), exists {
+                let old = try readJSONFile(path: path)
+                try writeJSONFile(path: path, text: old + text)
+            } else {
+                if !exists, !optionNames.contains("CREATE"),
+                   !optionNames.contains("CREATE_NEW"),
+                   !optionNames.contains("APPEND") {
+                    throw TLAError.evaluation(
+                        message: "java.nio.file.NoSuchFileException: "
+                            + path)
+                }
+                try writeJSONFile(path: path, text: text)
+            }
             return .bool(true)
         }
         let path = try jsonPath(of: argument(0), operatorName: name)
@@ -8013,6 +8185,36 @@ func isTypedModelValue(_ name: String) -> Bool {
     name.count > 2 && name[name.index(name.startIndex, offsetBy: 1)] == "_"
 }
 
+/// Deep normalization, as PrintT performs on its copy: every
+/// nested set's elements must be comparable, and an infinite set
+/// nested in a union cannot be enumerated.
+func deepNormalize(_ value: Value) throws(TLAError) {
+    switch value {
+    case .set(let elements):
+        try validateComparableElements(elements)
+        for element in elements { try deepNormalize(element) }
+    case .array(let elements):
+        for element in elements { try deepNormalize(element) }
+    case .dictionary(let entries):
+        for entry in entries {
+            try deepNormalize(entry.key)
+            try deepNormalize(entry.value)
+        }
+    case .optional(let wrapped):
+        if let wrapped { try deepNormalize(wrapped) }
+    case .infiniteSet(.union(let parts)):
+        for part in parts {
+            if case .infiniteSet = part {
+                throw TLAError.evaluation(
+                    message: "Attempted to enumerate \(part)")
+            }
+            try deepNormalize(part)
+        }
+    default:
+        break
+    }
+}
+
 func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
     func fail() throws(TLAError) -> Never {
         throw TLAError.evaluation(
@@ -8027,18 +8229,28 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
         if let wrapped { try checkComparable(left, wrapped) }
         return
     }
+    // Any does not compare even with itself.
+    if left == .infiniteSet(.any), right == .infiniteSet(.any) {
+        try fail()
+    }
     if case .infiniteSet = left { return }
     if case .infiniteSet = right { return }
     switch (left, right) {
     case (.bool, .bool), (.int, .int),
          (.string, .string), (.string, .enumeration),
-         (.enumeration, .string), (.enumeration, .enumeration),
-         (.modelValue, .modelValue):
+         (.enumeration, .string), (.enumeration, .enumeration):
         return
     case (.modelValue(let name), .int), (.int, .modelValue(let name)):
         // A typed model value cannot be compared with an integer;
         // an untyped one simply compares unequal.
         if isTypedModelValue(name) { try fail() }
+    case (.modelValue(let leftName), .modelValue(let rightName)):
+        // Typed model values of different types do not compare.
+        if isTypedModelValue(leftName), isTypedModelValue(rightName),
+           leftName.first != rightName.first {
+            try fail()
+        }
+        return
     case (.modelValue, _), (_, .modelValue):
         return
     case (.dictionary(let leftEntries), .dictionary(let rightEntries)):
@@ -8073,9 +8285,14 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
                 try checkComparable(leftElement, rightElement)
                 if !valuesEqual(leftElement, rightElement) { return }
             }
-        } else if elements.count == entries.count {
-            // A tuple against a same-size record/function is the
-            // comparison TLC rejects; different sizes are unequal.
+        } else if elements.count == entries.count,
+                  entries.allSatisfy({
+                      if case .string = $0.key { return true }
+                      return false
+                  }) {
+            // A tuple against a same-size record is the
+            // comparison TLC rejects; a function on shifted
+            // integer keys is simply unequal.
             try fail()
         }
     case (.dictionary(let entries), .array(let elements)):
@@ -8115,6 +8332,14 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
 /// incomparable values fails there even though constructing it
 /// did not.
 func validateComparableElements(_ elements: [Value]) throws(TLAError) {
+    // An overridden value (Nat, Any, Seq(S)) does not order
+    // against other set elements: {Nat, {1}} cannot normalize.
+    if elements.count > 1,
+       elements.contains(where: { $0.isInfiniteSet }) {
+        throw TLAError.evaluation(
+            message: "Attempted to compare an overridden value "
+                + "with another set element")
+    }
     let sorted = canonicalSetElements(elements)
     for (left, right) in zip(sorted, sorted.dropFirst()) {
         try checkComparable(left, right)

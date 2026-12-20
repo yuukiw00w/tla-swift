@@ -556,11 +556,27 @@ struct Model: Equatable, Sendable {
 /// A set's elements deduplicated and in canonical order, so two states
 /// that differ only in insertion order are the same state.
 func canonicalSetElements(_ elements: [Value]) -> [Value] {
+    // Structural dedup first (hashable, linear); the valuesEqual
+    // pass then only merges cross-representation duplicates
+    // (a tuple and the equal function), which are rare and few.
+    var seen: Set<Value> = []
     var unique: [Value] = []
-    for element in elements where !unique.contains(where: {
-        valuesEqual($0, element)
-    }) {
+    for element in elements where seen.insert(element).inserted {
         unique.append(element)
+    }
+    if unique.count > 1,
+       unique.contains(where: {
+           if case .dictionary = $0 { return true }
+           if case .array = $0 { return true }
+           return false
+       }) {
+        var merged: [Value] = []
+        for element in unique where !merged.contains(where: {
+            valuesEqual($0, element)
+        }) {
+            merged.append(element)
+        }
+        unique = merged
     }
     return unique.sorted { setElementSortKey($0) < setElementSortKey($1) }
 }

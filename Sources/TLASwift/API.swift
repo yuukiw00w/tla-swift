@@ -421,6 +421,9 @@ public struct CheckOptions: Equatable, Sendable {
     /// `-coverage N`: `TLCGet("spec")` action records gain a
     /// `coverage` count field.
     public var coverage = false
+    /// `-tool`: error messages carry TLC's tool markup, so an
+    /// AssertError exact-message match fails, as in TLC.
+    public var toolMode = false
     /// `-inv EXPR`: runtime invariants given as TLA+ expressions,
     /// checked like .cfg invariants (TLA+ frontend only).
     public var runtimeInvariants: [String] = []

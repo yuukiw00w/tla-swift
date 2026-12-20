@@ -91,6 +91,10 @@ func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
                 if parser.isSymbol(",") { parser.advance() }
             }
         case "CHECK_DEADLOCK":
+            guard config.checkDeadlock == nil else {
+                throw parser.error(
+                    "the .cfg gives CHECK_DEADLOCK more than once")
+            }
             guard case .identifier(let value) = parser.current.kind,
                   value == "TRUE" || value == "FALSE" else {
                 throw parser.error("CHECK_DEADLOCK takes TRUE or FALSE")
@@ -282,6 +286,7 @@ private func checkTLAImpl(
     TLCRuntime.shared.defines = options.defines
     TLCRuntime.shared.simulating = options.simulation != nil
     TLCRuntime.shared.coverage = options.coverage
+    TLCRuntime.shared.toolMode = options.toolMode
     TLCRuntime.shared.configRecord = configRecord(
         options: options,
         deadlock: options.deadlockChecking
@@ -540,6 +545,15 @@ private struct TLALowering {
                 try checkConstantDomains(definition.body)
             }
         }
+        // Module availability: AnySet.tla does not ship, and the
+        // shipped Randomization.tla does not declare
+        // RandomSubsetSet (a stub beside the module licenses it).
+        if module.extends.contains("AnySet"),
+           moduleSources["AnySet"] == nil {
+            throw semanticError(
+                "EXTENDS AnySet: no such module (AnySet.tla does "
+                    + "not ship with TLC)")
+        }
         for definition in module.definitions {
             try validate(
                 definition.body,
@@ -601,6 +615,12 @@ private struct TLALowering {
             }
         }
         for assumption in module.assumptions {
+            if containsEnabled(assumption) {
+                throw semanticError(
+                    "ENABLED in an ASSUME: an assumption must be "
+                        + "constant level",
+                    line: assumption.line)
+            }
             try validate(assumption, bound: [])
             let value = try evaluate(
                 assumption, environment: constantValues,
@@ -616,6 +636,21 @@ private struct TLALowering {
 
         try resolveViewAndSymmetry()
         let (initExpr, nextExpr) = try resolveSpec()
+        // An Init that is literally FALSE (or a definition whose
+        // body is) is a constant-level initial predicate, a
+        // config error in TLC, not zero initial states.
+        if !module.variables.isEmpty {
+            var initBody = initExpr
+            if case .identifier(let name) = initExpr.kind,
+               let definition = definitions[name] {
+                initBody = definition.body
+            }
+            if case .literal(.bool(false)) = initBody.kind {
+                throw semanticError(
+                    "The initial state predicate cannot be a constant.",
+                    line: initBody.line)
+            }
+        }
         let initialStates = try solveInit(initExpr)
         var actions: [AnalyzedAction]
         if case .trap(let marker) = nextExpr.kind, marker == "no-box-spec" {
@@ -717,6 +752,12 @@ private struct TLALowering {
                     throw semanticError(
                         ".cfg ACTION_CONSTRAINT '\(name)' is not defined in the module"
                     )
+                }
+                guard definition.parameters.isEmpty else {
+                    throw semanticError(
+                        "The action constraint \(name) cannot take "
+                            + "parameters.",
+                        line: definition.line)
                 }
                 var analyzed = AnalyzedOperator(
                     name: name, kind: .actionConstraint, parameters: [],
@@ -825,7 +866,8 @@ private struct TLALowering {
                     ".cfg _POSSIBLE '\(name)' is not defined in the module"
                 )
             }
-            guard readsVariable(definition.body) else {
+            guard readsVariable(definition.body),
+                  !containsTemporal(definition.body) else {
                 throw semanticError(
                     "The possible \(name) cannot be a constant."
                 )
@@ -1182,7 +1224,11 @@ private struct TLALowering {
                 }
             } else if let arity = tlaBuiltinOperators[name]
                 ?? tlaBuiltinOperators[
-                    String(name.split(separator: "!").last ?? "")] {
+                    String(name.split(separator: "!").last ?? "")]
+                ?? (["+", "-", "*", "\\div", "%", "^", ".."]
+                    .contains(String(
+                        name.split(separator: "!").last ?? ""))
+                    ? 2...2 : nil) {
                 guard arity.contains(arguments.count) else {
                     throw semanticError(
                         "'\(name)' takes \(arity.lowerBound) argument(s), "
@@ -1201,12 +1247,31 @@ private struct TLALowering {
                     "unknown operator '\(name)'", line: expression.line
                 )
             }
+            if name == "RandomSubsetSet",
+               moduleSources["Randomization"] == nil,
+               definitions[name] == nil {
+                throw semanticError(
+                    "unknown operator 'RandomSubsetSet' (the "
+                        + "shipped Randomization.tla does not "
+                        + "declare it)",
+                    line: expression.line)
+            }
             if let definition = definitions[name] {
                 // SANY rejects an expression where an operator is
                 // required, and a LAMBDA of the wrong arity.
                 for (parameter, argument) in zip(
                     definition.parameters, arguments
                 ) {
+                    if definition.operatorParameters[parameter] == nil,
+                       case .identifier(let argumentName)
+                           = argument.value.kind,
+                       let passed = definitions[argumentName],
+                       !passed.parameters.isEmpty {
+                        throw semanticError(
+                            "an operator appears where an expression "
+                                + "is required",
+                            line: argument.value.line)
+                    }
                     guard let arity = definition
                         .operatorParameters[parameter] else { continue }
                     switch argument.value.kind {
@@ -1261,12 +1326,18 @@ private struct TLALowering {
             try checkRebinding(
                 binders.flatMap(\.boundNames), line: expression.line
             )
-            var inner = bound
+            // A binder domain in the same quantifier cannot use
+            // an earlier binder of that quantifier (separate
+            // quantifiers can): \E x \in S, y \in 1..x is a
+            // parse error in SANY. Set builders differ, below.
             for binder in binders {
                 try validate(
-                    binder.domain, bound: inner,
+                    binder.domain, bound: bound,
                     boundOperators: boundOperators
                 )
+            }
+            var inner = bound
+            for binder in binders {
                 inner.formUnion(binder.boundNames)
             }
             try validate(
@@ -1321,23 +1392,27 @@ private struct TLALowering {
             )
         case .letIn(let bindings, let body):
             try checkRebinding(bindings.map(\.name), line: expression.line)
-            let names = bound.union(bindings.map(\.name))
-            // LET operators are callable in the body and in each
-            // other's values (LET RECURSIVE sum(_) sum(n) == ...).
+            // LET scope is sequential: a definition may refer to
+            // earlier definitions (and itself, when recursive),
+            // never to a later one.
+            var names = bound
             var letOperators = boundOperators
-            for binding in bindings where !binding.parameters.isEmpty {
-                letOperators[binding.name] = binding.parameters.count
-            }
             for binding in bindings {
+                if !binding.parameters.isEmpty {
+                    letOperators[binding.name] =
+                        binding.parameters.count
+                }
                 try validate(
                     binding.value,
-                    bound: names.union(binding.parameters).subtracting(
-                        binding.operatorParameters.keys
-                    ),
+                    bound: names.union([binding.name])
+                        .union(binding.parameters).subtracting(
+                            binding.operatorParameters.keys
+                        ),
                     boundOperators: letOperators.merging(
                         binding.operatorParameters
                     ) { _, new in new }
                 )
+                names.insert(binding.name)
             }
             try validate(body, bound: names, boundOperators: letOperators)
         case .enabled(let action):
@@ -1364,6 +1439,17 @@ private struct TLALowering {
                     boundOperators: boundOperators
                 )
             }
+        case .unary(.negate, let inner):
+            // Naturals does not define unary minus; Integers does.
+            if !module.extends.contains("Integers"),
+               definitions["-."] == nil {
+                throw semanticError(
+                    "unary minus is not defined (EXTENDS Integers "
+                        + "for it)",
+                    line: expression.line)
+            }
+            try validate(
+                inner, bound: bound, boundOperators: boundOperators)
         default:
             for child in children(of: expression) {
                 try validate(
@@ -1443,6 +1529,11 @@ private struct TLALowering {
         return children(of: expression).contains(where: containsPrime)
     }
 
+    func containsEnabled(_ expression: Expr) -> Bool {
+        if case .enabled = expression.kind { return true }
+        return children(of: expression).contains(where: containsEnabled)
+    }
+
     func containsTemporal(_ expression: Expr) -> Bool {
         switch expression.kind {
         case .always, .eventually, .leadsTo, .actionBox, .actionDiamond,
@@ -1493,7 +1584,7 @@ private struct TLALowering {
             "TLCGet", "TLCSet", "TLCGetOrDefault", "TLCGetAndSet",
             "Trace", "CounterExample", "ToTrace", "PickSuccessor",
             "_JsonTrace", "_Possible", "_Counts", "_CheckName",
-            "_Track", "_PrintCounts", "TLCCache",
+            "_Track", "_PrintCounts", "TLCCache", "_TLCTrace",
         ]
         switch expression.kind {
         case .identifier(let name):
@@ -1517,11 +1608,6 @@ private struct TLALowering {
         return children(of: expression).contains {
             containsStateBuiltin($0, seen: seen)
         }
-    }
-
-    func containsEnabled(_ expression: Expr) -> Bool {
-        if case .enabled = expression.kind { return true }
-        return children(of: expression).contains(where: containsEnabled)
     }
 
     // MARK: Definition expansion
@@ -2078,7 +2164,48 @@ private struct TLALowering {
                 )]
             }
             var allBinders = binders
+            var tupleGuards: [Expr] = []
             for binder in quantifiedBinders {
+                if let tupleNames = binder.tupleNames {
+                    // \E <<i, j>> \in {<<1, 2>>} : A(i + j):
+                    // component binders over the projected domains,
+                    // with a membership guard restoring the tuple.
+                    let domain = try setElements(
+                        of: evaluate(
+                            binder.domain,
+                            environment: constantValues,
+                            operators: definitionOperators()),
+                        context: "domain of '\(binder.name)'")
+                    var components: [[Value]] =
+                        Array(repeating: [], count: tupleNames.count)
+                    for element in domain {
+                        guard let parts = sequenceElements(of: element),
+                              parts.count == tupleNames.count else {
+                            throw semanticError(
+                                "tuple binder '\(binder.name)' cannot "
+                                    + "destructure \(element)",
+                                line: binder.domain.line)
+                        }
+                        for (index, part) in parts.enumerated()
+                        where !components[index].contains(where: {
+                            valuesEqual($0, part)
+                        }) {
+                            components[index].append(part)
+                        }
+                    }
+                    for (name, values) in zip(tupleNames, components) {
+                        allBinders.append((name, values, nil))
+                    }
+                    tupleGuards.append(Expr(
+                        .binary(
+                            .membership,
+                            Expr(.arrayLiteral(tupleNames.map {
+                                Expr(.identifier($0), line: binder.domain.line)
+                            }), line: binder.domain.line),
+                            binder.domain),
+                        line: binder.domain.line))
+                    continue
+                }
                 guard !variableNames.contains(binder.name),
                       !module.constants.contains(binder.name),
                       definitions[binder.name] == nil else {
@@ -2091,8 +2218,14 @@ private struct TLALowering {
                 let resolved = try binderDomain(binder, earlier: allBinders)
                 allBinders.append((binder.name, resolved.domain, resolved.domainGuard))
             }
+            var guardedBody = body
+            for guardExpr in tupleGuards {
+                guardedBody = Expr(
+                    .binary(.and, guardExpr, guardedBody),
+                    line: body.line)
+            }
             return try extractAction(
-                body, binders: allBinders, inlineName: inlineName
+                guardedBody, binders: allBinders, inlineName: inlineName
             )
         case .identifier(let name) where definitions[name] != nil:
             return [try makeAction(
@@ -3289,6 +3422,13 @@ private struct TLALowering {
                     + "temporal operators",
                 line: definition.line
             )
+        }
+        // A constant FALSE invariant/constraint is a config
+        // error in TLC, rejected before checking.
+        if case .literal(.bool(false)) = definition.body.kind {
+            throw semanticError(
+                "The invariant \(name) cannot be a constant.",
+                line: definition.line)
         }
         return AnalyzedInvariant(
             name: name, expression: definition.body, line: definition.line

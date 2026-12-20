@@ -70,8 +70,9 @@ struct Slice13Tests {
         try expectHolds(
             "Test == ToJson(\"\\\\\") = \"\\\"\\\\\\\\\\\"\"",
             extends: "Json, TLC, Naturals")
-        try expectHolds(
-            "Test == ToJsonArray(\"a\" :> 1) = \"{\\\"a\\\":1}\"",
+        // Slice 22: a record is no array (corpus array_record).
+        try expectCrash(
+            "Test == ToJsonArray([a |-> 1]) = \"\"",
             extends: "Json, TLC, Naturals")
         try expectHolds(
             "Test == ToJsonObject(<<<<1>>>>) = \"{\\\"0\\\":[1]}\"",
@@ -256,7 +257,7 @@ struct Slice13Tests {
     // MARK: Bags
 
     @Test func bags() throws {
-        let extends = "Bags, TLC, Naturals"
+        let extends = "Bags, TLC, Integers"
         try expectHolds("Test == BagToSet(EmptyBag) = {}", extends: extends)
         try expectHolds(
             "Test == SetToBag(1..3) = <<1, 1, 1>>", extends: extends)
@@ -293,7 +294,7 @@ struct Slice13Tests {
     // MARK: Randomization
 
     @Test func randomization() throws {
-        let extends = "Randomization, FiniteSets, Naturals, TLC"
+        let extends = "Randomization, FiniteSets, Integers, TLC"
         // RandomSubset(k, S) is some k-subset of S; the checker
         // picks deterministically (canonical order), so properties
         // that hold for every pick are what a model may rely on.

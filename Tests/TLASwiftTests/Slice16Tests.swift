@@ -45,8 +45,10 @@ struct Slice16Tests {
 
     @Test func natIntStringAreValues() throws {
         try expectHolds(#"Test == Nat = Nat /\ Nat # Int /\ Int = Int /\ STRING = STRING"#)
-        try expectHolds(#"Test == Cardinality({Nat, Nat, Int}) = 2"#)
-        try expectHolds(#"Test == (CHOOSE s \in {Int, Nat} : TRUE) = Nat"#)
+        // Slice 22: an overridden value does not order against
+        // other set elements, so {Nat, Int} cannot normalize.
+        try expectCrashes(#"Test == Cardinality({Nat, Nat, Int}) = 2"#)
+        try expectCrashes(#"Test == (CHOOSE s \in {Int, Nat} : TRUE) = Nat"#)
         // Slice 22: TLC cannot enumerate the left side of
         // \subseteq, so Nat \subseteq Int is an evaluation
         // failure (corpus expressions/sets/binary), not TRUE.
@@ -69,7 +71,10 @@ struct Slice16Tests {
     @Test func functionSetOverNatIsAValue() throws {
         try expectHolds(#"Test == [Nat -> Nat] = [Nat -> Nat]"#)
         try expectHolds(#"Test == [Nat -> {1}] # [Int -> {1}]"#)
-        try expectHolds(#"Test == ~IsFiniteSet([Nat -> {1}])"#)
+        // Slice 22: a singleton range gives one function, so
+        // [Nat -> {1}] is finite (corpus is_finite_function_set_
+        // infinite_domain_singleton_range).
+        try expectHolds(#"Test == IsFiniteSet([Nat -> {1}])"#)
         try expectHolds(#"Test == IsFiniteSet([{} -> Nat])"#)
     }
 

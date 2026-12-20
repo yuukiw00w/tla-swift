@@ -9,7 +9,7 @@ import Testing
 struct Slice22Tests {
     private func checkModule(
         _ body: String, config: String = "INIT Init\nNEXT Next\n",
-        extends: String = "Naturals, TLC",
+        extends: String = "Integers, TLC",
         checkDeadlock: Bool = false, options: CheckOptions = CheckOptions(),
         modules: [String: String] = [:]
     ) throws -> CheckResult {
@@ -688,7 +688,7 @@ struct Slice22Tests {
             "Test == Cardinality([Nat -> {}]) = 0",
             extends: "FiniteSets, Naturals")
         try expectHolds(
-            "Test == IsFiniteSet([Nat -> {1}]) = FALSE",
+            "Test == IsFiniteSet([Nat -> {1, 2}]) = FALSE",
             extends: "FiniteSets, Naturals")
     }
 
@@ -753,5 +753,160 @@ struct Slice22Tests {
             R(n) == IF n = 0 THEN 0 ELSE 1 + R(n - 1)
             Test == R(500) = 500
             """, extends: "Integers")
+    }
+
+    // MARK: Batch 4 (config validation, module availability, misc)
+
+    @Test func configValidation() throws {
+        // Constant FALSE invariant/constraint/Init, duplicate
+        // CHECK_DEADLOCK, parameterized ACTION_CONSTRAINT,
+        // temporal _POSSIBLE, ENABLED in ASSUME.
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                Inv == FALSE
+                """, config: "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == FALSE
+                Next == UNCHANGED x
+                """)
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                """,
+                config: "INIT Init\nNEXT Next\n"
+                    + "CHECK_DEADLOCK TRUE\nCHECK_DEADLOCK FALSE\n")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x + 1
+                Con(v) == v
+                """,
+                config: "INIT Init\nNEXT Next\n"
+                    + "ACTION_CONSTRAINT Con\n")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                ASSUME ENABLED TRUE
+                Init == x = 0
+                Next == x' = x
+                """)
+        }
+    }
+
+    @Test func moduleAvailabilityAndScope() throws {
+        #expect(throws: TLAError.self) {
+            _ = try checkTLA(
+                source: """
+                    ---- MODULE M ----
+                    EXTENDS AnySet
+                    Test == TRUE
+                    ====
+                    """, config: nil)
+        }
+        #expect(throws: TLAError.self) {
+            _ = try expectHolds(
+                "Test == RandomSubsetSet(0, \"0\", {1}) = {}",
+                extends: "Randomization, FiniteSets, Naturals")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try expectHolds(
+                "Test == LET a == b  b == 1 IN a = 1",
+                extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try expectHolds(
+                "Test == \\E x \\in 1..2, y \\in 1..x : TRUE",
+                extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try expectHolds(
+                "F(a) == a\nInc(x) == x\nTest == F(Inc) = 1",
+                extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try expectHolds(
+                "Test == -1 = 0", extends: "Naturals")
+        }
+    }
+
+    @Test func miscBatch4Semantics() throws {
+        try expectCrashes(
+            "Test == 7 % -2 = 1", extends: "Integers")
+        try expectHolds(
+            "Test == <<1, 2>> @@ <<3, 4, 5>> = <<1, 2, 5>>",
+            extends: "TLC, Naturals")
+        try expectCrashes(
+            "Test == ((1 :> 2) @@ (\"a\" :> 3))[1] = 2",
+            extends: "Integers, TLC")
+        try expectCrashes(
+            "Test == PrintT({1, \"a\"})", extends: "TLC, Naturals")
+        try expectCrashes(
+            "Test == PrintT(Nat \\cup {1})", extends: "TLC, Naturals")
+        try expectHolds(
+            "Test == ToString(1..3) = \"1..3\"",
+            extends: "TLC, Naturals")
+        try expectCrashes(
+            "Test == ToJsonArray([a |-> 1]) = \"\"",
+            extends: "Json, TLC, Naturals")
+        try expectHolds(
+            "Test == \\E <<a, b>> \\in {<<1, 2>>, <<1, 2, 3>>} : a = 1",
+            extends: "Integers")
+        // Named INSTANCE arithmetic operator.
+        let named = try checkTLA(
+            source: """
+                ---- MODULE M ----
+                EXTENDS TLC
+                N == INSTANCE Naturals
+                Test == N!+(1, 2) = 3 /\\ 3 \\in N!Nat
+                ASSUME Test
+                ====
+                """, config: nil)
+        #expect(named == .noViolationExhausted(exploredStates: 0),
+                "\(named)")
+    }
+
+    @Test func possibleActionPredicateWitnessed() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = (x + 1) % 3
+            Pred == x = 2 /\\ x' = 0
+            """,
+            config: "INIT Init\nNEXT Next\n_POSSIBLE Pred\n")
+        #expect(result == .noViolationExhausted(exploredStates: 3),
+                "\(result)")
+    }
+
+    @Test func tupleBinderInNext() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Inv == x = 0
+            A(i) == x' = i
+            Next == \\E <<i, j>> \\in {<<1, 2>>} : A(i + j)
+            """,
+            config: "INIT Init\nNEXT Next\n")
+        // x goes 0 -> 3 -> 3 ...: two states, no invariant named.
+        #expect(result == .noViolationExhausted(exploredStates: 2),
+                "\(result)")
     }
 }

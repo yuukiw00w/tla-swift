@@ -173,10 +173,10 @@ def classify(returncode, stdout, stderr):
             return "bound-exceeded", states
         return "success", states
     if returncode == 1:
+        if "temporal property" in stdout and "violated" in stdout:
+            return "liveness-violation", states
         if "invariant" in stdout and "violated" in stdout:
             return "safety-violation", states
-        if "temporal property" in stdout:
-            return "liveness-violation", states
         if "crashed" in stdout:
             return "evaluation-failure", states
         if "action property" in stdout:

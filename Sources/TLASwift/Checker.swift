@@ -147,6 +147,7 @@ func runCheck(
             continueAfterViolation: options.continueAfterViolation)
     }
     runtime.coverage = options.coverage
+    runtime.toolMode = options.toolMode
     let effectiveDeadlock = options.deadlockChecking ?? checkDeadlock
     runtime.configRecord = configRecord(
         options: options, deadlock: effectiveDeadlock)
@@ -478,6 +479,27 @@ private func runCheckSearch(
             }
         }
     }
+    /// An action-level _POSSIBLE predicate (mentions primed
+    /// variables) is witnessed by a transition.
+    func trackPossibleTransition(from state: [Value], to successor: [Value]) {
+        for name in model.possiblePredicates
+        where !witnessedPossible.contains(name) {
+            guard let predicate = operators[name] else { continue }
+            var environment = environment(for: state, model: model)
+            for (variable, value) in zip(
+                model.variables.map(\.name), successor
+            ) {
+                environment[variable + "'"] = value
+            }
+            let value = try? evaluate(
+                predicate.expression, environment: environment,
+                operators: operators,
+                variables: model.variables.map(\.name))
+            if value == .bool(true) {
+                witnessedPossible.insert(name)
+            }
+        }
+    }
 
     func boundReached() -> CheckResult {
         if let recorded { return recorded }
@@ -742,6 +764,8 @@ private func runCheckSearch(
                            ))) { return outcome }
                         trackPossible(in: successor)
                     }
+                    trackPossibleTransition(
+                        from: graph.states[frontier], to: successor)
                     // State constraints evaluate before action
                     // constraints; a false state constraint means
                     // the action constraint is not reached. A

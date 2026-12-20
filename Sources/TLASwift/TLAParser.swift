@@ -1401,6 +1401,13 @@ struct TLAParser {
                     advance()
                     advance()
                     qualifiedName += "!-."
+                } else if case .symbol(let symbol) = peek(1).kind,
+                          Self.binaryOperators[symbol] != nil {
+                    // N!+(1, 2): a named INSTANCE's infix operator
+                    // applied as a function.
+                    advance()
+                    advance()
+                    qualifiedName += "!" + symbol
                 } else {
                     break
                 }
