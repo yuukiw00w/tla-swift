@@ -104,3 +104,53 @@ private func exampleSource(_ name: String) throws -> String {
     )
     #expect(result == .noViolationExhausted(exploredStates: 5))
 }
+
+@Test func boundedQueueExampleViolatesAfterThreeItems() throws {
+    // The tla-ts queue benchmark in miniature: the queue is bounded,
+    // `received` is not, so ReceivedIsShort falls after three items.
+    let source = try exampleSource("bounded-queue.swift")
+    let tla = try compile(source: source, moduleName: "BoundedQueue")
+    #expect(tla.contains("queue' = Append(queue, item)"))
+    #expect(tla.contains("queue' = Tail(queue)"))
+    #expect(tla.contains("receivedIsShort == Len(received) < 3"))
+
+    let result = try check(source: source, moduleName: "BoundedQueue", maxStates: 1000)
+    guard case .violated(let violation) = result else {
+        Issue.record("expected violation, got \(result)")
+        return
+    }
+    #expect(violation.invariant == "receivedIsShort")
+    #expect(violation.actions.count == 6)
+    #expect(violation.trace.last?.state.last?.value.description == "[.a, .a, .a]")
+}
+
+@Test func guardedBoundedQueueExampleExhausts() throws {
+    let source = try exampleSource("bounded-queue-guarded.swift")
+    let result = try check(
+        source: source, moduleName: "BoundedQueueGuarded", maxStates: 1000
+    )
+    #expect(result == .noViolationExhausted(exploredStates: 41))
+}
+
+@Test func duplicateDeliveryExampleViolates() throws {
+    let source = try exampleSource("duplicate-delivery.swift")
+    let result = try check(source: source, moduleName: "DuplicateDelivery", maxStates: 100)
+    guard case .violated(let violation) = result else {
+        Issue.record("expected violation, got \(result)")
+        return
+    }
+    #expect(violation.actions == [
+        "deliver(message: .a)", "deliver(message: .a)", "deliver(message: .a)",
+    ])
+}
+
+@Test func guardedDuplicateDeliveryExampleExhausts() throws {
+    let source = try exampleSource("duplicate-delivery-guarded.swift")
+    let tla = try compile(source: source, moduleName: "DuplicateDeliveryGuarded")
+    #expect(tla.contains("~(message \\in delivered)"))
+    #expect(tla.contains("delivered' = delivered \\cup {message}"))
+    let result = try check(
+        source: source, moduleName: "DuplicateDeliveryGuarded", maxStates: 100
+    )
+    #expect(result == .noViolationExhausted(exploredStates: 4))
+}
