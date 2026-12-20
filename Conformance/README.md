@@ -250,3 +250,26 @@ structured sets (`{-1, 1} \subseteq Int`, a function on `1..n` in
 and `Cardinality` of structured sets, lazy function application
 (`[x \in Nat |-> x + 1][41]`), and the sequence operators on the
 function form of a sequence.
+
+Seventeenth slice (VIEW / SYMMETRY), same batches remeasured:
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 41/54 (75.9%) | 41/54 (75.9%) |
+| 180 (standard) | 52/69 (75.4%) | 52/69 (75.4%) |
+| 180 (checker) | 35/57 (61.4%) | 37/57 (64.9%) |
+| 180 total | 128/180 (71.1%) | 130/180 (72.2%) |
+| 900 (expressions) | 214/270 (79.3%) | 214/270 (79.3%) |
+| 900 (standard) | 245/346 (70.8%) | 245/346 (70.8%) |
+| 900 (checker) | 168/284 (59.2%) | 177/284 (62.3%) |
+| 900 total | 627/900 (69.7%) | 636/900 (70.7%) |
+
+Harness skips unchanged (18 and 106); the gain is entirely in the
+checker directory, as expected for `VIEW`/`SYMMETRY`. Failure
+categories after, 900 batch: 74 verdict difference, 58
+parser/semantic gap, 25 unsupported feature (35 before — the
+VIEW/SYMMETRY cases), 1 timeout, plus the harness skips. Largest
+remaining gaps: the verdict differences, `ALIAS`, Toolbox/Reals,
+infix operator definitions, and harness `args:`/`includes:`
+support. Semantics are recorded in docs/modeling.md ("VIEW and
+SYMMETRY").

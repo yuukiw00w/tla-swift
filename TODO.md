@@ -528,6 +528,27 @@ domain-inference scope and caps).
       to 627/900 (69.7%), verdict differences 97 to 74, no
       regressions. Recorded in Conformance/README.md and
       docs/modeling.md
+- [x] VIEW / SYMMETRY (seventeenth slice): `.cfg VIEW` deduplicates
+      by the view value and `.cfg SYMMETRY` canonicalizes under the
+      given permutations (applied as given, not composed); a merged
+      successor/initial state counts as seen — invariant and
+      constraints are not checked on it and it is not explored —
+      while action constraints, `@always`, fairness, deadlock, and
+      liveness see the representative graph. `Permutations(S)` now
+      returns permutation functions, as in TLC (it returned
+      sequences; the corpus-derived test that pinned that was
+      corrected, not weakened). Swift tags: `/// @view` on a
+      parameterless function/computed property (any return type),
+      `/// @symmetric` on an enum (tla-ts tags a literal-union type
+      alias); generated TLA+ carries `\* VIEW name` and
+      `<Enum>Symmetry == Permutations({...})` + `\* SYMMETRY`
+      comments the TLA+ frontend reads back without a `.cfg`.
+      Examples `view-nonce.swift` (3 states, not 5) and
+      `symmetric-users.swift` (4, not 8), round-tripped. Corpus
+      remeasured: 180 tests 128/180 (71.1%) to 130/180 (72.2%),
+      900 tests 627/900 (69.7%) to 636/900 (70.7%), checker
+      168/284 to 177/284, no regressions. Recorded in
+      Conformance/README.md and docs/modeling.md
 - [ ] Next corpus gaps, re-ranked by the 900-test batch: invariant
       verdict differences (74 remain, mostly evaluation-failure vs
       safety-violation/success shapes), `.cfg` `ALIAS` / `VIEW` /
@@ -638,8 +659,8 @@ then implement smallest-first:
 - [x] Safety vs. liveness distinction in results and CLI output
 - [x] Fairness assumptions (weak / strong) in `Spec`
 - [x] `@always` (action properties) and `@actionConstraint`
-      (eighth slice); the remaining tla-ts tags are `@view`,
-      `@symmetric`, and `@refines`
+      (eighth slice); `@view` and `@symmetric` landed in the
+      seventeenth slice; the remaining tla-ts tag is `@refines`
 
 ## TLA+ parser (SANY equivalent)
 
@@ -659,7 +680,7 @@ then implement smallest-first:
 - [ ] Match SANY diagnostics where practical (currently line numbers
       and own wording; no columns, snippets, or error codes)
 - [ ] TLC parity beyond the entry point: state-dependent action
-      binder domains, SYMMETRY, VIEW, POSTCONDITION, ALIAS,
+      binder domains, ALIAS,
       constant overrides (`<-`), fairness for a single action
       instance, subset `[][Next]_<<x>>` subscripts (several initial
       states and relational Next landed in the twelfth slice)
@@ -668,9 +689,9 @@ then implement smallest-first:
 
 - [x] Deadlock detection and reporting (opt-in, as in tla-ts)
 - [x] Liveness checking (temporal properties, fairness, SCC pruning)
-- [ ] Symmetry reduction and view; state constraints landed as
-      `@constraint` in the seventh slice, action constraints as
-      `@actionConstraint` in the eighth
+- [x] Symmetry reduction and view (seventeenth slice); state
+      constraints landed as `@constraint` in the seventh slice,
+      action constraints as `@actionConstraint` in the eighth
 - [ ] Fingerprinting and memory-efficient state storage; disk-backed queue
 - [ ] Parallel checking across workers with deterministic results
 - [ ] Counterexample traces in TLC format; trace exploration / replay

@@ -164,6 +164,23 @@ func finishes() -> Bool { status == .done }
   same `before` parameter (which it may omit, reading only the after
   state). A pruned transition is not enabled: it does not count
   against deadlock, and fairness does not force it.
+- `@view` on a parameterless function or computed property of any
+  return type projects the state for deduplication (TLC's `VIEW`):
+  states with the same view value count as one distinct state, and
+  only the first representative is explored or invariant-checked.
+  Actions and invariants still see the concrete state. In the
+  generated TLA+ the view definition carries a `\* VIEW name`
+  comment, which the TLA+ frontend reads back when no `.cfg` is
+  present. See `Examples/view-nonce.swift` (3 explored states
+  instead of 5).
+- `@symmetric` on an enum declaration (the Swift analogue of
+  tla-ts tagging a literal-union type alias) declares its cases
+  interchangeable (TLC's `SYMMETRY`): states equal up to a
+  permutation of the cases merge, so `Examples/symmetric-users.swift`
+  explores 4 states (one per cardinality) instead of 8 subsets.
+  The generated module prints `<Enum>Symmetry ==
+  Permutations({"u1", ...})` with a `\* SYMMETRY <Enum>Symmetry`
+  comment; a real `.cfg` would say `SYMMETRY <Enum>Symmetry`.
 
 A violation is a lasso: a prefix trace, then `Back to state N` for a
 loop or a `Stuttering` step for a run that stalls. If the
@@ -295,7 +312,7 @@ item): `while` loops and dynamic-array iteration, enum raw /
 associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point, string interpolation, the remaining tla-ts
-tags (`@view`, `@symmetric`, `@refines`),
+tag `@refines`,
 checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,
 not the Swift type checker.
@@ -341,13 +358,16 @@ domain are clear errors, not guesses (docs/modeling.md records the
 domain-inference scope). The `.cfg`
 supports `SPECIFICATION` or `INIT` / `NEXT`, `INVARIANT`, `PROPERTY`,
 `CONSTRAINT`, `ACTION_CONSTRAINT`, `CONSTANTS` assignments (model
-values included), and `CHECK_DEADLOCK`; `SYMMETRY`, `VIEW`, and
-constant overrides (`<-`) are clear errors for now.
+values included), `CHECK_DEADLOCK`, `VIEW`, and `SYMMETRY`
+(permutation sets over model values; the permutations are applied
+as given, not composed into a group); constant overrides (`<-`)
+and `ALIAS` are clear errors for now.
 
 Without a `.cfg`, TLC checks nothing; tla-swift instead infers, so a
 generated module round-trips: `Spec` (or `Init` / `Next`) gives the
 specification, `\* PROPERTY` / `\* CONSTRAINT` /
-`\* ACTION_CONSTRAINT` comments and temporal definitions become
+`\* ACTION_CONSTRAINT` / `\* VIEW` / `\* SYMMETRY` comments and
+temporal definitions become
 properties and constraints, and unreferenced Bool definitions become
 invariants. Constants become model values of their own name (that is
 how the generated `CONSTANTS Null` works); a constant used as a set

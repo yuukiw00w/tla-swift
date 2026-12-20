@@ -645,8 +645,9 @@ Design decisions:
   round-trip and `tla Counter.tla` does something useful: the
   specification comes from `Spec` or `Init`/`Next`, fairness and
   temporal conjuncts of `Spec` are honoured, the generated
-  `\* PROPERTY` / `\* CONSTRAINT` / `\* ACTION_CONSTRAINT`
-  comments and temporal definitions become properties and
+  `\* PROPERTY` / `\* CONSTRAINT` / `\* ACTION_CONSTRAINT` /
+  `\* VIEW` / `\* SYMMETRY` comments and temporal definitions
+  become properties and
   constraints, and unreferenced parameterless Bool definitions that
   evaluate to a Bool in the initial state become invariants.
   Constants become model values of their own name (the generated
@@ -789,3 +790,63 @@ constraint cases pin down:
   generated), where TLC rechecks excluded states it regenerates —
   observable only through side effects such as `PrintT`, and kept
   for benchmark performance.
+
+## VIEW and SYMMETRY (seventeenth slice)
+
+State identity — what "distinct state" means — is configurable,
+exactly as in TLC:
+
+- **VIEW** (`.cfg VIEW name`, Swift `/// @view`): states are
+  deduplicated by the view operator's value, not the concrete
+  state. Invariants, actions, and constraints still evaluate on
+  concrete states; only the first representative of each view
+  value is admitted and explored. A generated successor (or
+  initial state) whose view value was already seen counts as seen:
+  its invariant and state constraint are *not* checked and it is
+  not explored — the corpus `view` cases pin this (a successor
+  violating the invariant but sharing the initial view value is a
+  success with one distinct state). The transition still counts
+  for deadlock, action constraints, `@always` step properties,
+  fairness, and liveness edges, which run over the representative
+  graph. A view that traps on a generated state is an evaluation
+  failure with the behavior trace; a view holding an infinite set
+  cannot be fingerprinted. Undefined view, view with parameters,
+  and view naming a constant are config errors, in TLC's shapes.
+- **SYMMETRY** (`.cfg SYMMETRY name`, Swift `/// @symmetric` on an
+  enum): the named operator must evaluate to a set of permutation
+  functions over model values. A state's identity is the least of
+  its permuted forms under a structural value order; permutation
+  applies recursively through records, tuples/sequences, function
+  domains and ranges, and sets, and leaves non-model values
+  untouched. The permutations are applied *as given*, never
+  composed: `Permutations({A,B}) \cup Permutations({C,D})` keeps
+  two orbits, as the corpus pins. Merged successors behave as
+  under VIEW (seen, unchecked, unexplored). Errors follow TLC:
+  non-set symmetry, non-function elements, and permutations over
+  integers are config errors. One deviation: string-valued
+  permutations are accepted, because generated Swift enum cases
+  print as strings and the generated module must round-trip; a
+  hand-written `.cfg` over strings therefore also works here
+  where TLC would reject it.
+- **Both together**: the view value is canonicalized under the
+  permutations (corpus `view_with_symmetry`).
+- **Swift tags**: `@view` annotates a parameterless function or
+  computed property of any return type (tla-ts requires non-Bool;
+  a Bool view is a two-state projection and is allowed here), at
+  most one per model. `@symmetric` annotates an enum declaration —
+  the Swift analogue of tla-ts tagging a literal-union type alias —
+  and several symmetric enums compose (their cases are disjoint,
+  so the product group is the symmetry group). Misplaced or
+  duplicate tags are semantic errors. Generated TLA+ prints the
+  view definition with a `\* VIEW name` comment and, per symmetric
+  enum, `<Enum>Symmetry == Permutations({"u1", ...})` with a
+  `\* SYMMETRY <Enum>Symmetry` comment; the TLA+ frontend honours
+  those comments only when no `.cfg` is present (with a `.cfg`,
+  the cfg is authoritative, as in TLC).
+- **Cost cap**: canonicalization is one permutation application
+  per listed permutation per generated state, so the permutation
+  count is capped at 10,000 (a symmetric enum of 8 cases is
+  40,320 and is a clear error, not a slow search). `Permutations(S)`
+  itself returns the set of permutation *functions* on `S`, as in
+  TLC; an earlier slice returned sequences and a corpus-derived
+  test pinned that — corrected in this slice.
