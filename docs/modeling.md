@@ -571,7 +571,12 @@ Design decisions:
   constrained (`x' > x`) is an error naming the variable. A
   state-dependent binder domain is an error: the checker needs the
   action's argument domain up front, as it does for Swift parameters.
-  The general relational `Next` stays a TODO item.
+  A binder domain may depend on an earlier binder (`\E fork \in
+  {Left(seat), Right(seat)}` under `\E seat \in Seats`): the
+  parameter ranges over the union of its domains and a membership
+  guard restores the exact domain per combination, and a disjunction
+  under `Next`'s binders distributes into separate actions. The
+  general relational `Next` stays a TODO item.
 - **`Init` must determine one initial state**: primed-free equalities
   (and singleton membership `x \in {v}`) assign each variable once;
   remaining conjuncts are guards evaluated on that state. Several

@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: ninth vertical slice.** This is the beginning of a port, not a
+> **Status: tenth vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -349,6 +349,15 @@ there is no level checking or module loading (`INSTANCE`, proofs) yet.
 Every Swift example round-trips: compiling it, parsing the generated
 module back, and checking it gives the same verdict and explored-state
 count as checking the Swift directly. That is a test, not a hope.
+
+The three models tla-ts benchmarks — two-phase commit, dining
+philosophers, bounded queue — are imported under
+[Conformance/](Conformance/README.md) and reproduce the recorded
+distinct-state counts exactly (282,251 / 128,889 / 44,044, no
+violations), at roughly one to two orders of magnitude more wall
+time than TLA-ts reports on its hardware. Small variants pin their
+counts in the regular test run; the full models are opt-in
+(`TLA_CONFORMANCE_FULL=1 swift test --filter Conformance`).
 
 ## API
 

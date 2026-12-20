@@ -548,9 +548,18 @@ then implement smallest-first:
 ## Conformance, benchmarks, ecosystem
 
 - [ ] Conformance corpus: tlaplus/Examples and TLC's own tests, with
-      recorded expected state counts and verdicts
+      recorded expected state counts and verdicts (tenth slice: the
+      three tla-ts benchmark models imported under Conformance/,
+      recorded counts reproduced exactly; the wider corpus remains)
 - [ ] Differential testing against TLC / SANY / TLAPM on the corpus
-- [ ] Benchmarks against TLC on the same models tla-ts reports
+- [x] Benchmarks on the same models tla-ts reports (tenth slice:
+      counts and verdicts match; wall time is one to two orders of
+      magnitude behind TLA-ts's reported numbers — the evaluator is
+      a tree-walking interpreter over string-keyed environments, and
+      successor generation dominates. Interned names / compiled
+      guards are the next performance step)
+- [ ] macOS verification of the tenth slice (Mac mini unreachable
+      when it landed; VM-only)
 - [ ] Self-check: run tla-swift on its own model files
 - [ ] Lint plugin / SwiftLint rules for model files (tla-ts has a lint
       plugin; decide the Swift equivalent)
