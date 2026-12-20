@@ -168,3 +168,53 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(violation.invariant == "staysSmall")
     #expect(violation.actions == ["increment", "increment", "increment"])
 }
+
+@Test func jobExampleStallsWithoutFairness() throws {
+    let source = try exampleSource("job.swift")
+    let result = try check(source: source, moduleName: "Job", maxStates: 100)
+    guard case .temporalViolated(let violation) = result else {
+        Issue.record("expected temporal violation, got \(result)")
+        return
+    }
+    #expect(violation.property == "finishes")
+    #expect(violation.isStuttering)
+}
+
+@Test func fairJobExampleFinishes() throws {
+    let source = try exampleSource("job-fair.swift")
+    let tla = try compile(source: source, moduleName: "JobFair")
+    #expect(tla.contains("/\\ WF_vars(start)"))
+    #expect(tla.contains("/\\ WF_vars(finish)"))
+    #expect(tla.contains("finishesProperty == <>finishes"))
+    let result = try check(source: source, moduleName: "JobFair", maxStates: 100)
+    #expect(result == .noViolationExhausted(exploredStates: 3))
+}
+
+@Test func flapExampleNeedsStrongFairness() throws {
+    let weak = try check(
+        source: try exampleSource("flap.swift"), moduleName: "Flap", maxStates: 100
+    )
+    guard case .temporalViolated(let violation) = weak else {
+        Issue.record("expected temporal violation, got \(weak)")
+        return
+    }
+    #expect(violation.loopBackToState == 1)
+    #expect(violation.loopAction == "flap")
+
+    let strong = try check(
+        source: try exampleSource("flap-strong-fair.swift"),
+        moduleName: "FlapStrongFair", maxStates: 100
+    )
+    #expect(strong == .noViolationExhausted(exploredStates: 4))
+}
+
+@Test func signalExampleRepeatsButNeverSettles() throws {
+    let source = try exampleSource("signal.swift")
+    let result = try check(source: source, moduleName: "Signal", maxStates: 100)
+    guard case .temporalViolated(let violation) = result else {
+        Issue.record("expected temporal violation, got \(result)")
+        return
+    }
+    #expect(violation.property == "staysGreen")
+    #expect(violation.loopAction == "toggle")
+}
