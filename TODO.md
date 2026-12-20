@@ -118,8 +118,9 @@ macros below stay future frontends over the same IR. Test list:
       parameters, `switch` dispatching to the two balances (dictionaries
       are not supported yet). Unguarded violates `noOverdraft` with a
       negative amount; guarded exhausts. Fixed in ExampleTests
-- [ ] README / modeling updates (enum narrowing); verify on Linux and
-      macOS, CLI exit codes for the new examples
+- [x] README / modeling updates (enum narrowing); verify on Linux and
+      macOS (68 tests green on both; account bank-transfer CLI exit 1,
+      guarded exit 0)
 
 ## Future frontends over the same IR (not this slice)
 
