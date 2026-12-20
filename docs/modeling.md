@@ -1521,3 +1521,42 @@ POSTCONDITION and `CounterExample` read the reported trace,
 which replay reconstructs before they run, so they are
 unaffected. Simulation does not use the graph and is
 unchanged.
+
+## Thirty-second slice: name interning; macOS 27 floor
+
+The evaluator's hot path no longer hashes names. A
+process-global interner (`Interning.swift`) maps each name to
+a small integer id once; ids are monotonic and never reused,
+so an identifier or function-call `Expr` caches its name id
+at construction without knowing which model it will be
+checked in, and equal names always intern to equal ids
+(expression equality is unaffected). `evaluate` takes an
+`Environment` — a flat list of `(id, value)` entries scanned
+linearly, which suits the handful of names in scope
+(variables, constants, parameters, binders) and copies
+cheaply for binder and operator-call scopes — and an
+`OperatorTable`, an integer-keyed dictionary. Writes use
+ids cached on binder, parameter, variable, and operator
+declarations; the constant environment is built once when a
+model is analysed and carried by model copies (the prepared
+model included), instead of being rebuilt and re-interned
+for every state.
+
+The scope is deliberately the hot path only, decided from
+the profile (string hashing and dictionary finds were
+roughly a fifth of philosophers CPU, behind
+retain/release): predicate-solver assignments and solutions,
+refinement mappings, constant tables, code generation, and
+lint keep string-keyed dictionaries and convert at the
+evaluation boundary. Semantics, the parallel search's
+commit order and serial-fallback conditions, the
+fingerprint store, and trace replay are unchanged; the
+900-test corpus batch and all benchmark state counts are
+unchanged, and philosophers runs about 1.2x faster
+same-session.
+
+The package floor is macOS 27 (user decision, 2026-12-21):
+`platforms: [.macOS(.v27)]`, which swift-tools 6.4 accepts
+directly. Availability workarounds for the old macOS 12
+floor (the `String.contains` replacements) are reverted;
+older macOS releases are not a target. Linux is unaffected.

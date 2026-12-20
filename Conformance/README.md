@@ -199,6 +199,42 @@ serial result (8.8 s, ~56 MB):
 | Dining philosophers | 10.9 s, ~150 MB | 10.3 s, ~44 MB |
 | Bounded queue | 1.19 s, ~47 MB | 1.19 s, ~35 MB |
 
+The thirty-second slice (2026-12-21) interned names on the
+evaluator hot path. A `gprofng` profile of philosophers at
+the pre-slice HEAD (`3a3a562`) had retain/release at ~24%,
+string hashing (`Hasher` seed/finalize/combine, `String.hash`)
+at ~15%, and dictionary finds at ~8%: every identifier read
+hashed its name into a `[String: Value]` environment and
+every operator call into `[String: AnalyzedOperator]`. Names
+now intern once to integer ids — an identifier or
+function-call expression carries its id from construction —
+the environment is a small integer-keyed entry list scanned
+linearly, the operator table is an integer-keyed dictionary,
+binder/parameter/variable writes use ids cached on their
+declarations, and the constant environment is built once per
+model instead of per state. The scope is the hot path only:
+solver assignments, refinement mappings, constant tables,
+code generation, and lint keep string-keyed dictionaries.
+Measured in one session on the same VM class (release,
+single worker, wall time including startup, peak RSS,
+medians of three runs; commit's before column is slice 31's
+recorded time, not remeasured pre-slice this session).
+State counts unchanged, the 900-test corpus batch stayed at
+893/900 (99.2%), and `-workers 2` on philosophers agrees
+with the serial result (7.94 s):
+
+| Model | Before (3a3a562) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 76.0 s, ~92 MB | 69.14 s, ~92 MB |
+| Dining philosophers | 10.32 s, ~45 MB | 8.61 s, ~45 MB |
+| Bounded queue | 1.19 s, ~45 MB | 1.12 s, ~45 MB |
+
+Retain/release is now the dominant cost by a wide margin;
+the next step would be borrowing parameters or a
+trail-based environment, not more name work. The slice also
+raised the package floor to macOS 27 (user decision),
+reverting the `String.contains` availability workarounds.
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

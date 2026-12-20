@@ -615,7 +615,9 @@ swift run tla Examples/counter.swift
 
 Swift 6 language mode, warnings treated as errors. The only
 external dependency is swift-syntax (pinned to the toolchain's
-major version), used by the macro plugin alone.
+major version), used by the macro plugin alone. On macOS the
+floor is macOS 27; Linux is supported as the development and
+CI platform.
 
 CI is prepared in
 [.github/workflows/ci.yml](.github/workflows/ci.yml): `swift

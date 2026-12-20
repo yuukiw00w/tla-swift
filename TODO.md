@@ -1246,3 +1246,50 @@ then implement smallest-first:
       1.19 s/~47 MB -> 1.19 s/~35 MB; philosophers
       `-workers 2` 8.8 s/~56 MB, same result. macOS pending
       (Mac not used; slices 20-31 await macOS verification)
+
+## Thirty-second slice: name interning; macOS 27 floor
+
+- [x] Profile first (gprofng, philosophers at `3a3a562`):
+      retain/release ~24%, `Hasher` seed/finalize/combine and
+      `String.hash` ~15%, dictionary find ~8% — string-keyed
+      environments and operator tables on every identifier
+      read and operator call. Scope decision: hot path only,
+      not a full replacement. Solver assignments/solutions,
+      refinement mappings, constant tables, code generation,
+      and lint keep `[String: Value]` /
+      `[String: AnalyzedOperator]` and convert where they
+      enter evaluation; `evaluate` and everything it recurses
+      through takes the interned types
+- [x] `Interning.swift`: process-global monotonic name
+      interner (ids never reused, so `Expr` can cache its
+      identifier/function-call name id at construction);
+      `Environment` as a small integer-keyed entry list
+      scanned linearly (environments hold a handful of
+      names; overwrite in place, nil removes, dictionary
+      round-trip at boundaries); `OperatorTable` as an
+      integer-keyed dictionary. Binder/parameter/variable/
+      operator declarations cache their name id, so writes
+      do not hash either; the constant environment is built
+      once per analysed model, not per state. Parallel BFS,
+      fingerprint store, serial-fallback conditions, and
+      trace replay untouched
+- [x] macOS floor raised to 27 (user decision, 2026-12-21):
+      `platforms: [.macOS(.v27)]` in Package.swift
+      (swift-tools 6.4 accepts it); the `String.contains`
+      availability workarounds from the macOS 12 floor
+      reverted to plain `contains`. Linux unaffected
+- [x] Verify on Linux (511 tests green, 9 new in
+      Slice32Tests: interner stability, expression name ids,
+      environment overwrite/removal/copy independence,
+      dictionary round-trip, operator table by name and id,
+      binder shadowing a state variable, workers=1/2
+      equality); corpus 900 batch unchanged at 893/900
+      (99.2%); benchmark state counts unchanged
+      (282,251 / 128,889 / 44,044). Same-session release,
+      single worker, medians of three: philosophers
+      10.32 s -> 8.61 s, queue 1.19 s -> 1.12 s; commit
+      69.14 s against slice 31's recorded 76.0 s (not
+      remeasured pre-slice this session), peak RSS ~92 MB
+      unchanged; philosophers `-workers 2` 7.94 s, same
+      result. macOS verification of slices 20-32 follows
+      in this slice (Mac permitted 2026-12-21)
