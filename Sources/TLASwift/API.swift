@@ -436,6 +436,21 @@ public struct CheckOptions: Equatable, Sendable {
     /// N (initial states are level 1), as if an invariant were
     /// violated there. TLC uses it to probe search depth.
     public var invariantLevel: Int?
+    /// `-workers N`: expand each BFS level on up to N worker
+    /// threads. The default 1 is the serial search. With more
+    /// workers, successor generation and the pure per-successor
+    /// evaluations (identity, invariant, constraints, action
+    /// properties) run in parallel, but results are committed in
+    /// exactly the serial BFS order, so the verdict, the
+    /// distinct-state count, and the counterexample trace are
+    /// identical for any worker count. A model that can observe
+    /// the run-global TLC runtime (registers via `TLCGet` /
+    /// `TLCSet`, `Trace`, `PickSuccessor`, `PrintT`, file IO,
+    /// ...) or that carries an `@refines` mapping, and a
+    /// simulation run, fall back to the serial search: their
+    /// semantics are order-dependent by design. Values above 64
+    /// are clamped to 64 threads.
+    public var workers = 1
 
     public init() {}
 

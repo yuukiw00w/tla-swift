@@ -1,3 +1,5 @@
+import Foundation
+
 /// One action instance: an action with specific argument values.
 /// Fairness is per instance, as tla-ts prints it
 /// (`\\A amount \\in -3..3 : WF_vars(deposit(amount))`).
@@ -131,6 +133,11 @@ func runCheck(
     runtime.defines = options.defines.merging(runtime.defines) { $1 }
     runtime.simulating = options.simulation != nil
     runtime.workerID = 1
+    guard options.workers >= 1 else {
+        throw TLAError.semantic(
+            line: nil,
+            message: "-workers must be positive, got \(options.workers)")
+    }
     if let depth = options.depthFirstDepth {
         guard depth >= 2 else {
             throw TLAError.semantic(
@@ -406,6 +413,234 @@ func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
                 || path.assignments.contains { reads($0.value) }
                 || path.bindings.contains { reads($0.value) }
         }
+    }
+}
+
+/// Names whose evaluation can observe or mutate the run-global
+/// TLC runtime, print, or touch the file system. A model
+/// mentioning any of them (in any operator, invariant, action,
+/// or alias expression, reachable or not) is not pure: its
+/// semantics are defined by the serial evaluation order, so the
+/// parallel search refuses it and the serial search runs exactly
+/// as before. The scan is deliberately conservative — a user
+/// operator shadowing one of these names also falls back.
+private let impureNames: Set<String> = [
+    "PrintT", "Print", "TLCGet", "TLCSet", "TLCGetOrDefault",
+    "TLCGetAndSet", "TLCCache", "PickSuccessor", "Trace",
+    "CounterExample", "ToTrace", "_Counts", "_PrintCounts",
+    "_Track", "_CheckName", "_JsonTrace", "JsonSerialize",
+    "ndJsonSerialize", "JsonDeserialize", "ndJsonDeserialize",
+    "Serialize", "Deserialize",
+]
+
+/// Whether evaluating anything in the model can depend on more
+/// than the state it is evaluated in. Pure models evaluate to
+/// the same value on any thread in any order, which is what the
+/// parallel level expansion relies on; everything else about
+/// the search (dedup, insertion order, reporting) stays serial
+/// in the commit phase either way.
+func modelIsPureForParallelSearch(_ model: AnalyzedModel) -> Bool {
+    func isImpureName(_ name: String) -> Bool {
+        let plain = name.split(separator: "!").last.map(String.init) ?? name
+        return impureNames.contains(plain)
+    }
+    func mentionsImpure(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .identifier(let name):
+            return isImpureName(name)
+        case .functionCall(let name, _):
+            if isImpureName(name) { return true }
+        case .except(_, let updates):
+            // EXCEPT path keys are not in expressionChildren.
+            for update in updates {
+                for component in update.path {
+                    if case .key(let key) = component,
+                       mentionsImpure(key) { return true }
+                }
+            }
+        default:
+            break
+        }
+        return expressionChildren(of: expression).contains {
+            mentionsImpure($0)
+        }
+    }
+    if model.allOperators.contains(where: { mentionsImpure($0.expression) }) {
+        return false
+    }
+    if model.invariants.contains(where: { mentionsImpure($0.expression) }) {
+        return false
+    }
+    if let alias = model.aliasExpression, mentionsImpure(alias) {
+        return false
+    }
+    return !model.actions.contains { action in
+        action.paths.contains { path in
+            path.guards.contains(where: mentionsImpure)
+                || path.primeConstraints.contains(where: mentionsImpure)
+                || path.assignments.contains { mentionsImpure($0.value) }
+                || path.bindings.contains { mentionsImpure($0.value) }
+        }
+    }
+}
+
+/// One generated successor with every pure evaluation the commit
+/// phase needs, computed on a worker thread. Fields the serial
+/// search would not evaluate for this successor (the invariant
+/// of a merged successor, say) are either left unevaluated
+/// (`invariantEvaluated` false, evaluated serially at commit if
+/// the successor turns out new after all) or computed and
+/// ignored at commit; purity makes the extra evaluation
+/// unobservable.
+private struct ParallelSuccessor {
+    var arguments: [Value]
+    var state: [Value]?
+    var crash: String?
+    var identityKey: [Value]?
+    var identityHash = 0
+    var identityCrash: String?
+    /// First occurrence of its identity in commit order and not
+    /// already in the graph: the serial search evaluates the
+    /// invariant, constraint, and state `_POSSIBLE` predicates
+    /// for such a successor, so the workers do too.
+    var candidateNew = false
+    var invariantEvaluated = false
+    var invariantViolation: (name: String, isProperty: Bool)?
+    var invariantCrash: String?
+    var constraintEvaluated = false
+    var constraintHolds = true
+    var constraintCrash: String?
+    var actionConstraintPruned = false
+    var actionConstraintCrash: String?
+    var actionPropertyViolation: String?
+    var actionPropertyCrash: (name: String, message: String)?
+    var possibleWitnesses: [String] = []
+    var possibleTransitionWitnesses: [String] = []
+    var infiniteName: String?
+}
+
+/// One parallel map over `0..<count`: workers grab indices
+/// dynamically for load balance and store results by index, so
+/// the output order is the input order regardless of completion
+/// order. `work` must be safe to run concurrently — the
+/// parallel search only maps pure models, whose evaluation
+/// touches no shared mutable state. Worker threads carry the
+/// same large stack the public entry points run on, because
+/// evaluation recursion depth is a property of the model, not
+/// the thread.
+private final class ParallelMapBox<Output>: @unchecked Sendable {
+    let lock = NSLock()
+    var nextIndex = 0
+    var results: [Output?]
+    let chunkSize: Int
+    let count: Int
+    let work: (Int) -> Output
+    init(count: Int, workers: Int, work: @escaping (Int) -> Output) {
+        self.count = count
+        results = Array(repeating: nil, count: count)
+        // Grabbing one index at a time makes the lock the
+        // bottleneck on wide levels; chunks keep dynamic load
+        // balance with far fewer lock acquisitions.
+        chunkSize = max(1, count / (workers * 16))
+        self.work = work
+    }
+    func run() {
+        while true {
+            lock.lock()
+            let start = nextIndex
+            nextIndex += chunkSize
+            lock.unlock()
+            guard start < count else { return }
+            let end = min(start + chunkSize, count)
+            var outputs: [Output] = []
+            outputs.reserveCapacity(end - start)
+            for index in start..<end {
+                outputs.append(work(index))
+            }
+            lock.lock()
+            for (offset, output) in outputs.enumerated() {
+                results[start + offset] = output
+            }
+            lock.unlock()
+        }
+    }
+}
+
+/// A pool of worker threads reused across every level and phase
+/// of one search, so thread creation (and its 512 MiB stack
+/// mapping) is paid once, not per level. The calling thread
+/// participates as one of the workers.
+private final class ParallelWorkerPool: @unchecked Sendable {
+    let workers: Int
+    private let condition = NSCondition()
+    private var job: (@Sendable () -> Void)?
+    private var generation = 0
+    private var finishedWorkers = 0
+    private var isShutdown = false
+
+    init(workers: Int) {
+        self.workers = workers
+        for worker in 1..<workers {
+            let thread = Thread { [weak self] in
+                self?.workerLoop()
+            }
+            thread.stackSize = 512 << 20
+            thread.name = "tla-swift search worker \(worker)"
+            thread.start()
+        }
+    }
+
+    private func workerLoop() {
+        var seenGeneration = 0
+        while true {
+            condition.lock()
+            while !isShutdown, generation == seenGeneration {
+                condition.wait()
+            }
+            if isShutdown {
+                condition.unlock()
+                return
+            }
+            seenGeneration = generation
+            let current = job!
+            condition.unlock()
+            current()
+            condition.lock()
+            finishedWorkers += 1
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    func map<Output>(
+        count: Int, work: @escaping (Int) -> Output
+    ) -> [Output] {
+        guard count > 0 else { return [] }
+        let box = ParallelMapBox(count: count, workers: workers, work: work)
+        guard min(workers, count) > 1 else {
+            box.run()
+            return box.results.map { $0! }
+        }
+        condition.lock()
+        job = { box.run() }
+        generation += 1
+        finishedWorkers = 0
+        condition.broadcast()
+        condition.unlock()
+        box.run()
+        condition.lock()
+        while finishedWorkers < workers - 1 {
+            condition.wait()
+        }
+        condition.unlock()
+        return box.results.map { $0! }
+    }
+
+    func shutdown() {
+        condition.lock()
+        isShutdown = true
+        condition.broadcast()
+        condition.unlock()
     }
 }
 
@@ -800,7 +1035,474 @@ private func runCheckSearch(
         setRuntimeContext(to: index)
     }
 
-    var frontier = 0
+    /// Parallel level expansion for pure models: each BFS level's
+    /// successor generation and pure per-successor evaluations run
+    /// on worker threads, then the results are committed in
+    /// exactly the serial order (state index, action, argument
+    /// combination), replicating the serial loop's reporting,
+    /// insertion, statistics, and bound behavior step for step.
+    /// Determinism therefore does not depend on thread timing:
+    /// the first violation or crash in serial order is the one
+    /// reported, parents are the serial parents, and
+    /// `exploredStates` counts match. Returns the outcome to
+    /// stop with, or nil when the graph is exhausted.
+    func runParallelLevels(workers: Int) -> CheckResult? {
+        let pool = ParallelWorkerPool(workers: workers)
+        defer { pool.shutdown() }
+        // Identity lookup by hash precomputed on the workers, so
+        // the serial commit does not rehash every successor key.
+        var identityKeys: [[Value]] = Array(
+            repeating: [], count: graph.states.count)
+        var buckets: [Int: [Int]] = [:]
+        for (key, index) in indexByIdentity {
+            identityKeys[index] = key
+            var hasher = Hasher()
+            key.hash(into: &hasher)
+            buckets[hasher.finalize(), default: []].append(index)
+        }
+        func existingIndex(key: [Value], hash: Int) -> Int? {
+            buckets[hash]?.first { identityKeys[$0] == key }
+        }
+        var levelStart = 0
+        while levelStart < graph.states.count,
+              !TLCRuntime.shared.exitRequested {
+            let depth = graph.depths[levelStart]
+            var levelEnd = levelStart
+            while levelEnd < graph.states.count,
+                  graph.depths[levelEnd] == depth {
+                levelEnd += 1
+            }
+            // Process the level in slices so the successor
+            // bundles held between evaluation and commit stay
+            // bounded on wide levels; slices commit in order,
+            // and the candidate scan's seen-set spans the level.
+            var levelSeen: [Int: [[Value]]] = [:]
+            for sliceStart in stride(
+                from: levelStart, to: levelEnd, by: 2048
+            ) {
+                let levelIndices = Array(
+                    sliceStart..<min(sliceStart + 2048, levelEnd))
+                // Phase A: generate successors and their identities.
+                var bundlesByState: [[[ParallelSuccessor]]] = pool.map(
+                    count: levelIndices.count
+                ) { position in
+                    let index = levelIndices[position]
+                    guard expandable[index] else { return [] }
+                    let state = graph.states[index]
+                    let baseEnvironment = environment(for: state, model: model)
+                    return model.actions.enumerated().map { actionIndex, action in
+                        successors(
+                            of: state, action: action, model: model,
+                            combinations: combinationsByAction[actionIndex],
+                            baseEnvironment: baseEnvironment,
+                            operators: operators,
+                            variableIndexByName: variableIndexByName,
+                            variableNames: variableNames,
+                            deferPickSuccessor: false
+                        ).map { step in
+                            var bundle = ParallelSuccessor(
+                                arguments: step.arguments, state: step.state,
+                                crash: step.crash)
+                            if let successor = step.state {
+                                let successorIdentity = identity(of: successor)
+                                bundle.identityCrash = successorIdentity.crash
+                                bundle.identityKey =
+                                    successorIdentity.key ?? successor
+                                var hasher = Hasher()
+                                bundle.identityKey!.hash(into: &hasher)
+                                bundle.identityHash = hasher.finalize()
+                            }
+                            return bundle
+                        }
+                    }
+                }
+                // Mark candidate-new successors: first occurrence of an
+                // identity in commit order, not already in the graph.
+                // Only those get invariant/constraint evaluation on
+                // the workers, as the serial search evaluates those
+                // only for a successor that is new when reached; a
+                // later occurrence that becomes new because the first
+                // was pruned or excluded is evaluated serially at
+                // commit instead.
+                for position in bundlesByState.indices {
+                    for actionIndex in bundlesByState[position].indices {
+                        for bundleIndex
+                        in bundlesByState[position][actionIndex].indices {
+                            let bundle =
+                                bundlesByState[position][actionIndex][bundleIndex]
+                            guard bundle.state != nil,
+                                  bundle.identityCrash == nil,
+                                  let key = bundle.identityKey else { continue }
+                            if existingIndex(
+                                key: key, hash: bundle.identityHash) != nil {
+                                continue
+                            }
+                            if levelSeen[bundle.identityHash]?
+                                .contains(key) == true {
+                                continue
+                            }
+                            bundlesByState[position][actionIndex][bundleIndex]
+                                .candidateNew = true
+                            levelSeen[bundle.identityHash, default: []]
+                                .append(key)
+                        }
+                    }
+                }
+                // Phase B: the pure per-successor evaluations.
+                bundlesByState = pool.map(
+                    count: levelIndices.count
+                ) { position in
+                    let index = levelIndices[position]
+                    guard expandable[index] else {
+                        return bundlesByState[position]
+                    }
+                    let state = graph.states[index]
+                    var byAction = bundlesByState[position]
+                    for actionIndex in byAction.indices {
+                        for bundleIndex in byAction[actionIndex].indices {
+                            var bundle = byAction[actionIndex][bundleIndex]
+                            guard let successor = bundle.state,
+                                  bundle.identityCrash == nil else { continue }
+                            let successorEnvironment = bundle.candidateNew
+                                && (!model.invariants.isEmpty
+                                    || !model.constraints.isEmpty
+                                    || !model.possiblePredicates.isEmpty)
+                                ? environment(for: successor, model: model)
+                                : nil
+                            if bundle.candidateNew {
+                                bundle.invariantEvaluated = true
+                                let check = violatedInvariant(
+                                    in: successor,
+                                    environment: successorEnvironment)
+                                bundle.invariantCrash = check.crash
+                                if let invariant = check.invariant {
+                                    bundle.invariantViolation = (
+                                        invariant.name, invariant.isProperty)
+                                }
+                                bundle.constraintEvaluated = true
+                                let constraint = constraintHolds(
+                                    in: successor,
+                                    environment: successorEnvironment)
+                                bundle.constraintHolds = constraint.holds
+                                bundle.constraintCrash = constraint.crash
+                                for name in model.possiblePredicates
+                                where evaluatePredicate(
+                                    named: name, in: successor,
+                                    environment: successorEnvironment
+                                ).holds == true {
+                                    bundle.possibleWitnesses.append(name)
+                                }
+                                bundle.infiniteName =
+                                    infiniteSetName(in: successor)
+                            }
+                            for name in model.possiblePredicates {
+                                guard let predicate = operators[name]
+                                else { continue }
+                                var transitionEnvironment = environment(
+                                    for: state, model: model)
+                                for (variable, value) in zip(
+                                    variableNames, successor
+                                ) {
+                                    transitionEnvironment[variable + "'"] = value
+                                }
+                                let value = try? evaluate(
+                                    predicate.expression,
+                                    environment: transitionEnvironment,
+                                    operators: operators,
+                                    variables: variableNames)
+                                if value == .bool(true) {
+                                    bundle.possibleTransitionWitnesses
+                                        .append(name)
+                                }
+                            }
+                            for name in model.actionConstraints {
+                                let result = stepPredicateHolds(
+                                    named: name, kind: "action constraint",
+                                    before: state, after: successor)
+                                if let crash = result.crash {
+                                    bundle.actionConstraintCrash = crash
+                                    bundle.actionConstraintPruned = true
+                                    break
+                                }
+                                if !result.holds {
+                                    bundle.actionConstraintPruned = true
+                                    break
+                                }
+                            }
+                            if successor != state {
+                                for name in model.actionProperties {
+                                    let result = stepPredicateHolds(
+                                        named: name, kind: "action property",
+                                        before: state, after: successor)
+                                    if let crash = result.crash {
+                                        bundle.actionPropertyCrash =
+                                            (name, crash)
+                                        break
+                                    }
+                                    if !result.holds {
+                                        bundle.actionPropertyViolation = name
+                                        break
+                                    }
+                                }
+                            }
+                            byAction[actionIndex][bundleIndex] = bundle
+                        }
+                    }
+                    return byAction
+                }
+                // Commit in serial order.
+                for position in levelIndices.indices {
+                    let frontier = levelIndices[position]
+                    let state = graph.states[frontier]
+                    setRuntimeContext(to: frontier)
+                    guard expandable[frontier] else { continue }
+                    for (actionIndex, action) in model.actions.enumerated() {
+                        for bundle in bundlesByState[position][actionIndex] {
+                            let instance = ActionInstance(
+                                actionIndex: actionIndex,
+                                arguments: bundle.arguments)
+                            func traceToSuccessor() -> [TraceStep] {
+                                var trace = graph.traceSteps(
+                                    to: frontier, model: model)
+                                trace.append(TraceStep(
+                                    action: action.callDescription(
+                                        arguments: bundle.arguments),
+                                    state: displayState(
+                                        bundle.state!, model: model)))
+                                return trace
+                            }
+                            if let crash = bundle.crash {
+                                var crashTrace = graph.traceSteps(
+                                    to: frontier, model: model)
+                                crashTrace.append(graph.traceStep(
+                                    nodeIndex: frontier,
+                                    action: action.callDescription(
+                                        arguments: bundle.arguments),
+                                    model: model))
+                                if let outcome = report(.crashed(Crash(
+                                    message: crash,
+                                    trace: crashTrace,
+                                    exploredStates: graph.states.count
+                                ))) { return outcome }
+                                continue
+                            }
+                            guard let successor = bundle.state else { continue }
+                            TLCRuntime.shared.generatedStates += 1
+                            graph.hasEnabledAction[frontier] = true
+                            if let crash = bundle.identityCrash {
+                                if let outcome = report(.crashed(Crash(
+                                    message: crash,
+                                    trace: traceToSuccessor(),
+                                    exploredStates: graph.states.count
+                                ))) { return outcome }
+                                continue
+                            }
+                            let successorKey = bundle.identityKey ?? successor
+                            let existing = existingIndex(
+                                key: successorKey, hash: bundle.identityHash)
+                            let isNewIdentity = existing == nil
+                            TLCRuntime.shared.successorSeen = !isNewIdentity
+                            if isNewIdentity {
+                                // Mirror the serial runtime context for
+                                // the invariant evaluation, so search
+                                // statistics a postcondition reads match.
+                                let runtime = TLCRuntime.shared
+                                runtime.level = graph.depths[frontier] + 2
+                                runtime.distinctStates = graph.states.count
+                                let invariantCrash: String?
+                                let invariantViolation:
+                                    (name: String, isProperty: Bool)?
+                                if bundle.invariantEvaluated {
+                                    invariantCrash = bundle.invariantCrash
+                                    invariantViolation =
+                                        bundle.invariantViolation
+                                } else {
+                                    let check = violatedInvariant(
+                                        in: successor)
+                                    invariantCrash = check.crash
+                                    invariantViolation = check.invariant.map {
+                                        ($0.name, $0.isProperty)
+                                    }
+                                }
+                                setRuntimeContext(to: frontier)
+                                if let crash = invariantCrash,
+                                   let outcome = report(.crashed(Crash(
+                                       message: crash,
+                                       trace: traceToSuccessor(),
+                                       exploredStates: graph.states.count + 1
+                                   ))) { return outcome }
+                                if let violation = invariantViolation,
+                                   let outcome = report(.violated(Violation(
+                                       invariant: violation.name,
+                                       trace: traceToSuccessor(),
+                                       exploredStates: graph.states.count + 1,
+                                       isProperty: violation.isProperty
+                                   ))) { return outcome }
+                                if options.invariantLevel
+                                    == graph.depths[frontier] + 2,
+                                   let outcome = report(.violated(Violation(
+                                       invariant: "-invlevel",
+                                       trace: traceToSuccessor(),
+                                       exploredStates: graph.states.count + 1,
+                                       isProperty: false
+                                   ))) { return outcome }
+                                if bundle.candidateNew {
+                                    witnessedPossible.formUnion(
+                                        bundle.possibleWitnesses)
+                                } else {
+                                    trackPossible(in: successor)
+                                }
+                            }
+                            witnessedPossible.formUnion(
+                                bundle.possibleTransitionWitnesses)
+                            if isNewIdentity {
+                                let constraintCrash: String?
+                                let holds: Bool
+                                if bundle.constraintEvaluated {
+                                    constraintCrash = bundle.constraintCrash
+                                    holds = bundle.constraintHolds
+                                } else {
+                                    let constraint = constraintHolds(
+                                        in: successor)
+                                    constraintCrash = constraint.crash
+                                    holds = constraint.holds
+                                }
+                                if let crash = constraintCrash {
+                                    if let outcome = report(.crashed(Crash(
+                                        message: crash,
+                                        trace: traceToSuccessor(),
+                                        exploredStates: graph.states.count
+                                    ))) { return outcome }
+                                    continue
+                                }
+                                guard holds else { continue }
+                            }
+                            if let crash = bundle.actionConstraintCrash {
+                                if let outcome = report(.crashed(Crash(
+                                    message: crash,
+                                    trace: traceToSuccessor(),
+                                    exploredStates: graph.states.count
+                                ))) { return outcome }
+                                continue
+                            }
+                            if bundle.actionConstraintPruned { continue }
+                            if let fairness = action.fairness,
+                               successor != state {
+                                if graph.enabledFairInstances[frontier] == nil {
+                                    graph.enabledFairInstances[frontier] =
+                                        [instance]
+                                } else {
+                                    graph.enabledFairInstances[frontier]?
+                                        .insert(instance)
+                                }
+                                graph.fairnessByInstance[instance] = fairness
+                            }
+                            if successor != state {
+                                if let propertyCrash =
+                                    bundle.actionPropertyCrash {
+                                    let outcome: CheckResult =
+                                        options.depthFirstDepth != nil
+                                        ? .actionViolated(ActionViolation(
+                                            property: propertyCrash.name,
+                                            trace: traceToSuccessor(),
+                                            exploredStates: graph.states.count
+                                                + (isNewIdentity ? 1 : 0)))
+                                        : .crashed(Crash(
+                                            message: propertyCrash.message,
+                                            trace: traceToSuccessor(),
+                                            exploredStates: graph.states.count))
+                                    if let reported = report(outcome) {
+                                        return reported
+                                    }
+                                } else if let name =
+                                    bundle.actionPropertyViolation {
+                                    if let outcome = report(
+                                        .actionViolated(ActionViolation(
+                                            property: name,
+                                            trace: traceToSuccessor(),
+                                            exploredStates: graph.states.count
+                                                + (isNewIdentity ? 1 : 0)
+                                        ))
+                                    ) { return outcome }
+                                }
+                            }
+                            if isNewIdentity {
+                                let infiniteName = bundle.candidateNew
+                                    ? bundle.infiniteName
+                                    : infiniteSetName(in: successor)
+                                if let infiniteName {
+                                    if let outcome = report(.crashed(Crash(
+                                        message: "TLC has found a state in "
+                                            + "which the value of a variable "
+                                            + "contains \(infiniteName)",
+                                        trace: traceToSuccessor(),
+                                        exploredStates: graph.states.count
+                                    ))) { return outcome }
+                                    continue
+                                }
+                            }
+                            let successorIndex: Int
+                            if let existing {
+                                successorIndex = existing
+                            } else {
+                                if graph.states.count >= maxStates {
+                                    return boundReached()
+                                }
+                                successorIndex = graph.states.count
+                                buckets[bundle.identityHash, default: []]
+                                    .append(successorIndex)
+                                identityKeys.append(successorKey)
+                                graph.states.append(successor)
+                                graph.depths.append(
+                                    graph.depths[frontier] + 1)
+                                graph.parents.append(frontier)
+                                graph.parentCalls.append(
+                                    action.callDescription(
+                                        arguments: bundle.arguments))
+                                graph.edges.append([])
+                                graph.enabledFairInstances.append(nil)
+                                graph.hasEnabledAction.append(false)
+                                expandable.append(mayExpand(
+                                    depth: graph.depths[frontier] + 1))
+                            }
+                            if hasTemporal {
+                                let edge = GraphEdge(
+                                    to: successorIndex, instance: instance,
+                                    call: action.callDescription(
+                                        arguments: bundle.arguments),
+                                    fairInstances: [instance])
+                                if !graph.edges[frontier].contains(edge) {
+                                    graph.edges[frontier].append(edge)
+                                }
+                            }
+                        }
+                    }
+                    if checkDeadlock, firstDeadlock == nil,
+                       !graph.hasEnabledAction[frontier],
+                       model.hasNextRelation
+                        || options.depthFirstDepth == nil {
+                        firstDeadlock = frontier
+                    }
+                }
+            }
+            levelStart = levelEnd
+        }
+        return nil
+    }
+
+    let parallelWorkers = options.workers > 1 && refinements.isEmpty
+        && modelIsPureForParallelSearch(model)
+        ? min(options.workers, 64) : 1
+    if parallelWorkers > 1 {
+        if let outcome = runParallelLevels(workers: parallelWorkers) {
+            return outcome
+        }
+    }
+
+    // The parallel search above explored the whole graph when it
+    // did not stop with an outcome, so the serial loop below is
+    // only for the one-worker and fallback cases.
+    var frontier = parallelWorkers > 1 ? graph.states.count : 0
     while frontier < graph.states.count,
           !TLCRuntime.shared.exitRequested {
         let state = graph.states[frontier]
@@ -1892,13 +2594,23 @@ func successors(
     baseEnvironment: [String: Value],
     operators: [String: AnalyzedOperator],
     variableIndexByName: [String: Int],
-    variableNames: [String]
+    variableNames: [String],
+    deferPickSuccessor: Bool = true
 ) -> [(arguments: [Value], state: [Value]?,
         crash: String?, pickGuards: [Expr])] {
     // PickSuccessor guards defer until the finished successor is
     // known to be new or seen (see TLCRuntime.deferPickSuccessor).
-    TLCRuntime.shared.deferPickSuccessor = true
-    defer { TLCRuntime.shared.deferPickSuccessor = false }
+    // The parallel search passes false: a model mentioning
+    // PickSuccessor is not pure and never reaches it, and the
+    // run-global flag must not be mutated from worker threads.
+    if deferPickSuccessor {
+        TLCRuntime.shared.deferPickSuccessor = true
+    }
+    defer {
+        if deferPickSuccessor {
+            TLCRuntime.shared.deferPickSuccessor = false
+        }
+    }
     // The call description is not built here: most generated
     // successors are already seen and never display it. Callers
     // build it from the action and arguments when a trace, a

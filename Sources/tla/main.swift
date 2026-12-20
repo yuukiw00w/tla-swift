@@ -33,11 +33,15 @@ options:
   -depth N         simulation trace depth (-1 is unbounded)
   -seed N          simulation seed (deterministic)
   -Dkey=value      system property, read as TLCGet("-Dkey")
-  -workers N, -coverage N, -invlevel N, -view, -difftrace,
-  -terse, -nowarning, -tool, -fp N, -lncheck MODE, -metadir DIR,
+  -workers N       expand each BFS level on up to N threads
+                   (default 1; the verdict and trace are
+                   identical for any N, and models that read
+                   TLC registers or Trace stay serial)
+  -coverage N, -invlevel N, -view, -difftrace, -terse,
+  -nowarning, -tool, -fp N, -lncheck MODE, -metadir DIR,
   -noGenerateSpecTE
-                   accepted for TLC compatibility; display and
-                   parallelism choices do not change the verdict
+                   accepted for TLC compatibility; display
+                   choices do not change the verdict
   -h, --help       show this help
 
 exit codes:
@@ -150,7 +154,13 @@ while !arguments.isEmpty {
         configPath = nextValue("-config")
     case "-coverage":
         options.coverage = nextInteger("-coverage") > 0
-    case "-workers", "-fp", "-aril":
+    case "-workers":
+        let workers = nextInteger("-workers")
+        guard workers >= 1 else {
+            fail("-workers requires a positive integer, got \(workers)")
+        }
+        options.workers = workers
+    case "-fp", "-aril":
         _ = nextInteger(argument)
     case "-inv":
         options.runtimeInvariants.append(nextValue("-inv"))
