@@ -25,6 +25,8 @@ struct TLAConfig {
     var alias: String?
     var constants: [(name: String, value: Expr)] = []
     var checkDeadlock: Bool?
+    var possible: [String] = []
+    var reward: String?
 }
 
 private let tlaConfigKeywords: Set<String> = [
@@ -32,6 +34,7 @@ private let tlaConfigKeywords: Set<String> = [
     "PROPERTY", "PROPERTIES", "CONSTRAINT", "CONSTRAINTS",
     "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS", "CONSTANTS", "CONSTANT",
     "CHECK_DEADLOCK", "SYMMETRY", "VIEW", "POSTCONDITION", "ALIAS",
+    "_POSSIBLE", "_RL_REWARD",
 ]
 
 func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
@@ -63,6 +66,10 @@ func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
             config.actionConstraints += try parseConfigNames(&parser)
         case "POSTCONDITION":
             config.postconditions += try parseConfigNames(&parser)
+        case "_POSSIBLE":
+            config.possible += try parseConfigNames(&parser)
+        case "_RL_REWARD":
+            config.reward = try parser.expectIdentifier().name
         case "CONSTANTS", "CONSTANT":
             while case .identifier(let name) = parser.current.kind,
                   !tlaConfigKeywords.contains(name) {
@@ -125,6 +132,10 @@ private func parseConfigNames(
 private let tlaStandardModules: Set<String> = [
     "Integers", "Naturals", "Sequences", "FiniteSets", "TLC",
     "TLCExt", "Json", "Bags", "Randomization",
+    // TLC override modules: the corpus ships a stub .tla whose
+    // definitions the Java overrides replace (Warshall, Serialize,
+    // ANY), so the stub is never read.
+    "TransitiveClosure", "IOUtils", "AnySet",
     // TLC's internal modules, as the conformance corpus uses them:
     // _Possible (reachability tracking) and _JsonTrace (writing the
     // counterexample as JSON from a POSTCONDITION).
@@ -155,13 +166,15 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "TLCEval": 1...1,
     // Randomization.
     "RandomSubset": 2...2, "RandomSetOfSubsets": 3...3,
-    "RandomElement": 1...1,
+    "RandomElement": 1...1, "RandomSubsetSet": 3...3,
+    // TransitiveClosure / IOUtils overrides.
+    "Warshall": 1...1, "Serialize": 3...3, "Deserialize": 2...2,
     // _Possible / _JsonTrace.
     "_Track": 2...2, "_CheckName": 1...1, "_JsonTrace": 0...0,
 ]
 
 private let tlaBuiltinIdentifiers: Set<String> = [
-    "Nat", "Int", "STRING", "Any",
+    "Nat", "Int", "STRING", "Any", "ANY",
     // TLCExt / Bags / _Possible state-level identifiers.
     "Trace", "CounterExample", "EmptyBag", "_Counts",
 ]
@@ -178,7 +191,9 @@ public func checkTLA(
     source: String,
     config: String? = nil,
     maxStates: Int = 10_000,
-    checkDeadlock: Bool = false
+    checkDeadlock: Bool = false,
+    options: CheckOptions = CheckOptions(),
+    modules: [String: String] = [:]
 ) throws(TLAError) -> CheckResult {
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
@@ -186,7 +201,8 @@ public func checkTLA(
     return try runWithLargeStack { () throws(TLAError) -> CheckResult in
         try checkTLAImpl(
             source: source, config: config,
-            maxStates: maxStates, checkDeadlock: checkDeadlock
+            maxStates: maxStates, checkDeadlock: checkDeadlock,
+            options: options, modules: modules
         )
     }
 }
@@ -195,7 +211,9 @@ private func checkTLAImpl(
     source: String,
     config: String?,
     maxStates: Int,
-    checkDeadlock: Bool
+    checkDeadlock: Bool,
+    options: CheckOptions,
+    modules: [String: String]
 ) throws(TLAError) -> CheckResult {
     TLCRuntime.shared.runLock.lock()
     defer { TLCRuntime.shared.runLock.unlock() }
@@ -210,17 +228,31 @@ private func checkTLAImpl(
     // Registers, Trace, and statistics start fresh for each run, as
     // in TLC; ASSUME evaluation during lowering may already set them.
     TLCRuntime.shared.reset()
-    var lowering = TLALowering(module: module, config: parsedConfig)
+    // Init evaluation during lowering may already read
+    // TLCGet("config") / -D properties.
+    TLCRuntime.shared.defines = options.defines
+    TLCRuntime.shared.simulating = options.simulation != nil
+    TLCRuntime.shared.coverage = options.coverage
+    TLCRuntime.shared.configRecord = configRecord(options: options)
+    var lowering = TLALowering(
+        module: module, config: parsedConfig, moduleSources: modules)
     let model = try lowering.lower()
     return try runCheck(
         model: model, maxStates: maxStates,
-        checkDeadlock: checkDeadlock || (parsedConfig?.checkDeadlock ?? false)
+        checkDeadlock: checkDeadlock || (parsedConfig?.checkDeadlock ?? false),
+        options: options
     )
 }
 
 private struct TLALowering {
     var module: TLAModule
     let config: TLAConfig?
+    /// Sibling module sources by name, for EXTENDS / INSTANCE
+    /// module loading (the CLI reads the `.tla` files beside the
+    /// module). Parsed on demand, only when named.
+    var moduleSources: [String: String] = [:]
+    var loadedModules: [String: TLAModule] = [:]
+    var mergedExtends: Set<String> = []
     var definitions: [String: TLAModule.Definition] = [:]
     var constantValues: [String: Value] = [:]
     var fairness: [(isStrong: Bool, actionName: String, binders: [TLABinder])] = []
@@ -235,6 +267,67 @@ private struct TLALowering {
 
     func semanticError(_ message: String, line: Int? = nil) -> TLAError {
         .semantic(line: line, message: message)
+    }
+
+    /// Parse a sibling module by name, on demand.
+    mutating func loadModule(_ name: String) throws(TLAError) -> TLAModule? {
+        if let loaded = loadedModules[name] { return loaded }
+        guard let source = moduleSources[name] else { return nil }
+        var parser = try TLAParser(source: source)
+        let parsed = try parser.parseModule()
+        loadedModules[name] = parsed
+        return parsed
+    }
+
+    /// EXTENDS of a sibling module: its declarations and
+    /// definitions come into scope (recursively), as in SANY. A
+    /// name the main module also declares wins, so a user module
+    /// named like a standard one (`Strings.tla`) contributes its
+    /// own definitions. Standard and override modules need no
+    /// file. An EXTENDS with no sibling file is an error.
+    mutating func mergeExtends() throws(TLAError) {
+        var queue = module.extends
+        var merged = mergedExtends
+        while !queue.isEmpty {
+            let name = queue.removeFirst()
+            if tlaStandardModules.contains(name) || merged.contains(name) {
+                continue
+            }
+            merged.insert(name)
+            guard let extended = try loadModule(name) else {
+                throw semanticError(
+                    "EXTENDS \(name): no such module "
+                        + "(no \(name).tla beside the module, and it "
+                        + "is not a standard module)"
+                )
+            }
+            queue += extended.extends
+            for standard in extended.extends
+            where tlaStandardModules.contains(standard)
+                && !module.extends.contains(standard) {
+                module.extends.append(standard)
+            }
+            let existingDefinitions = Set(module.definitions.map(\.name))
+            for definition in extended.definitions
+            where !existingDefinitions.contains(definition.name) {
+                module.definitions.append(definition)
+            }
+            for constant in extended.constants
+            where !module.constants.contains(constant) {
+                module.constants.append(constant)
+            }
+            for variable in extended.variables
+            where !module.variables.contains(variable) {
+                module.variables.append(variable)
+            }
+            module.assumptions += extended.assumptions
+            module.instances += extended.instances
+            for (innerName, inner) in extended.innerModules
+            where module.innerModules[innerName] == nil {
+                module.innerModules[innerName] = inner
+            }
+        }
+        mergedExtends = merged
     }
 
     /// INSTANCE expansion: a bare instance of a standard module
@@ -254,18 +347,19 @@ private struct TLALowering {
                 }
                 continue
             }
-            guard let inner = module.innerModules[instance.module] else {
+            let loaded = try loadModule(instance.module)
+            guard let inner = module.innerModules[instance.module]
+                ?? loaded else {
                 throw semanticError(
                     "INSTANCE \(instance.module): no such module "
-                        + "(only standard modules and inner modules "
-                        + "can be instantiated; there is no module "
-                        + "loading yet)",
+                        + "(no \(instance.module).tla beside the "
+                        + "module, and it is not a standard or inner "
+                        + "module)",
                     line: instance.line
                 )
             }
             for name in inner.extends
-            where tlaStandardModules.contains(name)
-                && !module.extends.contains(name) {
+            where !module.extends.contains(name) {
                 module.extends.append(name)
             }
             let prefix = instance.name.map { "\($0)!" } ?? ""
@@ -320,15 +414,11 @@ private struct TLALowering {
     }
 
     mutating func lower() throws(TLAError) -> AnalyzedModel {
+        try mergeExtends()
         try expandInstances()
-        for name in module.extends where !tlaStandardModules.contains(name) {
-            throw semanticError(
-                "EXTENDS \(name) is not supported yet (standard modules "
-                    + "Integers, Naturals, Sequences, FiniteSets, TLC, "
-                    + "TLCExt, Json, Bags, Randomization are); "
-                    + "there is no module loading yet"
-            )
-        }
+        // INSTANCE of a sibling module may have brought in its
+        // own EXTENDS; merge those too.
+        try mergeExtends()
         var declared: Set<String> = []
         for name in module.variables + module.constants {
             guard declared.insert(name).inserted else {
@@ -430,10 +520,13 @@ private struct TLALowering {
                 analyzed.beforeParameterName = "before"
                 replacedOperators[name] = analyzed
                 actionProperties.append(name)
-            case .invariant(let predicate):
-                invariants.append(AnalyzedInvariant(
+            case .invariant(let predicate, let initialOnly):
+                var invariant = AnalyzedInvariant(
                     name: name, expression: predicate, line: body.line
-                ))
+                )
+                invariant.initialOnly = initialOnly
+                invariant.isProperty = true
+                invariants.append(invariant)
             case .fairness(let isStrong, let actionName, let binders):
                 fairness.append((isStrong, actionName, binders))
             }
@@ -555,6 +648,20 @@ private struct TLALowering {
             allOperators: allOperators
         )
         model.postconditions = postconditions
+        for name in config?.possible ?? [] {
+            guard let definition = definitions[name] else {
+                throw semanticError(
+                    ".cfg _POSSIBLE '\(name)' is not defined in the module"
+                )
+            }
+            guard readsVariable(definition.body) else {
+                throw semanticError(
+                    "The possible \(name) cannot be a constant."
+                )
+            }
+        }
+        model.possiblePredicates = config?.possible ?? []
+        model.rewardName = config?.reward
         if let aliasName = config?.alias {
             if let definition = definitions[aliasName],
                definition.parameters.isEmpty {
@@ -750,7 +857,11 @@ private struct TLALowering {
             return
         }
         for (name, value) in config.constants {
-            guard module.constants.contains(name) else {
+            // _JsonTrace's file constants are declared by the
+            // standard module, not the user's module.
+            guard module.constants.contains(name)
+                || name == "_JsonTraceFile"
+                || name == "_JsonTraceInputFile" else {
                 throw semanticError(
                     ".cfg assigns constant '\(name)', which the module "
                         + "does not declare"
@@ -1127,6 +1238,31 @@ private struct TLALowering {
             return false
         default:
             return children(of: expression).contains(where: containsTemporal)
+        }
+    }
+
+    /// Whether an expression reads a state variable, expanding
+    /// operator definitions. A `_POSSIBLE` predicate that does
+    /// not is a constant, which TLC rejects as a config error.
+    func readsVariable(
+        _ expression: Expr, seen: Set<String> = []
+    ) -> Bool {
+        if case .identifier(let name) = expression.kind {
+            if module.variables.contains(name) { return true }
+            if let definition = definitions[name],
+               !seen.contains(name) {
+                return readsVariable(
+                    definition.body, seen: seen.union([name]))
+            }
+            return false
+        }
+        if case .functionCall(let name, _) = expression.kind,
+           let definition = definitions[name], !seen.contains(name),
+           readsVariable(definition.body, seen: seen.union([name])) {
+            return true
+        }
+        return children(of: expression).contains {
+            readsVariable($0, seen: seen)
         }
     }
 
@@ -2250,7 +2386,7 @@ private struct TLALowering {
     enum ClassifiedProperty {
         case temporal(kind: TemporalKind, predicate: Expr, target: Expr?)
         case actionProperty(predicate: Expr)
-        case invariant(predicate: Expr)
+        case invariant(predicate: Expr, initialOnly: Bool)
         case fairness(isStrong: Bool, actionName: String, binders: [TLABinder])
     }
 
@@ -2272,7 +2408,7 @@ private struct TLALowering {
                     kind: .alwaysEventually, predicate: predicate, target: nil
                 )
             }
-            return .invariant(predicate: inner)
+            return .invariant(predicate: inner, initialOnly: false)
         case .leadsTo(let predicate, let target):
             return .temporal(
                 kind: .leadsTo, predicate: predicate, target: target
@@ -2317,8 +2453,10 @@ private struct TLALowering {
                     line: body.line
                 )
             }
-            // PROPERTY P for a state predicate P means []P in TLC.
-            return .invariant(predicate: expanded)
+            // A state-level PROPERTY is checked only in the
+            // initial state in TLC (it warns and suggests []P or
+            // INVARIANT for every state).
+            return .invariant(predicate: expanded, initialOnly: true)
         }
     }
 

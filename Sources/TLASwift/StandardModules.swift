@@ -39,6 +39,10 @@ final class TLCRuntime: @unchecked Sendable {
     /// Whether the successor being constrained was already seen
     /// (`PickSuccessor` skips its guard then, as in TLC).
     var successorSeen = false
+    /// While successors are being generated, `PickSuccessor`
+    /// defers: whether it prompts depends on the finished
+    /// successor being already seen, which is not known yet.
+    var deferPickSuccessor = false
     var counterExample: Value?
     var counterExampleKeys: Set<String> = []
     var distinctStates = 0
@@ -52,6 +56,19 @@ final class TLCRuntime: @unchecked Sendable {
     var specActions: [String] = []
     /// `TLCGet("action")`: the action being evaluated, if any.
     var currentAction: String?
+    /// In simulation there is no main checker, so the search
+    /// statistics (`generated`, `distinct`, ...) are undefined
+    /// registers, as in TLC; `stats` and `config` still read.
+    var simulating = false
+    /// `TLCGet("config")`: the run's mode record.
+    var configRecord: Value?
+    /// `-Dkey=value` system properties for `TLCGet("-Dkey")`.
+    var defines: [String: String] = [:]
+    /// Action call counts for `-simulate stats=...` reporting.
+    var actionCounts: [String: Int] = [:]
+    var coverage = false
+    /// `TLCSet("exit", TRUE)` was evaluated: stop with success.
+    var exitRequested = false
 
     func reset() {
         lock.lock()
@@ -64,6 +81,7 @@ final class TLCRuntime: @unchecked Sendable {
         level = 0
         trace = []
         successorSeen = false
+        deferPickSuccessor = false
         counterExample = nil
         counterExampleKeys = []
         distinctStates = 0
@@ -74,6 +92,23 @@ final class TLCRuntime: @unchecked Sendable {
         specVariables = []
         specActions = []
         currentAction = nil
+        simulating = false
+        configRecord = nil
+        defines = [:]
+        actionCounts = [:]
+        coverage = false
+        exitRequested = false
+    }
+
+    /// `TLCGet("all")`: each register index mapped to a tuple
+    /// with one value per worker (one worker here).
+    func allRegisters() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return .dictionary(registers.keys.sorted().map {
+            DictionaryEntry(
+                key: .int($0), value: .array([registers[$0]!]))
+        })
     }
 
     func register(_ key: Int) -> Value? {
@@ -157,6 +192,14 @@ final class TLCRuntime: @unchecked Sendable {
             DictionaryEntry(key: .string("generated"), value: .int(generatedStates)),
             DictionaryEntry(key: .string("diameter"), value: .int(diameter)),
             DictionaryEntry(key: .string("worker"), value: .int(1)),
+            DictionaryEntry(key: .string("traces"), value: .int(initialStates)),
+            DictionaryEntry(
+                key: .string("actions"),
+                value: .dictionary(actionCounts.keys.sorted().map {
+                    DictionaryEntry(
+                        key: .string($0), value: .int(actionCounts[$0]!))
+                })
+            ),
         ])
     }
 }

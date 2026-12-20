@@ -21,7 +21,13 @@ contexts (assume/init/next/property) are not run; a test whose
 counted as such.
 
 Deadlock checking is on, as in TLC by default, unless the test's
-config says CHECK_DEADLOCK FALSE.
+config says CHECK_DEADLOCK FALSE or its args pass -deadlock.
+
+Metadata `args:` are TLC CLI arguments passed through to the `tla`
+binary; `includes:` are sibling files copied beside the module
+(fixtures, user modules); `files:` are output files the run must
+produce. A `correct:` recording (the outcome tla-ts holds correct
+where TLC has a flagged bug) overrides the declared outcome.
 
 Exit status is 0 when every selected test matches its declared
 outcome, 1 otherwise. --json writes the per-test records.
@@ -32,6 +38,7 @@ import collections
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,8 +79,19 @@ def parse_metadata(text):
             items = []
             index += 1
             while index < len(lines) and re.match(r"^\s+- ", lines[index]):
-                items.append(re.sub(r"^\s+- ", "", lines[index]).strip())
+                item = re.sub(r"^\s+- ", "", lines[index]).strip()
+                items.append(item.strip('"').strip("'"))
                 index += 1
+            if key == "correct":
+                # Nested recording: the first exit under correct:
+                # is the outcome held correct where TLC is buggy.
+                while index < len(lines) and (
+                        lines[index].startswith("  ") or not lines[index]):
+                    exit_match = re.match(
+                        r"^\s+exit:\s*(-?\d+)", lines[index])
+                    if exit_match and "correct_exit" not in meta:
+                        meta["correct_exit"] = int(exit_match.group(1))
+                    index += 1
             meta[key] = items
             continue
         if value.startswith("[") and value.endswith("]"):
@@ -120,14 +138,15 @@ def classify(returncode, stdout, stderr):
             return "safety-violation", states
         if "temporal property" in stdout:
             return "liveness-violation", states
+        if "crashed" in stdout:
+            return "evaluation-failure", states
         if "action property" in stdout:
-            return "safety-violation", states
+            # An implied action violation is TLC exit 13.
+            return "liveness-violation", states
         if "postcondition" in stdout:
             return "assumption-violation", states
         if "deadlock" in stdout:
             return "deadlock", states
-        if "crashed" in stdout:
-            return "evaluation-failure", states
         return "violation-other", states
     message = stderr.strip()
     if "not supported" in message or "no module loading" in message:
@@ -153,11 +172,33 @@ ACCEPTED = {
     },
     "assertion-failure": {"evaluation-failure", "rejected"},
     "state-space-too-large": {"bound-exceeded"},
+    "usage-error": {"rejected"},
+    "tlc-error": {"rejected", "evaluation-failure"},
+    "system-error": {"rejected", "evaluation-failure"},
     "any": {
         "success", "safety-violation", "liveness-violation", "deadlock",
         "evaluation-failure", "rejected", "bound-exceeded",
     },
 }
+
+
+# TLC exit codes to outcome classes, for `correct:` recordings.
+CORRECT_EXIT_OUTCOMES = {
+    0: "success", 1: "tlc-error", 10: "assumption-violation",
+    11: "deadlock", 12: "safety-violation",
+    13: "liveness-violation", 14: "assertion-failure",
+    75: "evaluation-failure", 76: "evaluation-failure",
+    77: "evaluation-failure", 150: "parse-error",
+    151: "config-error", 152: "state-space-too-large",
+    255: "tlc-error",
+}
+
+
+def expected_outcome(meta):
+    if "correct_exit" in meta:
+        return CORRECT_EXIT_OUTCOMES.get(
+            meta["correct_exit"], meta["outcome"])
+    return meta["outcome"]
 
 
 def failure_category(expected, actual):
@@ -214,11 +255,15 @@ def stride_sample(tests, limit):
 
 def run_one(binary, test, timeout, max_states):
     meta = test["meta"]
-    for key in ("args", "includes", "files"):
-        if meta.get(key):
-            return {"actual": "skipped", "category": f"harness-{key}",
-                    "message": f"metadata {key} not supported by harness",
-                    "states": None}
+    test_args = meta.get("args") or []
+    if isinstance(test_args, str):
+        test_args = [test_args]
+    includes = meta.get("includes") or []
+    if isinstance(includes, str):
+        includes = [includes]
+    output_files = meta.get("files") or []
+    if isinstance(output_files, str):
+        output_files = [output_files]
     flags = meta.get("flags") or []
     if isinstance(flags, str):
         flags = [flags]
@@ -247,16 +292,31 @@ def run_one(binary, test, timeout, max_states):
             with open(module_path[:-len(".tla")] + ".cfg", "w",
                       encoding="utf-8") as handle:
                 handle.write(config)
+        for include in includes:
+            source_path = os.path.join(
+                os.path.dirname(test["path"]), include)
+            target_path = os.path.join(tmp, include)
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            if os.path.isdir(source_path):
+                shutil.copytree(source_path, target_path)
+            else:
+                shutil.copyfile(source_path, target_path)
         command = [binary, "--max-states", str(max_states)]
-        if "CHECK_DEADLOCK FALSE" not in config:
+        if ("CHECK_DEADLOCK FALSE" not in config
+                and "-deadlock" not in test_args):
             command.append("-checkDeadlock")
+        command += test_args
         command.append(module_path)
         try:
             done = subprocess.run(command, capture_output=True, text=True,
-                                  timeout=timeout)
+                                  timeout=timeout, cwd=tmp)
         except subprocess.TimeoutExpired:
             return {"actual": "timeout", "category": "timeout",
                     "message": f"over {timeout}s", "states": None}
+        missing_files = [
+            name for name in output_files
+            if not os.path.exists(os.path.join(tmp, name))
+        ]
     actual, states = classify(done.returncode, done.stdout, done.stderr)
     stderr_lines = done.stderr.strip().splitlines()
     stdout_lines = [
@@ -264,6 +324,10 @@ def run_one(binary, test, timeout, max_states):
         if line.startswith("Check:")
     ]
     message = (stderr_lines or stdout_lines or [""])[0]
+    if missing_files:
+        return {"actual": actual,
+                "message": f"missing output file {missing_files[0]}",
+                "states": states, "category": "harness-files"}
     return {"actual": actual, "message": message, "states": states,
             "category": None}
 
@@ -284,13 +348,15 @@ def main():
                         help="failure signatures to print")
     args = parser.parse_args()
 
+    args.binary = os.path.abspath(args.binary)
     tests = stride_sample(collect(args.corpus, args.dirs, args.max_bytes),
                           args.limit)
     records = []
     for test in tests:
         result = run_one(args.binary, test, args.timeout, args.max_states)
-        expected = test["meta"]["outcome"]
-        passed = result["actual"] in ACCEPTED.get(expected, set())
+        expected = expected_outcome(test["meta"])
+        passed = (result["actual"] in ACCEPTED.get(expected, set())
+                  and result["category"] != "harness-files")
         if not passed and result["category"] is None:
             result["category"] = failure_category(expected, result["actual"])
         records.append({

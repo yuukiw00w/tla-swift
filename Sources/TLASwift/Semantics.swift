@@ -86,6 +86,11 @@ struct AnalyzedInvariant: Equatable, Sendable {
     let name: String
     let expression: Expr
     let line: Int
+    /// A `.cfg PROPERTY` state predicate: TLC checks it only in
+    /// the initial state and reports a temporal violation, unlike
+    /// `[]P`, which is checked in every state.
+    var initialOnly = false
+    var isProperty = false
 }
 
 /// A pure helper, a computed property, or an invariant, analysed to a
@@ -203,6 +208,13 @@ struct AnalyzedModel: Sendable {
     /// state in traces, a non-record is ignored, and an evaluation
     /// failure adds `_ALIASEvalError` beside the state.
     var aliasExpression: Expr?
+    /// `.cfg _POSSIBLE` predicates: each must hold in some
+    /// generated state, or the run fails at the end (TLC's
+    /// reachability tracking).
+    var possiblePredicates: [String] = []
+    /// `.cfg _RL_REWARD` operator, evaluated per simulated state
+    /// under `sched=rl`.
+    var rewardName: String?
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -4302,7 +4314,7 @@ private func evaluatePrimary(
                 return .infiniteSet(.int)
             case "STRING":
                 return .infiniteSet(.string)
-            case "Any":
+            case "Any", "ANY":
                 return .infiniteSet(.any)
             default:
                 break
@@ -4904,7 +4916,10 @@ private func evaluateExceptAndControl(
                 context: "domain of binder '\(binder.name)'"
             )
             for element in canonicalSetElements(domain) {
-                guard case .array(let components) = element,
+                // A function over 1..n equals the tuple, so it
+                // destructures too (TLC rejects it; that is a
+                // flagged TLC bug).
+                guard let components = sequenceElements(of: element),
                       components.count == tupleNames.count else {
                     throw TLAError.evaluation(
                         message: "tuple binder '\(binder.name)' cannot "
@@ -4965,7 +4980,15 @@ private func evaluateExceptAndControl(
         return try evaluate(
             body, environment: environment, operators: innerOperators, depth: depth, variables: variables
         )
-    case .prime:
+    case .prime(let inner):
+        // A primed variable reads the successor value when the
+        // environment carries one under "name'" (deferred
+        // PickSuccessor guards); otherwise it is outside an
+        // action or step predicate.
+        if case .identifier(let name) = inner.kind,
+           let value = environment[name + "'"] {
+            return value
+        }
         throw TLAError.evaluation(
             message: "primed expression outside an action or step predicate"
         )
@@ -5707,7 +5730,7 @@ func binderCombinations(
             var expanded: [[(name: String, value: Value)]] = []
             for combination in combinations {
                 for element in domain {
-                    guard case .array(let components) = element,
+                    guard let components = sequenceElements(of: element),
                           components.count == tupleNames.count else {
                         throw TLAError.evaluation(
                             message: "tuple binder '\(binder.name)' cannot "
@@ -6785,7 +6808,8 @@ private func evaluateBuiltin(
         // A successor that was already seen skips the guard, as in
         // TLC. Otherwise the guard decides: TRUE picks it, FALSE
         // would prompt on stdin, which a checker run does not have.
-        if TLCRuntime.shared.successorSeen {
+        if TLCRuntime.shared.successorSeen
+            || TLCRuntime.shared.deferPickSuccessor {
             return .bool(true)
         }
         guard case .bool(let picked) = try argument(0) else {
@@ -7018,6 +7042,173 @@ private func evaluateBuiltin(
             )
         }
         return first
+    case "RandomSubsetSet":
+        // RandomSubsetSet(k, p, S): k random subsets of S, each
+        // element kept with probability p (a string, as TLC takes
+        // it). Deterministic here, as RandomSubset is: probability
+        // 0 keeps nothing, 1 keeps everything, anything between
+        // (NaN included, which passes TLC's range check) keeps
+        // the canonical first element.
+        guard case .int(let count) = try argument(0), count >= 0 else {
+            throw TLAError.evaluation(
+                message: "the first argument of "
+                    + "RandomSubsetSetProbability should be a "
+                    + "nonnegative integer"
+            )
+        }
+        guard case .string(let probabilityText) = try argument(1),
+              let probability = Double(probabilityText),
+              probability.isNaN || (0...1).contains(probability) else {
+            throw TLAError.evaluation(
+                message: "the second argument of RandomSubsetSet "
+                    + "should be a probability string in [0, 1]"
+            )
+        }
+        let elements = canonicalSetElements(
+            try finiteSetArgument(2, name: name))
+        guard count > 0 else { return .set([]) }
+        let picked: [Value]
+        if probability == 0 {
+            picked = []
+        } else if probability == 1 {
+            picked = elements
+        } else {
+            picked = Array(elements.prefix(1))
+        }
+        return .set([.set(picked)])
+    case "Warshall":
+        // TransitiveClosure override: the transitive closure of a
+        // relation (a set of pairs). An element that is not a
+        // pair, or source/target nodes TLC cannot compare, is an
+        // evaluation failure.
+        let relation = try finiteSetArgument(0, name: name)
+        var edges: [(from: Value, to: Value)] = []
+        for element in relation {
+            guard let pair = sequenceElements(of: element),
+                  pair.count == 2 else {
+                throw TLAError.evaluation(
+                    message: "Warshall element \(element) is not a pair"
+                )
+            }
+            edges.append((pair[0], pair[1]))
+        }
+        func kindTag(_ value: Value) -> String {
+            switch value {
+            case .int: return "int"
+            case .bool: return "bool"
+            case .string: return "string"
+            case .modelValue, .enumeration: return "model"
+            case .array: return "tuple"
+            case .set: return "set"
+            case .dictionary: return "function"
+            case .optional: return "optional"
+            case .infiniteSet: return "infinite"
+            }
+        }
+        for nodes in [edges.map(\.from), edges.map(\.to)] {
+            let kinds = Set(nodes.map(kindTag))
+            guard kinds.count <= 1 else {
+                throw TLAError.evaluation(
+                    message: "Warshall nodes of different types "
+                        + "cannot be compared"
+                )
+            }
+        }
+        var closure = edges
+        var changed = true
+        while changed {
+            changed = false
+            for left in closure {
+                for right in closure where valuesEqual(left.to, right.from) {
+                    let edge = (from: left.from, to: right.to)
+                    if !closure.contains(where: {
+                        valuesEqual($0.from, edge.from)
+                            && valuesEqual($0.to, edge.to)
+                    }) {
+                        closure.append(edge)
+                        changed = true
+                    }
+                }
+            }
+        }
+        return .set(canonicalSetElements(
+            closure.map { Value.array([$0.from, $0.to]) }))
+    case "Serialize", "Deserialize":
+        // IOUtils override (Json.textSerialize): only the NDJSON
+        // format is overridden; any other format falls back to
+        // the module definition's <<"fallback">>. A non-record
+        // options argument, a missing format, or an unknown open
+        // option is an evaluation failure.
+        let options = try argument(name == "Serialize" ? 2 : 1)
+        guard case .dictionary(let fields) = options,
+              fields.allSatisfy({
+                  if case .string = $0.key { return true }
+                  return false
+              }) else {
+            throw TLAError.evaluation(
+                message: "the options argument of \(name) should "
+                    + "be a record"
+            )
+        }
+        func field(_ fieldName: String) -> Value? {
+            fields.first { $0.key == .string(fieldName) }?.value
+        }
+        guard case .string(let format) = field("format") else {
+            throw TLAError.evaluation(
+                message: "\(name) options record has no format field"
+            )
+        }
+        guard format == "NDJSON" else {
+            return .array([.string("fallback")])
+        }
+        guard field("charset") != nil,
+              let openOptions = field("openOptions"),
+              let optionElements = sequenceElements(of: openOptions)
+        else {
+            throw TLAError.evaluation(
+                message: "\(name) NDJSON options need charset and "
+                    + "openOptions fields"
+            )
+        }
+        let knownOptions: Set<String> = [
+            "READ", "WRITE", "APPEND", "TRUNCATE_EXISTING",
+            "CREATE", "CREATE_NEW", "DELETE_ON_CLOSE", "SPARSE",
+            "SYNC", "DSYNC",
+        ]
+        for option in optionElements {
+            guard case .string(let optionName) = option,
+                  knownOptions.contains(optionName) else {
+                throw TLAError.evaluation(
+                    message: "unknown open option \(option)"
+                )
+            }
+        }
+        if name == "Serialize" {
+            let value = try argument(0)
+            guard let elements = sequenceElements(of: value) else {
+                throw TLAError.evaluation(
+                    message: "the first argument of Serialize "
+                        + "should be a sequence"
+                )
+            }
+            let path = try jsonPath(of: argument(1), operatorName: name)
+            var text = ""
+            for element in elements {
+                text += try jsonText(of: element) + "\n"
+            }
+            try writeJSONFile(path: path, text: text)
+            return .bool(true)
+        }
+        let path = try jsonPath(of: argument(0), operatorName: name)
+        let text = try readJSONFile(path: path)
+        var elements: [Value] = []
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            var reader = JSONReader(trimmed)
+            elements.append(try reader.read())
+        }
+        return .array(elements)
     case "_Track":
         let holds = try argument(0) == .bool(true)
         guard case .string(let trackName) = try argument(1) else {
@@ -7071,15 +7262,17 @@ func registerValue(for key: Value) -> Value? {
         return runtime.namedRegister(name)
     case .string("level"):
         return .int(runtime.level)
-    case .string("distinct"):
+    case .string("config"):
+        return runtime.configRecord
+    case .string("distinct") where !runtime.simulating:
         return .int(runtime.distinctStates)
-    case .string("generated"):
+    case .string("generated") where !runtime.simulating:
         return .int(runtime.generatedStates)
-    case .string("initial"):
+    case .string("initial") where !runtime.simulating:
         return .int(runtime.initialStates)
-    case .string("diameter"):
+    case .string("diameter") where !runtime.simulating:
         return .int(runtime.diameter)
-    case .string("queue"):
+    case .string("queue") where !runtime.simulating:
         return .int(runtime.queueStates)
     case .string("worker"):
         return .int(1)
@@ -7087,6 +7280,8 @@ func registerValue(for key: Value) -> Value? {
         return runtime.stats()
     case .string("all:named"):
         return runtime.allNamedRegisters()
+    case .string("all"):
+        return runtime.allRegisters()
     case .string("spec"):
         return .dictionary([
             DictionaryEntry(
@@ -7100,8 +7295,15 @@ func registerValue(for key: Value) -> Value? {
                 key: .string("actions"),
                 value: .set(canonicalSetElements(
                     runtime.specActions.map { name in
-                        .dictionary([DictionaryEntry(
-                            key: .string("name"), value: .string(name))])
+                        var fields = [DictionaryEntry(
+                            key: .string("name"), value: .string(name))]
+                        if runtime.coverage {
+                            fields.append(DictionaryEntry(
+                                key: .string("coverage"),
+                                value: .int(
+                                    runtime.actionCounts[name] ?? 0)))
+                        }
+                        return .dictionary(fields)
                     }))),
         ])
     case .string("action"):
@@ -7112,7 +7314,7 @@ func registerValue(for key: Value) -> Value? {
         ])
     case .string(let name) where name.hasPrefix("-D"):
         // An unset -D system property reads as its own text.
-        return .string(name)
+        return .string(runtime.defines[String(name.dropFirst(2))] ?? name)
     default:
         return nil
     }
@@ -7137,9 +7339,10 @@ func tlcSet(_ key: Value, _ value: Value) throws(TLAError) -> Value {
         runtime.setRegister(index, value)
     case .string(let name) where name.hasPrefix("s:"):
         runtime.setNamedRegister(name, value)
-    case .string("exit"), .string("pause"):
-        // Accepted and ignored: stopping or pausing a run from
-        // inside the model is not reproduced.
+    case .string("exit"):
+        // TLCSet("exit", TRUE) stops the run with success.
+        if value == .bool(true) { runtime.exitRequested = true }
+    case .string("pause"):
         break
     default:
         throw TLAError.evaluation(

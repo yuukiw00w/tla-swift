@@ -158,11 +158,19 @@ public struct Violation: Equatable, Sendable {
     public let invariant: String
     public let trace: [TraceStep]
     public let exploredStates: Int
+    /// The violated predicate was a `.cfg PROPERTY` (`[]P` or a
+    /// state-level property), which TLC reports as a temporal
+    /// property violation rather than an invariant violation.
+    public let isProperty: Bool
 
-    public init(invariant: String, trace: [TraceStep], exploredStates: Int) {
+    public init(
+        invariant: String, trace: [TraceStep], exploredStates: Int,
+        isProperty: Bool = false
+    ) {
         self.invariant = invariant
         self.trace = trace
         self.exploredStates = exploredStates
+        self.isProperty = isProperty
     }
 
     /// The action names that lead from the initial state to the violation.
@@ -195,6 +203,8 @@ public struct Crash: Equatable, Sendable {
 
 /// The kind of a temporal property, from its doc-comment tag.
 public enum TemporalPropertyKind: Equatable, Sendable {
+    /// `[]P` / `[][A]_vars`: an always or implied-action property.
+    case always
     case eventually
     case alwaysEventually
     case eventuallyAlways
@@ -378,6 +388,72 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
+/// How a check searches, beyond the default exhaustive
+/// breadth-first search. These are the modes TLC's CLI flags name
+/// (`-continue`, `-dfid`, `-simulate` / `-generate`, `-seed`,
+/// `-Dkey=value`); the `tla` CLI maps its flags onto them.
+public struct CheckOptions: Equatable, Sendable {
+    /// `-continue`: keep searching after a violation or crash is
+    /// found (the first one is still the reported outcome), instead
+    /// of stopping at it. A deadlock still stops the search, as in
+    /// TLC. Deviation from TLC: TLC prints continued violations but
+    /// never records them as the run's error, exiting 0; here the
+    /// first violation is the outcome.
+    public var continueAfterViolation = false
+    /// `-dfid N`: depth-first iterative deepening bounded at level
+    /// N (initial states are level 1), so states deeper than level
+    /// N are never generated. A search that finds nothing reports
+    /// no violation within the bound, not a proof.
+    public var depthFirstDepth: Int?
+    /// `-simulate` / `-generate`: random traces instead of
+    /// exhaustive search.
+    public var simulation: Simulation?
+    /// `-seed N`: the simulation seed (TLC's default is not
+    /// deterministic across runs; ours is, so traces reproduce).
+    public var seed = 4
+    /// `-Dkey=value` system properties, read in the model as
+    /// `TLCGet("-Dkey")`.
+    public var defines: [String: String] = [:]
+    /// `-deadlock` (TLC's flag means do *not* check deadlock,
+    /// overriding the .cfg) / `-checkDeadlock`: an explicit
+    /// deadlock-checking choice that wins over the other inputs.
+    public var deadlockChecking: Bool?
+    /// `-coverage N`: `TLCGet("spec")` action records gain a
+    /// `coverage` count field.
+    public var coverage = false
+
+    public init() {}
+
+    /// A `-simulate` / `-generate` run: `traces` random traces of
+    /// `depth` steps each (`depth` -1 is unbounded, capped by the
+    /// state bound). Invariants, action properties, constraints,
+    /// and deadlock are checked along each trace, as in TLC's
+    /// simulator; temporal properties are not decided by a finite
+    /// trace and are ignored, except a state-level property, which
+    /// TLC checks in the initial state.
+    public struct Simulation: Equatable, Sendable {
+        public var traces: Int
+        public var depth: Int
+        /// `-generate` rather than `-simulate`: TLC generates
+        /// successors with a different evaluator; the verdicts
+        /// agree, so this only names the mode in `TLCGet("config")`.
+        public var generate = false
+        /// `stats=basic|full` in the `-simulate` argument: write a
+        /// `<module>_actions.dot` action-statistics graph beside
+        /// the module (the CLI does the writing).
+        public var statistics = false
+        /// `sched=rl`: evaluate the `.cfg` `_RL_REWARD` operator in
+        /// every simulated state; a non-integer reward is an
+        /// evaluation failure, as in TLC.
+        public var reinforcementLearning = false
+
+        public init(traces: Int, depth: Int) {
+            self.traces = traces
+            self.depth = depth
+        }
+    }
+}
+
 /// Transpiles a Swift model (the supported subset; see README) to a TLA+
 /// module with the given name.
 public func compile(source: String, moduleName: String) throws(TLAError) -> String {
@@ -435,7 +511,8 @@ public func check(
     source: String,
     moduleName: String,
     maxStates: Int = 10_000,
-    checkDeadlock: Bool = false
+    checkDeadlock: Bool = false,
+    options: CheckOptions = CheckOptions()
 ) throws(TLAError) -> CheckResult {
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
@@ -445,6 +522,9 @@ public func check(
         defer { TLCRuntime.shared.runLock.unlock() }
         TLCRuntime.shared.reset()
         let model = try parseAndAnalyze(source: source, moduleName: moduleName)
-        return try runCheck(model: model, maxStates: maxStates, checkDeadlock: checkDeadlock)
+        return try runCheck(
+            model: model, maxStates: maxStates,
+            checkDeadlock: checkDeadlock, options: options
+        )
     }
 }
