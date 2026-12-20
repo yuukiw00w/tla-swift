@@ -123,23 +123,20 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     var resolvedConstants: [ConstantDecl] = []
     for constant in model.constants {
         var annotation: ValueType?
-        if let annotationName = constant.annotation {
-            annotation = try resolveType(named: annotationName, line: constant.line, enums: enums)
+        if let written = constant.annotation {
+            annotation = try resolveAnnotation(written, line: constant.line, enums: enums)
         }
         let resolved = try resolveEnumLiterals(
             constant.value, expected: annotation, types: constantTypes, enums: enums
         )
-        let type = try inferType(of: resolved, types: constantTypes, enums: enums)
-        if let annotation, let type, annotation != type {
-            throw TLAError.semantic(
-                line: constant.line,
-                message: "'\(constant.name)' is annotated \(annotation.swiftName) "
-                    + "but its value is \(type.swiftName)"
-            )
-        }
+        let inferred = try inferType(of: resolved, types: constantTypes, enums: enums)
         let value = try evaluate(resolved, environment: constantValues)
-        constantValues[constant.name] = value
-        constantTypes[constant.name] = annotation ?? type ?? valueType(of: value, enums: enums)
+        let type = try reconciledType(
+            name: constant.name, annotation: annotation, inferred: inferred,
+            value: value, line: constant.line, enums: enums
+        )
+        constantValues[constant.name] = normalized(value, as: type)
+        constantTypes[constant.name] = type
         resolvedConstants.append(ConstantDecl(
             name: constant.name, annotation: constant.annotation, value: resolved, line: constant.line
         ))
@@ -151,23 +148,20 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     var resolvedVariables: [VariableDecl] = []
     for variable in model.variables {
         var annotation: ValueType?
-        if let annotationName = variable.annotation {
-            annotation = try resolveType(named: annotationName, line: variable.line, enums: enums)
+        if let written = variable.annotation {
+            annotation = try resolveAnnotation(written, line: variable.line, enums: enums)
         }
         let resolved = try resolveEnumLiterals(
             variable.initial, expected: annotation, types: constantTypes, enums: enums
         )
-        let type = try inferType(of: resolved, types: constantTypes, enums: enums)
-        if let annotation, let type, annotation != type {
-            throw TLAError.semantic(
-                line: variable.line,
-                message: "'\(variable.name)' is annotated \(annotation.swiftName) "
-                    + "but its initial value is \(type.swiftName)"
-            )
-        }
+        let inferred = try inferType(of: resolved, types: constantTypes, enums: enums)
         let value = try evaluate(resolved, environment: constantValues)
-        initialValues.append(value)
-        variableTypes[variable.name] = annotation ?? type ?? valueType(of: value, enums: enums)
+        let type = try reconciledType(
+            name: variable.name, annotation: annotation, inferred: inferred,
+            value: value, line: variable.line, enums: enums
+        )
+        initialValues.append(normalized(value, as: type))
+        variableTypes[variable.name] = type
         resolvedVariables.append(VariableDecl(
             name: variable.name, annotation: variable.annotation, initial: resolved, line: variable.line
         ))
@@ -220,7 +214,7 @@ private func analyzeInvariant(
     switch function.body[0].kind {
     case .expression(let value), .returnValue(let value):
         expression = value
-    case .assign, .ifElse, .guardElse, .switchStmt, .returnVoid:
+    case .assign, .assignIndex, .ifElse, .guardElse, .switchStmt, .returnVoid:
         throw TLAError.semantic(
             line: function.body[0].line,
             message: "invariant '\(function.name)' must be a single Bool expression, not statements"
@@ -284,7 +278,14 @@ private func analyzeAction(
                 message: "parameter '\(parameter.name)' is declared twice in '\(function.name)'"
             )
         }
-        let type = try resolveType(named: parameter.typeName, line: parameter.line, enums: enums)
+        let type = try resolveAnnotation(parameter.annotation, line: parameter.line, enums: enums)
+        if case .dictionary = type {
+            throw TLAError.semantic(
+                line: parameter.line,
+                message: "dictionary parameters are not supported yet; "
+                    + "the domain would be every combination of values"
+            )
+        }
         parameterTypes[parameter.name] = type
         analyzedParameters.append(AnalyzedParameter(
             label: parameter.label, name: parameter.name, type: type, line: parameter.line
@@ -346,7 +347,7 @@ private func expand(
             expected: types[name], types: types, enums: enums
         )
         let type = try inferType(of: substituted, types: types, enums: enums)
-        if let type, let expected = types[name], type != expected {
+        if let type, let expected = types[name], !assignmentCompatible(expected: expected, actual: type) {
             throw TLAError.semantic(
                 line: statement.line,
                 message: "cannot assign \(type.swiftName) to '\(name)' of type \(expected.swiftName)"
@@ -360,6 +361,65 @@ private func expand(
             result.assignments[existing] = (name: name, value: substituted)
         } else {
             result.assignments.append((name: name, value: substituted))
+        }
+        return [result]
+    case .assignIndex(let name, let key, let value):
+        if context.constantNames.contains(name) {
+            throw TLAError.semantic(line: statement.line, message: "cannot assign to constant '\(name)'")
+        }
+        if context.parameterNames.contains(name) {
+            throw TLAError.semantic(line: statement.line, message: "cannot assign to parameter '\(name)'")
+        }
+        guard context.variableNames.contains(name),
+              case .dictionary(let keyType, let valueType, _) = types[name] else {
+            throw TLAError.semantic(
+                line: statement.line,
+                message: "'\(name)' is not a dictionary state variable; "
+                    + "declare it like 'var \(name): [Account: Int] = [...]'"
+            )
+        }
+        let substitutedKey = try resolveEnumLiterals(
+            substituting(key, assignments: path.assignments),
+            expected: keyType, types: types, enums: enums
+        )
+        // Validate the key against the dictionary's key domain.
+        _ = try inferType(
+            of: Expr(
+                .index(base: Expr(.identifier(name), line: statement.line), key: substitutedKey),
+                line: statement.line
+            ),
+            types: types, enums: enums
+        )
+        let substitutedValue = try resolveEnumLiterals(
+            substituting(value, assignments: path.assignments),
+            expected: valueType, types: types, enums: enums
+        )
+        let valueInferred = try inferType(of: substitutedValue, types: types, enums: enums)
+        if let valueInferred, !assignmentCompatible(expected: valueType, actual: valueInferred) {
+            throw TLAError.semantic(
+                line: statement.line,
+                message: "cannot assign \(valueInferred.swiftName) to '\(name)[...]' "
+                    + "of type \(valueType.swiftName)"
+            )
+        }
+        if path.terminated {
+            return [path]
+        }
+        // Sequential semantics: the base is the dictionary as already
+        // updated on this path, so `balances[from] -= amount` followed by
+        // `balances[to] += amount` reads the updated value when from == to.
+        let base = substituting(
+            Expr(.identifier(name), line: statement.line), assignments: path.assignments
+        )
+        let update = Expr(
+            .dictionaryUpdate(base: base, key: substitutedKey, value: substitutedValue),
+            line: statement.line
+        )
+        var result = path
+        if let existing = result.assignments.firstIndex(where: { $0.name == name }) {
+            result.assignments[existing] = (name: name, value: update)
+        } else {
+            result.assignments.append((name: name, value: update))
         }
         return [result]
     case .ifElse(let condition, let thenBody, let elseBody):
@@ -537,6 +597,12 @@ private func expandSwitch(
                 message: "switch over \(subjectType.swiftName) is not exhaustive; "
                     + "add a 'default' case"
             )
+        case .dictionary, .optional:
+            throw TLAError.semantic(
+                line: line,
+                message: "switch over \(subjectType.swiftName) is not supported yet; "
+                    + "use 'if' / 'guard' conditions instead"
+            )
         }
     }
 
@@ -573,7 +639,8 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
             )
         }
         return value
-    case .memberAccess, .unary, .binary:
+    case .memberAccess, .unary, .binary, .dictionaryLiteral, .index,
+         .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap:
         throw TLAError.semantic(
             line: pattern.line,
             message: "switch patterns must be literals, enum cases, or constants"
@@ -592,8 +659,45 @@ private func disjunction(_ expressions: [Expr]) -> Expr {
 /// subtrees are not re-substituted: they already refer to the pre-state.
 func substituting(_ expression: Expr, assignments: [(name: String, value: Expr)]) -> Expr {
     switch expression.kind {
-    case .literal, .memberAccess:
+    case .literal, .memberAccess, .nilLiteral:
         return expression
+    case .dictionaryLiteral(let entries):
+        return Expr(
+            .dictionaryLiteral(entries.map {
+                DictionaryLiteralEntry(
+                    key: substituting($0.key, assignments: assignments),
+                    value: substituting($0.value, assignments: assignments)
+                )
+            }),
+            line: expression.line
+        )
+    case .index(let base, let key):
+        return Expr(
+            .index(
+                base: substituting(base, assignments: assignments),
+                key: substituting(key, assignments: assignments)
+            ),
+            line: expression.line
+        )
+    case .dictionaryUpdate(let base, let key, let value):
+        return Expr(
+            .dictionaryUpdate(
+                base: substituting(base, assignments: assignments),
+                key: substituting(key, assignments: assignments),
+                value: substituting(value, assignments: assignments)
+            ),
+            line: expression.line
+        )
+    case .coalesce(let left, let right):
+        return Expr(
+            .coalesce(
+                substituting(left, assignments: assignments),
+                substituting(right, assignments: assignments)
+            ),
+            line: expression.line
+        )
+    case .unwrap(let inner):
+        return Expr(.unwrap(substituting(inner, assignments: assignments)), line: expression.line)
     case .identifier(let name):
         if let assignment = assignments.first(where: { $0.name == name }) {
             return assignment.value
@@ -630,6 +734,178 @@ func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
     case .string: return .string
     case .enumeration(let typeName, let caseName):
         return .enumeration(name: typeName, cases: enums[typeName]?.cases ?? [caseName])
+    case .dictionary(let entries):
+        guard let first = entries.first else {
+            return .dictionary(key: .string, value: .int, keys: [])
+        }
+        let keyType = valueType(of: first.key, enums: enums)
+        return .dictionary(
+            key: keyType,
+            value: valueType(of: first.value, enums: enums),
+            keys: canonicalKeys(entries.map(\.key), keyType: keyType)
+        )
+    case .optional(let wrapped):
+        return .optional(wrapped.map { valueType(of: $0, enums: enums) } ?? .int)
+    }
+}
+
+/// The key domain of a dictionary type in canonical order: enum cases in
+/// declaration order, String keys sorted. Two dictionary types with the
+/// same domain then compare equal however the literal was written.
+func canonicalKeys(_ keys: [Value], keyType: ValueType) -> [Value] {
+    if case .enumeration(_, let cases) = keyType {
+        return keys.sorted { left, right in
+            let leftIndex = cases.firstIndex(of: caseName(of: left) ?? "") ?? cases.count
+            let rightIndex = cases.firstIndex(of: caseName(of: right) ?? "") ?? cases.count
+            return leftIndex < rightIndex
+        }
+    }
+    return keys.sorted { $0.description < $1.description }
+}
+
+private func caseName(of value: Value) -> String? {
+    if case .enumeration(_, let caseName) = value { return caseName }
+    return nil
+}
+
+/// Whether a value of `actual` type may be assigned where `expected` is
+/// declared: exact match, optional promotion (`pending = 3`), and
+/// dictionary key domains must match exactly.
+func assignmentCompatible(expected: ValueType, actual: ValueType) -> Bool {
+    if expected == actual { return true }
+    if case .optional(let wrapped) = expected {
+        return assignmentCompatible(expected: wrapped, actual: actual)
+    }
+    return false
+}
+
+/// Whether two types may be compared with `==`: assignment compatibility
+/// either way, plus dictionaries with the same key/value types but
+/// different key domains (comparing against a partial literal).
+func equalityCompatible(_ left: ValueType, _ right: ValueType) -> Bool {
+    if assignmentCompatible(expected: left, actual: right)
+        || assignmentCompatible(expected: right, actual: left) {
+        return true
+    }
+    if case .dictionary(let leftKey, let leftValue, _) = left,
+       case .dictionary(let rightKey, let rightValue, _) = right {
+        return leftKey == rightKey && equalityCompatible(leftValue, rightValue)
+    }
+    return false
+}
+
+/// The declared type of a constant/variable: the annotation reconciled
+/// with the initial value. A String-keyed dictionary's key domain comes
+/// from its initial keys; an enum-keyed one must initialise every case.
+func reconciledType(
+    name: String,
+    annotation: ValueType?,
+    inferred: ValueType?,
+    value: Value,
+    line: Int,
+    enums: [String: EnumDecl]
+) throws(TLAError) -> ValueType {
+    guard let annotation else {
+        if let inferred { return inferred }
+        throw TLAError.semantic(
+            line: line,
+            message: "cannot infer the type of '\(name)'; add a type annotation"
+        )
+    }
+    if case .dictionary(let keyType, let dictValueType, let keys) = annotation {
+        guard case .dictionary(let entries) = value else {
+            throw TLAError.semantic(
+                line: line,
+                message: "'\(name)' is annotated \(annotation.swiftName) "
+                    + "but its value is \(valueType(of: value, enums: enums).swiftName)"
+            )
+        }
+        var seen: Set<Value> = []
+        for entry in entries where !seen.insert(entry.key).inserted {
+            throw TLAError.semantic(
+                line: line,
+                message: "dictionary '\(name)' has duplicate key \(entry.key)"
+            )
+        }
+        if case .enumeration = keyType {
+            let missing = keys.filter { !seen.contains($0) }
+            if !missing.isEmpty {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "dictionary '\(name)' must initialise every \(keyType.swiftName) case; "
+                        + "missing \(missing.map { "\($0)" }.joined(separator: ", "))"
+                )
+            }
+            let extra = entries.map(\.key).filter { !keys.contains($0) }
+            if !extra.isEmpty {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "dictionary '\(name)' has keys outside \(keyType.swiftName): "
+                        + extra.map { "\($0)" }.joined(separator: ", ")
+                )
+            }
+            return annotation
+        }
+        // String keys: the initial keys are the domain.
+        if let inferred, case .dictionary(_, let inferredValue, _) = inferred,
+           !assignmentCompatible(expected: dictValueType, actual: inferredValue) {
+            throw TLAError.semantic(
+                line: line,
+                message: "'\(name)' is annotated \(annotation.swiftName) "
+                    + "but its values are \(inferredValue.swiftName)"
+            )
+        }
+        return .dictionary(
+            key: keyType, value: dictValueType,
+            keys: canonicalKeys(entries.map(\.key), keyType: keyType)
+        )
+    }
+    if let inferred, !assignmentCompatible(expected: annotation, actual: inferred) {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(name)' is annotated \(annotation.swiftName) "
+                + "but its value is \(inferred.swiftName)"
+        )
+    }
+    return annotation
+}
+
+/// Resolves a written type annotation. A String-keyed dictionary's key
+/// domain is filled in from its initial value (see `reconciledType`).
+func resolveAnnotation(
+    _ annotation: TypeAnnotation,
+    line: Int,
+    enums: [String: EnumDecl]
+) throws(TLAError) -> ValueType {
+    switch annotation {
+    case .named(let name):
+        return try resolveType(named: name, line: line, enums: enums)
+    case .optional:
+        throw TLAError.semantic(
+            line: line, message: "optionals are not supported yet"
+        )
+    case .dictionary(let key, let value):
+        let keyType = try resolveAnnotation(key, line: line, enums: enums)
+        let valueType = try resolveAnnotation(value, line: line, enums: enums)
+        if case .dictionary = valueType {
+            throw TLAError.semantic(
+                line: line, message: "nested dictionaries are not supported yet"
+            )
+        }
+        switch keyType {
+        case .enumeration(let name, let cases):
+            return .dictionary(
+                key: keyType, value: valueType,
+                keys: cases.map { .enumeration(typeName: name, caseName: $0) }
+            )
+        case .string:
+            return .dictionary(key: keyType, value: valueType, keys: [])
+        default:
+            throw TLAError.semantic(
+                line: line,
+                message: "dictionary keys must be an enum or String, found \(keyType.swiftName)"
+            )
+        }
     }
 }
 
@@ -664,8 +940,57 @@ func resolveEnumLiterals(
         try resolveEnumLiterals(inner, expected: expected, types: types, enums: enums)
     }
     switch expression.kind {
-    case .literal, .identifier:
+    case .literal, .identifier, .nilLiteral:
         return expression
+    case .dictionaryLiteral(let entries):
+        var keyExpected: ValueType?
+        var valueExpected: ValueType?
+        if case .dictionary(let key, let value, _) = expected {
+            keyExpected = key
+            valueExpected = value
+        }
+        var resolvedEntries: [DictionaryLiteralEntry] = []
+        for entry in entries {
+            resolvedEntries.append(DictionaryLiteralEntry(
+                key: try resolve(entry.key, keyExpected),
+                value: try resolve(entry.value, valueExpected)
+            ))
+        }
+        return Expr(.dictionaryLiteral(resolvedEntries), line: expression.line)
+    case .index(let base, let key):
+        let resolvedBase = try resolve(base, nil)
+        var keyExpected: ValueType?
+        if let baseType = try? inferType(of: resolvedBase, types: types, enums: enums),
+           case .dictionary(let keyType, _, _) = baseType {
+            keyExpected = keyType
+        }
+        return Expr(
+            .index(base: resolvedBase, key: try resolve(key, keyExpected)),
+            line: expression.line
+        )
+    case .dictionaryUpdate(let base, let key, let value):
+        let resolvedBase = try resolve(base, expected)
+        var keyExpected: ValueType?
+        var valueExpected: ValueType?
+        if case .dictionary(let keyType, let valueType, _) = expected {
+            keyExpected = keyType
+            valueExpected = valueType
+        }
+        return Expr(
+            .dictionaryUpdate(
+                base: resolvedBase,
+                key: try resolve(key, keyExpected),
+                value: try resolve(value, valueExpected)
+            ),
+            line: expression.line
+        )
+    case .coalesce(let left, let right):
+        return Expr(
+            .coalesce(try resolve(left, nil), try resolve(right, expected)),
+            line: expression.line
+        )
+    case .unwrap(let inner):
+        return Expr(.unwrap(try resolve(inner, nil)), line: expression.line)
     case .memberAccess(let typeName, let caseName):
         let enumDecl: EnumDecl
         if let typeName {
@@ -676,7 +1001,11 @@ func resolveEnumLiterals(
                 )
             }
             enumDecl = found
-            if let expected, expected != .enumeration(name: enumDecl.name, cases: enumDecl.cases) {
+            if let expected,
+               !assignmentCompatible(
+                   expected: expected,
+                   actual: .enumeration(name: enumDecl.name, cases: enumDecl.cases)
+               ) {
                 throw TLAError.semantic(
                     line: expression.line,
                     message: "cannot use '\(typeName).\(caseName)' where "
@@ -691,7 +1020,13 @@ func resolveEnumLiterals(
                         + "write the qualified case or add a type annotation"
                 )
             }
-            guard case .enumeration(let name, _) = expected, let found = enums[name] else {
+            let unwrappedExpected: ValueType
+            if case .optional(let wrapped) = expected {
+                unwrappedExpected = wrapped
+            } else {
+                unwrappedExpected = expected
+            }
+            guard case .enumeration(let name, _) = unwrappedExpected, let found = enums[name] else {
                 throw TLAError.semantic(
                     line: expression.line,
                     message: "'.\(caseName)' is not a \(expected.swiftName)"
@@ -781,6 +1116,143 @@ func inferType(
             throw TLAError.semantic(line: expression.line, message: "unknown name '\(name)'")
         }
         return type
+    case .nilLiteral:
+        return nil
+    case .dictionaryLiteral(let entries):
+        guard !entries.isEmpty else { return nil }
+        var inferredKeyType: ValueType?
+        var accumulatedValueType: ValueType?
+        var keys: [Value] = []
+        for entry in entries {
+            let entryKeyType = try inferType(of: entry.key, types: types, enums: enums)
+            let entryValueType = try inferType(of: entry.value, types: types, enums: enums)
+            if let inferredKeyType, let entryKeyType, inferredKeyType != entryKeyType {
+                throw TLAError.semantic(
+                    line: entry.key.line,
+                    message: "dictionary keys must all have the same type; "
+                        + "found \(inferredKeyType.swiftName) and \(entryKeyType.swiftName)"
+                )
+            }
+            if let accumulatedValueType, let entryValueType,
+               !equalityCompatible(accumulatedValueType, entryValueType) {
+                throw TLAError.semantic(
+                    line: entry.value.line,
+                    message: "dictionary values must all have the same type; "
+                        + "found \(accumulatedValueType.swiftName) and \(entryValueType.swiftName)"
+                )
+            }
+            inferredKeyType = inferredKeyType ?? entryKeyType
+            // A nil value makes the value type optional once a wrapped
+            // value is seen; all-nil needs an annotation.
+            if let entryValueType {
+                if let accumulatedValueType,
+                   assignmentCompatible(expected: accumulatedValueType, actual: entryValueType) {
+                    // keep the wider type
+                } else {
+                    accumulatedValueType = entryValueType
+                }
+            }
+            switch entry.key.kind {
+            case .literal(let keyValue):
+                if keys.contains(keyValue) {
+                    throw TLAError.semantic(
+                        line: entry.key.line,
+                        message: "duplicate dictionary key \(keyValue)"
+                    )
+                }
+                keys.append(keyValue)
+            default:
+                throw TLAError.semantic(
+                    line: entry.key.line,
+                    message: "dictionary literal keys must be literals or enum cases"
+                )
+            }
+        }
+        guard let inferredKeyType else { return nil }
+        switch inferredKeyType {
+        case .enumeration, .string:
+            break
+        default:
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "dictionary keys must be an enum or String, found \(inferredKeyType.swiftName)"
+            )
+        }
+        if let accumulatedValueType, case .dictionary = accumulatedValueType {
+            throw TLAError.semantic(
+                line: expression.line, message: "nested dictionaries are not supported yet"
+            )
+        }
+        return .dictionary(
+            key: inferredKeyType,
+            value: accumulatedValueType ?? .optional(.int),
+            keys: canonicalKeys(keys, keyType: inferredKeyType)
+        )
+    case .index(let base, let key):
+        let baseType = try inferType(of: base, types: types, enums: enums)
+        guard case .dictionary(let keyType, let valueType, let keys) = baseType else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "subscript requires a dictionary, found "
+                    + (baseType?.swiftName ?? "an unknown type")
+            )
+        }
+        let actualKeyType = try inferType(of: key, types: types, enums: enums)
+        if let actualKeyType, actualKeyType != keyType {
+            throw TLAError.semantic(
+                line: key.line,
+                message: "dictionary key is \(actualKeyType.swiftName) "
+                    + "but the dictionary is keyed by \(keyType.swiftName)"
+            )
+        }
+        if case .literal(let keyValue) = key.kind {
+            if !keys.contains(keyValue) {
+                throw TLAError.semantic(
+                    line: key.line,
+                    message: "key \(keyValue) is not in the dictionary's key domain "
+                        + "(\(keys.map { "\($0)" }.joined(separator: ", ")))"
+                )
+            }
+        } else if case .string = keyType {
+            // A dynamic String key ranges over {"", "a", "b"}, which is
+            // not a subset of the dictionary's keys: the read would not
+            // be total. Enum keys range over exactly the domain.
+            throw TLAError.semantic(
+                line: key.line,
+                message: "a dynamic String key is not supported; its domain is not "
+                    + "a subset of the dictionary's keys. Use an enum key or a literal"
+            )
+        }
+        return valueType
+    case .dictionaryUpdate(let base, _, _):
+        return try inferType(of: base, types: types, enums: enums)
+    case .coalesce(let left, let right):
+        let leftType = try inferType(of: left, types: types, enums: enums)
+        let rightType = try inferType(of: right, types: types, enums: enums)
+        if let leftType {
+            guard case .optional(let wrapped) = leftType else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'??' requires an optional on the left, found \(leftType.swiftName)"
+                )
+            }
+            if let rightType, !assignmentCompatible(expected: wrapped, actual: rightType),
+               !assignmentCompatible(expected: .optional(wrapped), actual: rightType) {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'??' default is \(rightType.swiftName) "
+                        + "but the optional wraps \(wrapped.swiftName)"
+                )
+            }
+            return rightType.flatMap { assignmentCompatible(expected: .optional(wrapped), actual: $0) && $0 != wrapped ? $0 : wrapped } ?? wrapped
+        }
+        return rightType
+    case .unwrap(let inner):
+        let innerType = try inferType(of: inner, types: types, enums: enums)
+        if case .optional(let wrapped) = innerType {
+            return wrapped
+        }
+        return innerType
     case .unary(.not, let inner):
         let innerType = try inferType(of: inner, types: types, enums: enums)
         if let innerType, innerType != .bool {
@@ -836,7 +1308,7 @@ func inferType(
             try require(.int, "comparison")
             return .bool
         case .equal, .notEqual:
-            if let leftType, let rightType, leftType != rightType {
+            if let leftType, let rightType, !equalityCompatible(leftType, rightType) {
                 throw TLAError.semantic(
                     line: expression.line,
                     message: "cannot compare \(leftType.swiftName) with \(rightType.swiftName)"
@@ -858,6 +1330,54 @@ func evaluate(_ expression: Expr, environment: [String: Value]) throws(TLAError)
         return value
     case .memberAccess(_, let caseName):
         throw TLAError.evaluation(message: "unresolved enum case '.\(caseName)'")
+    case .nilLiteral:
+        return .optional(nil)
+    case .dictionaryLiteral(let entries):
+        var evaluated: [DictionaryEntry] = []
+        for entry in entries {
+            evaluated.append(DictionaryEntry(
+                key: try evaluate(entry.key, environment: environment),
+                value: try evaluate(entry.value, environment: environment)
+            ))
+        }
+        return .dictionary(evaluated)
+    case .index(let base, let key):
+        let baseValue = try evaluate(base, environment: environment)
+        let keyValue = try evaluate(key, environment: environment)
+        guard case .dictionary(let entries) = baseValue,
+              let entry = entries.first(where: { $0.key == keyValue }) else {
+            throw TLAError.evaluation(message: "dictionary has no value for key \(keyValue)")
+        }
+        return entry.value
+    case .dictionaryUpdate(let base, let key, let value):
+        let baseValue = try evaluate(base, environment: environment)
+        let keyValue = try evaluate(key, environment: environment)
+        let newValue = try evaluate(value, environment: environment)
+        guard case .dictionary(var entries) = baseValue else {
+            throw TLAError.evaluation(message: "dictionary update on a non-dictionary value")
+        }
+        if let index = entries.firstIndex(where: { $0.key == keyValue }) {
+            entries[index] = DictionaryEntry(key: keyValue, value: newValue)
+        } else {
+            entries.append(DictionaryEntry(key: keyValue, value: newValue))
+        }
+        return .dictionary(entries)
+    case .coalesce(let left, let right):
+        let leftValue = try evaluate(left, environment: environment)
+        if case .optional(let wrapped) = leftValue {
+            if let wrapped { return wrapped }
+            return try evaluate(right, environment: environment)
+        }
+        return leftValue
+    case .unwrap(let inner):
+        let innerValue = try evaluate(inner, environment: environment)
+        if case .optional(let wrapped) = innerValue {
+            guard let wrapped else {
+                throw TLAError.evaluation(message: "unwrapped nil")
+            }
+            return wrapped
+        }
+        return innerValue
     case .unary(.not, let inner):
         guard case .bool(let value) = try evaluate(inner, environment: environment) else {
             throw TLAError.evaluation(message: "'!' requires Bool")
@@ -915,9 +1435,9 @@ func evaluate(_ expression: Expr, environment: [String: Value]) throws(TLAError)
             let pair = try intPair(leftValue, rightValue, ">=")
             return .bool(pair.0 >= pair.1)
         case .equal:
-            return .bool(leftValue == rightValue)
+            return .bool(valuesEqual(leftValue, rightValue))
         case .notEqual:
-            return .bool(leftValue != rightValue)
+            return .bool(!valuesEqual(leftValue, rightValue))
         case .and, .or:
             throw TLAError.evaluation(message: "unreachable")
         }
@@ -943,4 +1463,50 @@ private func intOperation(
         throw TLAError.evaluation(message: "integer overflow computing \(pair.0) \(symbol) \(pair.1)")
     }
     return result.partialValue
+}
+
+
+/// Equality with optional promotion: `pending == 3` and `pending == nil`
+/// compare against the wrapped value / nil. Dictionaries compare as
+/// functions, independent of entry order.
+func valuesEqual(_ left: Value, _ right: Value) -> Bool {
+    if left == right { return true }
+    if case .optional(let wrapped) = left {
+        return wrapped.map { valuesEqual($0, right) } ?? false
+    }
+    if case .optional(let wrapped) = right {
+        return wrapped.map { valuesEqual(left, $0) } ?? false
+    }
+    if case .dictionary(let leftEntries) = left,
+       case .dictionary(let rightEntries) = right {
+        guard leftEntries.count == rightEntries.count else { return false }
+        return leftEntries.allSatisfy { entry in
+            rightEntries.first(where: { $0.key == entry.key })
+                .map { valuesEqual(entry.value, $0.value) } ?? false
+        }
+    }
+    return false
+}
+
+
+/// Wraps a value to its declared type: `pending = 3` stores
+/// `.optional(.int(3))`, and dictionary entries wrap to the value type,
+/// so state equality and traces do not depend on how a value was written.
+func normalized(_ value: Value, as type: ValueType) -> Value {
+    switch type {
+    case .optional(let wrapped):
+        if case .optional(let inner) = value {
+            return .optional(inner.map { normalized($0, as: wrapped) })
+        }
+        return .optional(normalized(value, as: wrapped))
+    case .dictionary(_, let valueType, _):
+        if case .dictionary(let entries) = value {
+            return .dictionary(entries.map {
+                DictionaryEntry(key: $0.key, value: normalized($0.value, as: valueType))
+            })
+        }
+        return value
+    case .int, .bool, .string, .enumeration:
+        return value
+    }
 }

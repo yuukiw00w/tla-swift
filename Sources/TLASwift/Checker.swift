@@ -118,7 +118,12 @@ private func successors(
                 guard let index = model.variables.firstIndex(where: { $0.name == assignment.name }) else {
                     throw TLAError.evaluation(message: "unknown variable '\(assignment.name)'")
                 }
-                next[index] = try evaluate(assignment.value, environment: environment)
+                let assigned = try evaluate(assignment.value, environment: environment)
+                if let type = model.variableTypes[assignment.name] {
+                    next[index] = normalized(assigned, as: type)
+                } else {
+                    next[index] = assigned
+                }
             }
             results.append((call: action.callDescription(arguments: arguments), state: next))
         }

@@ -1,5 +1,16 @@
 /// A value a state variable can hold in the supported Swift subset.
-public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
+/// One entry of a dictionary value, in declaration order.
+public struct DictionaryEntry: Equatable, Hashable, Sendable {
+    public let key: Value
+    public let value: Value
+
+    public init(key: Value, value: Value) {
+        self.key = key
+        self.value = value
+    }
+}
+
+public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     case int(Int)
     case bool(Bool)
     case string(String)
@@ -7,6 +18,11 @@ public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     /// (`.alice`) in traces; in TLA+ it is the string `"alice"`, as tla-ts
     /// prints a literal union.
     case enumeration(typeName: String, caseName: String)
+    /// A dictionary: a total function over its key domain, entries in
+    /// declaration order. Printed Swift-like: `[.alice: 5, .bob: -1]`.
+    case dictionary([DictionaryEntry])
+    /// An optional value: `nil`, or the wrapped value.
+    case optional(Value?)
 
     public var description: String {
         switch self {
@@ -14,6 +30,12 @@ public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
         case .bool(let value): return value ? "true" : "false"
         case .string(let value): return "\"\(value)\""
         case .enumeration(_, let caseName): return ".\(caseName)"
+        case .dictionary(let entries):
+            if entries.isEmpty { return "[:]" }
+            let body = entries.map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+            return "[\(body)]"
+        case .optional(let wrapped):
+            return wrapped.map { "\($0)" } ?? "nil"
         }
     }
 }

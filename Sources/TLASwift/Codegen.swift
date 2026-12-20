@@ -2,6 +2,11 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     var lines: [String] = []
     lines.append("---- MODULE \(moduleName) ----")
     lines.append("EXTENDS Integers, Sequences, FiniteSets, TLC")
+    if modelUsesNull(model) {
+        // nil is the TLC model value Null, as in tla-ts; the .cfg assigns
+        // CONSTANTS Null = Null.
+        lines.append("CONSTANTS Null")
+    }
     let variableNames = model.variables.map(\.name)
     if !variableNames.isEmpty {
         lines.append("VARIABLES \(variableNames.joined(separator: ", "))")
@@ -130,10 +135,41 @@ private func print(
         case .enumeration(_, let caseName):
             // Cases are strings in TLA+, as tla-ts prints a literal union.
             return "\"\(escapeTLAString(caseName))\""
+        case .dictionary(let entries):
+            return tlaDictionaryLiteral(entries.map {
+                (key: $0.key, valueText: tlaLiteralValue($0.value))
+            })
+        case .optional(let wrapped):
+            return wrapped.map(tlaLiteralValue) ?? "Null"
         }
     case .memberAccess(_, let caseName):
         // Resolved to a literal during analysis; this is only a fallback.
         return "\"\(escapeTLAString(caseName))\""
+    case .nilLiteral:
+        return "Null"
+    case .dictionaryLiteral(let entries):
+        return tlaDictionaryLiteral(entries.map { entry in
+            (
+                key: literalKeyValue(entry.key),
+                valueText: print(entry.value, types: types, parentPrecedence: 0, isRightChild: false)
+            )
+        })
+    case .index(let base, let key):
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false)
+        return "\(baseText)[\(keyText)]"
+    case .dictionaryUpdate(let base, let key, let value):
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false)
+        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false)
+        return "[\(baseText) EXCEPT ![\(keyText)] = \(valueText)]"
+    case .coalesce(let left, let right):
+        let leftText = print(left, types: types, parentPrecedence: 0, isRightChild: false)
+        let rightText = print(right, types: types, parentPrecedence: 0, isRightChild: false)
+        let text = "IF \(leftText) = Null THEN \(rightText) ELSE \(leftText)"
+        return parentPrecedence > 0 ? "(\(text))" : text
+    case .unwrap(let inner):
+        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild)
     case .identifier(let name):
         return name
     case .unary(.not, let inner):
@@ -191,4 +227,66 @@ private func escapeTLAString(_ string: String) -> String {
         }
     }
     return result
+}
+
+
+private func tlaLiteralValue(_ value: Value) -> String {
+    tlaExpression(Expr(.literal(value), line: 0), types: [:])
+}
+
+private func literalKeyValue(_ expression: Expr) -> Value? {
+    if case .literal(let value) = expression.kind { return value }
+    return nil
+}
+
+/// A dictionary literal as a TLA+ function. Identifier-like keys print as
+/// a record, as tla-ts prints a TypeScript object
+/// (`[alice |-> 2, bob |-> 2]`); other String keys use a CASE function
+/// over the key set, since they cannot be record fields.
+private func tlaDictionaryLiteral(_ entries: [(key: Value?, valueText: String)]) -> String {
+    if entries.isEmpty {
+        return "[key \\in {} |-> key]"
+    }
+    let fieldNames: [String?] = entries.map { entry in
+        switch entry.key {
+        case .enumeration(_, let caseName): return caseName
+        case .string(let name) where isTLAIdentifier(name): return name
+        default: return nil
+        }
+    }
+    if fieldNames.allSatisfy({ $0 != nil }) {
+        let body = zip(fieldNames, entries)
+            .map { "\($0!) |-> \($1.valueText)" }
+            .joined(separator: ", ")
+        return "[\(body)]"
+    }
+    let keyTexts = entries.map { entry in
+        entry.key.map(tlaLiteralValue) ?? "\"\""
+    }
+    let cases = zip(keyTexts, entries)
+        .map { "key = \($0) -> \($1.valueText)" }
+        .joined(separator: " [] ")
+    return "[key \\in {\(keyTexts.joined(separator: ", "))} |-> CASE \(cases)]"
+}
+
+private func isTLAIdentifier(_ name: String) -> Bool {
+    guard let first = name.first, first.isLetter || first == "_" else { return false }
+    return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+}
+
+/// Whether the module mentions nil anywhere, and so must declare the
+/// model value `Null`.
+private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
+    func typeUsesNull(_ type: ValueType) -> Bool {
+        switch type {
+        case .optional: return true
+        case .dictionary(_, let value, _): return typeUsesNull(value)
+        case .int, .bool, .string, .enumeration: return false
+        }
+    }
+    if model.variableTypes.values.contains(where: typeUsesNull) { return true }
+    if model.constantTypes.values.contains(where: typeUsesNull) { return true }
+    return model.actions.contains { action in
+        action.parameters.contains { typeUsesNull($0.type) }
+    }
 }

@@ -1,4 +1,4 @@
-enum ValueType: Equatable, Sendable {
+indirect enum ValueType: Equatable, Sendable {
     case int
     case bool
     case string
@@ -6,6 +6,12 @@ enum ValueType: Equatable, Sendable {
     /// Swift analogue of a tla-ts literal union, and how a parameter
     /// domain is narrowed in the source frontend.
     case enumeration(name: String, cases: [String])
+    /// A dictionary: a total function over a finite key domain. `keys`
+    /// is that domain (an enum's cases, or a String-keyed dictionary's
+    /// initial keys), in canonical order.
+    case dictionary(key: ValueType, value: ValueType, keys: [Value])
+    /// `Int?` and friends: nil plus the wrapped type's values.
+    case optional(ValueType)
 
     var swiftName: String {
         switch self {
@@ -13,6 +19,9 @@ enum ValueType: Equatable, Sendable {
         case .bool: return "Bool"
         case .string: return "String"
         case .enumeration(let name, _): return name
+        case .dictionary(let key, let value, _):
+            return "[\(key.swiftName): \(value.swiftName)]"
+        case .optional(let wrapped): return "\(wrapped.swiftName)?"
         }
     }
 
@@ -26,6 +35,13 @@ enum ValueType: Equatable, Sendable {
         case .string: return [.string(""), .string("a"), .string("b")]
         case .enumeration(let name, let cases):
             return cases.map { .enumeration(typeName: name, caseName: $0) }
+        case .dictionary:
+            // Dictionary parameters are rejected during analysis; a
+            // dictionary domain would be the product of its values.
+            return []
+        case .optional(let wrapped):
+            // As in tla-ts, a union with null adds null (first).
+            return [.optional(nil)] + wrapped.domain.map { .optional($0) }
         }
     }
 
@@ -39,6 +55,19 @@ enum ValueType: Equatable, Sendable {
             // As tla-ts prints a literal union: {"red", "green"}.
             let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
             return "{" + quoted + "}"
+        case .dictionary:
+            return "{}"
+        case .optional(let wrapped):
+            switch wrapped {
+            case .int: return "{Null} \\cup -3..3"
+            case .bool: return "{Null} \\cup BOOLEAN"
+            case .string: return "{Null, \"\", \"a\", \"b\"}"
+            case .enumeration(_, let cases):
+                let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
+                return "{Null, " + quoted + "}"
+            case .dictionary, .optional:
+                return "{Null}"
+            }
         }
     }
 
@@ -100,6 +129,20 @@ struct Expr: Equatable, Sendable {
         case memberAccess(typeName: String?, caseName: String)
         case unary(UnaryOperator, Expr)
         case binary(BinaryOperator, Expr, Expr)
+        case dictionaryLiteral([DictionaryLiteralEntry])
+        /// `balances[from]`. The dictionary is total over its key domain,
+        /// so this reads the value type, not an Optional (a documented
+        /// deviation from Swift).
+        case index(base: Expr, key: Expr)
+        /// `[balances EXCEPT ![from] = value]`, built by analysis from a
+        /// subscript assignment; not written in source.
+        case dictionaryUpdate(base: Expr, key: Expr, value: Expr)
+        case nilLiteral
+        /// `pending ?? 0`.
+        case coalesce(Expr, Expr)
+        /// The unwrapped value bound by `if let` / `guard let`; built by
+        /// analysis, not written in source.
+        case unwrap(Expr)
     }
 
     let kind: Kind
@@ -111,9 +154,15 @@ struct Expr: Equatable, Sendable {
     }
 }
 
+struct DictionaryLiteralEntry: Equatable, Sendable {
+    let key: Expr
+    let value: Expr
+}
+
 struct Stmt: Equatable, Sendable {
     indirect enum Kind: Equatable, Sendable {
         case assign(name: String, value: Expr)
+        case assignIndex(name: String, key: Expr, value: Expr)
         case ifElse(condition: Expr, thenBody: [Stmt], elseBody: [Stmt])
         case guardElse(conditions: [Expr], elseBody: [Stmt])
         case switchStmt(subject: Expr, cases: [SwitchCase])
@@ -138,16 +187,24 @@ struct SwitchCase: Equatable, Sendable {
     let line: Int
 }
 
+/// A type annotation as written; resolved against the model's enum
+/// declarations during analysis (an enum may be declared later).
+indirect enum TypeAnnotation: Equatable, Sendable {
+    case named(String)
+    case dictionary(key: TypeAnnotation, value: TypeAnnotation)
+    case optional(TypeAnnotation)
+}
+
 struct VariableDecl: Equatable, Sendable {
     let name: String
-    let annotation: String?
+    let annotation: TypeAnnotation?
     let initial: Expr
     let line: Int
 }
 
 struct ConstantDecl: Equatable, Sendable {
     let name: String
-    let annotation: String?
+    let annotation: TypeAnnotation?
     let value: Expr
     let line: Int
 }
@@ -157,9 +214,7 @@ struct ConstantDecl: Equatable, Sendable {
 struct ParameterDecl: Equatable, Sendable {
     let label: String?
     let name: String
-    /// The type annotation as written; resolved against the model's enum
-    /// declarations during analysis (an enum may be declared later).
-    let typeName: String
+    let annotation: TypeAnnotation
     let line: Int
 }
 

@@ -115,12 +115,12 @@ struct Lexer {
             return Token(kind: .stringLiteral(try lexString(startLine: tokenLine)), line: tokenLine)
         }
         let twoCharacters = String([character, peek(1) ?? " "])
-        let twoCharacterSymbols = ["+=", "-=", "==", "!=", "<=", ">=", "&&", "||", "->"]
+        let twoCharacterSymbols = ["+=", "-=", "==", "!=", "<=", ">=", "&&", "||", "->", "??"]
         if twoCharacterSymbols.contains(twoCharacters) {
             index += 2
             return Token(kind: .symbol(twoCharacters), line: tokenLine)
         }
-        if "(){}=<>!+-*:;,.".contains(character) {
+        if "(){}[]?=<>!+-*:;,.".contains(character) {
             index += 1
             return Token(kind: .symbol(String(character)), line: tokenLine)
         }

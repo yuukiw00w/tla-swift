@@ -76,10 +76,38 @@ struct Parser {
     /// The annotation as written. Whether it names Int / Bool / String or
     /// a model enum is decided during analysis, so declarations may appear
     /// in any order.
-    private mutating func parseAnnotation() throws(TLAError) -> String? {
+    private mutating func parseAnnotation() throws(TLAError) -> TypeAnnotation? {
         guard isSymbol(":") else { return nil }
         index += 1
-        return try expectIdentifier(what: "a type name").name
+        return try parseType()
+    }
+
+    /// `Int`, `Account`, `Int?`, `[Account: Int]`, `Optional<Int>`.
+    private mutating func parseType() throws(TLAError) -> TypeAnnotation {
+        let base: TypeAnnotation
+        if isSymbol("[") {
+            index += 1
+            let key = try parseType()
+            try expectSymbol(":")
+            let value = try parseType()
+            try expectSymbol("]")
+            base = .dictionary(key: key, value: value)
+        } else {
+            let (name, _) = try expectIdentifier(what: "a type name")
+            if name == "Optional", isSymbol("<") {
+                index += 1
+                let wrapped = try parseType()
+                try expectSymbol(">")
+                base = .optional(wrapped)
+            } else {
+                base = .named(name)
+            }
+        }
+        if isSymbol("?") {
+            index += 1
+            return .optional(base)
+        }
+        return base
     }
 
     /// `enum Account { case alice, bob }`, several `case` lines allowed.
@@ -234,7 +262,7 @@ struct Parser {
                 )
             }
             index += 1
-            let (typeName, _) = try expectIdentifier(what: "a parameter type")
+            let annotation = try parseType()
             if isSymbol("=") {
                 throw TLAError.parse(
                     line: current.line,
@@ -242,7 +270,7 @@ struct Parser {
                         + "the type already says which values a caller may pass"
                 )
             }
-            parameters.append(ParameterDecl(label: label, name: name, typeName: typeName, line: line))
+            parameters.append(ParameterDecl(label: label, name: name, annotation: annotation, line: line))
             if isSymbol(",") {
                 index += 1
             } else {
@@ -342,6 +370,35 @@ struct Parser {
             let value = try parseExpression()
             return Stmt(.returnValue(value), line: line)
         }
+        if case .identifier(let name) = current.kind, isSymbol("[", at: 1),
+           let operatorOffset = subscriptAssignmentOperatorOffset() {
+            let operatorSymbol: String
+            if case .symbol(let symbol) = peek(operatorOffset).kind {
+                operatorSymbol = symbol
+            } else {
+                operatorSymbol = "="
+            }
+            index += 2 // name and '['
+            let key = try parseExpression()
+            try expectSymbol("]")
+            index += 1 // assignment operator
+            let value = try parseExpression()
+            let assigned: Expr
+            switch operatorSymbol {
+            case "+=", "-=":
+                assigned = Expr(
+                    .binary(
+                        operatorSymbol == "+=" ? .add : .subtract,
+                        Expr(.index(base: Expr(.identifier(name), line: line), key: key), line: line),
+                        value
+                    ),
+                    line: line
+                )
+            default:
+                assigned = value
+            }
+            return Stmt(.assignIndex(name: name, key: key, value: assigned), line: line)
+        }
         if case .identifier(let name) = current.kind,
            isSymbol("=", at: 1) || isSymbol("+=", at: 1) || isSymbol("-=", at: 1) {
             let operatorSymbol: String
@@ -371,6 +428,31 @@ struct Parser {
         }
         let expression = try parseExpression()
         return Stmt(.expression(expression), line: line)
+    }
+
+    /// If the statement is `name[key] = ...` (or `+=` / `-=`), the offset
+    /// of the assignment operator token; nil otherwise. Scans to the
+    /// matching `]` so a subscript read is not mistaken for a write.
+    private func subscriptAssignmentOperatorOffset() -> Int? {
+        var depth = 0
+        var offset = 1
+        while true {
+            let token = peek(offset)
+            if token.kind == .endOfFile { return nil }
+            if token.kind == .symbol("[") { depth += 1 }
+            if token.kind == .symbol("]") {
+                depth -= 1
+                if depth == 0 {
+                    let next = peek(offset + 1)
+                    if next.kind == .symbol("=") || next.kind == .symbol("+=")
+                        || next.kind == .symbol("-=") {
+                        return offset + 1
+                    }
+                    return nil
+                }
+            }
+            offset += 1
+        }
     }
 
     /// `switch subject { case pattern, pattern: ... default: ... }`.
@@ -428,7 +510,14 @@ struct Parser {
     }
 
     private mutating func parseExpression() throws(TLAError) -> Expr {
-        try parseBinary(minimumPrecedence: 1)
+        let left = try parseBinary(minimumPrecedence: 1)
+        if isSymbol("??") {
+            let line = current.line
+            index += 1
+            let right = try parseExpression()
+            return Expr(.coalesce(left, right), line: line)
+        }
+        return left
     }
 
     private mutating func parseBinary(minimumPrecedence: Int) throws(TLAError) -> Expr {
@@ -481,6 +570,8 @@ struct Parser {
             return Expr(.literal(.int(value)), line: token.line)
         case .stringLiteral(let value):
             return Expr(.literal(.string(value)), line: token.line)
+        case .identifier("nil"):
+            return Expr(.nilLiteral, line: token.line)
         case .identifier("true"):
             return Expr(.literal(.bool(true)), line: token.line)
         case .identifier("false"):
@@ -489,21 +580,80 @@ struct Parser {
             if isSymbol(".") {
                 index += 1
                 let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
-                return Expr(.memberAccess(typeName: name, caseName: caseName), line: token.line)
+                return try parsePostfix(
+                    Expr(.memberAccess(typeName: name, caseName: caseName), line: token.line)
+                )
             }
-            return Expr(.identifier(name), line: token.line)
+            return try parsePostfix(Expr(.identifier(name), line: token.line))
         case .symbol("."):
             let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
             return Expr(.memberAccess(typeName: nil, caseName: caseName), line: token.line)
         case .symbol("("):
             let expression = try parseExpression()
             try expectSymbol(")")
-            return expression
+            return try parsePostfix(expression)
+        case .symbol("["):
+            return try parseDictionaryLiteral(line: token.line)
         default:
             throw TLAError.parse(
                 line: token.line,
                 message: "expected an expression, found \(token.description)"
             )
         }
+    }
+
+    /// Subscript reads after a primary: `balances[from]`. A postfix `!`
+    /// is force unwrap, which a model must not do (it would crash).
+    private mutating func parsePostfix(_ base: Expr) throws(TLAError) -> Expr {
+        var result = base
+        while true {
+            if isSymbol("[") {
+                let line = current.line
+                index += 1
+                let key = try parseExpression()
+                try expectSymbol("]")
+                result = Expr(.index(base: result, key: key), line: line)
+            } else if isSymbol("!") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "force unwrap '!' is not supported; a model must not crash. "
+                        + "Use 'if let' / 'guard let' or '??' instead"
+                )
+            } else {
+                return result
+            }
+        }
+    }
+
+    /// `[.alice: 2, .bob: 2]`, `["alice": 2]`, or `[:]` for empty.
+    /// Array literals are not supported yet and fail here clearly.
+    private mutating func parseDictionaryLiteral(line: Int) throws(TLAError) -> Expr {
+        if isSymbol(":") {
+            index += 1
+            try expectSymbol("]")
+            return Expr(.dictionaryLiteral([]), line: line)
+        }
+        var entries: [DictionaryLiteralEntry] = []
+        while true {
+            let key = try parseExpression()
+            guard isSymbol(":") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "array literals are not supported yet; "
+                        + "only dictionary literals like [.alice: 2] are"
+                )
+            }
+            index += 1
+            let value = try parseExpression()
+            entries.append(DictionaryLiteralEntry(key: key, value: value))
+            if isSymbol(",") {
+                index += 1
+                if isSymbol("]") { break }
+            } else {
+                break
+            }
+        }
+        try expectSymbol("]")
+        return try parsePostfix(Expr(.dictionaryLiteral(entries), line: line))
     }
 }
