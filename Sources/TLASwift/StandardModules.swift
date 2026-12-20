@@ -459,15 +459,6 @@ private func jsonObjectText(entries: [DictionaryEntry]) throws(TLAError) -> Stri
 
 func jsonArrayText(of value: Value) throws(TLAError) -> String {
     switch value {
-    case .dictionary(let entries)
-        where sequenceElements(of: value) == nil
-            && entries.allSatisfy({
-                if case .string = $0.key { return true }
-                return false
-            }):
-        // A record is no array.
-        throw TLAError.evaluation(
-            message: "Cannot convert value: a record is not an array")
     case .array, .set, .dictionary:
         return try jsonText(of: value)
     default:

@@ -45,10 +45,12 @@ struct Slice16Tests {
 
     @Test func natIntStringAreValues() throws {
         try expectHolds(#"Test == Nat = Nat /\ Nat # Int /\ Int = Int /\ STRING = STRING"#)
-        // Slice 22: an overridden value does not order against
-        // other set elements, so {Nat, Int} cannot normalize.
-        try expectCrashes(#"Test == Cardinality({Nat, Nat, Int}) = 2"#)
-        try expectCrashes(#"Test == (CHOOSE s \in {Int, Nat} : TRUE) = Nat"#)
+        // Nat and Int order among themselves (Nat first); an
+        // overridden value mixed with ordinary elements cannot
+        // normalize (Slice 22, corpus nat_in_set_with_enum).
+        try expectHolds(#"Test == Cardinality({Nat, Nat, Int}) = 2"#)
+        try expectHolds(#"Test == (CHOOSE s \in {Int, Nat} : TRUE) = Nat"#)
+        try expectCrashes(#"Test == Cardinality({Nat, {1}}) = 2"#)
         // Slice 22: TLC cannot enumerate the left side of
         // \subseteq, so Nat \subseteq Int is an evaluation
         // failure (corpus expressions/sets/binary), not TRUE.

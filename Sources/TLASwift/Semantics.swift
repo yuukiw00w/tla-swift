@@ -7435,6 +7435,16 @@ private func evaluateBuiltin(
     case "ToJson":
         return .string(try jsonText(of: try finiteArgument(0, name: name)))
     case "ToJsonArray":
+        // A record literal is no array, though the equal
+        // singleton function "a" :> 1 converts as an object.
+        if case .dictionaryLiteral(let entries) = arguments[0].kind,
+           entries.allSatisfy({
+               if case .literal(.string) = $0.key.kind { return true }
+               return false
+           }) {
+            throw TLAError.evaluation(
+                message: "Cannot convert value: a record is not an array")
+        }
         return .string(try jsonArrayText(of: try finiteArgument(0, name: name)))
     case "ToJsonObject":
         return .string(try jsonObjectText(of: try finiteArgument(0, name: name)))
@@ -8336,9 +8346,19 @@ func validateComparableElements(_ elements: [Value]) throws(TLAError) {
     // against other set elements: {Nat, {1}} cannot normalize.
     if elements.count > 1,
        elements.contains(where: { $0.isInfiniteSet }) {
-        throw TLAError.evaluation(
-            message: "Attempted to compare an overridden value "
-                + "with another set element")
+        // Nat, Int and STRING order among themselves ({Int, Nat}
+        // normalizes, Nat first); any other overridden value, or
+        // mixing with ordinary elements, does not.
+        let allNamed = elements.allSatisfy { element in
+            element == .infiniteSet(.nat)
+                || element == .infiniteSet(.int)
+                || element == .infiniteSet(.string)
+        }
+        if !allNamed {
+            throw TLAError.evaluation(
+                message: "Attempted to compare an overridden value "
+                    + "with another set element")
+        }
     }
     let sorted = canonicalSetElements(elements)
     for (left, right) in zip(sorted, sorted.dropFirst()) {
@@ -8379,12 +8399,12 @@ func valuesEqual(_ left: Value, _ right: Value) -> Bool {
         guard leftElements.count == rightElements.count else { return false }
         return zip(leftElements, rightElements).allSatisfy { valuesEqual($0, $1) }
     }
-    // A set literal may reach comparison as an array literal.
+    // Sets compare as sets; a tuple is not a set (<<1>> # {1},
+    // and Cardinality({<<1>>, {1}}) fails to normalize).
     let leftSet: [Value]?
     let rightSet: [Value]?
     switch (left, right) {
-    case (.set(let elements), .set(let other)), (.set(let elements), .array(let other)),
-         (.array(let elements), .set(let other)):
+    case (.set(let elements), .set(let other)):
         leftSet = elements
         rightSet = other
     default:

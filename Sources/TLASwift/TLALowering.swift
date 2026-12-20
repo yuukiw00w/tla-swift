@@ -824,6 +824,7 @@ private struct TLALowering {
             // TLC. State-level builtins (TLCGet, Trace, ...) exempt
             // a body that reads no variable syntactically.
             if let definition = definitions[name],
+               name != "_TLCTrace",
                !readsVariable(definition.body),
                !containsStateBuiltin(definition.body) {
                 throw semanticError(
