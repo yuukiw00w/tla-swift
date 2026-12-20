@@ -122,6 +122,40 @@ macros below stay future frontends over the same IR. Test list:
       macOS (68 tests green on both; account bank-transfer CLI exit 1,
       guarded exit 0)
 
+## Fourth slice: dictionaries and optionals (source frontend)
+
+Test list, from the tla-ts bank transfer in its original shape
+(`balances[from]`) and its `number | null` pending pattern:
+
+- [ ] Dictionary state `var balances: [Account: Int] = [.alice: 2, .bob: 2]`
+      (enum keys; String keys too), read `balances[from]` /
+      `balances[.alice]`, write `balances[from] -= amount` / `= expr`.
+      TLA+ is a function: Init is a record `[alice |-> 2, bob |-> 2]` as
+      tla-ts prints an object, update is `EXCEPT ![from] = ...`. Traces
+      show Swift-like `[.alice: 5, .bob: -1]`
+  - [ ] Key domain is total: an enum-keyed dictionary must initialise
+        every case exactly once; a String-keyed one's domain is its
+        initial keys. Unknown literal keys, and dynamic String keys
+        (whose domain is not a subset), are semantic errors. Deviation
+        from Swift, documented: the model dictionary is total over its
+        key domain, so subscript reads the value type, not an Optional
+        (real Swift would need `balances[from, default: 0] -= amount`)
+  - [ ] Dictionary equality; whole-dictionary assignment. Dictionary
+        parameters are not supported (domain explosion) and error
+        clearly; nested dictionaries likewise for now
+- [ ] Optionals: `var pending: Int? = nil`, assignment `= 3` / `= nil`,
+      `== nil` / `!= nil`, parameter `amount: Int?` ranging over nil
+      plus the Int bounds (tla-ts: a union with null adds null). TLA+
+      nil is the model value `Null`, as in tla-ts, declared
+      `CONSTANTS Null`
+  - [ ] `if let value = pending` / `guard let value = pending else
+        { return }` bind the unwrapped value; `pending ?? 0` coalesces.
+        Force unwrap `!` is a clear error: a model must not crash
+- [ ] Bank transfer in the full tla-ts shape with `balances[from]`:
+      unguarded violates `noOverdraft` with a negative amount, guarded
+      exhausts. Fixed in ExampleTests; earlier examples stay
+- [ ] README / modeling updates; verify on Linux and macOS
+
 ## Future frontends over the same IR (not this slice)
 
 Result-builder DSL: see the next section. Swift Macros are the other
@@ -177,9 +211,11 @@ then implement smallest-first:
       `guard` / early `return` landed in the second slice, `switch` in the
       third
 - [ ] Enums with associated values and raw values (plain enums landed in
-      the third slice), optionals, tuples
-- [ ] Arrays, dictionaries, sets: literals, indexing, mutation, iteration;
-      map to TLA+ sequences / functions / sets
+      the third slice), tuples. Optionals land in the fourth slice
+- [ ] Arrays and sets: literals, indexing, mutation, iteration; map to
+      TLA+ sequences / sets. Dictionaries (total functions over a finite
+      key domain) land in the fourth slice; dictionary parameters and
+      iteration remain
 - [ ] String operations beyond equality and concatenation; interpolation
 - [ ] `/`, `%`, floating point (decide: reject, or map to Reals)
 - [ ] Helper functions (pure, inlined or emitted as TLA+ operators),
