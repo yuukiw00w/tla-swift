@@ -215,6 +215,15 @@ struct AnalyzedModel: Sendable {
     /// `.cfg _RL_REWARD` operator, evaluated per simulated state
     /// under `sched=rl`.
     var rewardName: String?
+    /// An ASSUME-only module: the assumptions were evaluated in
+    /// lowering and there is no state graph to explore (TLC runs
+    /// it as a complete, successful check with no states).
+    var assumeOnly = false
+    /// Whether the spec has a next-state relation. INIT-only and
+    /// ASSUME-only specs have none; deadlock does not apply to
+    /// them under `-dfid` (TLC reports success after the initial
+    /// states).
+    var hasNextRelation = true
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -6661,24 +6670,26 @@ private func evaluateBuiltin(
         }
         return .infiniteSet(.seq(range))
     case "Len":
-        if case .string(let string) = try argument(0) {
+        let lenArgument = try argument(0)
+        if case .string(let string) = lenArgument {
             return .int(string.count)
         }
-        guard let elements = sequenceElements(of: try argument(0)) else {
-            throw TLAError.evaluation(message: "Len of a non-sequence value")
+        guard let elements = sequenceElements(of: lenArgument) else {
+            throw TLAError.evaluation(
+                message: "The argument of Len should be a sequence, "
+                    + "but instead it is:\n" + tlaToString(lenArgument))
         }
         return .int(elements.count)
     case "Head":
-        if case .string(let string) = try argument(0) {
-            guard let first = string.first else {
-                throw TLAError.evaluation(
-                    message: "Head of an empty or non-sequence value")
-            }
-            return .string(String(first))
+        // TLC has no Head for strings (unlike Len/Tail/SubSeq).
+        let headArgument = try argument(0)
+        guard let elements = sequenceElements(of: headArgument) else {
+            throw TLAError.evaluation(
+                message: "Head of an empty or non-sequence value")
         }
-        guard let elements = sequenceElements(of: try argument(0)),
-              let first = elements.first else {
-            throw TLAError.evaluation(message: "Head of an empty or non-sequence value")
+        guard let first = elements.first else {
+            throw TLAError.evaluation(
+                message: "Attempted to apply Head to the empty sequence.")
         }
         return first
     case "Tail":
@@ -6903,11 +6914,15 @@ private func evaluateBuiltin(
     case "TLCSet":
         return try tlcSet(try argument(0), try argument(1))
     case "TLCGetOrDefault":
+        // Only registers are consulted (a nonnegative integer or
+        // an "s:" name); statistic keys and plain strings yield
+        // the default, which TLC evaluates eagerly.
         let key = try argument(0)
-        if let value = registerValue(for: key) {
+        let fallback = try argument(1)
+        if let value = plainRegisterValue(for: key) {
             return value
         }
-        return try argument(1)
+        return fallback
     case "TLCGetAndSet":
         // TLCGetAndSet(key, Op, val, default): stores
         // Op(old, val) (default when unset) and returns old.
@@ -6919,7 +6934,7 @@ private func evaluateBuiltin(
         let update = try operatorArgument(
             arguments[1], arity: 2, operators: operators, line: 0)
         let old: Value
-        if let existing = registerValue(for: key) {
+        if let existing = plainRegisterValue(for: key) {
             old = existing
         } else {
             old = try argument(3)
@@ -6958,13 +6973,17 @@ private func evaluateBuiltin(
         try checkComparable(left, right)
         return .bool(valuesEqual(left, right))
     case "AssertError":
-        guard case .string(let expected) = try argument(0) else {
-            throw TLAError.evaluation(
-                message: "the first argument of AssertError should be a string"
-            )
-        }
         guard arguments.count == 2 else {
             throw TLAError.evaluation(message: "'AssertError' takes 2 arguments")
+        }
+        // TLC requires a literal string node syntactically: a
+        // definition or LET name, or a concatenation, fails even
+        // though it evaluates to a string.
+        guard case .literal(.string(let expected)) = arguments[0].kind else {
+            throw TLAError.evaluation(
+                message: "the first argument of AssertError should be "
+                    + "a literal string"
+            )
         }
         do throws(TLAError) {
             _ = try evaluate(
@@ -6990,7 +7009,12 @@ private func evaluateBuiltin(
         TLCRuntime.shared.storeCache(key: key, value: value)
         return value
     case "TLCFP":
-        return .int(tlcFingerprint(try argument(0)))
+        let value = try argument(0)
+        if let infiniteName = infiniteSetName(in: value) {
+            throw TLAError.evaluation(
+                message: "TLCFP has no fingerprint for \(infiniteName)")
+        }
+        return .int(tlcFingerprint(value))
     case "TLCModelValue":
         guard case .string(let name) = try argument(0) else {
             throw TLAError.evaluation(
@@ -7493,11 +7517,28 @@ private func evaluateBuiltin(
         // condition holds, so an error there still fires.
         let message = try argument(1)
         guard holds else {
-            throw TLAError.evaluation(message: "Assert failed: \(message)")
+            throw TLAError.evaluation(
+                message: "The first argument of Assert evaluated to "
+                    + "FALSE; the second argument was:\n"
+                    + tlaToString(message))
         }
         return .bool(true)
     default:
         throw TLAError.evaluation(message: "unknown function '\(name)'")
+    }
+}
+
+/// The plain register a key names, if set: a nonnegative integer
+/// register or a named ("s:") register. Statistic keys are not
+/// registers for TLCGetOrDefault / TLCGetAndSet.
+func plainRegisterValue(for key: Value) -> Value? {
+    switch key {
+    case .int(let index) where index >= 0:
+        return TLCRuntime.shared.register(index)
+    case .string(let name) where name.hasPrefix("s:"):
+        return TLCRuntime.shared.namedRegister(name)
+    default:
+        return nil
     }
 }
 
@@ -7540,7 +7581,7 @@ func registerValue(for key: Value) -> Value? {
     case .string("queue") where !runtime.simulating:
         return .int(runtime.queueStates)
     case .string("worker"):
-        return .int(1)
+        return .int(runtime.workerID)
     case .string("stats"):
         return runtime.stats()
     case .string("all:named"):
@@ -7609,6 +7650,10 @@ func tlcSet(_ key: Value, _ value: Value) throws(TLAError) -> Value {
         if value == .bool(true) { runtime.exitRequested = true }
     case .string("pause"):
         break
+    case .string(let name) where name.hasPrefix("-D"):
+        // A system property: the value's toString is stored, so a
+        // string keeps its quotes.
+        runtime.defines[String(name.dropFirst(2))] = tlaToString(value)
     default:
         throw TLAError.evaluation(
             message: "the first argument of TLCSet should be a "

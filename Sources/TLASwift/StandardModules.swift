@@ -60,6 +60,9 @@ final class TLCRuntime: @unchecked Sendable {
     /// statistics (`generated`, `distinct`, ...) are undefined
     /// registers, as in TLC; `stats` and `config` still read.
     var simulating = false
+    /// `TLCGet("worker")` / stats.worker: 0 on the main thread
+    /// (ASSUME evaluation, postconditions), 1 in the search.
+    var workerID = 0
     /// `TLCGet("config")`: the run's mode record.
     var configRecord: Value?
     /// `-Dkey=value` system properties for `TLCGet("-Dkey")`.
@@ -95,6 +98,7 @@ final class TLCRuntime: @unchecked Sendable {
         specActions = []
         currentAction = nil
         simulating = false
+        workerID = 0
         configRecord = nil
         defines = [:]
         actionCounts = [:]
@@ -193,7 +197,7 @@ final class TLCRuntime: @unchecked Sendable {
             DictionaryEntry(key: .string("initial"), value: .int(initialStates)),
             DictionaryEntry(key: .string("generated"), value: .int(generatedStates)),
             DictionaryEntry(key: .string("diameter"), value: .int(diameter)),
-            DictionaryEntry(key: .string("worker"), value: .int(1)),
+            DictionaryEntry(key: .string("worker"), value: .int(workerID)),
             // -1 without extended statistics, as in TLC.
             DictionaryEntry(key: .string("retries"), value: .int(-1)),
             DictionaryEntry(key: .string("traces"), value: .int(initialStates)),

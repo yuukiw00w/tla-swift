@@ -147,7 +147,7 @@ while !arguments.isEmpty {
     case "-inv":
         options.runtimeInvariants.append(nextValue("-inv"))
     case "-invlevel":
-        _ = nextInteger("-invlevel")
+        options.invariantLevel = nextInteger("-invlevel")
     case "-lncheck", "-metadir":
         _ = nextValue(argument)
     case "-view", "-difftrace", "-terse", "-nowarning", "-tool",

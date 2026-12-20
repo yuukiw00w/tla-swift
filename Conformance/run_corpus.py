@@ -84,15 +84,23 @@ def parse_metadata(text):
                 items.append(item.strip('"').strip("'"))
                 index += 1
             if key == "correct":
-                # Nested recording: the first exit under correct:
-                # is the outcome held correct where TLC is buggy.
+                # Nested recording, per context: the exit under the
+                # context actually run is the outcome held correct
+                # where TLC is buggy ("all" applies to every run).
+                exits = {}
+                context = "all"
                 while index < len(lines) and (
                         lines[index].startswith("  ") or not lines[index]):
+                    context_match = re.match(
+                        r"^  ([a-z]+):\s*$", lines[index])
                     exit_match = re.match(
                         r"^\s+exit:\s*(-?\d+)", lines[index])
-                    if exit_match and "correct_exit" not in meta:
-                        meta["correct_exit"] = int(exit_match.group(1))
+                    if context_match:
+                        context = context_match.group(1)
+                    elif exit_match and context not in exits:
+                        exits[context] = int(exit_match.group(1))
                     index += 1
+                meta["correct_exits"] = exits
             meta[key] = items
             continue
         if value.startswith("[") and value.endswith("]"):
@@ -174,7 +182,7 @@ def classify(returncode, stdout, stderr):
         if "action property" in stdout:
             # An implied action violation is TLC exit 13.
             return "liveness-violation", states
-        if "postcondition" in stdout:
+        if 'Check: postcondition "' in stdout:
             return "assumption-violation", states
         if "deadlock" in stdout:
             return "deadlock", states
@@ -225,10 +233,11 @@ CORRECT_EXIT_OUTCOMES = {
 }
 
 
-def expected_outcome(meta):
-    if "correct_exit" in meta:
-        return CORRECT_EXIT_OUTCOMES.get(
-            meta["correct_exit"], meta["outcome"])
+def expected_outcome(meta, context="all"):
+    exits = meta.get("correct_exits") or {}
+    exit_code = exits.get(context, exits.get("all"))
+    if exit_code is not None:
+        return CORRECT_EXIT_OUTCOMES.get(exit_code, meta["outcome"])
     return meta["outcome"]
 
 
@@ -302,6 +311,7 @@ def run_one(binary, test, timeout, max_states):
     if not isinstance(config, str):
         config = ""
     source = test["source"]
+    run_context = "all"
     if "expression" in flags:
         contexts = meta.get("contexts") or []
         if isinstance(contexts, str):
@@ -321,6 +331,7 @@ def run_one(binary, test, timeout, max_states):
             return {"actual": "skipped", "category": "harness-context",
                     "message": "no module end line", "states": None}
         source = wrapped
+        run_context = context
         config = EXPRESSION_CONTEXTS[context][1] + config
     module_name = os.path.basename(test["path"])
     with tempfile.TemporaryDirectory() as tmp:
@@ -366,9 +377,10 @@ def run_one(binary, test, timeout, max_states):
     if missing_files:
         return {"actual": actual,
                 "message": f"missing output file {missing_files[0]}",
-                "states": states, "category": "harness-files"}
+                "states": states, "category": "harness-files",
+                "context": run_context}
     return {"actual": actual, "message": message, "states": states,
-            "category": None}
+            "category": None, "context": run_context}
 
 
 def main():
@@ -393,7 +405,7 @@ def main():
     records = []
     for test in tests:
         result = run_one(args.binary, test, args.timeout, args.max_states)
-        expected = expected_outcome(test["meta"])
+        expected = expected_outcome(test["meta"], result.get("context", "all"))
         passed = (result["actual"] in ACCEPTED.get(expected, set())
                   and result["category"] != "harness-files")
         if not passed and result["category"] is None:

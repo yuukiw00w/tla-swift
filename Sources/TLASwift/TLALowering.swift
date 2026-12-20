@@ -326,6 +326,8 @@ private struct TLALowering {
     var specName: String?
     var viewName: String?
     var symmetryPermutations: [Permutation] = []
+    var assumeOnly = false
+    var hasNextRelation = true
 
     var variableNames: Set<String> { Set(module.variables) }
 
@@ -571,6 +573,18 @@ private struct TLALowering {
         var syntheticOperators: [AnalyzedOperator] = []
 
         func addProperty(name: String, body: Expr) throws(TLAError) {
+            // A conjunction of properties is several properties
+            // ([][A]_x /\ [][B]_x, fairness conjuncts, ...), each
+            // classified on its own, as TLC splits them.
+            let conjuncts = try flatten(body, operator: .and)
+            if conjuncts.count > 1 {
+                for (index, conjunct) in conjuncts.enumerated() {
+                    try addProperty(
+                        name: index == 0 ? name : "\(name)!\(index + 1)",
+                        body: conjunct)
+                }
+                return
+            }
             switch try classifyProperty(name: name, body: body) {
             case .temporal(let kind, let predicate, let target):
                 replacedOperators[name] = AnalyzedOperator(
@@ -696,6 +710,16 @@ private struct TLALowering {
                     ".cfg POSTCONDITION '\(name)' is not defined in the module"
                 )
             }
+            // A constant-level postcondition is a config error in
+            // TLC. State-level builtins (TLCGet, Trace, ...) exempt
+            // a body that reads no variable syntactically.
+            if let definition = definitions[name],
+               !readsVariable(definition.body),
+               !containsStateBuiltin(definition.body) {
+                throw semanticError(
+                    "The post condition \(name) cannot be a constant.",
+                    line: definition.line)
+            }
             postconditions.append(name)
         }
 
@@ -761,6 +785,8 @@ private struct TLALowering {
         }
         model.viewName = viewName
         model.symmetryPermutations = symmetryPermutations
+        model.assumeOnly = assumeOnly
+        model.hasNextRelation = hasNextRelation
         return model
     }
 
@@ -1372,6 +1398,43 @@ private struct TLALowering {
         }
     }
 
+    /// Whether an expression mentions a state-level builtin
+    /// (registers, Trace, CounterExample, ...), expanding
+    /// operator definitions. Such a POSTCONDITION is not
+    /// constant-level even when it reads no variable.
+    func containsStateBuiltin(
+        _ expression: Expr, seen: Set<String> = []
+    ) -> Bool {
+        let builtins: Set<String> = [
+            "TLCGet", "TLCSet", "TLCGetOrDefault", "TLCGetAndSet",
+            "Trace", "CounterExample", "ToTrace", "PickSuccessor",
+            "_JsonTrace", "_Possible", "_Counts", "_CheckName",
+            "_Track", "TLCCache",
+        ]
+        switch expression.kind {
+        case .identifier(let name):
+            if builtins.contains(name) { return true }
+            if let definition = definitions[name],
+               !seen.contains(name) {
+                return containsStateBuiltin(
+                    definition.body, seen: seen.union([name]))
+            }
+        case .functionCall(let name, _):
+            if builtins.contains(name) { return true }
+            if let definition = definitions[name],
+               !seen.contains(name),
+               containsStateBuiltin(
+                   definition.body, seen: seen.union([name])) {
+                return true
+            }
+        default:
+            break
+        }
+        return children(of: expression).contains {
+            containsStateBuiltin($0, seen: seen)
+        }
+    }
+
     func containsEnabled(_ expression: Expr) -> Bool {
         if case .enabled = expression.kind { return true }
         return children(of: expression).contains(where: containsEnabled)
@@ -1519,6 +1582,7 @@ private struct TLALowering {
                         ".cfg INIT '\(name)' is not defined")
                 }
                 initName = name
+                hasNextRelation = false
                 return (definition.body, falseExpr)
             }
             if let config, let name = config.nextName {
@@ -1532,6 +1596,8 @@ private struct TLALowering {
             guard let initDefinition = definitions["Init"],
                   let nextDefinition = definitions["Next"] else {
                 if !module.assumptions.isEmpty {
+                    assumeOnly = true
+                    hasNextRelation = false
                     return (trueExpr, falseExpr)
                 }
                 throw semanticError(
@@ -1608,6 +1674,7 @@ private struct TLALowering {
         // A Spec with no box: TLC computes initial states first
         // (none means success with an empty queue), then refuses
         // the missing next-state relation as a config error.
+        if nextExpr == nil { hasNextRelation = false }
         return (initExpr, nextExpr
             ?? Expr(.trap("no-box-spec"), line: specDefinition.line))
     }
@@ -3001,6 +3068,16 @@ private struct TLALowering {
                 in: definition.body, calls: &calls, identifiers: &identifiers
             )
             referenced.formUnion(calls.union(identifiers).subtracting([definition.name]))
+        }
+        // A definition used only by an ASSUME is not an invariant
+        // obligation: re-evaluating it in a state (level 1, a
+        // one-state trace) is not what the ASSUME said.
+        for assumption in module.assumptions {
+            var calls: Set<String> = []
+            var identifiers: Set<String> = []
+            collectNames(
+                in: assumption, calls: &calls, identifiers: &identifiers)
+            referenced.formUnion(calls.union(identifiers))
         }
         var environment = constantValues
         for (name, value) in zip(

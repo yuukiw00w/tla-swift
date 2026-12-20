@@ -424,6 +424,10 @@ public struct CheckOptions: Equatable, Sendable {
     /// `-inv EXPR`: runtime invariants given as TLA+ expressions,
     /// checked like .cfg invariants (TLA+ frontend only).
     public var runtimeInvariants: [String] = []
+    /// `-invlevel N`: fail at the first generated state at level
+    /// N (initial states are level 1), as if an invariant were
+    /// violated there. TLC uses it to probe search depth.
+    public var invariantLevel: Int?
 
     public init() {}
 

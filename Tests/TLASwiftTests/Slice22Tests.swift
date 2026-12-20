@@ -1,0 +1,407 @@
+import Testing
+@testable import TLASwift
+
+/// Twenty-second slice: the corpus batch grows to every eligible
+/// test in expressions/standard/checker (3280; the 6000 limit is
+/// above the eligible count), 94.5% at the start. First: checker
+/// mode verdict semantics (-continue / -dfid / -invlevel),
+/// ASSUME-context handling, and TLCExt/TLCGet edges.
+struct Slice22Tests {
+    private func checkModule(
+        _ body: String, config: String = "INIT Init\nNEXT Next\n",
+        extends: String = "Naturals, TLC",
+        checkDeadlock: Bool = false, options: CheckOptions = CheckOptions(),
+        modules: [String: String] = [:]
+    ) throws -> CheckResult {
+        try checkTLA(
+            source: """
+                ---- MODULE CorpusCase ----
+                EXTENDS \(extends)
+                \(body)
+                ====
+                """,
+            config: config, checkDeadlock: checkDeadlock,
+            options: options, modules: modules
+        )
+    }
+
+    private func expectHolds(
+        _ test: String, extends: String = "Naturals, TLC, TLCExt",
+        modules: [String: String] = [:]
+    ) throws {
+        let result = try checkTLA(
+            source: """
+                ---- MODULE CorpusCase ----
+                EXTENDS \(extends)
+                \(test)
+                VARIABLE conformance_state
+                Init == conformance_state = TRUE
+                Next == UNCHANGED conformance_state
+                Inv == conformance_state /\\ Test
+                ====
+                """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            modules: modules
+        )
+        #expect(result == .noViolationExhausted(exploredStates: 1),
+                "\(test) gave \(result)")
+    }
+
+    private func expectCrashes(
+        _ test: String, extends: String = "Naturals, TLC, TLCExt",
+        modules: [String: String] = [:]
+    ) throws {
+        let result = try checkTLA(
+            source: """
+                ---- MODULE CorpusCase ----
+                EXTENDS \(extends)
+                \(test)
+                VARIABLE conformance_state
+                Init == conformance_state = TRUE
+                Next == UNCHANGED conformance_state
+                Inv == conformance_state /\\ Test
+                ====
+                """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            modules: modules
+        )
+        #expect(result.isCrash, "\(test) gave \(result)")
+    }
+
+    // MARK: -continue / -dfid / -invlevel
+
+    @Test func continueStopsAtInvariantCrash() throws {
+        var options = CheckOptions()
+        options.continueAfterViolation = true
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x + 1
+            Inv == 1 \\div (1 - x) >= 0
+            """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            options: options
+        )
+        #expect(result.isCrash, "\(result)")
+        #expect(result.exploredStates == 2, "\(result)")
+    }
+
+    @Test func continueLivenessFailureWinsOverRecordedViolation() throws {
+        var options = CheckOptions()
+        options.continueAfterViolation = true
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = IF x < 2 THEN x + 1 ELSE x
+            Spec == Init /\\ [][Next]_x
+            Inv == x = 0
+            Prop == <>(x = 5)
+            """,
+            config: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
+            options: options
+        )
+        guard case .temporalViolated = result else {
+            Issue.record("expected temporal violation, got \(result)")
+            return
+        }
+    }
+
+    @Test func continueFalsePostconditionWinsOverRecordedViolation() throws {
+        var options = CheckOptions()
+        options.continueAfterViolation = true
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = IF x < 2 THEN x + 1 ELSE x
+            Inv == x = 0
+            Post == TLCGet("level") = 1
+            """,
+            config: """
+                INIT Init
+                NEXT Next
+                INVARIANT Inv
+                POSTCONDITION Post
+                """,
+            options: options
+        )
+        guard case .postconditionViolated = result else {
+            Issue.record("expected postcondition violation, got \(result)")
+            return
+        }
+    }
+
+    @Test func dfidReachingLimitIsSuccessNotBound() throws {
+        var options = CheckOptions()
+        options.depthFirstDepth = 3
+        let exact = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = IF x < 2 THEN x + 1 ELSE x
+            """,
+            options: options
+        )
+        #expect(exact == .noViolationExhausted(exploredStates: 3),
+                "\(exact)")
+        let cut = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x + 1
+            """,
+            options: options
+        )
+        #expect(cut == .noViolationExhausted(exploredStates: 3),
+                "\(cut)")
+    }
+
+    @Test func dfidOneIsRejected() throws {
+        var options = CheckOptions()
+        options.depthFirstDepth = 1
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == x = 0
+                Next == x' = (x + 1) % 3
+                """,
+                options: options
+            )
+        }
+    }
+
+    @Test func dfidRefusesLivenessProperty() throws {
+        var options = CheckOptions()
+        options.depthFirstDepth = 10
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == x = 0
+                Next == x' = IF x < 2 THEN x + 1 ELSE x
+                Spec == Init /\\ [][Next]_x
+                Prop == <>(x = 2)
+                """,
+                config: "SPECIFICATION Spec\nPROPERTY Prop\n",
+                options: options
+            )
+        }
+    }
+
+    @Test func dfidImpliedActionErrorIsActionViolation() throws {
+        var options = CheckOptions()
+        options.depthFirstDepth = 10
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = x + 1
+            Prop == [][1 \\div (1 - x') >= 0]_x
+            """,
+            config: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            options: options
+        )
+        guard case .actionViolated = result else {
+            Issue.record("expected action violation, got \(result)")
+            return
+        }
+    }
+
+    @Test func impliedActionConjunctionSplits() throws {
+        var options = CheckOptions()
+        options.depthFirstDepth = 10
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = IF x < 2 THEN x + 1 ELSE x
+            Prop == [][x' = x + 1]_x /\\ [][x' < 2]_x
+            """,
+            config: "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            options: options
+        )
+        guard case .actionViolated = result else {
+            Issue.record("expected action violation, got \(result)")
+            return
+        }
+    }
+
+    @Test func dfidInitOnlyIsSuccess() throws {
+        var options = CheckOptions()
+        options.depthFirstDepth = 10
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            """,
+            config: "INIT Init\n",
+            checkDeadlock: true,
+            options: options
+        )
+        #expect(result == .noViolationExhausted(exploredStates: 1),
+                "\(result)")
+    }
+
+    @Test func invlevelFailsAtFirstStateAtLevel() throws {
+        var options = CheckOptions()
+        options.invariantLevel = 2
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == x' = (x + 1) % 3
+            """,
+            options: options
+        )
+        guard case .violated(let violation) = result else {
+            Issue.record("expected violation, got \(result)")
+            return
+        }
+        #expect(violation.trace.count == 2, "\(result)")
+    }
+
+    // MARK: ASSUME-only modules
+
+    @Test func assumeOnlyModuleSucceedsWithoutDeadlock() throws {
+        let result = try checkModule(
+            """
+            Test == TLCGet("level") = 0
+            ASSUME Test
+            """,
+            config: "",
+            checkDeadlock: true
+        )
+        #expect(result == .noViolationExhausted(exploredStates: 0),
+                "\(result)")
+    }
+
+    @Test func assumeReferencedDefinitionIsNotAnInvariant() throws {
+        // With a real spec present, a definition used only by an
+        // ASSUME must not be inferred as an invariant (it would be
+        // re-evaluated at level 1 and fail).
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Test == TLCGet("level") = 0
+            ASSUME Test
+            Init == x = 0
+            Next == x' = x
+            Spec == Init /\\ [][Next]_x
+            """,
+            config: "",
+            checkDeadlock: true
+        )
+        #expect(result == .noViolationExhausted(exploredStates: 1),
+                "\(result)")
+    }
+
+    @Test func assumeStatsWorkerIsZero() throws {
+        let result = try checkModule(
+            """
+            Test == TLCGet("stats").worker = 0
+                /\\ TLCGet("stats").distinct = 0
+            ASSUME Test
+            """,
+            config: ""
+        )
+        #expect(result == .noViolationExhausted(exploredStates: 0),
+                "\(result)")
+    }
+
+    // MARK: AssertError / messages / registers
+
+    @Test func assertErrorRequiresLiteralString() throws {
+        try expectCrashes(
+            """
+            Msg == "The second argument of \\\\div is 0."
+            Test == ~AssertError(Msg, 1 \\div 0)
+            """
+        )
+        try expectCrashes(
+            """
+            Test == ~AssertError(
+                "The second argument of \\\\div is 0." \\o "", 1 \\div 0)
+            """
+        )
+        try expectHolds(
+            """
+            Test == AssertError(
+                "The second argument of \\\\div is 0.", 1 \\div 0)
+            """
+        )
+    }
+
+    @Test func assertErrorExactMessages() throws {
+        try expectHolds(
+            """
+            Test == AssertError("The first argument of Assert evaluated to FALSE; the second argument was:\\n\\"m\\"", Assert(FALSE, "m"))
+            """
+        )
+        try expectHolds(
+            """
+            Test == AssertError(
+                "Attempted to apply Head to the empty sequence.",
+                Head(<<>>))
+            """,
+            extends: "Sequences, TLC, TLCExt"
+        )
+        try expectHolds(
+            """
+            Test == AssertError("The argument of Len should be a sequence, but instead it is:\\n3", Len(3))
+            """,
+            extends: "Sequences, TLC, TLCExt"
+        )
+    }
+
+    @Test func tlcSetSystemProperty() throws {
+        try expectHolds(
+            """
+            Test == TLCSet("-Dname", 1) /\\ TLCGet("-Dname") = "1"
+            """
+        )
+        try expectHolds(
+            """
+            Test == TLCSet("-Dname", "v")
+                /\\ TLCGet("-Dname") = "\\"v\\""
+            """
+        )
+        try expectHolds(
+            """
+            Test == TLCSet("-Dname", <<1, 2>>)
+                /\\ TLCGet("-Dname") = "<<1, 2>>"
+            """
+        )
+    }
+
+    @Test func tlcFpInfiniteSetFails() throws {
+        try expectCrashes("Test == TLCFP(Nat) = TLCFP(Nat)")
+    }
+
+    @Test func getOrDefaultOnlyConsultsRegisters() throws {
+        try expectHolds(
+            """
+            Test == TLCGetOrDefault("level", "d") = "d"
+                /\\ TLCGetOrDefault("s:unset", "d") = "d"
+                /\\ TLCSet("s:set", 7)
+                /\\ TLCGetOrDefault("s:set", "d") = 7
+            """
+        )
+    }
+
+    @Test func constantPostconditionRejected() throws {
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                Post == TRUE
+                """,
+                config: "INIT Init\nNEXT Next\nPOSTCONDITION Post\n"
+            )
+        }
+    }
+}

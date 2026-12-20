@@ -117,8 +117,30 @@ func runCheck(
     let runtime = TLCRuntime.shared
     runtime.specVariables = model.variables.map(\.name)
     runtime.specActions = model.actions.map(\.name)
-    runtime.defines = options.defines
+    // CLI -D values seed the properties; one set by the model
+    // during ASSUME evaluation wins for the same key.
+    runtime.defines = options.defines.merging(runtime.defines) { $1 }
     runtime.simulating = options.simulation != nil
+    runtime.workerID = 1
+    if let depth = options.depthFirstDepth {
+        guard depth >= 2 else {
+            throw TLAError.semantic(
+                line: nil,
+                message: "-dfid \(depth) enters no iteration "
+                    + "(TLC exits 255); the depth must be at least 2")
+        }
+        guard model.temporalProperties.isEmpty else {
+            throw TLAError.semantic(
+                line: nil,
+                message: "-dfid does not support liveness properties")
+        }
+    }
+    if model.assumeOnly, options.simulation == nil {
+        return evaluatePostconditions(
+            model: model,
+            result: .noViolationExhausted(exploredStates: 0),
+            continueAfterViolation: options.continueAfterViolation)
+    }
     runtime.coverage = options.coverage
     let effectiveDeadlock = options.deadlockChecking ?? checkDeadlock
     runtime.configRecord = configRecord(
@@ -136,7 +158,9 @@ func runCheck(
             checkDeadlock: effectiveDeadlock, options: options
         )
     }
-    return evaluatePostconditions(model: model, result: result)
+    return evaluatePostconditions(
+        model: model, result: result,
+        continueAfterViolation: options.continueAfterViolation)
 }
 
 /// `TLCGet("config")`: the run's configuration record, with TLC's
@@ -186,10 +210,12 @@ func configRecord(options: CheckOptions, deadlock: Bool = true) -> Value {
 /// when the search itself found nothing worse, and `CounterExample`
 /// / registers / statistics describe the finished run. Level is 0.
 private func evaluatePostconditions(
-    model: AnalyzedModel, result: CheckResult
+    model: AnalyzedModel, result: CheckResult,
+    continueAfterViolation: Bool = false
 ) -> CheckResult {
     let runtime = TLCRuntime.shared
     runtime.level = 0
+    runtime.workerID = 0
     runtime.trace = []
     runtime.successorSeen = false
     let trace: [TraceStep]
@@ -241,6 +267,14 @@ private func evaluatePostconditions(
                 switch result {
                 case .noViolationExhausted, .noViolationWithinBound,
                      .temporalUndecidedWithinBound:
+                    return .postconditionViolated(PostconditionViolation(
+                        name: name,
+                        exploredStates: result.exploredStates
+                    ))
+                case .violated where continueAfterViolation,
+                     .actionViolated where continueAfterViolation:
+                    // Under -continue TLC records no violation, so
+                    // a false postcondition alone sets the outcome.
                     return .postconditionViolated(PostconditionViolation(
                         name: name,
                         exploredStates: result.exploredStates
@@ -416,7 +450,9 @@ private func runCheckSearch(
     /// The outcome to return now, or nil to keep searching under
     /// `-continue` (the outcome is recorded for the end).
     func report(_ result: CheckResult) -> CheckResult? {
-        if options.continueAfterViolation {
+        // -continue continues past violations, not evaluation
+        // errors: a crash stops the search, as in TLC.
+        if options.continueAfterViolation, !result.isCrash {
             record(result)
             return nil
         }
@@ -511,6 +547,13 @@ private func runCheckSearch(
                trace: initialTrace,
                exploredStates: graph.states.count + 1,
                isProperty: invariant.isProperty
+           ))) { return outcome }
+        if options.invariantLevel == 1,
+           let outcome = report(.violated(Violation(
+               invariant: "-invlevel",
+               trace: initialTrace,
+               exploredStates: graph.states.count + 1,
+               isProperty: false
            ))) { return outcome }
         let initialConstraint = constraintHolds(in: initialState)
         if let crash = initialConstraint.crash {
@@ -684,6 +727,14 @@ private func runCheckSearch(
                                exploredStates: graph.states.count + 1,
                                isProperty: invariant.isProperty
                            ))) { return outcome }
+                        if options.invariantLevel
+                            == graph.depths[frontier] + 2,
+                           let outcome = report(.violated(Violation(
+                               invariant: "-invlevel",
+                               trace: traceToSuccessor(),
+                               exploredStates: graph.states.count + 1,
+                               isProperty: false
+                           ))) { return outcome }
                         trackPossible(in: successor)
                     }
                     // State constraints evaluate before action
@@ -748,12 +799,25 @@ private func runCheckSearch(
                                 named: name, kind: "action property",
                                 before: state, after: successor
                             )
-                            if let crash = result.crash,
-                               let outcome = report(.crashed(Crash(
-                                   message: crash,
-                                   trace: traceToSuccessor(),
-                                   exploredStates: graph.states.count
-                               ))) { return outcome }
+                            if let crash = result.crash {
+                                // Under -dfid an implied-action
+                                // error reports as the action
+                                // property failure (TLC exit 13).
+                                let outcome: CheckResult =
+                                    options.depthFirstDepth != nil
+                                    ? .actionViolated(ActionViolation(
+                                        property: name,
+                                        trace: traceToSuccessor(),
+                                        exploredStates: graph.states.count
+                                            + (isNewIdentity ? 1 : 0)))
+                                    : .crashed(Crash(
+                                        message: crash,
+                                        trace: traceToSuccessor(),
+                                        exploredStates: graph.states.count))
+                                if let reported = report(outcome) {
+                                    return reported
+                                }
+                            }
                             if result.crash != nil { break }
                             if !result.holds {
                                 if let outcome = report(
@@ -812,16 +876,14 @@ private func runCheckSearch(
                 }
             }
             if checkDeadlock, firstDeadlock == nil,
-               expandable[frontier], !graph.hasEnabledAction[frontier] {
+               expandable[frontier], !graph.hasEnabledAction[frontier],
+               model.hasNextRelation || options.depthFirstDepth == nil {
                 firstDeadlock = frontier
             }
         }
         frontier += 1
     }
 
-    if let recorded {
-        return withExploredStates(recorded, graph.states.count)
-    }
     if checkDeadlock, let firstDeadlock {
         return .deadlocked(Deadlock(
             trace: graph.traceSteps(to: firstDeadlock, model: model),
@@ -836,24 +898,19 @@ private func runCheckSearch(
             exploredStates: graph.states.count
         ))
     }
-    if let depthLimit = options.depthFirstDepth,
-       graph.depths.contains(where: { $0 >= depthLimit - 1 }) {
-        // A bounded depth-first search that reached its level
-        // limit is not a proof, and liveness over a partial graph
-        // is undecided. One that exhausted the graph above the
-        // limit falls through to the exhaustive verdict.
-        if !model.temporalProperties.isEmpty {
-            return .temporalUndecidedWithinBound(
-                exploredStates: graph.states.count,
-                bound: maxStates,
-                properties: model.temporalProperties.map(\.name)
-            )
-        }
-        return .noViolationWithinBound(
-            exploredStates: graph.states.count, bound: maxStates)
-    }
+    // -dfid reaching its level limit is a successful run in TLC
+    // (exit 0, with or without levels remaining), not a bound
+    // report; liveness properties were refused up front.
     if let temporal = checkTemporalProperties(model: model, graph: graph) {
         return temporal
+    }
+    // Under -continue the recorded violation is only a fallback:
+    // TLC records none, so a deadlock, unwitnessed _POSSIBLE, or
+    // liveness failure above sets the outcome instead. (The
+    // deviation kept: with nothing else failing, the recorded
+    // violation is reported where TLC exits 0.)
+    if let recorded {
+        return withExploredStates(recorded, graph.states.count)
     }
     return .noViolationExhausted(exploredStates: graph.states.count)
 }
