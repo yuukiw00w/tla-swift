@@ -438,3 +438,67 @@ The generated TLA+ does not encode the trap: `Tail(<<>>)` and
 `queue[1]` on an empty sequence are errors in TLC too, so the module
 and the checker agree that the model is wrong there, and the checker
 reports it first with a Swift-level message and trace.
+
+## Temporal properties, fairness, constraints, deadlock
+
+Tags are doc comments, the Swift spelling of tla-ts's JSDoc tags:
+`/// @eventually` immediately above the declaration it annotates
+(block doc comments work too). The attribute spelling is left to the
+macros frontend, where `@Fair` can be checked by the compiler. An
+unknown tag, a tag in the wrong place, or a tag detached from its
+declaration by a blank line is a semantic error: a typo must not
+silently become prose. Ordinary `//` comments are always prose.
+
+- `@eventually`, `@alwaysEventually`, `@eventuallyAlways`, and
+  `@leadsTo other` annotate a Bool predicate without parameters (a
+  function or a computed property). The predicate is an operator in
+  the IR and in TLA+ (`finishes == status = "done"`); the property is
+  a separate definition over it (`finishesProperty == <>finishes`,
+  `[]<>P`, `<>[]P`, `P ~> Q`). It is not also an invariant. The
+  `@leadsTo` target is another parameterless Bool predicate — a
+  computed property is the spelling for a predicate that is neither
+  an invariant nor a property of its own, where tla-ts uses a
+  non-exported helper.
+- `@fair` / `@strongFair` annotate an action and become
+  `WF_vars` / `SF_vars` conjuncts in `Spec`. Fairness is per argument
+  instance, as tla-ts prints it
+  (`\A amount \in -3..3 : WF_vars(deposit(amount))`): each call shape
+  is fair on its own, so `set(to: 2)` cannot be skipped forever while
+  it stays enabled. Only steps that change a variable count as
+  enabled or taken, as in `WF_vars` / `SF_vars` — an action that
+  assigns a variable its current value is a stuttering step and
+  fairness does not force progress through it.
+- `@constraint` annotates a Bool predicate and cuts the search, as
+  in tla-ts: a state where it is false is not explored and
+  invariants are not checked there, so a bug past the constraint is
+  outside the search. The initial state is explored and checked even
+  if the constraint fails there, but the search does not go past it.
+  In TLA+ it is recorded as a `\* CONSTRAINT name` comment: in TLC it
+  is a `.cfg` entry, and `.cfg` support is a later slice. Combining
+  `@constraint` with liveness cuts executions at the boundary, which
+  can make a property pass vacuously; that is the model's promise to
+  keep, as it is in TLC.
+- Deadlock — a state where no action can run — is not reported by
+  default, matching tla-ts for a source file (`-checkDeadlock` opts
+  in; the API is `checkDeadlock: true`). A job that reaches `done`
+  terminates intentionally and relies on that default; there is no
+  separate "allowed to stop" marker to write. A state whose only
+  successors are cut by a constraint is not a deadlock: the action
+  is still enabled in the model. The CLI exit code for deadlock and
+  for a temporal violation is 1, in this CLI's small exit-code
+  scheme; tla-ts/TLC's distinct codes (11 deadlock, 13 liveness) are
+  a CLI-parity TODO item.
+
+Checking is over the explored graph, stuttering included: an
+execution may stay in one state forever unless fairness rules that
+out. A violated property returns a lasso — a prefix trace, then
+`Back to state N` with the loop-closing call, or a `Stuttering`
+step. The choice among counterexamples is search order, not
+semantics (for the stalled job, tla-ts reports stuttering in
+`running`; tla-swift reports the shorter stuttering in `queued`).
+Order of reporting is fixed: an invariant violation or crash found
+during the search first, then deadlock (when asked for, as tla-ts
+reports it before liveness), then temporal properties in tag order.
+If the state bound cuts the search off, liveness is undecided —
+reported as its own result case, never as a proof — because a
+partial graph says nothing about whole executions.

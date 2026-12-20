@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: sixth vertical slice.** This is the beginning of a port, not a
+> **Status: seventh vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -100,22 +100,66 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 ## CLI
 
 ```shell
-swift run tla [--max-states N] <file.swift>
+swift run tla [--max-states N] [-checkDeadlock] <file.swift>
 swift run tla --help
 ```
 
 | Exit code | Meaning |
 |---|---|
-| 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound |
-| 1 | An invariant is violated, or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed |
+| 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound (a temporal property left undecided by the bound says so) |
+| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed |
 | 2 | Usage, file, parse, or semantic error |
 
 The checker is **bounded**: it explores at most `--max-states` distinct
 states (default 10000). If the bound cuts the search off, the output says so
 explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
-Unlike tla-ts, there is no TLC/TLAPM reimplementation yet, so `.tla` input,
-temporal properties, liveness, and proofs are not supported.
+Unlike tla-ts, there is no TLC/TLAPM reimplementation yet, so `.tla` input
+and proofs are not supported. Temporal properties and liveness are
+checked over the explored state graph (see below).
+
+## Temporal properties
+
+Tags in doc comments, mirroring tla-ts's JSDoc tags, state rules about
+the future. A tag sits immediately above the declaration it annotates;
+an unknown or misplaced tag is a semantic error, so a typo cannot
+silently become prose.
+
+```swift
+/// @fair
+func finish() { ... }
+
+/// @eventually
+func finishes() -> Bool { status == .done }
+```
+
+- `@eventually`, `@alwaysEventually` (`[]<>P`), `@eventuallyAlways`
+  (`<>[]P`), and `@leadsTo other` (`P ~> other`) on a Bool predicate
+  without parameters (a function or a computed property). The
+  predicate is not also an invariant.
+- `@fair` (weak) and `@strongFair` (strong) on an action: runs that
+  could call the action forever but never do are ignored. Fairness is
+  per argument instance, as tla-ts prints it
+  (`\A amount \in -3..3 : WF_vars(deposit(amount))`), and only steps
+  that change a variable count, as in `WF_vars` / `SF_vars`.
+- `@constraint` on a Bool predicate cuts the search: states where it
+  is false are not explored, and invariants are not checked there.
+
+A violation is a lasso: a prefix trace, then `Back to state N` for a
+loop or a `Stuttering` step for a run that stalls. If the
+`--max-states` bound cuts the search off, liveness is reported
+undecided rather than proved. Safety comes first: an invariant
+violation or a crash found during the search is reported before
+deadlock or liveness.
+
+Deadlock (a state where no action can run) is not reported by
+default, as in tla-ts for a source file: a job that reaches `done`
+terminates intentionally. Pass `-checkDeadlock` to make it fail.
+
+Examples: `Examples/job.swift` stalls without fairness,
+`Examples/job-fair.swift` finishes, `Examples/flap.swift` needs the
+strong fairness of `Examples/flap-strong-fair.swift`, and
+`Examples/signal.swift` repeats but never settles.
 
 ## Supported Swift subset
 
@@ -187,6 +231,8 @@ temporal properties, liveness, and proofs are not supported.
   `where` clauses, and value-binding patterns are clear errors.
 - Invariants: `func small() -> Bool { count < 3 }` (local bindings plus
   one returned expression, with or without `return`).
+- Temporal tags in doc comments (`/// @eventually` and friends; see
+  "Temporal properties" above). Ordinary comments are prose.
 - Locals: `let fee = amount + 1` and `var running = amount` inside
   actions, invariants, helpers, and computed properties, with normal
   sequential semantics. A local must not shadow a top-level name, a
@@ -221,7 +267,8 @@ Not supported yet (each is a clear parse or semantic error, and a TODO
 item): `while` loops and dynamic-array iteration, enum raw /
 associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
-imports, `/` and `%`, string interpolation, temporal property tags,
+imports, `/` and `%`, string interpolation, the remaining tla-ts tags
+(`@always`, `@actionConstraint`, `@view`, `@symmetric`, `@refines`),
 checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,
 not the Swift type checker.
@@ -238,10 +285,16 @@ switch result {
 case .violated(let violation):
     print(violation.invariant, violation.actions) // e.g. "small", ["increment", ...]
     // Parameterised actions appear as calls: "transfer(amount: -3)"
+case .temporalViolated(let violation):
+    print(violation.property, violation.actions, violation.loopBackToState as Any)
+case .deadlocked(let deadlock):
+    print("deadlock", deadlock.actions) // only with checkDeadlock: true
 case .crashed(let crash):
     print(crash.message, crash.actions) // a trap, with the trace to it
 case .noViolationWithinBound(let explored, let bound):
     print("no violation within \(bound) states (\(explored) explored)")
+case .temporalUndecidedWithinBound(let explored, let bound, let properties):
+    print("liveness undecided within \(bound) states: \(properties)")
 case .noViolationExhausted(let explored):
     print("invariants hold; \(explored) states explored")
 }

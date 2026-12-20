@@ -248,6 +248,55 @@ struct spelling of the counter). Decisions recorded up front:
       Linux and macOS (121 tests green on both; struct-counter CLI
       exit 1)
 
+## Seventh slice: temporal properties and liveness
+
+Test list, from the tla-ts temporal-properties doc (the job, the
+flapping server, the signal). Decisions recorded up front:
+
+- Tags are doc comments (`/// @eventually`) immediately above the
+  declaration, mirroring tla-ts's JSDoc tags; the attribute spelling
+  belongs to the macros frontend. Unknown, misplaced, or detached
+  tags are semantic errors. The remaining tla-ts tags (`@always`,
+  `@actionConstraint`, `@view`, `@symmetric`, `@refines`) error as
+  not supported yet.
+- Fairness is per argument instance, as tla-ts prints it, and only
+  variable-changing steps count as enabled/taken (`WF_vars`).
+- Deadlock follows tla-ts for a source file: not reported by
+  default, `-checkDeadlock` / `checkDeadlock: true` opts in, so
+  intentional termination needs no marker. Reporting order: safety
+  (invariant/crash) during the search, then deadlock, then temporal
+  properties in tag order. CLI exit code 1 for both, in this CLI's
+  small scheme; TLC's distinct codes are a CLI-parity item below.
+- A bound that cuts the search off leaves liveness undecided, as its
+  own result case, never a proof.
+
+- [x] `@eventually` / `@alwaysEventually` / `@eventuallyAlways` /
+      `@leadsTo other` on a parameterless Bool predicate (function or
+      computed property); `@fair` / `@strongFair` on an action;
+      `@constraint` cuts the search (initial state explored, not
+      expanded past a failing constraint)
+- [x] Liveness over the explored graph with stuttering: fair-cycle
+      detection by SCC pruning (strong fairness removes enabled
+      nodes taken nowhere in the component; weak fairness removes a
+      component enabled everywhere and taken nowhere), lasso traces
+      (`Back to state N`, or `Stuttering`)
+- [x] Triangulation: job stalls / fair job finishes / one fair
+      action still stalls; flap weak-fair violates, strong-fair
+      passes; signal repeats but never settles; leadsTo both ways;
+      fairness ignores no-change steps; fairness is per argument
+      instance; constraint boundary is not a deadlock
+- [x] Deadlock detection behind `-checkDeadlock`, with the trace;
+      temporal-undecided result when the bound cuts the search
+- [x] TLA+ generation: `WF_vars` / `SF_vars` in `Spec` (quantified
+      per argument), `<>P` / `[]<>P` / `<>[]P` / `P ~> Q` property
+      definitions, `@constraint` as a `\* CONSTRAINT` comment until
+      `.cfg` support lands
+- [x] Examples: job / job-fair, flap / flap-strong-fair, signal,
+      fixed in ExampleTests; README / modeling updates; verify on
+      Linux and macOS (156 tests green on both; job/flap/signal CLI
+      exit 1, fair twins exit 0, `-checkDeadlock` on job-fair exit 1)
+
+
 ## Future frontends over the same IR (not this slice)
 
 Result-builder DSL: see the next section. Swift Macros are the other
@@ -339,10 +388,12 @@ then implement smallest-first:
 
 ## Temporal properties
 
-- [ ] Tag syntax in comments or attributes, mirroring tla-ts tags such as
-      `@always`, `@eventually`, `@fair` (decide Swift spelling first)
-- [ ] Safety vs. liveness distinction in results and CLI output
-- [ ] Fairness assumptions (weak / strong) in `Spec`
+- [x] Tag syntax: doc comments mirroring tla-ts tags (seventh slice);
+      attribute spelling belongs to the macros frontend
+- [x] Safety vs. liveness distinction in results and CLI output
+- [x] Fairness assumptions (weak / strong) in `Spec`
+- [ ] The remaining tla-ts tags: `@always` (action properties),
+      `@actionConstraint`, `@view`, `@symmetric`, `@refines`
 
 ## TLA+ parser (SANY equivalent)
 
@@ -353,9 +404,10 @@ then implement smallest-first:
 
 ## Model checker (TLC equivalent)
 
-- [ ] Deadlock detection and reporting
-- [ ] Liveness checking (temporal properties, fairness, SCC / tableau)
-- [ ] Symmetry reduction, view, action constraints, state constraints
+- [x] Deadlock detection and reporting (opt-in, as in tla-ts)
+- [x] Liveness checking (temporal properties, fairness, SCC pruning)
+- [ ] Symmetry reduction, view, action constraints; state
+      constraints landed as `@constraint` in the seventh slice
 - [ ] Fingerprinting and memory-efficient state storage; disk-backed queue
 - [ ] Parallel checking across workers with deterministic results
 - [ ] Counterexample traces in TLC format; trace exploration / replay
