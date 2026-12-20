@@ -315,13 +315,17 @@ Check: no violation; state space exhausted (explored 9 states)
 two-phase commit. The parser covers the module shape tla-swift
 generates plus typical hand-written specs: `EXTENDS` of Integers /
 Naturals / Sequences / FiniteSets / TLC, constants and variables,
-operators with arguments, sets, ranges, tuples, records, functions,
-`EXCEPT`, `IF` / `CASE` / `LET`, quantifiers and `CHOOSE`, bullet
-lists, prime, `UNCHANGED`, and temporal `[]` / `<>` / `~>` with
-`WF_vars` / `SF_vars` fairness. Standard operators (`Len`, `Head`,
-`Tail`, `Append`, `SubSeq`, `Cardinality`, `BOOLEAN`, `Nat` / `Int` /
-`STRING` / `Seq(S)` membership) are built in; enumerating an infinite
-set is a clear error.
+operators with arguments (including operator parameters `f(_)` and
+`LAMBDA`), sets, ranges, tuples, records, functions, `EXCEPT`,
+`IF` / `CASE` / `LET`, quantifiers and `CHOOSE` (tuple binders
+`<<a, b>> \in S` included), bullet lists, prime, `UNCHANGED`, and
+temporal `[]` / `<>` / `~>` with `WF_vars` / `SF_vars` fairness.
+Standard operators (`Len`, `Head`, `Tail`, `Append`, `SubSeq`,
+`SelectSeq`, `SortSeq`, `Cardinality`, `IsFiniteSet`, `ToString`,
+`Permutations`, `:>`, `@@`, `BOOLEAN`, `Nat` / `Int` / `STRING` /
+`Seq(S)` membership) are built in; membership, inclusion, and
+cardinality of infinite or structured sets are decided without
+enumerating them, and enumerating an infinite set is a clear error.
 
 Transitions are constructed from the generated / typical shape: `Next`
 as a disjunction of actions, each a conjunction of guards, primed
@@ -357,7 +361,13 @@ distinct-state counts exactly (282,251 / 128,889 / 44,044, no
 violations), at roughly one to two orders of magnitude more wall
 time than TLA-ts reports on its hardware. Small variants pin their
 counts in the regular test run; the full models are opt-in
-(`TLA_CONFORMANCE_FULL=1 swift test --filter Conformance`).
+(`TLA_CONFORMANCE_FULL=1 swift test --filter Conformance`). Against
+tla-ts's wider conformance corpus (not vendored; the harness in
+[Conformance/run_corpus.py](Conformance/run_corpus.py) takes an
+external checkout), a 900-test batch over expressions / standard /
+checker currently matches the declared outcome on 406 tests
+(45.1%); the ranked gaps are recorded in
+[Conformance/README.md](Conformance/README.md).
 
 ## API
 

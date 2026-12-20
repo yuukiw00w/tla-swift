@@ -394,6 +394,47 @@ TODO items below.
       Tailscale on 2026-12-20 late evening; sync and `swift test`
       plus the .tla CLI check still owed)
 
+
+## Eleventh slice: conformance corpus expansion
+
+The corpus is tla-ts's `packages/conformance/test/tlc` (~60k files;
+each declares its expected outcome in a header comment and records
+TLC's exit/transcript). Decision: do not vendor it. The harness
+takes an external checkout path, the regular test run keeps small
+derived cases, and batches are opt-in.
+
+- [x] Harness `Conformance/run_corpus.py`: stride-sampled batch over
+      chosen directories, expression tests in the invariant context,
+      deadlock on as in TLC, results classified (match / unsupported
+      feature / parser-or-semantic gap / verdict difference /
+      timeout / harness skip) with failure signatures; `--json` for
+      per-test records
+- [x] First batch, 180 tests (expressions + standard + checker):
+      75/180 (41.7%) before, 90/180 (50.0%) after the fixes below.
+      A 900-test batch after: 406/900 (45.1%), 106 harness skips.
+      Recorded with the ranked gaps in Conformance/README.md
+- [x] Frequent gaps fixed, each pinned by a derived test in
+      CorpusSliceTests: `:>` / `@@` / `\leq` / `\geq`, `LAMBDA` and
+      operator parameters `f(_)` (definitions and LET), `SelectSeq` /
+      `SortSeq` / `ToString` / `Permutations`, tuple binders in
+      quantifiers / set filters / function constructors / `CHOOSE`,
+      SANY's no-rebinding rule, TLA+ operator precedence (the old
+      table misread `1..2 \X 1..2` and `-7 \div 2`), membership /
+      inclusion / `IsFiniteSet` / `Cardinality` decided without
+      enumerating infinite or structured sets, lazy function
+      application (`[x \in Nat |-> x + 1][41]`), sequence operators
+      on the function form of a sequence
+- [ ] Next corpus gaps, ranked by the 900-test batch: standard
+      modules beyond the five built in (TLCExt, Json, Bags,
+      Randomization, Toolbox, Reals), `ENABLED`, relational `Next`
+      successor construction, several initial states / wider Init
+      solving, `TLCGet`/`TLCSet` registers, `.cfg` `POSTCONDITION` /
+      `ALIAS` / `VIEW` / `SYMMETRY`, recursive function definitions,
+      TLC laziness and 32-bit overflow / value-ordering quirks,
+      `RandomElement` semantics, the other four expression contexts,
+      harness `args:`/`includes:` support
+- [ ] Verify the eleventh slice on macOS (Mac unreachable; VM-only)
+
 ## Future frontends over the same IR (not this slice)
 
 Result-builder DSL: see the next section. Swift Macros are the other
@@ -550,7 +591,9 @@ then implement smallest-first:
 - [ ] Conformance corpus: tlaplus/Examples and TLC's own tests, with
       recorded expected state counts and verdicts (tenth slice: the
       three tla-ts benchmark models imported under Conformance/,
-      recorded counts reproduced exactly; the wider corpus remains)
+      recorded counts reproduced exactly; eleventh slice: external-
+      corpus harness, 406/900 on expressions/standard/checker; the
+      wider corpus and the ranked gaps remain)
 - [ ] Differential testing against TLC / SANY / TLAPM on the corpus
 - [x] Benchmarks on the same models tla-ts reports (tenth slice:
       counts and verdicts match; wall time is one to two orders of

@@ -75,3 +75,71 @@ small variants exposed before the full models ran:
   philosophers model did not finish within 250 s in release; after
   it (and caching the operator table and argument combinations
   instead of rebuilding them per successor) it takes 27.5 s.
+
+## Corpus harness
+
+The wider conformance corpus is not vendored: tla-ts's
+`packages/conformance/test/tlc` holds ~60k test files (expressions,
+standard modules, checker, syntax, temporal, generated, imported,
+...), each a `.tla` module whose header comment declares the
+expected `outcome` (success, safety-violation, evaluation-failure,
+...) and whose tail records TLC's exit code and transcript per
+context. `run_corpus.py` runs this checker against an external
+checkout of that corpus and classifies every result (match,
+unsupported feature, parser/semantic gap, verdict difference,
+timeout, harness skip):
+
+```shell
+swift build
+python3 Conformance/run_corpus.py \
+  ~/path/to/tla-ts/packages/conformance/test/tlc --limit 180
+```
+
+Expression tests (`Test == ...`) run in the invariant context of
+tla-ts's own harness (a dummy variable whose invariant is the
+test); the other four contexts are not run yet, and tests whose
+metadata needs CLI `args:`, included files, or a non-invariant
+context are counted as harness skips, not passes. Deadlock checking
+is on, as in TLC by default. Selection is a deterministic stride
+sample over the sorted paths of the chosen directories, files up to
+8 KiB, so a batch is reproducible and not cherry-picked. The
+regular test run keeps only the small derived cases in
+`CorpusSliceTests`; corpus batches are opt-in via this script.
+
+First batch (2026-12-20, expressions + standard + checker,
+180 tests), before and after the eleventh slice's fixes:
+
+| Directory | Before | After |
+| --- | ---: | ---: |
+| expressions | 29/54 (53.7%) | 35/54 (64.8%) |
+| standard | 23/69 (33.3%) | 32/69 (46.4%) |
+| checker | 23/57 (40.4%) | 23/57 (40.4%) |
+| total | 75/180 (41.7%) | 90/180 (50.0%) |
+
+A 900-test batch after the same fixes: 406/900 (45.1%) —
+expressions 189/270 (70.0%), standard 133/346 (38.4%), checker
+84/284 (29.6%), with 106 harness skips. Failure categories there:
+196 unsupported feature, 105 parser/semantic gap, 87 verdict
+difference. The largest known gaps, in rough order: standard
+modules beyond the five built in (TLCExt, Json, Bags,
+Randomization, Toolbox, Reals), `ENABLED`, relational `Next`
+shapes the successor construction rejects, several initial states
+and Init shapes the solver rejects, `TLCGet`/`TLCSet` registers,
+`.cfg` `POSTCONDITION`/`ALIAS`/`VIEW`/`SYMMETRY`, recursive
+function definitions `F[x \in S] == ...`, TLC's laziness and
+32-bit overflow/value-ordering quirks, and `RandomElement`'s
+nondeterministic semantics (a decision, not just code).
+
+What the eleventh slice fixed, each pinned by a derived test in
+`CorpusSliceTests`: the TLC function operators `:>` and `@@` (and
+`\leq`/`\geq`), `LAMBDA` and operator parameters `f(_)` with
+`SelectSeq`/`SortSeq`, `ToString` and `Permutations`, tuple
+binders `<<a, b>> \in S` in quantifiers, set filters, function
+constructors and `CHOOSE`, SANY's no-rebinding rule, TLA+ operator
+precedence (the old table misread `1..2 \X 1..2` and `-7 \div 2`),
+membership and inclusion decided without enumerating infinite or
+structured sets (`{-1, 1} \subseteq Int`, a function on `1..n` in
+`Seq(Nat)`, `{<<a, b>> \in Nat \X Nat : a < b}`), `IsFiniteSet`
+and `Cardinality` of structured sets, lazy function application
+(`[x \in Nat |-> x + 1][41]`), and the sequence operators on the
+function form of a sequence.
