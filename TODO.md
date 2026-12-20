@@ -766,5 +766,24 @@ then implement smallest-first:
       62 gained and 0 regressed per-test; remaining verdict
       differences are the recorded deliberate deviations and
       flagged TLC bugs
-- [ ] Verify on Linux and macOS (305 tests; macOS result recorded
+- [x] Verify on Linux and macOS (305 tests green on both)
+
+
+## Nineteenth slice: parser/semantic gaps and unsupported shapes
+
+- [x] Classify the 900-batch parser/semantic gaps (59) and
+      unsupported features (25) by shape and fix the frequent
+      ones: INSTANCE of standard/inner modules with WITH,
+      `Any`, `.cfg ALIAS`, unsatisfiable Init (zero states),
+      UNCHANGED of a general expression, recursive function
+      definitions, TLCEval, Bags/exponent infix operators,
+      labels and subexpression references, operators passed by
+      name, user infix/prefix definitions, LET RECURSIVE,
+      EXCEPT comma paths, unbounded quantifier/CHOOSE
+      (docs/modeling.md, "Nineteenth slice";
+      Conformance/README.md has the classification table)
+- [x] Corpus remeasured: 180 batch 143→153 (79.4%→85.0%), 900
+      batch 698→767 (77.6%→85.2%), parser/semantic gap 59→5,
+      unsupported 25→9, 69 gained and 0 regressed per-test
+- [ ] Verify on Linux and macOS (318 tests; macOS result recorded
       in the slice report)

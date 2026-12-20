@@ -637,8 +637,10 @@ Design decisions:
   the outcome: a false postcondition is its own result only when
   the search found nothing worse, an evaluation failure (reading
   a variable, dividing by zero) is a crash, and `CounterExample`
-  is readable there. `SYMMETRY`, `VIEW`, `ALIAS`, and constant
-  overrides (`<-`) are clear errors. With a `.cfg`, every declared
+  is readable there. `SYMMETRY` and `VIEW` are state-identity
+  reduction (seventeenth slice); `ALIAS` is display-only
+  (nineteenth slice, below); constant overrides (`<-`) are a
+  clear error. With a `.cfg`, every declared
   constant must be assigned.
 - **Without a `.cfg`, checks are inferred** — a deliberate deviation
   from TLC, which checks nothing, so that generated modules
@@ -665,8 +667,10 @@ Design decisions:
   and TLC are built in (`Len`, `Head`, `Tail`, `Append`, `SubSeq`,
   `Cardinality`, `IsFiniteSet`, `PrintT`, `Assert`, `BOOLEAN`).
   `Nat`, `Int`, `STRING`, and `Seq(S)` are values (sixteenth
-  slice, below); enumerating them is a clear error. Other `EXTENDS`,
-  `INSTANCE`, and theorems/proofs are errors. There is no level
+  slice, below); enumerating them is a clear error. `INSTANCE`
+  of a standard or inner module expands in place (nineteenth
+  slice); other `EXTENDS` and theorems/proofs are errors.
+  There is no level
   checking: a primed variable in an invariant evaluates against the
   same state instead of being rejected, which is a known gap.
 - **Diagnostics differ from SANY**: errors carry a 1-based line
@@ -902,3 +906,81 @@ What changed semantically:
   (needs string provenance), and two classification edges
   (implied-action error reporting, PrintT of an unassigned
   variable during Init generation).
+
+
+## Nineteenth slice: parser/semantic gaps and unsupported shapes
+
+The 900-batch failure list after the eighteenth slice was 59
+parser/semantic gap, 25 unsupported feature, 11 verdict
+difference, 1 timeout, 106 harness skips. Classified by shape
+(Conformance/README.md has the table), the frequent ones were
+INSTANCE (7), `Any` (8), `.cfg ALIAS` (8), unsatisfiable Init
+(7), UNCHANGED of a general expression (6), recursive function
+definitions (7), TLCEval (5), and the Bags/exponent infix
+operators (8). All of those now work, with TLC semantics taken
+from the corpus cases:
+
+- **INSTANCE** of a standard module (named `M == INSTANCE Bags`,
+  referenced `M!BagIn`; bare or `LOCAL`, brought into scope like
+  EXTENDS) and of an inner module (`---- MODULE inner ----`
+  inside the outer module), with `WITH` substitutions. Inner
+  definitions are generated qualified (`I!Stay`), inner
+  references rewritten, and priming a substituted expression
+  (`v <- x + 1`, body `v' = 1`) is an evaluation failure, as in
+  TLC. Instantiating anything else is a clear error: there is
+  still no module loading.
+- **`Any`** is the set of all values as a symbolic infinite set:
+  everything is a member, `Any \ S` excludes S, `SUBSET Any`
+  contains every finite set, `DOMAIN [x \in Any |-> 1]` is Any.
+  Comparing Any (even `Any = Any`) is an evaluation failure, and
+  `[Any -> {}]` is refused, as in TLC.
+- **`TLCEval`** materialises a lazy value; our evaluator already
+  materialises finite values and keeps infinite ones symbolic,
+  so it is the identity on values and evaluating the argument
+  is the observable part.
+- **Exponent and Bags infix**: `a ^ b` (right-associative,
+  `0 ^ 0` undefined, 32-bit overflow crashes), `(+)` / `\oplus`,
+  `(-)` / `\ominus`, `\sqsubseteq`, and `SubBag`. `(+)` requires
+  bags (positive integer counts) and crashes on overflow; `(-)`
+  requires functions, wraps on overflow, and drops
+  non-positive results; `\sqsubseteq` requires functions with
+  integer counts. `BagIn` requires a positive count.
+- **Unsatisfiable Init succeeds with zero states**, as in TLC
+  (`Init == x = 1 /\ FALSE`, `x \in {}`): not an error. An
+  undetermined or unbounded Init is still a semantic error.
+- **UNCHANGED of a general expression** is `e' = e`, a
+  relational constraint: `UNCHANGED 1` is vacuous,
+  `UNCHANGED Id(x)` filters successors, `UNCHANGED <<x, x + 1>>`
+  splits per element, definition chains expand
+  (`UNCHANGED c` where `c == <<a, y>>`, `a == x`), and assigning
+  plus leaving UNCHANGED the same variable filters instead of
+  erroring (TLC warns). A universal conjunct over a finite
+  domain expands to its instances, and assigning one variable
+  twice with different values filters (deadlock when
+  unsatisfiable) instead of erroring.
+- **ALIAS** is display-only: a record alias's fields replace the
+  state in counterexample traces (a `_format` field formats the
+  others with `%s`), a non-record alias is ignored, and an
+  alias that fails to evaluate (including one naming a
+  constant) leaves the state plus `_ALIASEvalError`.
+- **Recursive function definitions** `F[x \in S] == body` bind a
+  function constructor to F; applying it at a point stays lazy
+  over infinite domains. `LET RECURSIVE` declarations parse and
+  LET operators are callable in each other's values.
+- **Labels and subexpressions**: `lab:: expr` is transparent,
+  `A!1` selects the 1-based conjunct/disjunct of a definition,
+  `A!lab` the labelled part, in Init, Next, and ENABLED.
+- **Operator arguments by name**: a builtin or user infix
+  operator passed bare (`Fold(\cup, {}, s)`, `SortSeq(s, <)`)
+  desugars to a LAMBDA. User infix/prefix definitions
+  (`a \oplus b == ...`, `-. a == ...`) register with the parser
+  as they are read; a user infix operator's precedence is
+  fixed at the additive level and interleaving with builtin
+  operators of other precedences is approximate (parenthesise
+  to be exact).
+- **Unbounded forms parse and fail only when evaluated**:
+  `\E x : P`, `CHOOSE v : P` (domain Any), so a short-circuited
+  or unused one is harmless, as in TLC. `EXCEPT ![1, 2] = v`
+  updates a two-argument function. Strings are sequences for
+  `Head`/`Tail` as well as `Len`/`SubSeq`, and `\o` accepts a
+  function-form sequence.

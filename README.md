@@ -358,10 +358,14 @@ domain are clear errors, not guesses (docs/modeling.md records the
 domain-inference scope). The `.cfg`
 supports `SPECIFICATION` or `INIT` / `NEXT`, `INVARIANT`, `PROPERTY`,
 `CONSTRAINT`, `ACTION_CONSTRAINT`, `CONSTANTS` assignments (model
-values included), `CHECK_DEADLOCK`, `VIEW`, and `SYMMETRY`
+values included), `CHECK_DEADLOCK`, `VIEW`, `SYMMETRY`
 (permutation sets over model values; the permutations are applied
-as given, not composed into a group); constant overrides (`<-`)
-and `ALIAS` are clear errors for now.
+as given, not composed into a group), `POSTCONDITION`, and
+`ALIAS` (a record alias replaces the state in counterexample
+traces); constant overrides (`<-`) are a clear error for now.
+`INSTANCE` of a standard module or an inner module (named
+`M == INSTANCE Mod WITH v <- e`, or bare) expands in place;
+there is no module loading.
 
 Without a `.cfg`, TLC checks nothing; tla-swift instead infers, so a
 generated module round-trips: `Spec` (or `Init` / `Next`) gives the
@@ -374,7 +378,7 @@ how the generated `CONSTANTS Null` works); a constant used as a set
 needs a `.cfg` assignment. Deadlock is off unless `-checkDeadlock` or
 `CHECK_DEADLOCK TRUE`, matching the Swift-input default rather than
 TLC's. Diagnostics carry line numbers but are not SANY's wording, and
-there is no level checking or module loading (`INSTANCE`, proofs) yet.
+there is no level checking or module loading (proofs) yet.
 
 Every Swift example round-trips: compiling it, parsing the generated
 module back, and checking it gives the same verdict and explored-state

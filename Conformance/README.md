@@ -315,3 +315,51 @@ difference (the deliberate deviations and flagged TLC bugs in
 docs/modeling.md, "Verdict-difference sweep"), 59
 parser/semantic gap, 25 unsupported feature, 1 timeout, 106
 harness skips. Semantics are recorded in docs/modeling.md.
+
+
+Nineteenth slice (parser/semantic gaps and unsupported shapes).
+The 59 parser/semantic gaps and 25 unsupported features in the
+900 batch, classified by shape:
+
+| Shape | Count | Resolution |
+| --- | ---: | --- |
+| INSTANCE (standard named/local, inner module + WITH) | 7 | Expanded in place; qualified `M!Op` |
+| `Any` set (unknown name) | 8 | Symbolic infinite set; comparison crashes |
+| `.cfg ALIAS` | 8 | Display-only trace alias |
+| Unsatisfiable Init rejected | 7 | Success with zero states, as TLC |
+| UNCHANGED of a general expression / definition chain | 6 | `e' = e` relational constraint |
+| Recursive function `F[x \in S] == ...` | 7 | Function constructor bound to F |
+| TLCEval unknown | 5 | Materialisation (identity on values) |
+| Bags `(+)`/`(-)`/`\sqsubseteq`, exponent `^` | 8 | Infix operators with TLC validation |
+| Labels `lab::`, subexpressions `A!1` | 4 | Transparent label; conjunct selection |
+| Operator passed by name (`\cup`, `\o`, `<`) | 3 | Desugars to LAMBDA |
+| Prefix definition `-. a == ...`, LET RECURSIVE | 2 | Parser-registered operators |
+| EXCEPT `![1, 2]`, unbounded quantifier/CHOOSE | 3 | Comma path; fail only when evaluated |
+| Reals / RealTime / Toolbox / _TLCTESpec EXTENDS | 9 | Still unsupported (clear error) |
+| Misc (TLCGet config, symmetry error class, literal too big, _JsonTraceFile constant, POSTCONDITION unknown) | 5 | Still gaps (error-class differences) |
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 50/54 (92.6%) | 52/54 (96.3%) |
+| 180 (standard) | 55/69 (79.7%) | 58/69 (84.1%) |
+| 180 (checker) | 38/57 (66.7%) | 43/57 (75.4%) |
+| 180 total | 143/180 (79.4%) | 153/180 (85.0%) |
+| 900 (expressions) | 249/270 (92.2%) | 263/270 (97.4%) |
+| 900 (standard) | 267/346 (77.2%) | 293/346 (84.7%) |
+| 900 (checker) | 182/284 (64.1%) | 211/284 (74.3%) |
+| 900 total | 698/900 (77.6%) | 767/900 (85.2%) |
+
+Per-test comparison against the pre-slice run: 69 gained, 0
+regressed. (Twelve tests that previously "passed" only because
+rejection counted as an evaluation failure briefly regressed
+when they started evaluating; their semantics — Bags operand
+validation, `0 ^ 0`, Any comparison — were then matched to TLC
+and they pass for the right reason.) Failure categories after,
+900 batch: 12 verdict difference, 9 unsupported feature
+(Reals/RealTime/Toolbox/_TLCTESpec), 5 parser/semantic gap,
+1 timeout, 106 harness skips. Semantics are recorded in
+docs/modeling.md ("Nineteenth slice"). Largest remaining gaps:
+harness `args:`/`includes:` support (102 of the 106 skips),
+the Reals/Toolbox modules, and the remaining verdict
+differences (mostly TLC conjunct-order evaluation failures we
+deliberately do not reproduce).
