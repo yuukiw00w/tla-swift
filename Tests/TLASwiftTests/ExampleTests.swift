@@ -240,3 +240,24 @@ private func exampleSource(_ name: String) throws -> String {
     let result = try check(source: source, moduleName: "SmallStep", maxStates: 100)
     #expect(result == .noViolationExhausted(exploredStates: 6))
 }
+
+@Test func viewNonceExampleCollapsesByView() throws {
+    let source = try exampleSource("view-nonce.swift")
+    let tla = try compile(source: source, moduleName: "ViewNonce")
+    #expect(tla.contains("\\* VIEW view"))
+    let result = try check(source: source, moduleName: "ViewNonce", maxStates: 100)
+    // One state per commit count; the nonce is projected away.
+    #expect(result == .noViolationExhausted(exploredStates: 3))
+}
+
+@Test func symmetricUsersExampleCollapsesOrbits() throws {
+    let source = try exampleSource("symmetric-users.swift")
+    let tla = try compile(source: source, moduleName: "SymmetricUsers")
+    #expect(tla.contains("UserSymmetry == Permutations({\"u1\", \"u2\", \"u3\"})"))
+    #expect(tla.contains("\\* SYMMETRY UserSymmetry"))
+    let result = try check(
+        source: source, moduleName: "SymmetricUsers", maxStates: 100
+    )
+    // One state per cardinality, not one per subset.
+    #expect(result == .noViolationExhausted(exploredStates: 4))
+}

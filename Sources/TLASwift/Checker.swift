@@ -255,8 +255,42 @@ private func runCheckSearch(
         }
     }
 
+    /// The identity a state is deduplicated by: the concrete
+    /// state, its VIEW value, and/or the least permuted form under
+    /// SYMMETRY (Symmetry.swift). A view that traps, or holds an
+    /// infinite set TLC cannot fingerprint, is a crash.
+    func identity(of state: [Value]) -> (key: [Value]?, crash: String?) {
+        guard model.viewName != nil || !model.symmetryPermutations.isEmpty
+        else { return (state, nil) }
+        var base = state
+        if let viewName = model.viewName {
+            guard let view = operators[viewName] else {
+                return (nil, "unknown view '\(viewName)'")
+            }
+            do throws(TLAError) {
+                let value = try evaluate(
+                    view.expression,
+                    environment: environment(for: state, model: model),
+                    operators: operators,
+                    variables: model.variables.map(\.name)
+                )
+                if let infiniteName = infiniteSetName(in: value) {
+                    return (nil, "TLC has found a state in which the "
+                        + "value of a variable contains \(infiniteName)")
+                }
+                base = [value]
+            } catch {
+                return (nil, "view '\(viewName)' crashed: "
+                    + crashMessage(error))
+            }
+        }
+        return (canonicalIdentity(
+            of: base, permutations: model.symmetryPermutations
+        ), nil)
+    }
+
     var graph = StateGraph()
-    var indexByState: [[Value]: Int] = [:]
+    var indexByIdentity: [[Value]: Int] = [:]
     var expandable: [Bool] = []
     var firstDeadlock: Int?
 
@@ -295,20 +329,31 @@ private func runCheckSearch(
     // state constraint excludes it; an excluded initial state is
     // not a distinct state and is not explored.
     for initialState in model.initialStates {
-        if indexByState[initialState] != nil { continue }
         TLCRuntime.shared.generatedStates += 1
-        let runtime = TLCRuntime.shared
-        runtime.level = 1
-        runtime.trace = [zip(model.variables, initialState).map {
-            VariableValue(name: $0.name, value: $1)
-        }]
-        runtime.distinctStates = graph.states.count
         let initialTrace = [TraceStep(
             action: nil,
             state: zip(model.variables, initialState).map {
                 VariableValue(name: $0.name, value: $1)
             }
         )]
+        let initialIdentity = identity(of: initialState)
+        if let crash = initialIdentity.crash {
+            return .crashed(Crash(
+                message: crash,
+                trace: initialTrace,
+                exploredStates: graph.states.count
+            ))
+        }
+        // A merged initial state counts as seen: like a merged
+        // successor, its invariant is not checked.
+        if let key = initialIdentity.key,
+           indexByIdentity[key] != nil { continue }
+        let runtime = TLCRuntime.shared
+        runtime.level = 1
+        runtime.trace = [zip(model.variables, initialState).map {
+            VariableValue(name: $0.name, value: $1)
+        }]
+        runtime.distinctStates = graph.states.count
         let initialCheck = violatedInvariant(in: initialState)
         if let crash = initialCheck.crash {
             return .crashed(Crash(
@@ -345,7 +390,9 @@ private func runCheckSearch(
             return boundReached()
         }
         let index = graph.states.count
-        indexByState[initialState] = index
+        if let key = initialIdentity.key {
+            indexByIdentity[key] = index
+        }
         graph.states.append(initialState)
         graph.depths.append(0)
         graph.parents.append(nil)
@@ -388,8 +435,6 @@ private func runCheckSearch(
                     }
                     guard let successor = step.state else { continue }
                     TLCRuntime.shared.generatedStates += 1
-                    TLCRuntime.shared.successorSeen =
-                        indexByState[successor] != nil
                     let instance = ActionInstance(
                         actionIndex: actionIndex, arguments: step.arguments
                     )
@@ -406,12 +451,27 @@ private func runCheckSearch(
                     // Generating a successor counts for deadlock
                     // even when a constraint excludes it (TLC).
                     graph.hasEnabledAction[frontier] = true
+                    // Identity first: a successor merged by VIEW or
+                    // SYMMETRY counts as seen, so its invariant and
+                    // constraints are not checked and it is not
+                    // explored (the corpus view/symmetry cases).
+                    let successorIdentity = identity(of: successor)
+                    if let crash = successorIdentity.crash {
+                        return .crashed(Crash(
+                            message: crash,
+                            trace: traceToSuccessor(),
+                            exploredStates: graph.states.count
+                        ))
+                    }
+                    let successorKey = successorIdentity.key ?? successor
+                    let isNewIdentity = indexByIdentity[successorKey] == nil
+                    TLCRuntime.shared.successorSeen = !isNewIdentity
                     // TLC checks the invariant on a generated
                     // successor before constraints exclude it. A
                     // successor already in the graph passed when it
                     // was first generated, so it is not rechecked
                     // (a PrintT side effect there is the deviation).
-                    if indexByState[successor] == nil {
+                    if isNewIdentity {
                         // The invariant reads the successor's level
                         // and trace (TLCGet("level") in an invariant
                         // sees the generated state).
@@ -438,16 +498,20 @@ private func runCheckSearch(
                     }
                     // State constraints evaluate before action
                     // constraints; a false state constraint means
-                    // the action constraint is not reached.
-                    let successorConstraint = constraintHolds(in: successor)
-                    if let crash = successorConstraint.crash {
-                        return .crashed(Crash(
-                            message: crash,
-                            trace: traceToSuccessor(),
-                            exploredStates: graph.states.count
-                        ))
+                    // the action constraint is not reached. A
+                    // merged successor is seen, so they are not
+                    // evaluated on it at all.
+                    if isNewIdentity {
+                        let successorConstraint = constraintHolds(in: successor)
+                        if let crash = successorConstraint.crash {
+                            return .crashed(Crash(
+                                message: crash,
+                                trace: traceToSuccessor(),
+                                exploredStates: graph.states.count
+                            ))
+                        }
+                        guard successorConstraint.holds else { continue }
                     }
-                    guard successorConstraint.holds else { continue }
                     // `@actionConstraint` prunes the transition: it
                     // is not a step of the searched model, so it is
                     // not enabled for fairness and `@always` does
@@ -503,12 +567,12 @@ private func runCheckSearch(
                                     property: name,
                                     trace: traceToSuccessor(),
                                     exploredStates: graph.states.count
-                                        + (indexByState[successor] == nil ? 1 : 0)
+                                        + (isNewIdentity ? 1 : 0)
                                 ))
                             }
                         }
                     }
-                    if indexByState[successor] == nil,
+                    if isNewIdentity,
                        let infiniteName = infiniteSetName(in: successor) {
                         return .crashed(Crash(
                             message: "TLC has found a state in which the "
@@ -518,14 +582,14 @@ private func runCheckSearch(
                         ))
                     }
                     let successorIndex: Int
-                    if let existing = indexByState[successor] {
+                    if let existing = indexByIdentity[successorKey] {
                         successorIndex = existing
                     } else {
                         if graph.states.count >= maxStates {
                             return boundReached()
                         }
                         successorIndex = graph.states.count
-                        indexByState[successor] = successorIndex
+                        indexByIdentity[successorKey] = successorIndex
                         graph.states.append(successor)
                         graph.depths.append(graph.depths[frontier] + 1)
                         graph.parents.append(frontier)

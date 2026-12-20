@@ -90,8 +90,13 @@ struct CorpusSliceTests {
 
     @Test func toStringAndPermutations() throws {
         try expectHolds(#"Test == ToString(42) = "42""#, extends: "TLC, Naturals")
+        // Permutations(S) is the set of permutation functions on
+        // S (the corpus case permutations_are_bijections), not the
+        // set of sequences an earlier slice pinned by mistake.
         try expectHolds(
-            "Test == Permutations({1, 2}) = {<<1, 2>>, <<2, 1>>}",
+            "Test == Permutations({1, 2}) = "
+                + "{f \\in [{1, 2} -> {1, 2}] "
+                + ": \\A w \\in {1, 2} : \\E v \\in {1, 2} : f[v] = w}",
             extends: "TLC, Naturals"
         )
     }

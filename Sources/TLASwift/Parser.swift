@@ -91,12 +91,13 @@ struct Parser {
     private static let supportedTags: Set<String> = [
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
         "fair", "strongFair", "constraint", "always", "actionConstraint",
+        "view", "symmetric",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
     /// gives a precise error instead of "unknown".
     private static let unsupportedTags: Set<String> = [
-        "view", "symmetric", "refines",
+        "refines",
     ]
 
     private static func tags(
@@ -144,7 +145,8 @@ struct Parser {
                         message: "unknown tag '@\(name)'; supported tags are "
                             + "@eventually, @alwaysEventually, @eventuallyAlways, "
                             + "@leadsTo, @fair, @strongFair, @constraint, "
-                            + "@always, and @actionConstraint"
+                            + "@always, @actionConstraint, @view, and "
+                            + "@symmetric"
                     )
                 }
                 if name == "leadsTo" {

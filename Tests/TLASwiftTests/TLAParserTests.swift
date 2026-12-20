@@ -406,6 +406,7 @@ struct TLAParserTests {
             "bounded-queue", "bounded-queue-guarded",
             "duplicate-delivery", "duplicate-delivery-guarded",
             "flap", "flap-strong-fair", "signal",
+            "view-nonce", "symmetric-users",
             "never-decreases", "small-step", "struct-counter",
         ]
         for example in examples {

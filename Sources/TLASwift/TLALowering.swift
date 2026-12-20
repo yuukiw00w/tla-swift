@@ -20,6 +20,8 @@ struct TLAConfig {
     var constraints: [String] = []
     var actionConstraints: [String] = []
     var postconditions: [String] = []
+    var view: String?
+    var symmetry: String?
     var constants: [(name: String, value: Expr)] = []
     var checkDeadlock: Bool?
 }
@@ -82,9 +84,15 @@ func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
             parser.advance()
             config.checkDeadlock = value == "TRUE"
         case "SYMMETRY":
-            throw parser.error("SYMMETRY is not supported yet")
+            guard config.symmetry == nil else {
+                throw parser.error("the .cfg gives SYMMETRY more than once")
+            }
+            config.symmetry = try parser.expectIdentifier().name
         case "VIEW":
-            throw parser.error("VIEW is not supported yet")
+            guard config.view == nil else {
+                throw parser.error("the .cfg gives VIEW more than once")
+            }
+            config.view = try parser.expectIdentifier().name
         default:
             throw parser.error("\(keyword) in a .cfg is not supported yet")
         }
@@ -213,6 +221,8 @@ private struct TLALowering {
     var initName: String?
     var nextName: String?
     var specName: String?
+    var viewName: String?
+    var symmetryPermutations: [Permutation] = []
 
     var variableNames: Set<String> { Set(module.variables) }
 
@@ -277,6 +287,7 @@ private struct TLALowering {
             }
         }
 
+        try resolveViewAndSymmetry()
         let (initExpr, nextExpr) = try resolveSpec()
         let initialStates = try solveInit(initExpr)
         var actions = try extractActions(nextExpr)
@@ -443,7 +454,149 @@ private struct TLALowering {
             allOperators: allOperators
         )
         model.postconditions = postconditions
+        model.viewName = viewName
+        model.symmetryPermutations = symmetryPermutations
         return model
+    }
+
+    /// VIEW and SYMMETRY, from the .cfg or (without one) the
+    /// generated module's `\* VIEW` / `\* SYMMETRY` comments.
+    /// Errors mirror TLC's config errors where the corpus pins
+    /// them (undefined, arguments, a constant).
+    mutating func resolveViewAndSymmetry() throws(TLAError) {
+        let hinted = Dictionary(
+            module.hints.map { ($0.kind, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        if let name = config?.view ?? (config == nil ? hinted["VIEW"] : nil) {
+            if module.constants.contains(name) {
+                throw semanticError(
+                    "the view function \(name) cannot be a constant"
+                )
+            }
+            guard let definition = definitions[name] else {
+                throw semanticError(
+                    "the view function \(name) specified in the "
+                        + "configuration file is not defined in the "
+                        + "specification"
+                )
+            }
+            guard definition.parameters.isEmpty else {
+                throw semanticError(
+                    "TLC requires view function not to take any "
+                        + "argument, but one was given: \(name)",
+                    line: definition.line
+                )
+            }
+            viewName = name
+        }
+        // Several generated SYMMETRY hints (one per @symmetric
+        // enum) compose, as the Swift frontend composed them; a
+        // .cfg SYMMETRY set is applied exactly as given.
+        let symmetryNames: [String]
+        if let config {
+            symmetryNames = config.symmetry.map { [$0] } ?? []
+        } else {
+            symmetryNames = module.hints
+                .filter { $0.kind == "SYMMETRY" }.map(\.name)
+        }
+        var composed: [Permutation] = [[]]
+        for name in symmetryNames {
+            let permutations = try symmetryPermutations(named: name)
+            guard composed.count * permutations.count
+                    <= symmetryPermutationLimit else {
+                throw semanticError(
+                    "the symmetry '\(name)' makes more than "
+                        + "\(symmetryPermutationLimit) permutations; "
+                        + "canonicalising every state over that many "
+                        + "is not supported"
+                )
+            }
+            composed = composed.flatMap { existing in
+                permutations.map { existing + $0 }
+            }
+        }
+        symmetryPermutations = symmetryNames.isEmpty ? [] : composed
+    }
+
+    /// The permutations a SYMMETRY name evaluates to, validated as
+    /// TLC validates them: a set of functions whose domain and
+    /// range are model values. Strings are also accepted, a
+    /// documented deviation: generated modules print Swift enum
+    /// cases as strings, and their `\* SYMMETRY` hint must round
+    /// trip. Integers and other values are TLC's error.
+    func symmetryPermutations(
+        named name: String
+    ) throws(TLAError) -> [Permutation] {
+        if module.constants.contains(name) {
+            throw semanticError(
+                "the symmetry function \(name) must specify a set "
+                    + "of permutations"
+            )
+        }
+        guard let definition = definitions[name] else {
+            throw semanticError(
+                "the symmetry function \(name) specified in the "
+                    + "configuration file is not defined in the "
+                    + "specification"
+            )
+        }
+        guard definition.parameters.isEmpty else {
+            throw semanticError(
+                "the symmetry function \(name) must specify a set "
+                    + "of permutations",
+                line: definition.line
+            )
+        }
+        let value = try evaluate(
+            definition.body, environment: constantValues,
+            operators: definitionOperators()
+        )
+        guard case .set(let elements) = value else {
+            throw semanticError(
+                "the symmetry operator must specify a set of functions",
+                line: definition.line
+            )
+        }
+        guard !elements.isEmpty else {
+            throw semanticError(
+                "the symmetry operator must specify a set of functions",
+                line: definition.line
+            )
+        }
+        var permutations: [Permutation] = []
+        for element in elements {
+            guard case .dictionary(let entries) = element else {
+                throw semanticError(
+                    "the symmetry values must be function records",
+                    line: definition.line
+                )
+            }
+            for entry in entries {
+                for value in [entry.key, entry.value] {
+                    switch value {
+                    case .modelValue, .string:
+                        break
+                    default:
+                        throw semanticError(
+                            "symmetry function must have model values "
+                                + "as domain and range",
+                            line: definition.line
+                        )
+                    }
+                }
+            }
+            guard Set(entries.map(\.key)) == Set(entries.map(\.value)),
+                  Set(entries.map(\.key)).count == entries.count else {
+                throw semanticError(
+                    "the symmetry values must be permutation functions "
+                        + "(each value taken exactly once)",
+                    line: definition.line
+                )
+            }
+            permutations.append(entries)
+        }
+        return permutations
     }
 
     func uniqueName(_ base: String) -> String {
@@ -2197,8 +2350,13 @@ private struct TLALowering {
                 || name == "vars" || actionNames.contains(name) {
                 continue
             }
+            if name == viewName {
+                continue
+            }
             if let hint = hinted[name] {
                 switch hint {
+                case "VIEW", "SYMMETRY":
+                    continue
                 case "PROPERTY":
                     try addProperty(name, definition.body)
                 case "CONSTRAINT":

@@ -74,12 +74,18 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     for analyzedOperator in model.allOperators
     where (analyzedOperator.kind == .invariant
         || analyzedOperator.kind == .temporal
-        || analyzedOperator.kind == .constraint)
+        || analyzedOperator.kind == .constraint
+        || analyzedOperator.kind == .view)
         && !emittedNames.contains(analyzedOperator.name) {
         lines.append(
             "\(analyzedOperator.name) == "
                 + tlaExpression(analyzedOperator.expression, types: modelTypes(model))
         )
+        if analyzedOperator.kind == .view {
+            // A VIEW is a .cfg entry in TLC, recorded as a comment
+            // the TLA+ frontend reads back (as CONSTRAINT is).
+            lines.append("\\* VIEW \(analyzedOperator.name)")
+        }
         if analyzedOperator.kind == .constraint {
             lines.append(
                 "\\* CONSTRAINT \(analyzedOperator.name)"
@@ -112,6 +118,22 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
                     + " (a .cfg entry, once .cfg support lands)"
             )
         }
+    }
+    if let viewName = model.viewName, emittedNames.contains(viewName) {
+        lines.append("\\* VIEW \(viewName)")
+    }
+    // `@symmetric` enums: the permutation set over the case strings
+    // (enum cases print as strings in the module), named in a
+    // SYMMETRY comment the TLA+ frontend reads back. In TLC this is
+    // a .cfg SYMMETRY entry over model values; here the cases are
+    // strings, which the frontend accepts for generated modules.
+    for enumDecl in model.enums where !enumDecl.tags.isEmpty {
+        let cases = enumDecl.cases.map { "\"" + $0 + "\"" }
+            .joined(separator: ", ")
+        lines.append(
+            "\(enumDecl.name)Symmetry == Permutations({\(cases)})"
+        )
+        lines.append("\\* SYMMETRY \(enumDecl.name)Symmetry")
     }
     let propertyCounts = Dictionary(
         grouping: model.temporalProperties, by: \.name

@@ -291,7 +291,8 @@ private struct TLALexer {
             .split(whereSeparator: { $0 == " " || $0 == "\t" })
             .map(String.init)
         guard words.count >= 2,
-              ["PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT"].contains(words[0])
+              ["PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT",
+               "VIEW", "SYMMETRY"].contains(words[0])
         else { return }
         hints.append((kind: words[0], name: words[1]))
     }
@@ -926,14 +927,18 @@ struct TLAParser {
                     Expr(.literal(.bool(true)), line: token.line),
                     Expr(.literal(.bool(false)), line: token.line),
                 ]), line: token.line)
-            case "WF_vars", "SF_vars":
+            case _ where name.hasPrefix("WF_") || name.hasPrefix("SF_"):
+                // WF_vars(A), and WF_x(A) when the subscript is a
+                // plain name the lexer glues to the prefix.
+                let suffix = String(name.dropFirst(3))
+                guard !suffix.isEmpty else { break }
                 advance()
                 try expectSymbol("(")
                 let action = try parseExpr(minPrecedence: 0, bullet: nil)
                 try expectSymbol(")")
                 return Expr(.fairness(
-                    isStrong: name == "SF_vars",
-                    subscript: Expr(.identifier("vars"), line: token.line),
+                    isStrong: name.hasPrefix("SF_"),
+                    subscript: Expr(.identifier(suffix), line: token.line),
                     action: action
                 ), line: token.line)
             case "WF_", "SF_":

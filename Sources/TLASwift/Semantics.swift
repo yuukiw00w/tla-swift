@@ -110,6 +110,9 @@ struct AnalyzedOperator: Equatable, Sendable {
         /// A Bool predicate carrying `@actionConstraint`: transitions
         /// where it is false are pruned from the search.
         case actionConstraint
+        /// A `@view` operator: its value, not the concrete state,
+        /// is what deduplicates explored states.
+        case view
     }
 
     let name: String
@@ -189,6 +192,12 @@ struct AnalyzedModel: Sendable {
     /// search with no state (TLC semantics). Only the TLA+ frontend
     /// produces these.
     var postconditions: [String] = []
+    /// The `@view` / cfg VIEW operator name, if any: state identity
+    /// is its value (permuted by the symmetry, when both are given).
+    var viewName: String?
+    /// The SYMMETRY permutations, each applied as given (TLC does
+    /// not compose them). Empty means no symmetry reduction.
+    var symmetryPermutations: [Permutation] = []
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -328,14 +337,45 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             throw TLAError.semantic(
                 line: tag.line,
                 message: "tag '@\(tag.name)' cannot annotate \(what); tags go "
-                    + "above an action (@fair, @strongFair) or a Bool "
+                    + "above an action (@fair, @strongFair), a Bool "
                     + "predicate (@eventually, @alwaysEventually, "
                     + "@eventuallyAlways, @leadsTo, @constraint, "
-                    + "@always, @actionConstraint)"
+                    + "@always, @actionConstraint), a parameterless "
+                    + "function or computed property (@view), or an "
+                    + "enum (@symmetric)"
             )
         }
     }
-    for enumDecl in model.enums { try rejectTags(enumDecl.tags, on: "an enum") }
+    // `@symmetric` on an enum makes its cases interchangeable, as
+    // tla-ts tags a literal union; it is the only enum tag.
+    var symmetricEnums: [EnumDecl] = []
+    for enumDecl in model.enums {
+        for tag in enumDecl.tags where tag.name != "symmetric" {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "tag '@\(tag.name)' cannot annotate an enum; "
+                    + "only @symmetric goes above an enum, marking its "
+                    + "cases interchangeable"
+            )
+        }
+        if enumDecl.tags.count > 1 {
+            throw TLAError.semantic(
+                line: enumDecl.tags[1].line,
+                message: "duplicate tag '@symmetric' on '\(enumDecl.name)'"
+            )
+        }
+        if !enumDecl.tags.isEmpty {
+            symmetricEnums.append(enumDecl)
+            if declared[enumDecl.name + "Symmetry"] != nil {
+                throw TLAError.semantic(
+                    line: enumDecl.line,
+                    message: "'\(enumDecl.name)Symmetry' is already declared, "
+                        + "and @symmetric on '\(enumDecl.name)' generates "
+                        + "a TLA+ definition of that name; rename one of them"
+                )
+            }
+        }
+    }
     for variable in model.variables {
         try rejectTags(variable.tags, on: "a state variable")
     }
@@ -353,6 +393,15 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 throw TLAError.semantic(
                     line: tag.line,
                     message: "duplicate tag '@\(tag.name)' on '\(name)'"
+                )
+            }
+            if tag.name == "view" || tag.name == "symmetric" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@\(tag.name) cannot combine with a predicate "
+                        + "tag on '\(name)'; a view projects the state "
+                        + "for deduplication and @symmetric goes above "
+                        + "an enum"
                 )
             }
             if tag.name == "fair" || tag.name == "strongFair" {
@@ -400,6 +449,21 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                         + "'\(function.name)' is an action"
                 )
             }
+            if tag.name == "view" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@view can only annotate a parameterless "
+                        + "function or computed property returning the "
+                        + "projected state; '\(function.name)' is an action"
+                )
+            }
+            if tag.name == "symmetric" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@symmetric can only annotate an enum; "
+                        + "'\(function.name)' is an action"
+                )
+            }
             if temporalTagNames.contains(tag.name) || tag.name == "constraint" {
                 throw TLAError.semantic(
                     line: tag.line,
@@ -431,6 +495,13 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     func isTaggedPredicate(_ function: FunctionDecl) -> Bool {
         function.returnsBool && function.parameters.isEmpty && !function.tags.isEmpty
             && stepTag(of: function) == nil
+            && !function.tags.contains { $0.name == "view" }
+    }
+    /// A `@view` function: parameterless, returning the projected
+    /// state (any type, Bool included).
+    func isViewFunction(_ function: FunctionDecl) -> Bool {
+        function.returnAnnotation != nil && function.parameters.isEmpty
+            && function.tags.count == 1 && function.tags[0].name == "view"
     }
     /// The `@always` / `@actionConstraint` tag on a function, if any:
     /// a predicate about steps, taking the before state.
@@ -446,6 +517,9 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     for function in model.functions {
         if isAction(function) {
             _ = try fairness(of: function)
+        } else if isViewFunction(function) {
+            // Nothing to validate beyond the shape isViewFunction
+            // already pins; duplicates are caught below.
         } else if isStepPredicate(function) {
             try validatePredicateTags(function.tags, name: function.name)
         } else if isTaggedPredicate(function) {
@@ -520,7 +594,9 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             computedNames: computedNames, functionNames: functionNames, enums: enums
         )
         let kind: AnalyzedOperator.Kind
-        if isInvariant(function) {
+        if isViewFunction(function) {
+            kind = .view
+        } else if isInvariant(function) {
             kind = .invariant
         } else if isTaggedPredicate(function) {
             kind = function.tags.contains { $0.name == "constraint" }
@@ -543,6 +619,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         let kind: AnalyzedOperator.Kind
         if computed.tags.isEmpty {
             kind = .computed
+        } else if computed.tags.count == 1, computed.tags[0].name == "view" {
+            kind = .view
         } else if type == .bool {
             try validatePredicateTags(computed.tags, name: computed.name)
             if let alwaysTag = computed.tags.first(where: { $0.name == "always" }) {
@@ -584,9 +662,15 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             }
             .map { ($0.name, ValueType.bool) }
     )
+    let viewTypes = Dictionary(uniqueKeysWithValues:
+        definitions.values
+            .filter { $0.kind == .view }
+            .map { ($0.name, $0.returnType) }
+    )
     let stateTypes = allTypes
         .merging(computedTypes) { _, computed in computed }
         .merging(invariantTypes) { _, invariant in invariant }
+        .merging(viewTypes) { _, view in view }
 
     let allOperators = try analyzeOperators(
         definitions: definitions, signatures: signatures,
@@ -599,6 +683,7 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         .map { AnalyzedInvariant(name: $0.name, expression: $0.expression, line: $0.line) }
 
     var temporalProperties: [AnalyzedTemporalProperty] = []
+    var viewNames: [(name: String, line: Int)] = []
     var constraintNames: [String] = []
     var actionPropertyNames: [(name: String, line: Int)] = []
     var actionConstraintNames: [(name: String, line: Int)] = []
@@ -649,6 +734,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     name: declaration.name, kind: .leadsTo,
                     targetName: target, line: tag.line
                 ))
+            case "view":
+                viewNames.append((declaration.name, tag.line))
             case "constraint":
                 constraintNames.append(declaration.name)
             case "always":
@@ -659,6 +746,14 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 break
             }
         }
+    }
+    if viewNames.count > 1 {
+        throw TLAError.semantic(
+            line: viewNames[1].line,
+            message: "only one @view is allowed ('\(viewNames[0].name)' "
+                + "and '\(viewNames[1].name)'); a model has one "
+                + "projection for deduplication"
+        )
     }
     temporalProperties.sort { $0.line < $1.line }
     let propertyCounts = Dictionary(
@@ -735,12 +830,41 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     }
     let emittedOperators = allOperators.filter {
         ($0.kind != .invariant && $0.kind != .temporal && $0.kind != .constraint
-            && $0.kind != .actionProperty && $0.kind != .actionConstraint)
+            && $0.kind != .actionProperty && $0.kind != .actionConstraint
+            && $0.kind != .view)
             || (referenced.contains($0.name)
                 && $0.kind != .actionProperty && $0.kind != .actionConstraint)
     }
 
-    return AnalyzedModel(
+    // Symmetry permutations: every permutation of each @symmetric
+    // enum's cases, composed across enums (their values are
+    // disjoint, so composition is the product group). A .cfg
+    // SYMMETRY set is applied as given instead; see Symmetry.swift.
+    var symmetryPermutations: [Permutation] = [[]]
+    for enumDecl in symmetricEnums {
+        let cases = enumDecl.cases.map {
+            Value.enumeration(typeName: enumDecl.name, caseName: $0)
+        }
+        let permutations = allPermutations(of: cases)
+        guard symmetryPermutations.count * permutations.count
+                <= symmetryPermutationLimit else {
+            throw TLAError.semantic(
+                line: enumDecl.line,
+                message: "@symmetric on '\(enumDecl.name)' makes more "
+                    + "than \(symmetryPermutationLimit) permutations; "
+                    + "canonicalising every state over that many is "
+                    + "not supported"
+            )
+        }
+        symmetryPermutations = symmetryPermutations.flatMap { existing in
+            permutations.map { existing + $0 }
+        }
+    }
+    if symmetricEnums.isEmpty {
+        symmetryPermutations = []
+    }
+
+    var analyzed = AnalyzedModel(
         enums: model.enums,
         variables: resolvedVariables,
         variableTypes: variableTypes,
@@ -757,6 +881,9 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         operators: emittedOperators,
         allOperators: allOperators
     )
+    analyzed.viewName = viewNames.first?.name
+    analyzed.symmetryPermutations = symmetryPermutations
+    return analyzed
 }
 
 private struct OperatorDefinition {
@@ -1466,6 +1593,7 @@ private func analyzePureBody(
     case .constraint: kindName = "constraint predicate"
     case .actionProperty: kindName = "action property"
     case .actionConstraint: kindName = "action constraint"
+    case .view: kindName = "view"
     }
     var bindings: [(name: String, value: Expr)] = []
     var localTypes: [String: ValueType] = [:]
@@ -5967,8 +6095,14 @@ private func evaluateBuiltin(
                 }
             }
         }
+        // TLC's Permutations(S) is the set of permutation
+        // functions on S, not the set of sequences.
         return .set(canonicalSetElements(
-            permutations(elements).map(Value.array)
+            permutations(elements).map { permuted in
+                Value.dictionary(zip(elements, permuted).map {
+                    DictionaryEntry(key: $0, value: $1)
+                })
+            }
         ))
     case "PrintT":
         _ = try argument(0)
