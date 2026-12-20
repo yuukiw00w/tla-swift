@@ -189,6 +189,15 @@ private struct TLALowering {
             definitions[definition.name] = definition
         }
         try resolveConstants()
+        if config == nil {
+            // A constant used as a binder domain needs a .cfg set
+            // assignment; as a bare model value it cannot be
+            // enumerated. (Generated modules only use Null inside a
+            // set literal, which is fine.)
+            for definition in module.definitions {
+                try checkConstantDomains(definition.body)
+            }
+        }
         for definition in module.definitions {
             try validate(
                 definition.body,
@@ -427,6 +436,35 @@ private struct TLALowering {
                     + missing.joined(separator: ", ")
                     + "; add CONSTANTS \(missing[0]) = ... to the .cfg"
             )
+        }
+    }
+
+    func checkConstantDomains(_ expression: Expr) throws(TLAError) {
+        let binders: [TLABinder]
+        switch expression.kind {
+        case .quantified(_, let found, _),
+             .functionConstructor(let found, _):
+            binders = found
+        case .setBuilder(_, let found, _):
+            binders = found
+        case .choose(let binder, _):
+            binders = [binder]
+        default:
+            binders = []
+        }
+        for binder in binders {
+            if case .identifier(let name) = binder.domain.kind,
+               module.constants.contains(name) {
+                throw semanticError(
+                    "the domain of '\(binder.name)' is the constant "
+                        + "'\(name)', which needs a .cfg assignment "
+                        + "(CONSTANTS \(name) = {...})",
+                    line: binder.domain.line
+                )
+            }
+        }
+        for child in children(of: expression) {
+            try checkConstantDomains(child)
         }
     }
 
@@ -978,13 +1016,25 @@ private struct TLALowering {
                 line: binder.domain.line
             )
         }
-        return try setElements(
-            of: evaluate(
-                binder.domain, environment: constantValues,
-                operators: definitionOperators()
-            ),
-            context: "domain of '\(binder.name)'"
-        )
+        do {
+            return try setElements(
+                of: evaluate(
+                    binder.domain, environment: constantValues,
+                    operators: definitionOperators()
+                ),
+                context: "domain of '\(binder.name)'"
+            )
+        } catch {
+            let constantNames = identifiers.intersection(module.constants)
+            guard !constantNames.isEmpty, config == nil else { throw error }
+            throw semanticError(
+                "the domain of '\(binder.name)' depends on constant(s) "
+                    + constantNames.sorted().joined(separator: ", ")
+                    + ", which need a .cfg assignment "
+                    + "(CONSTANTS \(constantNames.sorted()[0]) = {...})",
+                line: binder.domain.line
+            )
+        }
     }
 
     /// The disjuncts of Next, preserving action references so traces
