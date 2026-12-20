@@ -1466,3 +1466,58 @@ trade-off of the wider unboxed `Value` are recorded in
 Conformance/README ("Timings"). Full name interning —
 integer-keyed environments — was deliberately not done: the
 profile put retain/release and repeated constant work first.
+
+## Thirty-first slice: state-fingerprint store
+
+The search no longer retains every state. Identity
+deduplication is by 128-bit fingerprint
+(`FingerprintStore.swift`): two independent 64-bit structural
+mixes of the identity key — the concrete state, its VIEW
+value, and/or its SYMMETRY canonical form — in one traversal,
+the high half being the slice-30 fast hash. A flat
+open-addressing table maps fingerprint to state index (20
+bytes a state, no per-state allocation), replacing the
+retained identity keys, which duplicated every state when no
+VIEW or SYMMETRY applied. Fingerprint equality is identity
+equality, as with TLC's 64-bit fingerprints: two distinct
+identities sharing a 128-bit fingerprint would merge and one
+go unexplored. By the birthday bound that is a ~10^-28
+probability at the benchmark scale (282,251 states) and
+~10^-21 at a billion states — the documented price of the
+store, recorded on `StateFingerprint`.
+
+In a pure model (the parallel search's purity scan) with no
+`@refines`, concrete bodies are also dropped once expanded:
+what stays per state is the parent link (parent, action, and
+argument-combination indices — arguments always come from the
+action's combinations, so neither call strings nor argument
+arrays are kept), the depth, and the concrete state's
+fingerprint. Initial-state bodies and the unexpanded BFS
+frontier stay. A counterexample trace is reconstructed by
+replaying the parent chain from the initial state, at each
+step generating the parent instance's successors and taking
+the one whose concrete fingerprint is the child's — exact
+even when one instance has several successors (a relational
+`Next`) or a VIEW / SYMMETRY merge kept a particular concrete
+representative, and identical at any worker count because
+insertion order is the serial commit order either way.
+Reconstructed bodies are cached (bounded) across trace
+builds. Replay re-evaluates guards and assignments, so impure
+models — anything that can observe the run-global runtime,
+print, or do file IO, `Trace` / `PickSuccessor` included —
+and `@refines` models, whose mapped states are evaluated
+over the whole graph, retain every body as before; they still
+get fingerprint deduplication.
+
+Liveness composes with the store: the SCC pruning needs only
+the graph structure (edges, enabled fair instances, fairness
+by instance), and temporal predicate values are evaluated at
+insertion in a pure model and stored per state instead of
+being evaluated over retained bodies afterwards. A predicate
+crash is recorded with its first state and reported from the
+liveness phase with the finished search's explored count, as
+before; a leadsTo target is precomputed alongside its source.
+POSTCONDITION and `CounterExample` read the reported trace,
+which replay reconstructs before they run, so they are
+unaffected. Simulation does not use the graph and is
+unchanged.

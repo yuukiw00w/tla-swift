@@ -19,34 +19,174 @@ struct GraphEdge: Equatable, Sendable {
     var fairInstances: Set<ActionInstance> = []
 }
 
-/// The explored state graph, with everything liveness checking needs:
-/// edges, the fair action instances enabled (with a variable-changing
-/// step) in each state, and whether any action is enabled at all.
+/// Reconstructed state bodies, cached across trace builds so a
+/// liveness prefix walk does not replay shared ancestors per
+/// node. Only the serial commit/report/liveness phases touch
+/// it — worker threads never build traces — so the unchecked
+/// conformance is sound; the cache is bounded and cleared
+/// rather than allowed to re-retain the whole graph.
+final class ReplayCache: @unchecked Sendable {
+    var states: [Int: [Value]] = [:]
+    var operators: [String: AnalyzedOperator]?
+    var variableIndexByName: [String: Int]?
+}
+
+/// The explored state graph, with everything liveness checking
+/// needs: edges, the fair action instances enabled (with a
+/// variable-changing step) in each state, and whether any
+/// action is enabled at all.
+///
+/// State bodies are not all retained. In a pure model
+/// (`modelIsPureForParallelSearch`) with no `@refines`, a body
+/// is dropped once its state is expanded: what stays per state
+/// is the parent link (parent, action, and argument-combination
+/// indices — arguments always come from the action's
+/// combinations, so no call string or argument array is kept),
+/// the depth, and the concrete state's 128-bit fingerprint.
+/// Initial-state bodies and the unexpanded frontier stay. A
+/// trace is reconstructed by replaying the parent chain from
+/// the initial state, at each step generating the parent
+/// instance's successors and taking the one whose concrete
+/// fingerprint is the child's — exact even when one instance
+/// has several successors (a relational `Next`) or a VIEW /
+/// SYMMETRY merge kept a particular concrete representative.
+/// Replay re-evaluates guards and assignments, which is why
+/// impure models (anything that can observe the run-global
+/// runtime, print, or do file IO) and `@refines` models (whose
+/// mapped states are evaluated over the whole graph) retain
+/// every body, as before.
+///
+/// Temporal predicate values are likewise evaluated at
+/// insertion in a pure model and stored per state, so liveness
+/// needs only the graph structure plus those values; a
+/// predicate crash is recorded with its first state and
+/// reported from the liveness phase, as before.
 struct StateGraph {
-    var states: [[Value]] = []
+    /// Distinct states explored so far.
+    var count = 0
+    /// Retained bodies by state index; nil where dropped.
+    var bodies: [[Value]?] = []
     var depths: [Int] = []
-    var parents: [Int?] = []
-    var parentCalls: [String?] = []
+    /// Parent state index, -1 for an initial state.
+    var parents: [Int32] = []
+    /// The action that produced the state, -1 for initial.
+    var parentActions: [Int32] = []
+    /// Index into that action's argument combinations.
+    var parentCombinations: [Int32] = []
+    /// Concrete-state fingerprints, aligned with the indices
+    /// above; only filled when bodies are dropped.
+    var concreteFingerprints: [StateFingerprint] = []
+    /// Whether every body is retained (impure / `@refines`).
+    var retainBodies = true
+    /// Argument combinations per action, for replay and for
+    /// deriving a parent call description.
+    var combinationsByAction: [[[Value]]] = []
     var edges: [[GraphEdge]] = []
     /// Nil for states with no enabled fair instance (the common
     /// case in a safety-only search), so no set is allocated.
     var enabledFairInstances: [Set<ActionInstance>?] = []
     var hasEnabledAction: [Bool] = []
     var fairnessByInstance: [ActionInstance: Fairness] = [:]
+    /// Temporal predicate values by predicate name, evaluated
+    /// at insertion (pure models only); empty when bodies are
+    /// retained and liveness evaluates from them instead.
+    var temporalValues: [String: [Bool]] = [:]
+    /// The first state where a temporal predicate crashed, and
+    /// the crash message liveness reports for it.
+    var temporalCrashes: [String: (index: Int, message: String)] = [:]
+    let replayCache = ReplayCache()
+
+    /// The call that produced a state, derived from its parent
+    /// link; nil for an initial state.
+    func parentCall(at index: Int, model: AnalyzedModel) -> String? {
+        let actionIndex = Int(parentActions[index])
+        guard actionIndex >= 0 else { return nil }
+        let combination = Int(parentCombinations[index])
+        return model.actions[actionIndex].callDescription(
+            arguments: combinationsByAction[actionIndex][combination])
+    }
+
+    /// A state's concrete body: retained, or reconstructed by
+    /// replaying its parent chain from the initial state.
+    func stateBody(at index: Int, model: AnalyzedModel) -> [Value] {
+        if let body = bodies[index] { return body }
+        if let cached = replayCache.states[index] { return cached }
+        // The chain from the initial state down to `index`.
+        var chain: [Int] = []
+        var current = index
+        while true {
+            chain.append(current)
+            let parent = Int(parents[current])
+            if parent < 0 { break }
+            current = parent
+        }
+        chain.reverse()
+        let cache = replayCache
+        if cache.operators == nil {
+            cache.operators = model.operatorsByName
+            cache.variableIndexByName = Dictionary(
+                uniqueKeysWithValues: model.variables.enumerated().map {
+                    ($0.element.name, $0.offset)
+                })
+        }
+        let operators = cache.operators ?? [:]
+        let variableIndexByName = cache.variableIndexByName ?? [:]
+        let variableNames = model.variables.map(\.name)
+        // The initial body is always retained.
+        var state = bodies[chain[0]] ?? []
+        for node in chain.dropFirst() {
+            if let cached = cache.states[node] {
+                state = cached
+                continue
+            }
+            let actionIndex = Int(parentActions[node])
+            let action = model.actions[actionIndex]
+            let combination =
+                combinationsByAction[actionIndex][
+                    Int(parentCombinations[node])]
+            let steps = successors(
+                of: state, action: action, model: model,
+                combinations: [combination],
+                baseEnvironment: environment(for: state, model: model),
+                operators: operators,
+                variableIndexByName: variableIndexByName,
+                variableNames: variableNames,
+                deferPickSuccessor: false)
+            // The child is the successor whose concrete
+            // fingerprint matches; a pure model replays
+            // deterministically, so it is always among them.
+            let target = concreteFingerprints[node]
+            let found = steps.first {
+                $0.state.map { stateFingerprint(of: $0) == target }
+                    ?? false
+            }?.state ?? steps.first { $0.state != nil }?.state ?? state
+            state = found
+            if cache.states.count > 16_384 {
+                cache.states.removeAll()
+            }
+            cache.states[node] = state
+        }
+        return state
+    }
 
     func traceSteps(
         to nodeIndex: Int, model: AnalyzedModel
     ) -> [TraceStep] {
-        var steps: [TraceStep] = []
-        var current: Int? = nodeIndex
-        while let index = current {
-            steps.append(TraceStep(
-                action: parentCalls[index],
-                state: displayState(states[index], model: model)
-            ))
-            current = parents[index]
+        var chain: [Int] = []
+        var current = nodeIndex
+        while true {
+            chain.append(current)
+            let parent = Int(parents[current])
+            if parent < 0 { break }
+            current = parent
         }
-        return steps.reversed()
+        return chain.reversed().map { index in
+            TraceStep(
+                action: parentCall(at: index, model: model),
+                state: displayState(
+                    stateBody(at: index, model: model), model: model)
+            )
+        }
     }
 
     func traceStep(
@@ -54,7 +194,8 @@ struct StateGraph {
     ) -> TraceStep {
         TraceStep(
             action: action,
-            state: displayState(states[nodeIndex], model: model)
+            state: displayState(
+                stateBody(at: nodeIndex, model: model), model: model)
         )
     }
 }
@@ -500,8 +641,10 @@ private struct ParallelSuccessor {
     var arguments: [Value]
     var state: [Value]?
     var crash: String?
-    var identityKey: [Value]?
-    var identityHash: UInt64 = 0
+    var identityFingerprint: StateFingerprint?
+    /// The concrete state's fingerprint, for trace replay;
+    /// only computed when bodies are dropped.
+    var concreteFingerprint: StateFingerprint?
     var identityCrash: String?
     /// First occurrence of its identity in commit order and not
     /// already in the graph: the serial search evaluates the
@@ -809,19 +952,101 @@ private func runCheckSearch(
         ), nil)
     }
 
+    // The fingerprint store (FingerprintStore.swift): identity
+    // deduplication by 128-bit fingerprint, and — in a pure
+    // model with no `@refines` — state bodies dropped once
+    // expanded, traces reconstructed by replay. Impure models
+    // and `@refines` retain every body, as before; see
+    // StateGraph. `Trace` / `PickSuccessor` models are impure
+    // by the same scan, so the runtime trace keeps its bodies.
+    let dropBodies = refinements.isEmpty
+        && modelIsPureForParallelSearch(model)
+    let hasIdentityTransform = model.viewName != nil
+        || !model.symmetryPermutations.isEmpty
     var graph = StateGraph()
-    // State identity dedup by fast structural hash buckets
-    // (FastHash.swift), not a [Value]-keyed dictionary: every
-    // generated successor is hashed once for this lookup, and
-    // Hasher's SipHash dominated it. identityKeys[i] is graph
-    // state i's identity key; buckets map a hash to the state
-    // indices with that hash, resolved by equality.
-    var identityKeys: [[Value]] = []
-    var identityBuckets: [UInt64: [Int]] = [:]
-    func existingIdentityIndex(key: [Value], hash: UInt64) -> Int? {
-        identityBuckets[hash]?.first { identityKeys[$0] == key }
-    }
+    graph.retainBodies = !dropBodies
+    graph.combinationsByAction = combinationsByAction
+    var identityTable = FingerprintTable()
     var expandable: [Bool] = []
+    // Temporal predicates evaluated at insertion when bodies
+    // are dropped, in property order (a leadsTo target after
+    // its source), so liveness never needs the bodies back.
+    var temporalPredicateNames: [String] = []
+    if dropBodies {
+        for property in model.temporalProperties {
+            for name in [property.name, property.targetName]
+                .compactMap({ $0 })
+            where !temporalPredicateNames.contains(name) {
+                temporalPredicateNames.append(name)
+            }
+        }
+    }
+    func recordTemporalValues(for state: [Value], index: Int) {
+        guard !temporalPredicateNames.isEmpty else { return }
+        let environment = environment(for: state, model: model)
+        for name in temporalPredicateNames {
+            func recordCrash(_ message: String, at crashIndex: Int) {
+                if graph.temporalCrashes[name] == nil {
+                    graph.temporalCrashes[name] = (crashIndex, message)
+                }
+                graph.temporalValues[name, default: []].append(false)
+            }
+            guard let predicate = operators[name] else {
+                recordCrash("unknown predicate '\(name)'", at: 0)
+                continue
+            }
+            do throws(TLAError) {
+                let value = try evaluate(
+                    predicate.expression, environment: environment,
+                    operators: operators, variables: variableNames)
+                guard case .bool(let holds) = value else {
+                    recordCrash(
+                        "predicate '\(name)' did not evaluate to Bool",
+                        at: index)
+                    continue
+                }
+                graph.temporalValues[name, default: []].append(holds)
+            } catch {
+                recordCrash(
+                    "predicate '\(name)' crashed: "
+                        + crashMessage(error),
+                    at: index)
+            }
+        }
+    }
+    func combinationIndex(
+        actionIndex: Int, arguments: [Value]
+    ) -> Int {
+        combinationsByAction[actionIndex]
+            .firstIndex(of: arguments) ?? 0
+    }
+    /// Insert a distinct state: fingerprint-table entry, parent
+    /// link, frontier body, and temporal predicate values. The
+    /// body is dropped after expansion when `dropBodies`.
+    func insertState(
+        _ state: [Value], depth: Int, parent: Int,
+        actionIndex: Int, combination: Int,
+        identityFingerprint: StateFingerprint,
+        concreteFingerprint: StateFingerprint
+    ) -> Int {
+        let index = graph.count
+        identityTable.insert(identityFingerprint, index: index)
+        graph.count += 1
+        graph.bodies.append(state)
+        graph.depths.append(depth)
+        graph.parents.append(Int32(parent))
+        graph.parentActions.append(Int32(actionIndex))
+        graph.parentCombinations.append(Int32(combination))
+        if dropBodies {
+            graph.concreteFingerprints.append(concreteFingerprint)
+        }
+        graph.edges.append([])
+        graph.enabledFairInstances.append(nil)
+        graph.hasEnabledAction.append(false)
+        expandable.append(mayExpand(depth: depth))
+        recordTemporalValues(for: state, index: index)
+        return index
+    }
     var firstDeadlock: Int?
     // `-continue`: the first violation or crash is recorded and
     // the search goes on; it is the reported outcome at the end.
@@ -887,12 +1112,12 @@ private func runCheckSearch(
         if checkDeadlock, let firstDeadlock {
             return .deadlocked(Deadlock(
                 trace: graph.traceSteps(to: firstDeadlock, model: model),
-                exploredStates: graph.states.count
+                exploredStates: graph.count
             ))
         }
         if hasTemporal {
             return .temporalUndecidedWithinBound(
-                exploredStates: graph.states.count,
+                exploredStates: graph.count,
                 bound: maxStates,
                 properties: model.temporalProperties.map(\.name)
                     + refinements.filter { $0.hasTemporalProperties }
@@ -900,7 +1125,7 @@ private func runCheckSearch(
             )
         }
         return .noViolationWithinBound(
-            exploredStates: graph.states.count, bound: maxStates
+            exploredStates: graph.count, bound: maxStates
         )
     }
 
@@ -915,9 +1140,9 @@ private func runCheckSearch(
             runtime.trace = graph.traceSteps(to: index, model: model)
                 .map(\.state)
         }
-        runtime.distinctStates = graph.states.count
+        runtime.distinctStates = graph.count
         runtime.diameter = max(runtime.diameter, graph.depths[index] + 1)
-        runtime.queueStates = graph.states.count - index
+        runtime.queueStates = graph.count - index
     }
 
     /// An `@refines` violation as a temporal violation (the
@@ -953,15 +1178,15 @@ private func runCheckSearch(
             if let outcome = report(.crashed(Crash(
                 message: crash,
                 trace: initialTrace,
-                exploredStates: graph.states.count
+                exploredStates: graph.count
             ))) { return outcome }
             continue
         }
+        let initialFingerprint = stateFingerprint(
+            of: initialIdentity.key ?? initialState)
         // A merged initial state counts as seen: like a merged
         // successor, its invariant is not checked.
-        if let key = initialIdentity.key,
-           existingIdentityIndex(
-               key: key, hash: fastStateHash(key)) != nil {
+        if identityTable.index(of: initialFingerprint) != nil {
             continue
         }
         let runtime = TLCRuntime.shared
@@ -971,26 +1196,26 @@ private func runCheckSearch(
                 VariableValue(name: $0.name, value: $1)
             }]
         }
-        runtime.distinctStates = graph.states.count
+        runtime.distinctStates = graph.count
         let initialCheck = violatedInvariant(in: initialState, initial: true)
         if let crash = initialCheck.crash,
            let outcome = report(.crashed(Crash(
                message: crash,
                trace: initialTrace,
-               exploredStates: graph.states.count + 1
+               exploredStates: graph.count + 1
            ))) { return outcome }
         if let invariant = initialCheck.invariant,
            let outcome = report(.violated(Violation(
                invariant: invariant.name,
                trace: initialTrace,
-               exploredStates: graph.states.count + 1,
+               exploredStates: graph.count + 1,
                isProperty: invariant.isProperty
            ))) { return outcome }
         if options.invariantLevel == 1,
            let outcome = report(.violated(Violation(
                invariant: "-invlevel",
                trace: initialTrace,
-               exploredStates: graph.states.count + 1,
+               exploredStates: graph.count + 1,
                isProperty: false
            ))) { return outcome }
         for context in refinements {
@@ -998,19 +1223,19 @@ private func runCheckSearch(
             if let crash = mapped.crash,
                let outcome = report(.crashed(Crash(
                    message: crash, trace: initialTrace,
-                   exploredStates: graph.states.count + 1
+                   exploredStates: graph.count + 1
                ))) { return outcome }
             guard let mappedState = mapped.state else { continue }
             let check = context.checkInitial(mappedState)
             if let crash = check.crash,
                let outcome = report(.crashed(Crash(
                    message: crash, trace: initialTrace,
-                   exploredStates: graph.states.count + 1
+                   exploredStates: graph.count + 1
                ))) { return outcome }
             if check.violation != nil,
                let outcome = report(refinementViolation(
                    context, trace: initialTrace,
-                   exploredStates: graph.states.count + 1
+                   exploredStates: graph.count + 1
                )) { return outcome }
         }
         let initialConstraint = constraintHolds(in: initialState)
@@ -1018,7 +1243,7 @@ private func runCheckSearch(
             if let outcome = report(.crashed(Crash(
                 message: crash,
                 trace: initialTrace,
-                exploredStates: graph.states.count + 1
+                exploredStates: graph.count + 1
             ))) { return outcome }
             continue
         }
@@ -1028,29 +1253,22 @@ private func runCheckSearch(
                 message: "TLC has found a state in which the value of "
                     + "a variable contains \(infiniteName)",
                 trace: initialTrace,
-                exploredStates: graph.states.count
+                exploredStates: graph.count
             ))) { return outcome }
             continue
         }
         trackPossible(in: initialState)
-        if graph.states.count >= maxStates {
+        if graph.count >= maxStates {
             return boundReached()
         }
-        let index = graph.states.count
-        if let key = initialIdentity.key {
-            identityBuckets[fastStateHash(key), default: []]
-                .append(index)
-            identityKeys.append(key)
-        }
-        graph.states.append(initialState)
-        graph.depths.append(0)
-        graph.parents.append(nil)
-        graph.parentCalls.append(nil)
-        graph.edges.append([])
-        graph.enabledFairInstances.append(nil)
-        graph.hasEnabledAction.append(false)
-        expandable.append(mayExpand(depth: 0))
-        TLCRuntime.shared.initialStates = graph.states.count
+        let index = insertState(
+            initialState, depth: 0, parent: -1, actionIndex: -1,
+            combination: -1,
+            identityFingerprint: initialFingerprint,
+            concreteFingerprint: hasIdentityTransform
+                ? stateFingerprint(of: initialState)
+                : initialFingerprint)
+        TLCRuntime.shared.initialStates = graph.count
         setRuntimeContext(to: index)
     }
 
@@ -1068,17 +1286,12 @@ private func runCheckSearch(
     func runParallelLevels(workers: Int) -> CheckResult? {
         let pool = ParallelWorkerPool(workers: workers)
         defer { pool.shutdown() }
-        // Identity lookup by hash precomputed on the workers, so
-        // the serial commit does not rehash every successor key.
-        func existingIndex(key: [Value], hash: UInt64) -> Int? {
-            existingIdentityIndex(key: key, hash: hash)
-        }
         var levelStart = 0
-        while levelStart < graph.states.count,
+        while levelStart < graph.count,
               !TLCRuntime.shared.exitRequested {
             let depth = graph.depths[levelStart]
             var levelEnd = levelStart
-            while levelEnd < graph.states.count,
+            while levelEnd < graph.count,
                   graph.depths[levelEnd] == depth {
                 levelEnd += 1
             }
@@ -1086,7 +1299,7 @@ private func runCheckSearch(
             // bundles held between evaluation and commit stay
             // bounded on wide levels; slices commit in order,
             // and the candidate scan's seen-set spans the level.
-            var levelSeen: [UInt64: [[Value]]] = [:]
+            var levelSeen: Set<StateFingerprint> = []
             for sliceStart in stride(
                 from: levelStart, to: levelEnd, by: 2048
             ) {
@@ -1098,7 +1311,9 @@ private func runCheckSearch(
                 ) { position in
                     let index = levelIndices[position]
                     guard expandable[index] else { return [] }
-                    let state = graph.states[index]
+                    // The current level's bodies are the frontier:
+                    // not yet dropped.
+                    let state = graph.bodies[index]!
                     let baseEnvironment = environment(for: state, model: model)
                     return model.actions.enumerated().map { actionIndex, action in
                         successors(
@@ -1116,10 +1331,16 @@ private func runCheckSearch(
                             if let successor = step.state {
                                 let successorIdentity = identity(of: successor)
                                 bundle.identityCrash = successorIdentity.crash
-                                bundle.identityKey =
-                                    successorIdentity.key ?? successor
-                                bundle.identityHash = fastStateHash(
-                                    bundle.identityKey!)
+                                bundle.identityFingerprint =
+                                    stateFingerprint(
+                                        of: successorIdentity.key
+                                            ?? successor)
+                                if dropBodies {
+                                    bundle.concreteFingerprint =
+                                        hasIdentityTransform
+                                        ? stateFingerprint(of: successor)
+                                        : bundle.identityFingerprint
+                                }
                             }
                             return bundle
                         }
@@ -1141,19 +1362,19 @@ private func runCheckSearch(
                                 bundlesByState[position][actionIndex][bundleIndex]
                             guard bundle.state != nil,
                                   bundle.identityCrash == nil,
-                                  let key = bundle.identityKey else { continue }
-                            if existingIndex(
-                                key: key, hash: bundle.identityHash) != nil {
+                                  let fingerprint =
+                                    bundle.identityFingerprint
+                            else { continue }
+                            if identityTable.index(
+                                of: fingerprint) != nil {
                                 continue
                             }
-                            if levelSeen[bundle.identityHash]?
-                                .contains(key) == true {
+                            if levelSeen.contains(fingerprint) {
                                 continue
                             }
                             bundlesByState[position][actionIndex][bundleIndex]
                                 .candidateNew = true
-                            levelSeen[bundle.identityHash, default: []]
-                                .append(key)
+                            levelSeen.insert(fingerprint)
                         }
                     }
                 }
@@ -1165,7 +1386,7 @@ private func runCheckSearch(
                     guard expandable[index] else {
                         return bundlesByState[position]
                     }
-                    let state = graph.states[index]
+                    let state = graph.bodies[index]!
                     var byAction = bundlesByState[position]
                     for actionIndex in byAction.indices {
                         for bundleIndex in byAction[actionIndex].indices {
@@ -1262,7 +1483,7 @@ private func runCheckSearch(
                 // Commit in serial order.
                 for position in levelIndices.indices {
                     let frontier = levelIndices[position]
-                    let state = graph.states[frontier]
+                    let state = graph.bodies[frontier]!
                     setRuntimeContext(to: frontier)
                     guard expandable[frontier] else { continue }
                     for (actionIndex, action) in model.actions.enumerated() {
@@ -1291,7 +1512,7 @@ private func runCheckSearch(
                                 if let outcome = report(.crashed(Crash(
                                     message: crash,
                                     trace: crashTrace,
-                                    exploredStates: graph.states.count
+                                    exploredStates: graph.count
                                 ))) { return outcome }
                                 continue
                             }
@@ -1302,13 +1523,15 @@ private func runCheckSearch(
                                 if let outcome = report(.crashed(Crash(
                                     message: crash,
                                     trace: traceToSuccessor(),
-                                    exploredStates: graph.states.count
+                                    exploredStates: graph.count
                                 ))) { return outcome }
                                 continue
                             }
-                            let successorKey = bundle.identityKey ?? successor
-                            let existing = existingIndex(
-                                key: successorKey, hash: bundle.identityHash)
+                            let successorFingerprint =
+                                bundle.identityFingerprint
+                                ?? stateFingerprint(of: successor)
+                            let existing = identityTable.index(
+                                of: successorFingerprint)
                             let isNewIdentity = existing == nil
                             TLCRuntime.shared.successorSeen = !isNewIdentity
                             if isNewIdentity {
@@ -1317,7 +1540,7 @@ private func runCheckSearch(
                                 // statistics a postcondition reads match.
                                 let runtime = TLCRuntime.shared
                                 runtime.level = graph.depths[frontier] + 2
-                                runtime.distinctStates = graph.states.count
+                                runtime.distinctStates = graph.count
                                 let invariantCrash: String?
                                 let invariantViolation:
                                     (name: String, isProperty: Bool)?
@@ -1338,13 +1561,13 @@ private func runCheckSearch(
                                    let outcome = report(.crashed(Crash(
                                        message: crash,
                                        trace: traceToSuccessor(),
-                                       exploredStates: graph.states.count + 1
+                                       exploredStates: graph.count + 1
                                    ))) { return outcome }
                                 if let violation = invariantViolation,
                                    let outcome = report(.violated(Violation(
                                        invariant: violation.name,
                                        trace: traceToSuccessor(),
-                                       exploredStates: graph.states.count + 1,
+                                       exploredStates: graph.count + 1,
                                        isProperty: violation.isProperty
                                    ))) { return outcome }
                                 if options.invariantLevel
@@ -1352,7 +1575,7 @@ private func runCheckSearch(
                                    let outcome = report(.violated(Violation(
                                        invariant: "-invlevel",
                                        trace: traceToSuccessor(),
-                                       exploredStates: graph.states.count + 1,
+                                       exploredStates: graph.count + 1,
                                        isProperty: false
                                    ))) { return outcome }
                                 if bundle.candidateNew {
@@ -1380,7 +1603,7 @@ private func runCheckSearch(
                                     if let outcome = report(.crashed(Crash(
                                         message: crash,
                                         trace: traceToSuccessor(),
-                                        exploredStates: graph.states.count
+                                        exploredStates: graph.count
                                     ))) { return outcome }
                                     continue
                                 }
@@ -1390,7 +1613,7 @@ private func runCheckSearch(
                                 if let outcome = report(.crashed(Crash(
                                     message: crash,
                                     trace: traceToSuccessor(),
-                                    exploredStates: graph.states.count
+                                    exploredStates: graph.count
                                 ))) { return outcome }
                                 continue
                             }
@@ -1414,12 +1637,12 @@ private func runCheckSearch(
                                         ? .actionViolated(ActionViolation(
                                             property: propertyCrash.name,
                                             trace: traceToSuccessor(),
-                                            exploredStates: graph.states.count
+                                            exploredStates: graph.count
                                                 + (isNewIdentity ? 1 : 0)))
                                         : .crashed(Crash(
                                             message: propertyCrash.message,
                                             trace: traceToSuccessor(),
-                                            exploredStates: graph.states.count))
+                                            exploredStates: graph.count))
                                     if let reported = report(outcome) {
                                         return reported
                                     }
@@ -1429,7 +1652,7 @@ private func runCheckSearch(
                                         .actionViolated(ActionViolation(
                                             property: name,
                                             trace: traceToSuccessor(),
-                                            exploredStates: graph.states.count
+                                            exploredStates: graph.count
                                                 + (isNewIdentity ? 1 : 0)
                                         ))
                                     ) { return outcome }
@@ -1445,7 +1668,7 @@ private func runCheckSearch(
                                             + "which the value of a variable "
                                             + "contains \(infiniteName)",
                                         trace: traceToSuccessor(),
-                                        exploredStates: graph.states.count
+                                        exploredStates: graph.count
                                     ))) { return outcome }
                                     continue
                                 }
@@ -1454,26 +1677,22 @@ private func runCheckSearch(
                             if let existing {
                                 successorIndex = existing
                             } else {
-                                if graph.states.count >= maxStates {
+                                if graph.count >= maxStates {
                                     return boundReached()
                                 }
-                                successorIndex = graph.states.count
-                                identityBuckets[
-                                    bundle.identityHash, default: []]
-                                    .append(successorIndex)
-                                identityKeys.append(successorKey)
-                                graph.states.append(successor)
-                                graph.depths.append(
-                                    graph.depths[frontier] + 1)
-                                graph.parents.append(frontier)
-                                graph.parentCalls.append(
-                                    action.callDescription(
-                                        arguments: bundle.arguments))
-                                graph.edges.append([])
-                                graph.enabledFairInstances.append(nil)
-                                graph.hasEnabledAction.append(false)
-                                expandable.append(mayExpand(
-                                    depth: graph.depths[frontier] + 1))
+                                successorIndex = insertState(
+                                    successor,
+                                    depth: graph.depths[frontier] + 1,
+                                    parent: frontier,
+                                    actionIndex: actionIndex,
+                                    combination: combinationIndex(
+                                        actionIndex: actionIndex,
+                                        arguments: bundle.arguments),
+                                    identityFingerprint:
+                                        successorFingerprint,
+                                    concreteFingerprint:
+                                        bundle.concreteFingerprint
+                                        ?? successorFingerprint)
                             }
                             if hasTemporal {
                                 let edge = GraphEdge(
@@ -1494,6 +1713,15 @@ private func runCheckSearch(
                         firstDeadlock = frontier
                     }
                 }
+                // The slice is expanded and committed; its
+                // bodies are no longer the frontier. Initial
+                // bodies stay for trace replay.
+                if dropBodies {
+                    for index in levelIndices
+                    where graph.parents[index] >= 0 {
+                        graph.bodies[index] = nil
+                    }
+                }
             }
             levelStart = levelEnd
         }
@@ -1512,10 +1740,11 @@ private func runCheckSearch(
     // The parallel search above explored the whole graph when it
     // did not stop with an outcome, so the serial loop below is
     // only for the one-worker and fallback cases.
-    var frontier = parallelWorkers > 1 ? graph.states.count : 0
-    while frontier < graph.states.count,
+    var frontier = parallelWorkers > 1 ? graph.count : 0
+    while frontier < graph.count,
           !TLCRuntime.shared.exitRequested {
-        let state = graph.states[frontier]
+        // The frontier body is retained until expanded below.
+        let state = graph.bodies[frontier]!
         setRuntimeContext(to: frontier)
         if expandable[frontier] {
             // Abstract fair instances enabled in the mapped state
@@ -1526,7 +1755,7 @@ private func runCheckSearch(
                    let outcome = report(.crashed(Crash(
                        message: crash,
                        trace: graph.traceSteps(to: frontier, model: model),
-                       exploredStates: graph.states.count
+                       exploredStates: graph.count
                    ))) { return outcome }
                 guard let mappedState = mapped.state else { continue }
                 let enabled = context.enabledFairInstances(in: mappedState)
@@ -1534,7 +1763,7 @@ private func runCheckSearch(
                    let outcome = report(.crashed(Crash(
                        message: crash,
                        trace: graph.traceSteps(to: frontier, model: model),
-                       exploredStates: graph.states.count
+                       exploredStates: graph.count
                    ))) { return outcome }
                 for (instance, fairness) in enabled.instances {
                     if graph.enabledFairInstances[frontier] == nil {
@@ -1569,7 +1798,7 @@ private func runCheckSearch(
                         if let outcome = report(.crashed(Crash(
                             message: crash,
                             trace: crashTrace,
-                            exploredStates: graph.states.count
+                            exploredStates: graph.count
                         ))) { return outcome }
                         continue
                     }
@@ -1599,16 +1828,14 @@ private func runCheckSearch(
                         if let outcome = report(.crashed(Crash(
                             message: crash,
                             trace: traceToSuccessor(),
-                            exploredStates: graph.states.count
+                            exploredStates: graph.count
                         ))) { return outcome }
                         continue
                     }
-                    let successorKey = successorIdentity.key ?? successor
-                    // One hash lookup per successor, reused at
-                    // insertion below.
-                    let successorHash = fastStateHash(successorKey)
-                    let existingIndex = existingIdentityIndex(
-                        key: successorKey, hash: successorHash)
+                    let successorFingerprint = stateFingerprint(
+                        of: successorIdentity.key ?? successor)
+                    let existingIndex = identityTable.index(
+                        of: successorFingerprint)
                     let isNewIdentity = existingIndex == nil
                     // One environment shared by the invariant,
                     // constraint, and _POSSIBLE evaluations of a
@@ -1657,7 +1884,7 @@ private func runCheckSearch(
                             if let outcome = report(.crashed(Crash(
                                 message: pickCrash,
                                 trace: traceToSuccessor(),
-                                exploredStates: graph.states.count
+                                exploredStates: graph.count
                             ))) { return outcome }
                             continue
                         }
@@ -1676,7 +1903,7 @@ private func runCheckSearch(
                         if trackTrace {
                             runtime.trace = traceToSuccessor().map(\.state)
                         }
-                        runtime.distinctStates = graph.states.count
+                        runtime.distinctStates = graph.count
                         let successorCheck = violatedInvariant(
                             in: successor,
                             environment: successorEnvironment)
@@ -1685,13 +1912,13 @@ private func runCheckSearch(
                            let outcome = report(.crashed(Crash(
                                message: crash,
                                trace: traceToSuccessor(),
-                               exploredStates: graph.states.count + 1
+                               exploredStates: graph.count + 1
                            ))) { return outcome }
                         if let invariant = successorCheck.invariant,
                            let outcome = report(.violated(Violation(
                                invariant: invariant.name,
                                trace: traceToSuccessor(),
-                               exploredStates: graph.states.count + 1,
+                               exploredStates: graph.count + 1,
                                isProperty: invariant.isProperty
                            ))) { return outcome }
                         if options.invariantLevel
@@ -1699,13 +1926,13 @@ private func runCheckSearch(
                            let outcome = report(.violated(Violation(
                                invariant: "-invlevel",
                                trace: traceToSuccessor(),
-                               exploredStates: graph.states.count + 1,
+                               exploredStates: graph.count + 1,
                                isProperty: false
                            ))) { return outcome }
                         trackPossible(in: successor, environment: successorEnvironment)
                     }
                     trackPossibleTransition(
-                        from: graph.states[frontier], to: successor)
+                        from: state, to: successor)
                     // State constraints evaluate before action
                     // constraints; a false state constraint means
                     // the action constraint is not reached. A
@@ -1719,7 +1946,7 @@ private func runCheckSearch(
                             if let outcome = report(.crashed(Crash(
                                 message: crash,
                                 trace: traceToSuccessor(),
-                                exploredStates: graph.states.count
+                                exploredStates: graph.count
                             ))) { return outcome }
                             continue
                         }
@@ -1740,7 +1967,7 @@ private func runCheckSearch(
                             if let outcome = report(.crashed(Crash(
                                 message: crash,
                                 trace: traceToSuccessor(),
-                                exploredStates: graph.states.count
+                                exploredStates: graph.count
                             ))) { return outcome }
                             isPruned = true
                             break
@@ -1780,12 +2007,12 @@ private func runCheckSearch(
                                     ? .actionViolated(ActionViolation(
                                         property: name,
                                         trace: traceToSuccessor(),
-                                        exploredStates: graph.states.count
+                                        exploredStates: graph.count
                                             + (isNewIdentity ? 1 : 0)))
                                     : .crashed(Crash(
                                         message: crash,
                                         trace: traceToSuccessor(),
-                                        exploredStates: graph.states.count))
+                                        exploredStates: graph.count))
                                 if let reported = report(outcome) {
                                     return reported
                                 }
@@ -1796,7 +2023,7 @@ private func runCheckSearch(
                                     .actionViolated(ActionViolation(
                                         property: name,
                                         trace: traceToSuccessor(),
-                                        exploredStates: graph.states.count
+                                        exploredStates: graph.count
                                             + (isNewIdentity ? 1 : 0)
                                     ))
                                 ) { return outcome }
@@ -1818,7 +2045,7 @@ private func runCheckSearch(
                            let outcome = report(.crashed(Crash(
                                message: crash,
                                trace: traceToSuccessor(),
-                               exploredStates: graph.states.count
+                               exploredStates: graph.count
                            ))) { return outcome }
                         guard let before = mappedBefore.state,
                               let after = mappedAfter.state
@@ -1829,12 +2056,12 @@ private func runCheckSearch(
                            let outcome = report(.crashed(Crash(
                                message: crash,
                                trace: traceToSuccessor(),
-                               exploredStates: graph.states.count
+                               exploredStates: graph.count
                            ))) { return outcome }
                         if check.violation != nil,
                            let outcome = report(refinementViolation(
                                context, trace: traceToSuccessor(),
-                               exploredStates: graph.states.count
+                               exploredStates: graph.count
                                    + (isNewIdentity ? 1 : 0)
                            )) { return outcome }
                     }
@@ -1844,7 +2071,7 @@ private func runCheckSearch(
                             message: "TLC has found a state in which the "
                                 + "value of a variable contains \(infiniteName)",
                             trace: traceToSuccessor(),
-                            exploredStates: graph.states.count
+                            exploredStates: graph.count
                         ))) { return outcome }
                         continue
                     }
@@ -1852,23 +2079,21 @@ private func runCheckSearch(
                     if let existing = existingIndex {
                         successorIndex = existing
                     } else {
-                        if graph.states.count >= maxStates {
+                        if graph.count >= maxStates {
                             return boundReached()
                         }
-                        successorIndex = graph.states.count
-                        identityBuckets[successorHash, default: []]
-                            .append(successorIndex)
-                        identityKeys.append(successorKey)
-                        graph.states.append(successor)
-                        graph.depths.append(graph.depths[frontier] + 1)
-                        graph.parents.append(frontier)
-                        graph.parentCalls.append(action.callDescription(
-                            arguments: step.arguments))
-                        graph.edges.append([])
-                        graph.enabledFairInstances.append(nil)
-                        graph.hasEnabledAction.append(false)
-                        expandable.append(
-                            mayExpand(depth: graph.depths[frontier] + 1))
+                        successorIndex = insertState(
+                            successor,
+                            depth: graph.depths[frontier] + 1,
+                            parent: frontier,
+                            actionIndex: actionIndex,
+                            combination: combinationIndex(
+                                actionIndex: actionIndex,
+                                arguments: step.arguments),
+                            identityFingerprint: successorFingerprint,
+                            concreteFingerprint: hasIdentityTransform
+                                ? stateFingerprint(of: successor)
+                                : successorFingerprint)
                     }
                     // Edges are only read by liveness checking; a
                     // safety-only search (the benchmark shape) does
@@ -1904,13 +2129,18 @@ private func runCheckSearch(
                 firstDeadlock = frontier
             }
         }
+        // Expanded (or passed): the body leaves the frontier.
+        // Initial bodies stay for trace replay.
+        if dropBodies, graph.parents[frontier] >= 0 {
+            graph.bodies[frontier] = nil
+        }
         frontier += 1
     }
 
     if checkDeadlock, let firstDeadlock {
         return .deadlocked(Deadlock(
             trace: graph.traceSteps(to: firstDeadlock, model: model),
-            exploredStates: graph.states.count
+            exploredStates: graph.count
         ))
     }
     if let unwitnessed = model.possiblePredicates.first(
@@ -1918,7 +2148,7 @@ private func runCheckSearch(
     ) {
         return .postconditionViolated(PostconditionViolation(
             name: "_POSSIBLE \(unwitnessed) was never witnessed",
-            exploredStates: graph.states.count
+            exploredStates: graph.count
         ))
     }
     // -dfid reaching its level limit is a successful run in TLC
@@ -1934,9 +2164,9 @@ private func runCheckSearch(
     // deviation kept: with nothing else failing, the recorded
     // violation is reported where TLC exits 0.)
     if let recorded {
-        return withExploredStates(recorded, graph.states.count)
+        return withExploredStates(recorded, graph.count)
     }
-    return .noViolationExhausted(exploredStates: graph.states.count)
+    return .noViolationExhausted(exploredStates: graph.count)
 }
 
 

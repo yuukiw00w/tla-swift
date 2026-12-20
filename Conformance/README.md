@@ -168,6 +168,37 @@ environments) was not done: the profile said retain/release
 and repeated constant work dominated, and interning remains
 the next step if the gap to TLC matters more than the memory.
 
+The thirty-first slice (2026-12-21) bought the memory back
+with a state-fingerprint store: identity deduplication by
+128-bit fingerprint in a flat open-addressing table instead
+of retained identity keys, and, in a pure model with no
+`@refines`, concrete state bodies dropped once expanded —
+only the BFS frontier, initial states, parent links (parent /
+action / argument-combination indices), and per-state
+concrete fingerprints stay. Traces are reconstructed by
+replaying the parent chain and matching each step's concrete
+fingerprint; temporal predicate values are evaluated at
+insertion, so liveness needs only the graph structure plus
+those values. Impure models and `@refines` retain bodies as
+before (replay would re-run side effects; mapped states are
+evaluated over the whole graph) but still get fingerprint
+deduplication. Fingerprint equality is identity equality, as
+with TLC's 64-bit fingerprints: a 128-bit collision merging
+two distinct states is a ~10^-28 probability at this scale
+(docs/modeling.md, "Thirty-first slice"). Measured in one
+session on the same VM class (release, single worker, wall
+time including startup, peak RSS; queue three runs,
+philosophers/commit one run each side). State counts
+unchanged, the 900-test corpus batch stayed at 893/900
+(99.2%), and `-workers 2` on philosophers agrees with the
+serial result (8.8 s, ~56 MB):
+
+| Model | Before (bb8f420) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 79.2 s, ~285 MB | 76.0 s, ~92 MB |
+| Dining philosophers | 10.9 s, ~150 MB | 10.3 s, ~44 MB |
+| Bounded queue | 1.19 s, ~47 MB | 1.19 s, ~35 MB |
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

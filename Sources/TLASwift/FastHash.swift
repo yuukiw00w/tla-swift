@@ -141,3 +141,167 @@ private func mixInfiniteSet(_ set: InfiniteSet, into hash: inout UInt64) {
         mix(13, into: &hash)
     }
 }
+
+/// A 128-bit fingerprint of a state (or of a state's identity
+/// key): two independent 64-bit structural mixes in one
+/// traversal. The high half is exactly `fastStateHash`, so a
+/// fingerprint only ever refines the old bucket key; the low
+/// half runs the same traversal with different seeds, scramble
+/// constants, and FNV prime, so the halves fail independently.
+///
+/// The fingerprint store (FingerprintStore.swift) treats
+/// fingerprint equality as identity equality, as TLC treats its
+/// 64-bit fingerprints: two distinct identities with the same
+/// 128-bit fingerprint would be merged and one of them left
+/// unexplored. By the birthday bound that needs on the order of
+/// 2^64 distinct states to become likely; at a billion states
+/// the probability is about 10^-21, and at the benchmark scale
+/// (282,251 states) about 10^-28. That is the documented price
+/// of not retaining every identity key; verdicts and traces are
+/// otherwise identical to the retaining search.
+struct StateFingerprint: Equatable, Hashable, Sendable {
+    var hi: UInt64
+    var lo: UInt64
+}
+
+func stateFingerprint(of state: [Value]) -> StateFingerprint {
+    var mixer = FingerprintMixer()
+    mixer.mix(UInt64(state.count))
+    for value in state {
+        mixer.mixValue(value)
+    }
+    return StateFingerprint(hi: mixer.hi, lo: mixer.lo)
+}
+
+/// One traversal updating both halves. The `hi` operations are
+/// byte-for-byte the `mix` / `mixString` / `mixValue` above.
+private struct FingerprintMixer {
+    var hi: UInt64 = 0xcbf2_9ce4_8422_2325
+    var lo: UInt64 = 0x8422_2325_cbf2_9ce4
+
+    mutating func mix(_ word: UInt64) {
+        var scrambled = word &+ 0x9e37_79b9_7f4a_7c15
+        scrambled = (scrambled ^ (scrambled >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        scrambled = (scrambled ^ (scrambled >> 27)) &* 0x94d0_49bb_1331_11eb
+        scrambled ^= scrambled >> 31
+        hi ^= scrambled
+        hi &*= 0x0000_0100_0000_01b3
+
+        var other = word &+ 0x632b_e59b_d35d_2c47
+        other = (other ^ (other >> 29)) &* 0x9fb2_1c65_1e98_df25
+        other = (other ^ (other >> 32)) &* 0x2545_f491_4f6c_dd1d
+        other ^= other >> 28
+        lo ^= other
+        lo &*= 0x0000_0100_0000_01c3
+    }
+
+    mutating func mixString(_ string: String) {
+        mix(UInt64(string.utf8.count))
+        for byte in string.utf8 {
+            hi ^= UInt64(byte)
+            hi &*= 0x0000_0100_0000_01b3
+            lo ^= UInt64(byte) &+ 0x9e37
+            lo &*= 0x0000_0100_0000_01c3
+        }
+    }
+
+    mutating func mixValue(_ value: Value) {
+        switch value {
+        case .int(let int):
+            mix(1)
+            mix(UInt64(bitPattern: Int64(int)))
+        case .bool(let bool):
+            mix(bool ? 3 : 2)
+        case .string(let string):
+            mix(4)
+            mixString(string)
+        case .enumeration(let typeName, let caseName):
+            mix(5)
+            mixString(typeName)
+            mixString(caseName)
+        case .dictionary(let entries):
+            mix(6)
+            mix(UInt64(entries.count))
+            for entry in entries {
+                mixValue(entry.key)
+                mixValue(entry.value)
+            }
+        case .optional(let wrapped):
+            mix(7)
+            if let wrapped {
+                mix(1)
+                mixValue(wrapped)
+            } else {
+                mix(0)
+            }
+        case .array(let elements):
+            mix(8)
+            mix(UInt64(elements.count))
+            for element in elements {
+                mixValue(element)
+            }
+        case .set(let elements):
+            mix(9)
+            mix(UInt64(elements.count))
+            for element in elements {
+                mixValue(element)
+            }
+        case .modelValue(let name):
+            mix(10)
+            mixString(name)
+        case .infiniteSet(let set):
+            mix(11)
+            mixInfiniteSet(set)
+        }
+    }
+
+    mutating func mixInfiniteSet(_ set: InfiniteSet) {
+        switch set {
+        case .nat:
+            mix(1)
+        case .int:
+            mix(2)
+        case .string:
+            mix(3)
+        case .seq(let inner):
+            mix(4)
+            mixValue(inner)
+        case .subset(let inner):
+            mix(5)
+            mixValue(inner)
+        case .functionSet(let domain, let codomain):
+            mix(6)
+            mixValue(domain)
+            mixValue(codomain)
+        case .recordSet(let fields):
+            mix(7)
+            mix(UInt64(fields.count))
+            for field in fields {
+                mixValue(field.key)
+                mixValue(field.value)
+            }
+        case .product(let parts):
+            mix(8)
+            mix(UInt64(parts.count))
+            for part in parts { mixValue(part) }
+        case .union(let parts):
+            mix(9)
+            mix(UInt64(parts.count))
+            for part in parts { mixValue(part) }
+        case .intersection(let parts):
+            mix(10)
+            mix(UInt64(parts.count))
+            for part in parts { mixValue(part) }
+        case .difference(let left, let right):
+            mix(11)
+            mixValue(left)
+            mixValue(right)
+        case .interval(let low, let high):
+            mix(12)
+            mix(UInt64(bitPattern: Int64(low)))
+            mix(UInt64(bitPattern: Int64(high)))
+        case .any:
+            mix(13)
+        }
+    }
+}

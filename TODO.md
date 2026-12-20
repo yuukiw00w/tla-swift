@@ -1203,3 +1203,46 @@ then implement smallest-first:
       Full name interning not done (profile did not call
       for it first); macOS pending (Mac unreachable; slices
       20-30 await macOS verification)
+
+## Thirty-first slice: state-fingerprint store
+
+- [x] Design recorded in docs/modeling.md ("Thirty-first
+      slice"): 128-bit fingerprint identity (two independent
+      64-bit structural mixes, high half = slice-30 fast hash)
+      in a flat open-addressing table (20 bytes/state);
+      fingerprint equality is identity equality, collision
+      risk ~10^-28 at benchmark scale, ~10^-21 at a billion
+      states, as TLC's 64-bit fingerprint trade at 128 bits
+- [x] Pure models with no `@refines` drop concrete bodies
+      once expanded (serial: after the frontier state;
+      parallel: after the level slice commits); initial
+      bodies and the unexpanded frontier stay. Per state:
+      parent/action/argument-combination indices, depth,
+      concrete fingerprint. Traces reconstructed by replaying
+      the parent chain from the initial state, matching each
+      step's concrete fingerprint — exact for relational Next
+      and VIEW/SYMMETRY representatives, identical at any
+      worker count; bounded replay cache. Impure models
+      (runtime-observing names, Trace/PickSuccessor included)
+      and `@refines` retain bodies; fingerprint dedup applies
+      to every model
+- [x] Liveness over the store: SCC pruning on edges/enabled
+      fair instances as before; temporal predicate values
+      (leadsTo targets included) evaluated at insertion in a
+      pure model, predicate crash recorded with its first
+      state and reported from the liveness phase with the
+      finished explored count. POSTCONDITION/CounterExample
+      read the replayed trace; simulation unchanged
+- [x] Verify on Linux (502 tests green, 11 new in
+      Slice31Tests: fingerprint/table units, violation /
+      VIEW / SYMMETRY / deadlock / relational-Next trace
+      reconstruction, temporal + leadsTo + predicate-crash
+      over dropped bodies, impure fallback, workers=1/2
+      equality throughout); corpus 900 batch unchanged at
+      893/900 (99.2%); benchmark state counts unchanged
+      (282,251 / 128,889 / 44,044). Same-session release,
+      single worker: commit 79.2 s/~285 MB -> 76.0 s/~92 MB,
+      philosophers 10.9 s/~150 MB -> 10.3 s/~44 MB, queue
+      1.19 s/~47 MB -> 1.19 s/~35 MB; philosophers
+      `-workers 2` 8.8 s/~56 MB, same result. macOS pending
+      (Mac not used; slices 20-31 await macOS verification)

@@ -45,13 +45,16 @@ func checkTemporalProperties(
     // specification, evaluated over the mapped states.
     for context in refinements where context.hasTemporalProperties {
         var mappedStates: [[Value]] = []
-        for (index, state) in graph.states.enumerated() {
+        // `@refines` models retain every body (StateGraph), so
+        // the mapped states evaluate over the whole graph here.
+        for index in 0..<graph.count {
+            let state = graph.bodies[index]!
             let mapped = context.mapped(state, model: model)
             if let crash = mapped.crash {
                 return .crashed(Crash(
                     message: crash,
                     trace: graph.traceSteps(to: index, model: model),
-                    exploredStates: graph.states.count))
+                    exploredStates: graph.count))
             }
             mappedStates.append(mapped.state ?? [])
         }
@@ -62,7 +65,7 @@ func checkTemporalProperties(
                 return .crashed(Crash(
                     message: crash,
                     trace: graph.traceSteps(to: 0, model: model),
-                    exploredStates: graph.states.count))
+                    exploredStates: graph.count))
             }
             guard let values = predicate.values else { continue }
             var targetValues: [Bool]?
@@ -74,7 +77,7 @@ func checkTemporalProperties(
                     return .crashed(Crash(
                         message: crash,
                         trace: graph.traceSteps(to: 0, model: model),
-                        exploredStates: graph.states.count))
+                        exploredStates: graph.count))
                 }
                 targetValues = target.values
             }
@@ -118,16 +121,35 @@ private func checkTemporalProperty(
     graph: StateGraph
 ) -> TemporalOutcome {
     func predicateValues(named name: String) -> (values: [Bool]?, crash: Crash?) {
+        // In a pure model the values were evaluated at
+        // insertion and the bodies dropped; a recorded crash
+        // is reported here, from the liveness phase, with the
+        // finished search's explored count, as before.
+        if let values = graph.temporalValues[name],
+           values.count == graph.count {
+            if let crash = graph.temporalCrashes[name] {
+                return (nil, Crash(
+                    message: crash.message,
+                    trace: graph.traceSteps(
+                        to: crash.index, model: model),
+                    exploredStates: graph.count
+                ))
+            }
+            return (values, nil)
+        }
         let operators = model.operatorsByName
         guard let predicate = operators[name] else {
             return (nil, Crash(
                 message: "unknown predicate '\(name)'",
                 trace: graph.traceSteps(to: 0, model: model),
-                exploredStates: graph.states.count
+                exploredStates: graph.count
             ))
         }
         var values: [Bool] = []
-        for (index, state) in graph.states.enumerated() {
+        for index in 0..<graph.count {
+            // Bodies are retained whenever values were not
+            // precomputed (impure models).
+            let state = graph.bodies[index]!
             do throws(TLAError) {
                 let value = try evaluate(
                     predicate.expression,
@@ -139,7 +161,7 @@ private func checkTemporalProperty(
                     return (nil, Crash(
                         message: "predicate '\(name)' did not evaluate to Bool",
                         trace: graph.traceSteps(to: index, model: model),
-                        exploredStates: graph.states.count
+                        exploredStates: graph.count
                     ))
                 }
                 values.append(holds)
@@ -147,7 +169,7 @@ private func checkTemporalProperty(
                 return (nil, Crash(
                     message: "predicate '\(name)' crashed: \(crashMessage(error))",
                     trace: graph.traceSteps(to: index, model: model),
-                    exploredStates: graph.states.count
+                    exploredStates: graph.count
                 ))
             }
         }
@@ -175,7 +197,7 @@ private func checkTemporal(
 ) -> TemporalOutcome {
     let property = check
     let values = check.values
-    let allNodes = Set(graph.states.indices)
+    let allNodes = Set(0..<graph.count)
 
     let allowed: Set<Int>
     let designated: Set<Int>?
@@ -256,7 +278,7 @@ private func checkTemporal(
             trace: trace,
             loopBackToState: loopStartState,
             loopAction: closing.call,
-            exploredStates: graph.states.count
+            exploredStates: graph.count
         ))
     }
     trace.append(graph.traceStep(
@@ -268,7 +290,7 @@ private func checkTemporal(
         trace: trace,
         loopBackToState: nil,
         loopAction: nil,
-        exploredStates: graph.states.count
+        exploredStates: graph.count
     ))
 }
 
