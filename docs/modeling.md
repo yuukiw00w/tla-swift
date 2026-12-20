@@ -98,6 +98,7 @@ bounds:
 | `Bool` | `true`, `false` | `BOOLEAN` |
 | `Int` | the integers -3 to 3 | `-3..3` |
 | `String` | `""`, `"a"`, `"b"` | `{"", "a", "b"}` |
+| an `enum` | every case | `{"alice", "bob"}` |
 
 So `deposit` above compiles to an operator with a parameter, and `Next`
 quantifies over the domain:
@@ -135,14 +136,33 @@ Parameter naming rules:
 
 In tla-ts you narrow a parameter by writing a union of literals, e.g.
 `amount: 1 | 2`, and that is also how you reach values outside the bounds
-(`amount: 0 | 5 | 100`). Swift has no literal union types, so the source frontend has no direct
-spelling of that yet. The Swift-native candidates are an `enum` in the
-source frontend and a `Domain` type in the DSL frontend (an enum's
-`allCases` as the finite domain); that decision belongs to the enum/DSL
-slices and is tracked in TODO.md. Until then, the way to exclude values
-is a guard (below), which says something different: "any caller may pass
-this, and the action refuses it", rather than "callers only ever pass
-these". The bank-transfer example shows why the distinction matters.
+(`amount: 0 | 5 | 100`). Swift has no literal union types; the source
+frontend's spelling is an `enum`:
+
+```swift
+enum Account { case alice, bob }
+
+func transfer(from: Account, to: Account, amount: Int) { ... }
+```
+
+A parameter of enum type ranges over exactly the cases — no more, unlike
+a `String` parameter, which also tries `""`, `"a"`, and `"b"`. That is
+the distinction a guard (below) cannot make: a guard says "any caller
+may pass this, and the action refuses it", while the enum says "callers
+only ever pass these". The bank-transfer examples show why it matters.
+
+Cases are strings in TLA+, as tla-ts prints a literal union:
+`\E from \in {"alice", "bob"} : transfer(from, ...)`, and a case literal
+prints as `"alice"`. Traces stay Swift-like: `transfer(from: .alice,
+amount: -3)`. Enum state variables and constants work the same way
+(`var owner: Account = .alice`); `.alice` needs an expected type, as in
+Swift, and `Account.alice` is always available. Raw values and
+associated values are a semantic error for now. (In the DSL frontend the
+same narrowing is a `Domain` value — an enum's `allCases` — over the
+same IR.)
+
+Reaching values outside the Int bounds (`0 | 5 | 100` in tla-ts) has no
+Swift spelling yet; that stays a TODO item.
 
 ## Guards and early return
 
@@ -182,3 +202,29 @@ Rules of the subset:
 - A path that returns without assigning anything is a disabled action, not
   a self-loop. Only an action in which *every* path assigns nothing is a
   genuine no-op (`UNCHANGED vars`).
+
+## Switch
+
+A `switch` in an action is a choice of execution paths, exactly like
+`if` / `else`: each case becomes a path whose enabling condition is
+`subject = pattern` (several patterns disjoin), and `default` is the
+negation of every other pattern. Guards before the switch and inside a
+case compose with the case condition by conjunction, and a bare `return`
+in a case ends that path.
+
+```swift
+switch from {
+case .alice:
+    guard amount <= alice else { return }
+    alice -= amount
+case .bob:
+    guard amount <= bob else { return }
+    bob -= amount
+}
+```
+
+Exhaustiveness follows the Swift compiler: an enum or Bool switch must
+cover every value or have a `default`; an Int or String switch requires
+a `default`. Patterns are literals, enum cases, and constants.
+`fallthrough`, `where` clauses, and value-binding patterns
+(`case let value`) are clear errors, not silent miscompilations.

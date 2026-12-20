@@ -91,30 +91,30 @@ Test list, from the tla-ts "types and bounds" and "state and actions" docs:
 User decision (2026-12-20): source-frontend parity first; the DSL and
 macros below stay future frontends over the same IR. Test list:
 
-- [ ] Enum declarations: top-level `enum Account { case alice, bob }`
+- [x] Enum declarations: top-level `enum Account { case alice, bob }`
       (several `case` lines allowed). Raw values and associated values are
       a clear semantic error, not a silent miscompilation
-  - [ ] State `var owner: Account = .alice`, constants, and assignment
+  - [x] State `var owner: Account = .alice`, constants, and assignment
         `owner = .bob`; `.alice` and `Account.alice` spellings, equality
-  - [ ] Parameter `func transfer(from: Account, amount: Int)`: the domain
+  - [x] Parameter `func transfer(from: Account, amount: Int)`: the domain
         is every case — the Swift analogue of a tla-ts literal union, and
         how a domain is narrowed in the source frontend
-  - [ ] TLA+ representation follows tla-ts's literal-union output: cases
+  - [x] TLA+ representation follows tla-ts's literal-union output: cases
         are strings, the domain is `{"alice", "bob"}` in `Next`, and a
         case literal prints as `"alice"`. Traces stay Swift-like:
         `transfer(from: .alice, amount: -3)`
-  - [ ] Errors: unknown case, case of the wrong enum, `.alice` with no
+  - [x] Errors: unknown case, case of the wrong enum, `.alice` with no
         expected type, duplicate case, empty enum, name collisions
-- [ ] `switch` in actions, on the existing ActionPath machinery: each case
+- [x] `switch` in actions, on the existing ActionPath machinery: each case
       is a path with an enabling condition
-  - [ ] Enum cases, Int / Bool / String literal patterns, several patterns
+  - [x] Enum cases, Int / Bool / String literal patterns, several patterns
         per case, `default`
-  - [ ] Exhaustiveness like the Swift compiler: an enum (or Bool) switch
+  - [x] Exhaustiveness like the Swift compiler: an enum (or Bool) switch
         missing cases without `default` is a semantic error; Int / String
         switches require `default`
-  - [ ] `fallthrough` is a clear error; `where` clauses and value-binding
+  - [x] `fallthrough` is a clear error; `where` clauses and value-binding
         patterns are not supported yet
-- [ ] Bank transfer in the tla-ts shape: `enum Account`, `from` / `to`
+- [x] Bank transfer in the tla-ts shape: `enum Account`, `from` / `to`
       parameters, `switch` dispatching to the two balances (dictionaries
       are not supported yet). Unguarded violates `noOverdraft` with a
       negative amount; guarded exhausts. Fixed in ExampleTests
@@ -172,9 +172,11 @@ then implement smallest-first:
       to the IR
 - [x] Action parameters and nondeterministic inputs (finite domains) for
       Int / Bool / String; other types arrive with their own slices
-- [ ] `switch`, `for` / `while` loops (bounded unrolling vs. TLA+
-      quantification); `guard` and early `return` landed in the second slice
-- [ ] Enums (with associated values), optionals, tuples
+- [ ] `for` / `while` loops (bounded unrolling vs. TLA+ quantification);
+      `guard` / early `return` landed in the second slice, `switch` in the
+      third
+- [ ] Enums with associated values and raw values (plain enums landed in
+      the third slice), optionals, tuples
 - [ ] Arrays, dictionaries, sets: literals, indexing, mutation, iteration;
       map to TLA+ sequences / functions / sets
 - [ ] String operations beyond equality and concatenation; interpolation
@@ -191,13 +193,15 @@ then implement smallest-first:
 ## Types and bounds
 
 - [ ] Full type checking of the subset (today: lightweight inference only)
-- [ ] Narrowing a parameter domain (tla-ts: literal unions; Swift has none,
-      so decide enum raw values vs. bounds annotation in the enum slice).
-      The tla-ts bounds themselves (Int -3..3, Bool, String {"", "a", "b"})
-      landed with action parameters; no CLI flag changes them
+- [x] Narrowing a parameter domain: an enum parameter ranges over exactly
+      its cases, the Swift analogue of a tla-ts literal union (third
+      slice). Reaching values outside the Int bounds (`0 | 5 | 100`) has
+      no spelling yet. The tla-ts bounds themselves (Int -3..3, Bool,
+      String {"", "a", "b"}) landed with action parameters; no CLI flag
+      changes them
 - [ ] Type invariants generated from declared types
-- [ ] Decide how the remaining Swift types map to TLA+ sets (enum cases,
-      collections); Int / Bool / String are documented in docs/modeling.md
+- [ ] Decide how the remaining Swift types map to TLA+ sets (collections);
+      Int / Bool / String / enum cases are documented in docs/modeling.md
 
 ## Temporal properties
 

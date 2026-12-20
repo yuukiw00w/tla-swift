@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: second vertical slice.** This is the beginning of a port, not a
+> **Status: third vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -79,9 +79,12 @@ Counterexample trace:
 ```
 
 `Examples/bank-transfer-guarded.swift` adds `guard` conditions and exhausts
-with no violation. [docs/modeling.md](docs/modeling.md) records the design:
-a common IR with a source frontend (this one) and a planned result-builder
-DSL frontend, the bounds table, and guard semantics.
+with no violation. `Examples/bank-transfer-accounts.swift` is the same
+transfer in the tla-ts shape -- `enum Account { case alice, bob }` with
+`from` / `to` parameters and `switch` dispatch -- and its guarded twin
+exhausts too. [docs/modeling.md](docs/modeling.md) records the design:
+a common IR with a source frontend (this one) and planned result-builder
+DSL and Swift Macros frontends, the bounds table, and guard semantics.
 
 Name a model that is separate from your app code `[name].tla.swift`, such as
 `counter.tla.swift`; the module name is derived from the file name either
@@ -109,8 +112,16 @@ temporal properties, liveness, and proofs are not supported.
 
 ## Supported Swift subset
 
-- State: top-level `var count = 0` with an `Int`, `Bool`, or `String`
-  initial value (optional type annotation, e.g. `var count: Int = 0`).
+- Enums: top-level `enum Account { case alice, bob }` (several `case`
+  lines allowed; raw values and associated values are a semantic error).
+  An enum is the Swift analogue of a tla-ts literal union: a parameter of
+  enum type ranges over exactly the cases, which is how a domain is
+  narrowed. Cases print in TLA+ as strings (`{"alice", "bob"}`), as
+  tla-ts prints `"alice" | "bob"`, and traces stay Swift-like
+  (`transfer(from: .alice, amount: -3)`).
+- State: top-level `var count = 0` with an `Int`, `Bool`, `String`, or
+  enum initial value (optional type annotation, e.g. `var count: Int = 0`,
+  `var owner: Account = .alice`; `.alice` and `Account.alice` both work).
 - Constants: top-level `let limit = 3`.
 - Actions: `func increment() { ... }` or with parameters,
   `func deposit(amount: Int) { balance += amount }` (also `_ amount` and
@@ -120,13 +131,19 @@ temporal properties, liveness, and proofs are not supported.
   The checker calls each action with every combination of parameter values
   from the bounded domains above, and traces show the call, e.g.
   `deposit(amount: -3)`. A parameter name must not collide with a state
-  variable, constant, or function.
+  variable, constant, enum, or function.
 - Guards: `guard amount > 0 else { return }` and
   `if amount <= 0 { return }` are enabling conditions -- the action does
   not fire when they fail, rather than stuttering. `if` / `else` around
   assignments work the same way: `if count < 3 { count += 1 }` is disabled
   at `count == 3`. A bare `return` ends that execution path. Variables an
   action does not assign become `UNCHANGED` in the generated TLA+.
+- `switch` in actions: enum cases, `Int` / `Bool` / `String` literal
+  patterns, several patterns per case (`case 1, 2:`), and `default`. Each
+  case is a path guarded by `subject = pattern`. Exhaustiveness follows
+  the Swift compiler (a missing enum case without `default` is a semantic
+  error; `Int` / `String` switches require `default`). `fallthrough`,
+  `where` clauses, and value-binding patterns are clear errors.
 - Invariants: `func small() -> Bool { count < 3 }` (a single expression,
   with or without `return`).
 - Expressions: identifiers, `Int` / `Bool` / `String` literals, `+ - *`
@@ -135,12 +152,12 @@ temporal properties, liveness, and proofs are not supported.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): `switch` / loops, enums (including narrowing a parameter domain,
-which tla-ts spells as a literal union), optionals, arrays / dictionaries /
-sets, helper functions and closures, multiple files and imports, `/` and
-`%`, string interpolation, temporal property tags, checking real app code
-in place, and the result-builder DSL frontend. Type checking is
-lightweight inference over the subset, not the Swift type checker.
+item): loops, enum raw / associated values, optionals, arrays /
+dictionaries / sets, helper functions and closures, multiple files and
+imports, `/` and `%`, string interpolation, temporal property tags,
+checking real app code in place, and the result-builder DSL / Swift
+Macros frontends. Type checking is lightweight inference over the subset,
+not the Swift type checker.
 
 ## API
 
