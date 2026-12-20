@@ -83,7 +83,8 @@ Test list, from the tla-ts "types and bounds" and "state and actions" docs:
 - [x] Bank-transfer example (the tla-ts signboard case): unguarded
       `transfer(amount: Int)` violates `noOverdraft` in one step with
       `amount = -3`; the guarded version exhausts with no violation
-- [ ] README supported-scope update; verify on Linux and macOS
+- [x] README supported-scope update; verify on Linux and macOS
+      (52 tests green on both; bank-transfer CLI exit 1 / guarded exit 0)
 
 ## Next slice candidate: result-builder DSL frontend
 
