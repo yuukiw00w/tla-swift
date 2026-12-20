@@ -218,8 +218,39 @@ struct Parser {
             }
             return Stmt(.ifElse(condition: condition, thenBody: thenBody, elseBody: elseBody), line: line)
         }
+        if isKeyword("guard") {
+            index += 1
+            if isKeyword("let") || isKeyword("var") {
+                throw TLAError.parse(
+                    line: line,
+                    message: "'guard let' optional binding is not supported yet"
+                )
+            }
+            var conditions = [try parseExpression()]
+            while isSymbol(",") {
+                index += 1
+                conditions.append(try parseExpression())
+            }
+            guard isKeyword("else") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected 'else' after 'guard' condition, found \(current.description)"
+                )
+            }
+            index += 1
+            try expectSymbol("{")
+            let elseBody = try parseStatements()
+            try expectSymbol("}")
+            return Stmt(.guardElse(conditions: conditions, elseBody: elseBody), line: line)
+        }
         if isKeyword("return") {
             index += 1
+            // A bare `return` ends the statement: `}`/`;`/end of file, or
+            // the next statement on a following line.
+            if isSymbol("}") || isSymbol(";") || current.kind == .endOfFile
+                || current.line != line {
+                return Stmt(.returnVoid, line: line)
+            }
             let value = try parseExpression()
             return Stmt(.returnValue(value), line: line)
         }

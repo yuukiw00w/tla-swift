@@ -101,6 +101,8 @@ struct Stmt: Equatable, Sendable {
     indirect enum Kind: Equatable, Sendable {
         case assign(name: String, value: Expr)
         case ifElse(condition: Expr, thenBody: [Stmt], elseBody: [Stmt])
+        case guardElse(conditions: [Expr], elseBody: [Stmt])
+        case returnVoid
         case returnValue(Expr)
         case expression(Expr)
     }

@@ -5,9 +5,12 @@
 struct ActionPath: Equatable, Sendable {
     var guards: [Expr] = []
     var assignments: [(name: String, value: Expr)] = []
+    /// The path hit a bare `return`: later statements do not run on it.
+    var terminated = false
 
     static func == (lhs: ActionPath, rhs: ActionPath) -> Bool {
         lhs.guards == rhs.guards
+            && lhs.terminated == rhs.terminated
             && lhs.assignments.count == rhs.assignments.count
             && zip(lhs.assignments, rhs.assignments).allSatisfy { $0.name == $1.name && $0.value == $1.value }
     }
@@ -153,7 +156,7 @@ private func analyzeInvariant(
     switch function.body[0].kind {
     case .expression(let value), .returnValue(let value):
         expression = value
-    case .assign, .ifElse:
+    case .assign, .ifElse, .guardElse, .returnVoid:
         throw TLAError.semantic(
             line: function.body[0].line,
             message: "invariant '\(function.name)' must be a single Bool expression, not statements"
@@ -263,6 +266,9 @@ private func expand(
                 message: "cannot assign \(type.swiftName) to '\(name)' of type \(expected.swiftName)"
             )
         }
+        if path.terminated {
+            return [path]
+        }
         var result = path
         if let existing = result.assignments.firstIndex(where: { $0.name == name }) {
             result.assignments[existing] = (name: name, value: substituted)
@@ -303,10 +309,38 @@ private func expand(
             results.append(contentsOf: branchPaths)
         }
         return results
+    case .guardElse(let conditions, let elseBody):
+        guard elseBody.count == 1, case .returnVoid = elseBody[0].kind else {
+            throw TLAError.semantic(
+                line: statement.line,
+                message: "a 'guard' else block must be exactly 'return'; "
+                    + "write the condition the other way around instead"
+            )
+        }
+        var result = path
+        for condition in conditions {
+            let substituted = substituting(condition, assignments: path.assignments)
+            let type = try inferType(of: substituted, types: types)
+            if let type, type != .bool {
+                throw TLAError.semantic(
+                    line: condition.line,
+                    message: "'guard' condition must be Bool, found \(type.swiftName)"
+                )
+            }
+            if !path.terminated {
+                result.guards.append(substituted)
+            }
+        }
+        return [result]
+    case .returnVoid:
+        var result = path
+        result.terminated = true
+        return [result]
     case .returnValue:
         throw TLAError.semantic(
             line: statement.line,
-            message: "'return' in an action is not supported yet"
+            message: "'return' with a value in an action is not supported; "
+                + "actions return nothing (invariants return their Bool expression)"
         )
     case .expression(let expression):
         _ = try inferType(of: expression, types: types)
