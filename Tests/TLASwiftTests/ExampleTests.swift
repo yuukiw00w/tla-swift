@@ -253,7 +253,10 @@ private func exampleSource(_ name: String) throws -> String {
 @Test func symmetricUsersExampleCollapsesOrbits() throws {
     let source = try exampleSource("symmetric-users.swift")
     let tla = try compile(source: source, moduleName: "SymmetricUsers")
-    #expect(tla.contains("UserSymmetry == Permutations({\"u1\", \"u2\", \"u3\"})"))
+    // Cases are model values, not strings: real TLC rejects a
+    // SYMMETRY set over strings (slice 27 verification).
+    #expect(tla.contains("CONSTANTS u1, u2, u3"))
+    #expect(tla.contains("UserSymmetry == Permutations({u1, u2, u3})"))
     #expect(tla.contains("\\* SYMMETRY UserSymmetry"))
     let result = try check(
         source: source, moduleName: "SymmetricUsers", maxStates: 100

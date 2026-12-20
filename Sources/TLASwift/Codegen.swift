@@ -1,11 +1,26 @@
+/// The `@symmetric` enums: their cases print as model-value
+/// constants, because a TLC SYMMETRY set must permute model values
+/// ("Symmetry function must have model values as domain and
+/// range" -- verified against real TLC, slice 27). Other enums
+/// keep printing as strings, as tla-ts prints a literal union.
+func symmetricEnumNames(_ model: AnalyzedModel) -> Set<String> {
+    Set(model.enums.filter { !$0.tags.isEmpty }.map(\.name))
+}
+
 func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
+    let symmetric = symmetricEnumNames(model)
     var lines: [String] = []
     lines.append("---- MODULE \(moduleName) ----")
     lines.append("EXTENDS Integers, Sequences, FiniteSets, TLC")
-    if modelUsesNull(model) {
-        // nil is the TLC model value Null, as in tla-ts; the .cfg assigns
-        // CONSTANTS Null = Null.
-        lines.append("CONSTANTS Null")
+    // nil is the TLC model value Null, as in tla-ts; a `@symmetric`
+    // enum's cases are model values too. The .cfg assigns each
+    // constant to itself (CONSTANTS Null = Null, u1 = u1, ...).
+    var modelValues: [String] = modelUsesNull(model) ? ["Null"] : []
+    for enumDecl in model.enums where symmetric.contains(enumDecl.name) {
+        modelValues += enumDecl.cases
+    }
+    if !modelValues.isEmpty {
+        lines.append("CONSTANTS \(modelValues.joined(separator: ", "))")
     }
     let variableNames = model.variables.map(\.name)
     if !variableNames.isEmpty {
@@ -13,7 +28,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     }
     lines.append("vars == <<\(variableNames.joined(separator: ", "))>>")
     for constant in model.constants {
-        lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types))")
+        lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types, symmetric: symmetric))")
     }
     // Helpers and computed properties are operators, defined before
     // Init in dependency order. A referenced invariant is promoted
@@ -25,10 +40,10 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         let name = analyzedOperator.parameters.isEmpty
             ? analyzedOperator.name
             : "\(analyzedOperator.name)(\(analyzedOperator.parameters.map(\.name).joined(separator: ", ")))"
-        lines.append("\(name) == \(tlaExpression(analyzedOperator.expression, types: types))")
+        lines.append("\(name) == \(tlaExpression(analyzedOperator.expression, types: types, symmetric: symmetric))")
     }
     let initialConjuncts = zip(model.variables, model.initialValues).map { variable, _ in
-        "\(variable.name) = \(tlaExpression(variable.initial, types: model.types))"
+        "\(variable.name) = \(tlaExpression(variable.initial, types: model.types, symmetric: symmetric))"
     }
     lines.append(definition(name: "Init", conjuncts: initialConjuncts, empty: "TRUE"))
     for action in model.actions {
@@ -79,7 +94,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         && !emittedNames.contains(analyzedOperator.name) {
         lines.append(
             "\(analyzedOperator.name) == "
-                + tlaExpression(analyzedOperator.expression, types: modelTypes(model))
+                + tlaExpression(analyzedOperator.expression, types: modelTypes(model), symmetric: symmetric)
         )
         if analyzedOperator.kind == .view {
             // A VIEW is a .cfg entry in TLC, recorded as a comment
@@ -103,7 +118,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         || analyzedOperator.kind == .actionConstraint {
         let body = tlaExpression(
             primed(analyzedOperator.expression, operator: analyzedOperator, model: model),
-            types: primedTypes(model)
+            types: primedTypes(model), symmetric: symmetric
         )
         if analyzedOperator.kind == .actionProperty {
             lines.append("\(analyzedOperator.name) == [][\(body)]_vars")
@@ -122,14 +137,11 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     if let viewName = model.viewName, emittedNames.contains(viewName) {
         lines.append("\\* VIEW \(viewName)")
     }
-    // `@symmetric` enums: the permutation set over the case strings
-    // (enum cases print as strings in the module), named in a
-    // SYMMETRY comment the TLA+ frontend reads back. In TLC this is
-    // a .cfg SYMMETRY entry over model values; here the cases are
-    // strings, which the frontend accepts for generated modules.
+    // `@symmetric` enums: the permutation set over the case model
+    // values, named in a SYMMETRY comment the TLA+ frontend reads
+    // back; for TLC it is a .cfg SYMMETRY entry.
     for enumDecl in model.enums where !enumDecl.tags.isEmpty {
-        let cases = enumDecl.cases.map { "\"" + $0 + "\"" }
-            .joined(separator: ", ")
+        let cases = enumDecl.cases.joined(separator: ", ")
         lines.append(
             "\(enumDecl.name)Symmetry == Permutations({\(cases)})"
         )
@@ -151,7 +163,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         let fields = abstract.variables.map { variable in
             let field = refinement.fields.first { $0.name == variable }
             let expression = field.map {
-                tlaExpression($0.expression, types: modelTypes(model))
+                tlaExpression($0.expression, types: modelTypes(model), symmetric: symmetric)
             } ?? "Null"
             return "\(variable) |-> \(expression)"
         }
@@ -226,10 +238,13 @@ private func parameterDomain(
     _ parameter: AnalyzedParameter, model: AnalyzedModel
 ) -> String {
     guard let domain = parameter.domainOverride else {
-        return parameter.type.tlaDomain(binder: parameter.name)
+        return parameter.type.tlaDomain(
+            binder: parameter.name, symmetric: symmetricEnumNames(model))
     }
     let values = domain.map {
-        tlaExpression(Expr(.literal($0), line: 1), types: model.types)
+        tlaExpression(
+            Expr(.literal($0), line: 1), types: model.types,
+            symmetric: symmetricEnumNames(model))
     }
     return "{" + values.joined(separator: ", ") + "}"
 }
@@ -271,7 +286,9 @@ private func pathConjuncts(
     let types = modelTypes(model).merging(
         Dictionary(uniqueKeysWithValues: action.parameters.map { ($0.name, $0.type) })
     ) { _, parameter in parameter }
-    var conjuncts = path.guards.map { tlaExpression($0, types: types) }
+    var conjuncts = path.guards.map {
+        tlaExpression($0, types: types, symmetric: symmetricEnumNames(model))
+    }
     let variableOrder = Dictionary(
         uniqueKeysWithValues: model.variables.enumerated().map { ($0.element.name, $0.offset) }
     )
@@ -279,7 +296,11 @@ private func pathConjuncts(
         (variableOrder[$0.name] ?? 0) < (variableOrder[$1.name] ?? 0)
     }
     for assignment in assignments {
-        conjuncts.append("\(assignment.name)' = \(tlaExpression(assignment.value, types: types))")
+        conjuncts.append(
+            "\(assignment.name)' = "
+                + tlaExpression(
+                    assignment.value, types: types,
+                    symmetric: symmetricEnumNames(model)))
     }
     let assignedNames = Set(path.assignments.map(\.name))
     let unchanged = model.variables.map(\.name).filter { !assignedNames.contains($0) }
@@ -302,15 +323,21 @@ private func modelTypes(_ model: AnalyzedModel) -> [String: ValueType] {
     ) { _, derived in derived }
 }
 
-func tlaExpression(_ expression: Expr, types: [String: ValueType]) -> String {
-    print(expression, types: types, parentPrecedence: 0, isRightChild: false)
+func tlaExpression(
+    _ expression: Expr, types: [String: ValueType],
+    symmetric: Set<String> = []
+) -> String {
+    print(
+        expression, types: types, parentPrecedence: 0,
+        isRightChild: false, symmetric: symmetric)
 }
 
 private func print(
     _ expression: Expr,
     types: [String: ValueType],
     parentPrecedence: Int,
-    isRightChild: Bool
+    isRightChild: Bool,
+    symmetric: Set<String>
 ) -> String {
     switch expression.kind {
     case .literal(let value):
@@ -318,19 +345,25 @@ private func print(
         case .int(let int): return String(int)
         case .bool(let bool): return bool ? "TRUE" : "FALSE"
         case .string(let string): return "\"\(escapeTLAString(string))\""
-        case .enumeration(_, let caseName):
-            // Cases are strings in TLA+, as tla-ts prints a literal union.
+        case .enumeration(let typeName, let caseName):
+            // Cases are strings in TLA+, as tla-ts prints a literal
+            // union -- except a `@symmetric` enum's, which are model
+            // values so TLC accepts the SYMMETRY set over them.
+            if symmetric.contains(typeName) { return caseName }
             return "\"\(escapeTLAString(caseName))\""
         case .dictionary(let entries):
-            return tlaDictionaryLiteral(entries.map {
-                (key: $0.key, valueText: tlaLiteralValue($0.value))
-            })
+            return tlaDictionaryLiteral(
+                entries.map {
+                    (key: $0.key,
+                     valueText: tlaLiteralValue($0.value, symmetric: symmetric))
+                },
+                symmetric: symmetric)
         case .optional(let wrapped):
-            return wrapped.map(tlaLiteralValue) ?? "Null"
+            return wrapped.map { tlaLiteralValue($0, symmetric: symmetric) } ?? "Null"
         case .array(let elements):
-            return "<<\(elements.map(tlaLiteralValue).joined(separator: ", "))>>"
+            return "<<\(elements.map { tlaLiteralValue($0, symmetric: symmetric) }.joined(separator: ", "))>>"
         case .set(let elements):
-            return "{\(elements.map(tlaLiteralValue).joined(separator: ", "))}"
+            return "{\(elements.map { tlaLiteralValue($0, symmetric: symmetric) }.joined(separator: ", "))}"
         case .modelValue(let name):
             return name
         case .infiniteSet(let set):
@@ -342,24 +375,28 @@ private func print(
     case .nilLiteral:
         return "Null"
     case .dictionaryLiteral(let entries):
-        return tlaDictionaryLiteral(entries.map { entry in
-            (
-                key: literalKeyValue(entry.key),
-                valueText: print(entry.value, types: types, parentPrecedence: 0, isRightChild: false)
-            )
-        })
+        return tlaDictionaryLiteral(
+            entries.map { entry in
+                (
+                    key: literalKeyValue(entry.key),
+                    valueText: print(
+                        entry.value, types: types, parentPrecedence: 0,
+                        isRightChild: false, symmetric: symmetric)
+                )
+            },
+            symmetric: symmetric)
     case .arrayLiteral(let elements):
         let body = elements
-            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false) }
+            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
             .joined(separator: ", ")
         return "<<\(body)>>"
     case .setLiteral(let elements):
         let body = elements
-            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false) }
+            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
             .joined(separator: ", ")
         return "{\(body)}"
     case .member(let base, let name):
-        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
         let baseType = inferredType(of: base, types: types)
         switch (name, baseType) {
         case ("count", .array):
@@ -381,9 +418,9 @@ private func print(
     case .call(let base, _, let arguments):
         // Only contains reaches code generation; mutating calls were
         // lowered to assignments during analysis.
-        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
         let argumentText = arguments.first.map {
-            print($0, types: types, parentPrecedence: 0, isRightChild: false)
+            print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         } ?? ""
         if case .array = inferredType(of: base, types: types) {
             let text = "\\E index \\in DOMAIN \(baseText) : \(baseText)[index] = \(argumentText)"
@@ -392,98 +429,98 @@ private func print(
         let text = "\(argumentText) \\in \(baseText)"
         return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
     case .append(let base, let element):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
-        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         return "Append(\(baseText), \(elementText))"
     case .tail(let base):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         return "Tail(\(baseText))"
     case .arrayUpdate(let base, let index, let value):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
-        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false)
-        return "[\(baseText) EXCEPT ![\(tlaArrayIndex(index, types: types))] = \(valueText)]"
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        return "[\(baseText) EXCEPT ![\(tlaArrayIndex(index, types: types, symmetric: symmetric))] = \(valueText)]"
     case .setInsert(let base, let element):
-        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false)
-        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         let text = "\(baseText) \\cup {\(elementText)}"
         return parentPrecedence > 5 ? "(\(text))" : text
     case .setRemove(let base, let element):
-        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false)
-        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         let text = "\(baseText) \\ {\(elementText)}"
         return parentPrecedence > 5 ? "(\(text))" : text
     case .index(let base, let key):
-        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
         if case .array = inferredType(of: base, types: types) {
-            return "\(baseText)[\(tlaArrayIndex(key, types: types))]"
+            return "\(baseText)[\(tlaArrayIndex(key, types: types, symmetric: symmetric))]"
         }
-        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false)
+        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         return "\(baseText)[\(keyText)]"
     case .dictionaryUpdate(let base, let key, let value):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
-        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false)
-        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false)
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         return "[\(baseText) EXCEPT ![\(keyText)] = \(valueText)]"
     case .coalesce(let left, let right):
-        let leftText = print(left, types: types, parentPrecedence: 0, isRightChild: false)
-        let rightText = print(right, types: types, parentPrecedence: 0, isRightChild: false)
+        let leftText = print(left, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let rightText = print(right, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         let text = "IF \(leftText) = Null THEN \(rightText) ELSE \(leftText)"
         return parentPrecedence > 0 ? "(\(text))" : text
     case .unwrap(let inner):
         // An unwrapped `queue.first` is just Head(queue): the binding
         // path already guards non-emptiness.
         if case .member(let base, "first") = inner.kind {
-            let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+            let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             return "Head(\(baseText))"
         }
-        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild)
+        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild, symmetric: symmetric)
     case .conditional(let condition, let thenExpr, let elseExpr):
-        let conditionText = print(condition, types: types, parentPrecedence: 0, isRightChild: false)
-        let thenText = print(thenExpr, types: types, parentPrecedence: 0, isRightChild: false)
-        let elseText = print(elseExpr, types: types, parentPrecedence: 0, isRightChild: false)
+        let conditionText = print(condition, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let thenText = print(thenExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let elseText = print(elseExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         let text = "IF \(conditionText) THEN \(thenText) ELSE \(elseText)"
         return parentPrecedence > 0 ? "(\(text))" : text
     case .functionCall(let name, let arguments):
         guard !arguments.isEmpty else { return name }
         let argumentText = arguments
-            .map { print($0.value, types: types, parentPrecedence: 0, isRightChild: false) }
+            .map { print($0.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
             .joined(separator: ", ")
         return "\(name)(\(argumentText))"
     case .identifier(let name):
         return name
     case .quantified(let isUniversal, let binders, let body):
         let binderText = binders.map {
-            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
         }.joined(separator: ", ")
         let symbol = isUniversal ? "\\A" : "\\E"
         let text = "\(symbol) \(binderText) : "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .setBuilder(let element, let binders, let predicate):
         let binderText = binders.map {
-            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
         }.joined(separator: ", ")
         if let predicate {
             return "{\(binderText) : "
-                + print(predicate, types: types, parentPrecedence: 0, isRightChild: false) + "}"
+                + print(predicate, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + "}"
         }
         return "{"
-            + print(element, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             + " : \(binderText)}"
     case .functionConstructor(let binders, let body):
         let binderText = binders.map {
-            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
         }.joined(separator: ", ")
         return "[\(binderText) |-> "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false) + "]"
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + "]"
     case .functionSet(let domain, let codomain):
         return "["
-            + print(domain, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             + " -> "
-            + print(codomain, types: types, parentPrecedence: 0, isRightChild: false) + "]"
+            + print(codomain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + "]"
     case .recordSet(let fields):
         let body = fields.map {
-            "\($0.name) : \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false))"
+            "\($0.name) : \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
         }.joined(separator: ", ")
         return "[\(body)]"
     case .except(let base, let updates):
@@ -491,98 +528,98 @@ private func print(
             let path = update.path.map { component in
                 switch component {
                 case .key(let key):
-                    return "![\(print(key, types: types, parentPrecedence: 0, isRightChild: false))]"
+                    return "![\(print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))]"
                 case .field(let name):
                     return "!.\(name)"
                 }
             }.joined()
             return "\(path) = "
-                + print(update.value, types: types, parentPrecedence: 0, isRightChild: false)
+                + print(update.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         }.joined(separator: ", ")
         return "["
-            + print(base, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             + " EXCEPT \(updateText)]"
     case .tlaIndex(let base, let key):
-        return print(base, types: types, parentPrecedence: 8, isRightChild: false)
-            + "[\(print(key, types: types, parentPrecedence: 0, isRightChild: false))]"
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+            + "[\(print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))]"
     case .choose(let binder, let body):
         return "(CHOOSE \(binder.name) \\in "
-            + print(binder.domain, types: types, parentPrecedence: 0, isRightChild: false)
-            + " : " + print(body, types: types, parentPrecedence: 0, isRightChild: false) + ")"
+            + print(binder.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + " : " + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + ")"
     case .letIn(let bindings, let body):
         let bindingText = bindings.map { binding in
             let parameters = binding.parameters.isEmpty
                 ? ""
                 : "(\(binding.parameters.joined(separator: ", ")))"
             return "\(binding.name)\(parameters) == "
-                + print(binding.value, types: types, parentPrecedence: 0, isRightChild: false)
+                + print(binding.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         }.joined(separator: " ")
         let text = "LET \(bindingText) IN "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .prime(let inner):
-        return print(inner, types: types, parentPrecedence: 8, isRightChild: false) + "'"
+        return print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric) + "'"
     case .unchanged(let inner):
         return "UNCHANGED "
-            + print(inner, types: types, parentPrecedence: 8, isRightChild: false)
+            + print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
     case .always(let inner):
         return "[]"
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
     case .eventually(let inner):
         return "<>"
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
     case .leadsTo(let left, let right):
-        let text = print(left, types: types, parentPrecedence: 1, isRightChild: false)
-            + " ~> " + print(right, types: types, parentPrecedence: 1, isRightChild: true)
+        let text = print(left, types: types, parentPrecedence: 1, isRightChild: false, symmetric: symmetric)
+            + " ~> " + print(right, types: types, parentPrecedence: 1, isRightChild: true, symmetric: symmetric)
         return parentPrecedence > 1 ? "(\(text))" : text
     case .actionBox(let body, let subscriptExpression, let isAlways):
         let prefix = isAlways ? "[][" : "["
         return "\(prefix)"
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             + "]_"
-            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false)
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
     case .actionDiamond(let body, let subscriptExpression):
         return "<<"
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             + ">>_"
-            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false)
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
     case .fairness(let isStrong, let subscriptExpression, let action):
         let name = isStrong ? "SF" : "WF"
         return "\(name)_"
-            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false)
-            + "(" + print(action, types: types, parentPrecedence: 0, isRightChild: false) + ")"
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+            + "(" + print(action, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + ")"
     case .trap:
         return "FALSE"
     case .lambda(let parameters, let body):
         return "LAMBDA " + parameters.joined(separator: ", ") + " : "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
     case .label(let name, let body):
         return "\(name):: "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
     case .subexpression(let base, let selector):
-        return print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
             + "!" + selector
     case .enabled(let inner):
         return "ENABLED ("
-            + print(inner, types: types, parentPrecedence: 0, isRightChild: false)
+            + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
             + ")" 
     case .unary(.domain, let inner):
         return "DOMAIN "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
     case .unary(.subset, let inner):
         return "SUBSET "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
     case .unary(.unionSet, let inner):
         return "UNION "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
     case .unary(.not, let inner):
-        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
         return "~\(innerText)"
     case .unary(.negate, let inner):
         if case .literal(.int(let value)) = inner.kind {
             return "-\(value)"
         }
-        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true)
+        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
         return "-\(innerText)"
     case .binary(let binaryOperator, let left, let right)
     where binaryOperator == .divide || binaryOperator == .remainder:
@@ -595,7 +632,7 @@ private func print(
             let text = print(
                 operand, types: types,
                 parentPrecedence: BinaryOperator.multiply.precedence,
-                isRightChild: false
+                isRightChild: false, symmetric: symmetric
             )
             // A negated operand would rebind under `%` / `\div`.
             if case .unary(.negate, _) = operand.kind {
@@ -623,8 +660,8 @@ private func print(
                 || inferredType(of: right, types: types) == .string)
         let symbol = isStringConcat ? "\\o" : binaryOperator.tlaSymbol
         let precedence = binaryOperator.precedence
-        let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false)
-        let rightText = print(right, types: types, parentPrecedence: precedence, isRightChild: true)
+        let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false, symmetric: symmetric)
+        let rightText = print(right, types: types, parentPrecedence: precedence, isRightChild: true, symmetric: symmetric)
         let text = "\(leftText) \(symbol) \(rightText)"
         // TLA+ does not give /\ and \/ the Swift && / || precedence split,
         // so a mixed conjunction/disjunction is always parenthesised.
@@ -670,8 +707,9 @@ private func escapeTLAString(_ string: String) -> String {
 }
 
 
-private func tlaLiteralValue(_ value: Value) -> String {
-    tlaExpression(Expr(.literal(value), line: 0), types: [:])
+private func tlaLiteralValue(_ value: Value, symmetric: Set<String>) -> String {
+    tlaExpression(
+        Expr(.literal(value), line: 0), types: [:], symmetric: symmetric)
 }
 
 private func literalKeyValue(_ expression: Expr) -> Value? {
@@ -683,13 +721,21 @@ private func literalKeyValue(_ expression: Expr) -> Value? {
 /// a record, as tla-ts prints a TypeScript object
 /// (`[alice |-> 2, bob |-> 2]`); other String keys use a CASE function
 /// over the key set, since they cannot be record fields.
-private func tlaDictionaryLiteral(_ entries: [(key: Value?, valueText: String)]) -> String {
+private func tlaDictionaryLiteral(
+    _ entries: [(key: Value?, valueText: String)],
+    symmetric: Set<String>
+) -> String {
     if entries.isEmpty {
         return "[key \\in {} |-> key]"
     }
     let fieldNames: [String?] = entries.map { entry in
         switch entry.key {
-        case .enumeration(_, let caseName): return caseName
+        case .enumeration(let typeName, let caseName)
+        where !symmetric.contains(typeName):
+            // A symmetric enum's cases are model values, and a record
+            // field is a string, so those dictionaries take the CASE
+            // function form below.
+            return caseName
         case .string(let name) where isTLAIdentifier(name): return name
         default: return nil
         }
@@ -701,7 +747,7 @@ private func tlaDictionaryLiteral(_ entries: [(key: Value?, valueText: String)])
         return "[\(body)]"
     }
     let keyTexts = entries.map { entry in
-        entry.key.map(tlaLiteralValue) ?? "\"\""
+        entry.key.map { tlaLiteralValue($0, symmetric: symmetric) } ?? "\"\""
     }
     let cases = zip(keyTexts, entries)
         .map { "key = \($0) -> \($1.valueText)" }
@@ -710,11 +756,13 @@ private func tlaDictionaryLiteral(_ entries: [(key: Value?, valueText: String)])
 }
 
 /// A Swift 0-based array index as a TLA+ 1-based sequence index.
-private func tlaArrayIndex(_ index: Expr, types: [String: ValueType]) -> String {
+private func tlaArrayIndex(
+    _ index: Expr, types: [String: ValueType], symmetric: Set<String>
+) -> String {
     if case .literal(.int(let value)) = index.kind {
         return String(value + 1)
     }
-    return "\(print(index, types: types, parentPrecedence: 5, isRightChild: false)) + 1"
+    return "\(print(index, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric)) + 1"
 }
 
 private func isTLAIdentifier(_ name: String) -> Bool {

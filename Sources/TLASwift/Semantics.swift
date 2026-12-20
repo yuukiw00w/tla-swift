@@ -448,6 +448,11 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         }
         if !enumDecl.tags.isEmpty {
             symmetricEnums.append(enumDecl)
+            // A symmetric case prints as a TLA+ model-value constant,
+            // so its name joins the module's declared names.
+            for caseName in enumDecl.cases {
+                try declare(name: caseName, line: enumDecl.line)
+            }
             if declared[enumDecl.name + "Symmetry"] != nil {
                 throw TLAError.semantic(
                     line: enumDecl.line,

@@ -95,13 +95,17 @@ indirect enum ValueType: Equatable, Sendable {
     /// The domain as a TLA+ set, for the `\E` in `Next`. `binder` names
     /// the length variable an array domain needs, uniquified per
     /// parameter as tla-ts uniquifies its frame binders (`length_3`).
-    func tlaDomain(binder: String) -> String {
+    func tlaDomain(binder: String, symmetric: Set<String> = []) -> String {
         switch self {
         case .int: return "-3..3"
         case .bool: return "BOOLEAN"
         case .string: return "{\"\", \"a\", \"b\"}"
-        case .enumeration(_, let cases):
+        case .enumeration(let name, let cases):
             // As tla-ts prints a literal union: {"red", "green"}.
+            // A `@symmetric` enum's cases are model values instead.
+            if symmetric.contains(name) {
+                return "{" + cases.joined(separator: ", ") + "}"
+            }
             let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
             return "{" + quoted + "}"
         case .dictionary:
@@ -111,7 +115,10 @@ indirect enum ValueType: Equatable, Sendable {
             case .int: return "{Null} \\cup -3..3"
             case .bool: return "{Null} \\cup BOOLEAN"
             case .string: return "{Null, \"\", \"a\", \"b\"}"
-            case .enumeration(_, let cases):
+            case .enumeration(let name, let cases):
+                if symmetric.contains(name) {
+                    return "{Null, " + cases.joined(separator: ", ") + "}"
+                }
                 let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
                 return "{Null, " + quoted + "}"
             case .dictionary, .optional, .array, .set:
@@ -119,10 +126,10 @@ indirect enum ValueType: Equatable, Sendable {
             }
         case .array(let element):
             // The tla-ts frame shape for T[].
-            return "UNION {[1..length_\(binder) -> (\(element.tlaDomain(binder: binder)))]"
+            return "UNION {[1..length_\(binder) -> (\(element.tlaDomain(binder: binder, symmetric: symmetric)))]"
                 + " : length_\(binder) \\in 0..3}"
         case .set(let element):
-            let domain = element.tlaDomain(binder: binder)
+            let domain = element.tlaDomain(binder: binder, symmetric: symmetric)
             let needsParentheses: Bool
             switch element {
             case .int, .optional:
