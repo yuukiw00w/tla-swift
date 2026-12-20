@@ -4228,6 +4228,14 @@ private func evaluatePrimary(
         return value
     case .identifier(let name):
         if let value = environment[name] {
+            // A deferred operator-argument error (see the
+            // function-call case): TLC evaluates arguments only
+            // when the parameter is used.
+            if case .modelValue(let marker) = value,
+               marker.hasPrefix("\u{1}deferred:") {
+                throw TLAError.evaluation(
+                    message: String(marker.dropFirst(10)))
+            }
             return value
         }
         // Standard-module identifiers (TLCExt, Bags, _Possible),
@@ -4464,13 +4472,29 @@ private func evaluateCallAndSet(
                 )
                 continue
             }
-            callEnvironment[parameter.name] = normalized(
-                try evaluate(
-                    argument.value, environment: environment,
-                    operators: operators, depth: depth, variables: variables
-                ),
-                as: parameter.type
-            )
+            do {
+                callEnvironment[parameter.name] = normalized(
+                    try evaluate(
+                        argument.value, environment: environment,
+                        operators: operators, depth: depth, variables: variables
+                    ),
+                    as: parameter.type
+                )
+            } catch let error {
+                // TLC binds operator arguments lazily: an argument
+                // whose evaluation fails only fails if the body
+                // actually uses the parameter (F(TRUE, 1 \\div 0)
+                // where the parameter sits in a dead branch).
+                // Defer the error behind a marker the identifier
+                // case rethrows on use. (Side effects of evaluating
+                // the argument, such as PrintT, still happen.)
+                if case .evaluation(let message) = error {
+                    callEnvironment[parameter.name] =
+                        .modelValue("\u{1}deferred:" + message)
+                } else {
+                    throw error
+                }
+            }
         }
         return normalized(
             try evaluate(
@@ -4721,7 +4745,67 @@ private func evaluateExceptAndControl(
                 ),
                 environment: environment, operators: operators, depth: depth, variables: variables
             )
+        case .except(let exceptBase, let updates):
+            // [f EXCEPT ![k] = v][key]: only updates whose first
+            // path component is the indexed key matter, so a lazy
+            // base ([x \in Nat |-> ...]) is applied at that key
+            // alone instead of enumerated.
+            let keyValue = try evaluate(
+                key, environment: environment, operators: operators,
+                depth: depth, variables: variables
+            )
+            var result = try evaluate(
+                Expr(.tlaIndex(base: exceptBase, key: key), line: expression.line),
+                environment: environment, operators: operators,
+                depth: depth, variables: variables
+            )
+            for update in updates {
+                guard let component = update.path.first else {
+                    result = try applyingExcept(
+                        update, to: result,
+                        environment: environment, operators: operators,
+                        depth: depth, variables: variables)
+                    continue
+                }
+                let componentKey: Value
+                switch component {
+                case .key(let keyExpression):
+                    componentKey = try evaluate(
+                        keyExpression, environment: environment,
+                        operators: operators, depth: depth,
+                        variables: variables)
+                case .field(let name):
+                    componentKey = .string(name)
+                }
+                guard valuesEqual(componentKey, keyValue) else { continue }
+                result = try applyingExcept(
+                    TLAExceptUpdate(
+                        path: Array(update.path.dropFirst()),
+                        value: update.value),
+                    to: result,
+                    environment: environment, operators: operators,
+                    depth: depth, variables: variables)
+            }
+            return result
         case .letIn(let bindings, let body):
+            if case .identifier(let boundName) = body.kind,
+               let binding = bindings.first(where: { $0.name == boundName }),
+               case .functionConstructor = binding.value.kind {
+                // LET f == [x \in S |-> ...] IN f[k]: apply the
+                // constructor at k without enumerating S.
+                let others = bindings.filter { $0.name != boundName }
+                let applied = Expr(
+                    .tlaIndex(base: binding.value, key: key),
+                    line: expression.line)
+                return try evaluate(
+                    others.isEmpty
+                        ? applied
+                        : Expr(
+                            .letIn(bindings: others, body: applied),
+                            line: expression.line),
+                    environment: environment, operators: operators,
+                    depth: depth, variables: variables)
+            }
             return try evaluate(
                 Expr(
                     .letIn(
@@ -4735,6 +4819,21 @@ private func evaluateExceptAndControl(
                 ),
                 environment: environment, operators: operators, depth: depth, variables: variables
             )
+        case .identifier(let name):
+            // LET f == [x \in S |-> ...] IN f[k], or a top-level
+            // operator defined as a function constructor: apply
+            // at k without enumerating S.
+            if environment[name] == nil,
+               let analyzedOperator = operators[name],
+               analyzedOperator.parameters.isEmpty,
+               case .functionConstructor = analyzedOperator.expression.kind {
+                return try evaluate(
+                    Expr(
+                        .tlaIndex(base: analyzedOperator.expression, key: key),
+                        line: expression.line),
+                    environment: environment, operators: operators,
+                    depth: depth, variables: variables)
+            }
         default:
             break
         }
@@ -4746,6 +4845,41 @@ private func evaluateExceptAndControl(
         )
         return try tlaApply(baseValue, key: keyValue)
     case .choose(let binder, let body):
+        if let tupleNames = binder.tupleNames {
+            // Destructure lazily in canonical order: a witness
+            // before a malformed element stops the search, as in
+            // TLC, instead of failing on the whole domain first.
+            let domain = try setElements(
+                of: evaluate(
+                    binder.domain, environment: environment,
+                    operators: operators, depth: depth, variables: variables
+                ),
+                context: "domain of binder '\(binder.name)'"
+            )
+            for element in canonicalSetElements(domain) {
+                guard case .array(let components) = element,
+                      components.count == tupleNames.count else {
+                    throw TLAError.evaluation(
+                        message: "tuple binder '\(binder.name)' cannot "
+                            + "destructure \(element)")
+                }
+                var inner = environment
+                for (name, component) in zip(tupleNames, components) {
+                    inner[name] = component
+                }
+                guard case .bool(let holds) = try evaluate(
+                    body, environment: inner, operators: operators,
+                    depth: depth, variables: variables
+                ) else {
+                    throw TLAError.evaluation(
+                        message: "CHOOSE body did not evaluate to Bool")
+                }
+                if holds { return element }
+            }
+            throw TLAError.evaluation(
+                message: "CHOOSE has no witness in its domain "
+                    + "(undefined in TLA+)")
+        }
         for binding in try binderCombinations(
             [binder], environment: environment, operators: operators, depth: depth, variables: variables
         ) {
@@ -4828,6 +4962,23 @@ private func evaluateUnary(
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .unary(.domain, let inner):
+        if case .functionConstructor(let binders, _) = inner.kind {
+            if binders.count == 1 {
+                return try evaluate(
+                    binders[0].domain, environment: environment,
+                    operators: operators, depth: depth, variables: variables)
+            }
+            var product = try evaluate(
+                binders[0].domain, environment: environment,
+                operators: operators, depth: depth, variables: variables)
+            for binder in binders.dropFirst() {
+                let domain = try evaluate(
+                    binder.domain, environment: environment,
+                    operators: operators, depth: depth, variables: variables)
+                product = .infiniteSet(.product([product, domain]))
+            }
+            return product
+        }
         let value = try evaluate(
             inner, environment: environment, operators: operators, depth: depth, variables: variables
         )
@@ -4880,8 +5031,9 @@ private func evaluateUnary(
         guard case .int(let value) = try evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables) else {
             throw TLAError.evaluation(message: "unary '-' requires Int")
         }
-        if value == Int.min {
-            throw TLAError.evaluation(message: "integer overflow negating \(value)")
+        if value == Int(Int32.min) {
+            throw TLAError.evaluation(
+                message: "Overflow when computing -\(value)")
         }
         return .int(-value)
     default:
@@ -4924,6 +5076,24 @@ private func evaluateBinary(
         return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
     case .binary(.subsetEq, let left, let right):
         let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
+        if case .infiniteSet(.subset(let base)) = leftValue,
+           case .infiniteSet = base {
+            throw TLAError.evaluation(
+                message: "Attempted to compute the number of elements "
+                    + "in the overridden value \(base)")
+        }
+        if case .set(let leftElements) = leftValue {
+            for element in leftElements {
+                if try !isMember(
+                    element, ofSetExpression: right,
+                    environment: environment, operators: operators,
+                    depth: depth, variables: variables
+                ) {
+                    return .bool(false)
+                }
+            }
+            return .bool(true)
+        }
         let rightValue = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables)
         if case .infiniteSet = leftValue {
             return .bool(try infiniteSubsetValues(leftValue, rightValue))
@@ -4960,7 +5130,7 @@ private func evaluateBinary(
                     message: "division by zero computing \(pair.0) / 0 (Swift traps here)"
                 )
             }
-            guard !(pair.0 == Int.min && pair.1 == -1) else {
+            guard !(pair.0 == Int(Int32.min) && pair.1 == -1) else {
                 throw TLAError.evaluation(
                     message: "integer overflow computing \(pair.0) / -1"
                 )
@@ -4974,7 +5144,7 @@ private func evaluateBinary(
                     message: "remainder by zero computing \(pair.0) % 0 (Swift traps here)"
                 )
             }
-            guard !(pair.0 == Int.min && pair.1 == -1) else {
+            guard !(pair.0 == Int(Int32.min) && pair.1 == -1) else {
                 throw TLAError.evaluation(
                     message: "integer overflow computing \(pair.0) % -1"
                 )
@@ -4996,10 +5166,12 @@ private func evaluateBinary(
         case .equal:
             try checkModelValueComparison(leftValue, rightValue)
             try checkInfiniteComparison(leftValue, rightValue)
+            try checkComparable(leftValue, rightValue)
             return .bool(valuesEqual(leftValue, rightValue))
         case .notEqual:
             try checkModelValueComparison(leftValue, rightValue)
             try checkInfiniteComparison(leftValue, rightValue)
+            try checkComparable(leftValue, rightValue)
             return .bool(!valuesEqual(leftValue, rightValue))
         case .iff:
             guard case .bool(let leftBool) = leftValue,
@@ -5018,15 +5190,12 @@ private func evaluateBinary(
                     message: "'@@' requires two functions"
                 )
             }
-            var merged = rightEntries
-            for entry in leftEntries {
-                if let index = merged.firstIndex(where: {
-                    valuesEqual($0.key, entry.key)
-                }) {
-                    merged[index] = entry
-                } else {
-                    merged.append(entry)
-                }
+            // f @@ g keeps f's entries first (f wins on overlap),
+            // then g's remaining entries, as in TLC's domain order.
+            var merged = leftEntries
+            for entry in rightEntries
+            where !merged.contains(where: { valuesEqual($0.key, entry.key) }) {
+                merged.append(entry)
             }
             return .dictionary(merged)
         case .subsetEq:
@@ -5075,17 +5244,20 @@ private func evaluateBinary(
             return .infiniteSet(.difference(leftValue, rightValue))
         case .range:
             let pair = try intPair(leftValue, rightValue, "..")
+            guard pair.0 <= pair.1 else { return .set([]) }
             guard pair.1 - pair.0 <= 1_000_000 else {
-                throw TLAError.evaluation(
-                    message: "range \(pair.0)..\(pair.1) is too large to enumerate"
-                )
+                return .infiniteSet(.interval(pair.0, pair.1))
             }
-            return .set(pair.0 <= pair.1 ? (pair.0...pair.1).map(Value.int) : [])
+            return .set((pair.0...pair.1).map(Value.int))
         case .product:
             if leftValue == .set([]) || rightValue == .set([]) {
                 return .set([])
             }
             if case .infiniteSet = leftValue {
+                if case .infiniteSet(.product(let parts)) = leftValue,
+                   case .binary(.product, _, _) = left.kind {
+                    return .infiniteSet(.product(parts + [rightValue]))
+                }
                 return .infiniteSet(.product([leftValue, rightValue]))
             }
             if case .infiniteSet = rightValue {
@@ -5096,8 +5268,19 @@ private func evaluateBinary(
             guard leftElements.count * rightElements.count <= 100_000 else {
                 throw TLAError.evaluation(message: "Cartesian product is too large to enumerate")
             }
+            let flattenLeft: Bool
+            if case .binary(.product, _, _) = left.kind {
+                flattenLeft = true
+            } else {
+                flattenLeft = false
+            }
             return .set(canonicalSetElements(leftElements.flatMap { leftElement in
-                rightElements.map { .array([leftElement, $0]) }
+                rightElements.map { rightElement in
+                    if flattenLeft, case .array(let components) = leftElement {
+                        return .array(components + [rightElement])
+                    }
+                    return .array([leftElement, rightElement])
+                }
             }))
         case .concat:
             switch (leftValue, rightValue) {
@@ -5120,7 +5303,7 @@ private func evaluateBinary(
                     message: "The second argument of \(symbol) is 0."
                 )
             }
-            guard !(pair.0 == Int.min && pair.1 == -1) else {
+            guard !(pair.0 == Int(Int32.min) && pair.1 == -1) else {
                 throw TLAError.evaluation(
                     message: "integer overflow computing \(pair.0) \(symbol) -1"
                 )
@@ -5204,15 +5387,44 @@ func structuredSetMembership(
     }
     switch setExpression.kind {
     case .functionSet(let domain, let codomain):
-        guard case .dictionary(let entries) = element else { return false }
-        let domainValues = try elements(of: domain, context: "function-set domain")
-        let codomainValues = try elements(of: codomain, context: "function-set codomain")
-        guard entries.count == domainValues.count else { return false }
-        return domainValues.allSatisfy { key in
-            entries.contains { valuesEqual($0.key, key) }
-        } && entries.allSatisfy { entry in
-            codomainValues.contains { valuesEqual($0, entry.value) }
+        // A tuple is a function on 1..n, so it can be a member.
+        let entries: [DictionaryEntry]
+        if case .dictionary(let dictionaryEntries) = element {
+            entries = dictionaryEntries
+        } else if let sequence = sequenceElements(of: element) {
+            entries = sequence.enumerated().map {
+                DictionaryEntry(key: .int($0.offset + 1), value: $0.element)
+            }
+        } else {
+            return false
         }
+        let domainValue = try evaluate(
+            domain, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+        if case .infiniteSet(.interval) = domainValue {
+            // A finite function cannot have an interval domain
+            // unless the interval is the enumerated one, which
+            // evaluation already materialises when small.
+            return false
+        }
+        if case .infiniteSet = domainValue { return false }
+        let domainValues = try setElements(
+            of: domainValue, context: "function-set domain")
+        guard entries.count == domainValues.count else { return false }
+        for entry in entries {
+            guard try isMember(
+                entry.key, ofSetExpression: domain,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables
+            ) else { return false }
+            guard try isMember(
+                entry.value, ofSetExpression: codomain,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables
+            ) else { return false }
+        }
+        return true
     case .recordSet(let fields):
         guard case .dictionary(let entries) = element,
               entries.count == fields.count else { return false }
@@ -5220,19 +5432,27 @@ func structuredSetMembership(
             guard let entry = entries.first(where: {
                 valuesEqual($0.key, .string(field.name))
             }) else { return false }
-            let values = try elements(
-                of: field.domain, context: "record-set field '\(field.name)'"
-            )
-            guard values.contains(where: { valuesEqual($0, entry.value) })
-            else { return false }
+            guard try isMember(
+                entry.value, ofSetExpression: field.domain,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables
+            ) else { return false }
         }
         return true
     case .unary(.subset, let inner):
-        guard case .set(let members) = element else { return false }
-        let values = try elements(of: inner, context: "SUBSET operand")
-        return members.allSatisfy { member in
-            values.contains { valuesEqual($0, member) }
+        guard case .set(let members) = element else {
+            throw TLAError.evaluation(
+                message: "Attempted to check if non-set \(element) "
+                    + "is an element of SUBSET")
         }
+        for member in members {
+            guard try isMember(
+                member, ofSetExpression: inner,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables
+            ) else { return false }
+        }
+        return true
     default:
         return nil
     }
@@ -5322,7 +5542,18 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
         }
         return elements[position - 1]
     case .dictionary(let entries):
-        guard let entry = entries.first(where: { valuesEqual($0.key, key) }) else {
+        // TLC searches a function's domain linearly, comparing
+        // each key: an incomparable key reached before the match
+        // is an evaluation failure.
+        var found: DictionaryEntry?
+        for entry in entries {
+            try checkComparable(entry.key, key)
+            if valuesEqual(entry.key, key) {
+                found = entry
+                break
+            }
+        }
+        guard let entry = found else {
             throw TLAError.evaluation(
                 message: "function has no value for key \(key) (outside its domain)"
             )
@@ -5363,9 +5594,8 @@ private func applyingExcept(
     case .array(var elements):
         guard case .int(let position) = key,
               (1...elements.count).contains(position) else {
-            throw TLAError.evaluation(
-                message: "EXCEPT index \(key) out of bounds (length \(elements.count))"
-            )
+            // TLC warns and leaves the value unchanged.
+            return base
         }
         elements[position - 1] = try applyingExcept(
             rest, to: elements[position - 1],
@@ -5374,9 +5604,8 @@ private func applyingExcept(
         return .array(elements)
     case .dictionary(var entries):
         guard let index = entries.firstIndex(where: { valuesEqual($0.key, key) }) else {
-            throw TLAError.evaluation(
-                message: "EXCEPT key \(key) is outside the function's domain"
-            )
+            // TLC warns and leaves the value unchanged.
+            return base
         }
         entries[index] = DictionaryEntry(
             key: entries[index].key,
@@ -5535,7 +5764,9 @@ func isMember(
         case ("Nat", .int(let value)): return value >= 0
         case ("Int", .int): return true
         case ("STRING", .string): return true
-        case (_, .modelValue): return false
+        case (_, .modelValue(let modelName))
+            where !isTypedModelValue(modelName):
+            return false
         default:
             throw TLAError.evaluation(
                 message: "Attempted to check if the value \(element) "
@@ -5563,21 +5794,82 @@ func isMember(
         }
         return true
     }
-    if case .binary(.product, let left, let right) = setExpression.kind {
-        guard case .array(let components) = element,
-              components.count == 2 else {
+    if case .binary(.product, _, _) = setExpression.kind {
+        func productParts(_ expression: Expr) -> [Expr] {
+            if case .binary(.product, let left, let right) = expression.kind {
+                return productParts(left) + [right]
+            }
+            return [expression]
+        }
+        let parts = productParts(setExpression)
+        let components: [Value]
+        if case .array(let tuple) = element {
+            components = tuple
+        } else if case .dictionary(let entries) = element {
+            if let sequence = sequenceElements(of: element) {
+                components = sequence
+            } else if entries.allSatisfy({
+                if case .string = $0.key { return true }
+                return false
+            }) {
+                throw TLAError.evaluation(
+                    message: "Attempted to check if non-tuple \(element) "
+                        + "is in a set of tuples")
+            } else {
+                return false
+            }
+        } else {
+            throw TLAError.evaluation(
+                message: "Attempted to check if non-tuple \(element) "
+                    + "is in a set of tuples")
+        }
+        guard components.count == parts.count else {
             return false
         }
-        guard try isMember(
-            components[0], ofSetExpression: left,
-            environment: environment, operators: operators, depth: depth, variables: variables
-        ) else {
-            return false
+        for (component, part) in zip(components, parts) {
+            guard try isMember(
+                component, ofSetExpression: part,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables
+            ) else {
+                return false
+            }
         }
-        return try isMember(
-            components[1], ofSetExpression: right,
-            environment: environment, operators: operators, depth: depth, variables: variables
-        )
+        return true
+    }
+    if case .setLiteral(let elementExpressions) = setExpression.kind {
+        // TLC searches an unnormalized enumeration in source
+        // order, so "a" \in {"a", 1} succeeds without ever
+        // comparing "a" with 1.
+        for elementExpression in elementExpressions {
+            let candidate = try evaluate(
+                elementExpression, environment: environment,
+                operators: operators, depth: depth, variables: variables)
+            try checkComparable(candidate, element)
+            if valuesEqual(candidate, element) { return true }
+        }
+        return false
+    }
+    if case .unary(.unionSet, let inner) = setExpression.kind {
+        // UNION tries smaller member sets first, so a hit there
+        // never reaches a larger set that would reject the probe.
+        let outer = try evaluate(
+            inner, environment: environment, operators: operators,
+            depth: depth, variables: variables)
+        let members = try setElements(of: outer, context: "UNION operand")
+        func size(of value: Value) -> Int {
+            switch value {
+            case .set(let elements): return elements.count
+            case .infiniteSet(.interval(let low, let high)):
+                return high - low + 1
+            case .infiniteSet: return Int.max
+            default: return Int.max
+            }
+        }
+        for member in members.sorted(by: { size(of: $0) < size(of: $1) }) {
+            if try valueMembership(element, in: member) { return true }
+        }
+        return false
     }
     if case .setBuilder(let builderElement, let binders, let predicate)
         = setExpression.kind, let predicate {
@@ -5636,7 +5928,7 @@ func isMember(
     // (a variable holding Nat, a union/difference/product with an
     // infinite side) decides membership symbolically.
     switch setExpression.kind {
-    case .identifier, .binary(.union, _, _), .binary(.intersect, _, _),
+    case .identifier, .binary(.range, _, _), .binary(.union, _, _), .binary(.intersect, _, _),
          .binary(.setMinus, _, _), .binary(.product, _, _),
          .unary(.subset, _), .unary(.unionSet, _),
          .functionSet, .recordSet:
@@ -5650,14 +5942,11 @@ func isMember(
     default:
         break
     }
-    let elements = try setElements(
-        of: evaluate(
-            setExpression, environment: environment,
-            operators: operators, depth: depth, variables: variables
-        ),
-        context: "'\\in' right operand"
+    let setValue = try evaluate(
+        setExpression, environment: environment,
+        operators: operators, depth: depth, variables: variables
     )
-    return elements.contains { valuesEqual($0, element) }
+    return try valueMembership(element, in: setValue)
 }
 
 /// TLC's ToString for the values this checker produces: integers and
@@ -5709,6 +5998,8 @@ func tlaToString(_ value: Value) -> String {
             return parts.map(tlaToString).joined(separator: " \\cap ")
         case .difference(let left, let right):
             return "\(tlaToString(left)) \\ \(tlaToString(right))"
+        case .interval(let low, let high):
+            return "\(low)..\(high)"
         case .nat, .int, .string:
             return set.description
         }
@@ -5807,6 +6098,10 @@ func cardinalityOfSetExpression(
             }
             product *= try count(of: field.domain)
             if product == 0 { return 0 }
+            guard product <= Int(Int32.max) else {
+                throw TLAError.evaluation(
+                    message: "Overflow when computing the number of elements")
+            }
         }
         for field in fields where isInfiniteSetExpression(
             field.domain, environment: environment, operators: operators
@@ -5839,9 +6134,10 @@ func cardinalityOfSetExpression(
             let multiplied = result.multipliedReportingOverflow(
                 by: codomainCount
             )
-            guard !multiplied.overflow else {
+            guard !multiplied.overflow,
+                  multiplied.partialValue <= Int(Int32.max) else {
                 throw TLAError.evaluation(
-                    message: "Cardinality is too large to represent"
+                    message: "Overflow when computing the number of elements"
                 )
             }
             result = multiplied.partialValue
@@ -5856,9 +6152,9 @@ func cardinalityOfSetExpression(
             )
         }
         let innerCount = try count(of: inner)
-        guard innerCount < 63 else {
+        guard innerCount < 31 else {
             throw TLAError.evaluation(
-                message: "Cardinality is too large to represent"
+                message: "Overflow when computing the number of elements"
             )
         }
         return 1 << innerCount
@@ -5950,6 +6246,9 @@ private func evaluateBuiltin(
         }
         return .infiniteSet(.seq(range))
     case "Len":
+        if case .string(let string) = try argument(0) {
+            return .int(string.count)
+        }
         guard let elements = sequenceElements(of: try argument(0)) else {
             throw TLAError.evaluation(message: "Len of a non-sequence value")
         }
@@ -5972,10 +6271,31 @@ private func evaluateBuiltin(
         }
         return .array(elements + [try argument(1)])
     case "SubSeq":
-        guard let elements = sequenceElements(of: try argument(0)),
-              case .int(let from) = try argument(1),
+        let sequence = try argument(0)
+        guard case .int(let from) = try argument(1),
               case .int(let to) = try argument(2) else {
             throw TLAError.evaluation(message: "SubSeq requires a sequence and two integers")
+        }
+        guard from >= 1 || from > to else {
+            throw TLAError.evaluation(
+                message: "SubSeq start \(from) is out of range")
+        }
+        if case .string(let string) = sequence {
+            let characters = Array(string)
+            let lower = max(from, 1)
+            let upper = min(to, characters.count)
+            guard lower <= upper else { return .string("") }
+            return .string(String(characters[(lower - 1)..<upper]))
+        }
+        guard let elements = sequenceElements(of: sequence) else {
+            throw TLAError.evaluation(message: "SubSeq requires a sequence and two integers")
+        }
+        // TLC checks m against the domain before n: m past the
+        // end is an error even when m > n would be empty.
+        guard from <= elements.count + 1, !(from == elements.count + 1 && to >= from) else {
+            throw TLAError.evaluation(
+                message: "SubSeq start \(from) is past the end of a "
+                    + "sequence of length \(elements.count)")
         }
         let lower = max(from, 1)
         let upper = min(to, elements.count)
@@ -5992,18 +6312,32 @@ private func evaluateBuiltin(
             return .int(count)
         }
         let cardinalityValue = try argument(0)
+        if case .infiniteSet(.interval(let low, let high)) = cardinalityValue {
+            let size = high - low + 1
+            guard size <= Int(Int32.max) else {
+                throw TLAError.evaluation(
+                    message: "Overflow when computing the number of elements")
+            }
+            return .int(size)
+        }
         if case .infiniteSet = cardinalityValue {
             throw TLAError.evaluation(
                 message: "Attempted to compute cardinality of the value "
                     + "\(cardinalityValue)"
             )
         }
-        return .int(try setElements(of: cardinalityValue, context: "Cardinality operand").count)
+        let elements = try setElements(
+            of: cardinalityValue, context: "Cardinality operand")
+        try validateComparableElements(elements)
+        return .int(elements.count)
     case "IsFiniteSet":
         guard arguments.count == 1 else {
             throw TLAError.evaluation(message: "'IsFiniteSet' takes 1 argument")
         }
         let value = try argument(0)
+        if case .infiniteSet(.interval) = value {
+            return .bool(true)
+        }
         if case .infiniteSet = value {
             return .bool(false)
         }
@@ -6074,11 +6408,16 @@ private func evaluateBuiltin(
         }
         return .array(sorted)
     case "ToString":
-        return .string(tlaToString(try argument(0)))
+        let value = try argument(0)
+        if case .set(let elements) = value {
+            try validateComparableElements(elements)
+        }
+        return .string(tlaToString(value))
     case "Permutations":
         let elements = try setElements(
             of: argument(0), context: "Permutations operand"
         )
+        try validateComparableElements(elements)
         guard elements.count <= 8 else {
             throw TLAError.evaluation(
                 message: "Permutations of \(elements.count) elements "
@@ -6124,6 +6463,7 @@ private func evaluateBuiltin(
         let left = try argument(0)
         let right = try argument(1)
         try checkModelValueComparison(left, right)
+        try checkComparable(left, right)
         return .bool(valuesEqual(left, right))
     case "AssertError":
         guard case .string(let expected) = try argument(0) else {
@@ -6389,11 +6729,19 @@ private func evaluateBuiltin(
             )
         }
         let elements = try finiteSetArgument(1, name: name)
-        guard count >= 0, count <= elements.count else {
+        guard count >= 0 else {
             throw TLAError.evaluation(
                 message: "RandomSubset(\(count), S) where S has "
                     + "\(elements.count) element(s)"
             )
+        }
+        if count > elements.count {
+            // TLC returns {} when S is empty; other oversize
+            // requests are evaluation failures.
+            if elements.isEmpty { return .set([]) }
+            throw TLAError.evaluation(
+                message: "RandomSubset(\(count), S) where S has "
+                    + "\(elements.count) element(s)")
         }
         let picked = combinations(
             canonicalSetElements(elements), choose: count
@@ -6459,8 +6807,11 @@ private func evaluateBuiltin(
         guard case .bool(let holds) = try argument(0) else {
             throw TLAError.evaluation(message: "Assert condition is not Bool")
         }
+        // TLC evaluates the message argument even when the
+        // condition holds, so an error there still fires.
+        let message = try argument(1)
         guard holds else {
-            throw TLAError.evaluation(message: "Assert failed: \(try argument(1))")
+            throw TLAError.evaluation(message: "Assert failed: \(message)")
         }
         return .bool(true)
     default:
@@ -6496,6 +6847,32 @@ func registerValue(for key: Value) -> Value? {
         return runtime.stats()
     case .string("all:named"):
         return runtime.allNamedRegisters()
+    case .string("spec"):
+        return .dictionary([
+            DictionaryEntry(
+                key: .string("variables"),
+                value: .set(canonicalSetElements(
+                    runtime.specVariables.map { name in
+                        .dictionary([DictionaryEntry(
+                            key: .string("name"), value: .string(name))])
+                    }))),
+            DictionaryEntry(
+                key: .string("actions"),
+                value: .set(canonicalSetElements(
+                    runtime.specActions.map { name in
+                        .dictionary([DictionaryEntry(
+                            key: .string("name"), value: .string(name))])
+                    }))),
+        ])
+    case .string("action"):
+        return .dictionary([
+            DictionaryEntry(
+                key: .string("name"),
+                value: .string(runtime.currentAction ?? "UnnamedAction")),
+        ])
+    case .string(let name) where name.hasPrefix("-D"):
+        // An unset -D system property reads as its own text.
+        return .string(name)
     default:
         return nil
     }
@@ -6564,8 +6941,12 @@ private func intOperation(
 ) throws(TLAError) -> Int {
     let pair = try intPair(left, right, symbol)
     let result = operation(pair.0, pair.1)
-    if result.overflow {
-        throw TLAError.evaluation(message: "integer overflow computing \(pair.0) \(symbol) \(pair.1)")
+    // TLC's integers are signed 32-bit: a result outside that
+    // range is an overflow evaluation failure, as in tla-ts.
+    if result.overflow || result.partialValue > Int(Int32.max)
+        || result.partialValue < Int(Int32.min) {
+        throw TLAError.evaluation(
+            message: "Overflow when computing \(pair.0)\(symbol)\(pair.1)")
     }
     return result.partialValue
 }
@@ -6587,6 +6968,127 @@ func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
         message: "Attempted to compare model values \(leftName) and "
             + "\(rightName) of different types"
     )
+}
+
+/// TLC compares values with `compareTo` when it normalizes a set,
+/// searches a normalized set, or decides equality of some kinds,
+/// and comparing incomparable kinds is an evaluation failure, not
+/// FALSE: `TRUE # 1`, `"a" \in {1, 2}`, and `Cardinality({1, "a"})`
+/// all fail in TLC. This checks the pairs TLC would compare; the
+/// internal state-equality path (`valuesEqual`) stays total.
+/// A model value is typed when its name is `x_rest` with the
+/// underscore at position 1 and length above 2 (`t_1` is typed,
+/// `t_` and `ab_1` are not), matching TLC's ModelValue.
+func isTypedModelValue(_ name: String) -> Bool {
+    name.count > 2 && name[name.index(name.startIndex, offsetBy: 1)] == "_"
+}
+
+func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
+    func fail() throws(TLAError) -> Never {
+        throw TLAError.evaluation(
+            message: "Attempted to compare \(left) with non-comparable "
+                + "value: \(right)")
+    }
+    if case .optional(let wrapped) = left {
+        if let wrapped { try checkComparable(wrapped, right) }
+        return
+    }
+    if case .optional(let wrapped) = right {
+        if let wrapped { try checkComparable(left, wrapped) }
+        return
+    }
+    if case .infiniteSet = left { return }
+    if case .infiniteSet = right { return }
+    switch (left, right) {
+    case (.bool, .bool), (.int, .int),
+         (.string, .string), (.string, .enumeration),
+         (.enumeration, .string), (.enumeration, .enumeration),
+         (.modelValue, .modelValue):
+        return
+    case (.modelValue(let name), .int), (.int, .modelValue(let name)):
+        // A typed model value cannot be compared with an integer;
+        // an untyped one simply compares unequal.
+        if isTypedModelValue(name) { try fail() }
+    case (.modelValue, _), (_, .modelValue):
+        return
+    case (.dictionary(let leftEntries), .dictionary(let rightEntries)):
+        guard leftEntries.count == rightEntries.count else { return }
+        let leftSorted = leftEntries.sorted {
+            setElementSortKey($0.key) < setElementSortKey($1.key)
+        }
+        let rightSorted = rightEntries.sorted {
+            setElementSortKey($0.key) < setElementSortKey($1.key)
+        }
+        // Domains are compared before values: differing keys
+        // decide the comparison without reaching the values.
+        for (leftEntry, rightEntry) in zip(leftSorted, rightSorted) {
+            try checkComparable(leftEntry.key, rightEntry.key)
+            if !valuesEqual(leftEntry.key, rightEntry.key) { return }
+        }
+        for (leftEntry, rightEntry) in zip(leftSorted, rightSorted) {
+            try checkComparable(leftEntry.value, rightEntry.value)
+            if !valuesEqual(leftEntry.value, rightEntry.value) { return }
+        }
+    case (.array(let leftElements), .array(let rightElements)):
+        guard leftElements.count == rightElements.count else { return }
+        // Comparison stops at the first differing component.
+        for (leftElement, rightElement) in zip(leftElements, rightElements) {
+            try checkComparable(leftElement, rightElement)
+            if !valuesEqual(leftElement, rightElement) { return }
+        }
+    case (.array(let elements), .dictionary(let entries)):
+        if let rightElements = sequenceElements(of: right) {
+            guard elements.count == rightElements.count else { return }
+            for (leftElement, rightElement) in zip(elements, rightElements) {
+                try checkComparable(leftElement, rightElement)
+                if !valuesEqual(leftElement, rightElement) { return }
+            }
+        } else if elements.count == entries.count {
+            // A tuple against a same-size record/function is the
+            // comparison TLC rejects; different sizes are unequal.
+            try fail()
+        }
+    case (.dictionary(let entries), .array(let elements)):
+        if let leftElements = sequenceElements(of: left) {
+            guard leftElements.count == elements.count else { return }
+            for (leftElement, rightElement) in zip(leftElements, elements) {
+                try checkComparable(leftElement, rightElement)
+                if !valuesEqual(leftElement, rightElement) { return }
+            }
+        } else if entries.allSatisfy({
+            if case .string = $0.key { return true }
+            return false
+        }), !elements.isEmpty {
+            // A record on the left rejects a non-empty tuple;
+            // the empty tuple converts to the empty record.
+            try fail()
+        }
+        // A function whose domain is not 1..n is simply not a tuple.
+    case (.set(let leftElements), .set(let rightElements)):
+        try validateComparableElements(leftElements)
+        try validateComparableElements(rightElements)
+        guard leftElements.count == rightElements.count else { return }
+        for (leftElement, rightElement) in zip(
+            canonicalSetElements(leftElements),
+            canonicalSetElements(rightElements)
+        ) {
+            try checkComparable(leftElement, rightElement)
+            if !valuesEqual(leftElement, rightElement) { return }
+        }
+    default:
+        try fail()
+    }
+}
+
+/// Normalizing a set (Cardinality, Permutations, ToString, set
+/// equality) compares its elements pairwise in TLC, so a set of
+/// incomparable values fails there even though constructing it
+/// did not.
+func validateComparableElements(_ elements: [Value]) throws(TLAError) {
+    let sorted = canonicalSetElements(elements)
+    for (left, right) in zip(sorted, sorted.dropFirst()) {
+        try checkComparable(left, right)
+    }
 }
 
 /// Equality with optional promotion: `pending == 3` and `pending == nil`

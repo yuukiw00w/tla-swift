@@ -30,6 +30,10 @@ public indirect enum InfiniteSet: Equatable, Hashable, Sendable {
     case union([Value])
     case intersection([Value])
     case difference(Value, Value)
+    /// An integer interval too large to enumerate, held by its
+    /// bounds: `1..2147483647` compares and intersects without
+    /// materialising its elements, as in TLC.
+    case interval(Int, Int)
 }
 
 public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
@@ -106,6 +110,8 @@ extension InfiniteSet: CustomStringConvertible {
             return parts.map(\.setDescription).joined(separator: " \\cap ")
         case .difference(let left, let right):
             return "\(left.setDescription) \\ \(right.setDescription)"
+        case .interval(let low, let high):
+            return "\(low)..\(high)"
         }
     }
 }

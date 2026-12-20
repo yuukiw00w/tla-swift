@@ -546,7 +546,7 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
     return unique.sorted { setElementSortKey($0) < setElementSortKey($1) }
 }
 
-private func setElementSortKey(_ value: Value) -> String {
+func setElementSortKey(_ value: Value) -> String {
     switch value {
     case .bool(let bool): return "0\(bool ? 1 : 0)"
     case .int(let int):
@@ -568,6 +568,28 @@ private func setElementSortKey(_ value: Value) -> String {
         case .string: return "462"
         default: return "463\(set)"
         }
-    case .dictionary, .array, .set: return "5\(value)"
+    case .set(let elements):
+        // TLC's normalized order compares sets by size first.
+        let size = String(elements.count)
+        let paddedSize = String(
+            repeating: "0", count: max(0, 10 - size.count)) + size
+        return "5" + paddedSize
+            + elements.map(setElementSortKey).joined(separator: ",")
+    case .array(let elements):
+        // TLC's normalized order compares tuples by length first.
+        let size = String(elements.count)
+        let paddedSize = String(
+            repeating: "0", count: max(0, 10 - size.count)) + size
+        return "6" + paddedSize
+            + elements.map(setElementSortKey).joined(separator: ",")
+    case .dictionary(let entries):
+        let size = String(entries.count)
+        let paddedSize = String(
+            repeating: "0", count: max(0, 10 - size.count)) + size
+        let body = entries
+            .sorted { setElementSortKey($0.key) < setElementSortKey($1.key) }
+            .map { setElementSortKey($0.key) + ":" + setElementSortKey($0.value) }
+            .joined(separator: ",")
+        return "7" + paddedSize + body
     }
 }

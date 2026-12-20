@@ -64,6 +64,8 @@ struct StateGraph {
 func runCheck(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool
 ) throws(TLAError) -> CheckResult {
+    TLCRuntime.shared.specVariables = model.variables.map(\.name)
+    TLCRuntime.shared.specActions = model.actions.map(\.name)
     let result = try runCheckSearch(
         model: model, maxStates: maxStates, checkDeadlock: checkDeadlock
     )

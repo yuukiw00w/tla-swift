@@ -185,7 +185,8 @@ struct TLAParserTests {
                 /\\ [n \\in 1..2 |-> n + 1][2] = 3
                 /\\ IF x = 0 THEN TRUE ELSE x > 0
                 /\\ 7 \\div 2 = 3
-                /\\ -7 \\div 2 = -4
+                /\\ -7 \\div 2 = -3
+                /\\ (-7) \\div 2 = -4
                 /\\ -7 % 2 = 1
                 /\\ x \\in Nat
                 /\\ x \\in Int
@@ -522,7 +523,7 @@ struct TLAParserTests {
             TypeOK == /\\ f \\in [1..10 -> 1..10]
                       /\\ [a |-> 1, b |-> 2] \\in [a : 1..10, b : 1..10]
                       /\\ {1, 2} \\in SUBSET (1..10)
-                      /\\ ~(99 \\in SUBSET (1..10))
+                      /\\ ~({99} \\in SUBSET (1..10))
             ====
             """
         let result = try checkTLA(

@@ -254,6 +254,17 @@ private struct TLALowering {
             }
             definitions[definition.name] = definition
         }
+        for declaration in module.recursiveDeclarations {
+            if let definition = definitions[declaration.name],
+               definition.parameters.count != declaration.arity {
+                throw semanticError(
+                    "RECURSIVE declares '\(declaration.name)' with "
+                        + "arity \(declaration.arity) but it is defined "
+                        + "with \(definition.parameters.count) parameter(s)",
+                    line: declaration.line
+                )
+            }
+        }
         try resolveConstants()
         if config == nil {
             // A constant used as a binder domain needs a .cfg set
@@ -768,6 +779,45 @@ private struct TLALowering {
                     "unknown operator '\(name)'", line: expression.line
                 )
             }
+            if let definition = definitions[name] {
+                // SANY rejects an expression where an operator is
+                // required, and a LAMBDA of the wrong arity.
+                for (parameter, argument) in zip(
+                    definition.parameters, arguments
+                ) {
+                    guard let arity = definition
+                        .operatorParameters[parameter] else { continue }
+                    switch argument.value.kind {
+                    case .lambda(let parameters, _):
+                        guard parameters.count == arity else {
+                            throw semanticError(
+                                "LAMBDA with arity \(parameters.count) "
+                                    + "used where an operator of arity "
+                                    + "\(arity) is required",
+                                line: argument.value.line
+                            )
+                        }
+                    case .identifier(let argumentName):
+                        guard definitions[argumentName] != nil
+                            || bound.contains(argumentName)
+                            || boundOperators[argumentName] != nil
+                            || tlaBuiltinOperators[argumentName] != nil
+                        else {
+                            throw semanticError(
+                                "an expression appears where an operator "
+                                    + "is required",
+                                line: argument.value.line
+                            )
+                        }
+                    default:
+                        throw semanticError(
+                            "an expression appears where an operator "
+                                + "is required",
+                            line: argument.value.line
+                        )
+                    }
+                }
+            }
             for argument in arguments {
                 try validate(
                     argument.value, bound: bound,
@@ -842,6 +892,17 @@ private struct TLALowering {
                 )
             }
             try validate(body, bound: names, boundOperators: boundOperators)
+        case .enabled(let action):
+            switch action.kind {
+            case .always, .eventually, .leadsTo, .fairness:
+                throw semanticError(
+                    "ENABLED takes an action, not a temporal formula",
+                    line: expression.line
+                )
+            default:
+                try validate(
+                    action, bound: bound, boundOperators: boundOperators)
+            }
         case .except(let base, let updates):
             try validate(base, bound: bound, boundOperators: boundOperators)
             for update in updates {

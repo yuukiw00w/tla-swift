@@ -310,7 +310,10 @@ struct Slice13Tests {
         try expectHolds(
             "Test == Cardinality(RandomSetOfSubsets(4, 2, 1..6)) = 4",
             extends: extends)
-        try expectCrash(
+        // TLC returns {} for RandomSubset(1, {}) rather than
+        // failing (its RandomSubsetEmptyTest; corpus-verified in
+        // slice 18, where this expectation was corrected).
+        try expectHolds(
             "Test == RandomSubset(1, {}) = {}", extends: extends)
         try expectCrash(
             "Test == RandomSetOfSubsets(5, 1, {1, 2}) = {}",

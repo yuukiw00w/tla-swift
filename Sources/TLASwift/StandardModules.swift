@@ -46,6 +46,12 @@ final class TLCRuntime: @unchecked Sendable {
     var initialStates = 0
     var diameter = 0
     var queueStates = 0
+    /// `TLCGet("spec")` fields: the model's variable and action
+    /// names, set by the checker at the start of a run.
+    var specVariables: [String] = []
+    var specActions: [String] = []
+    /// `TLCGet("action")`: the action being evaluated, if any.
+    var currentAction: String?
 
     func reset() {
         lock.lock()
@@ -65,6 +71,9 @@ final class TLCRuntime: @unchecked Sendable {
         initialStates = 0
         diameter = 0
         queueStates = 0
+        specVariables = []
+        specActions = []
+        currentAction = nil
     }
 
     func register(_ key: Int) -> Value? {

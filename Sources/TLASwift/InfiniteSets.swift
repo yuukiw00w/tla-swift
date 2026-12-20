@@ -16,7 +16,8 @@ func checkInfiniteComparison(_ left: Value, _ right: Value) throws(TLAError) {
              (.seq, .seq), (.subset, .subset),
              (.functionSet, .functionSet), (.recordSet, .recordSet),
              (.product, .product), (.union, .union),
-             (.intersection, .intersection), (.difference, .difference):
+             (.intersection, .intersection), (.difference, .difference),
+             (.interval, .interval):
             return
         default:
             throw TLAError.evaluation(
@@ -24,6 +25,11 @@ func checkInfiniteComparison(_ left: Value, _ right: Value) throws(TLAError) {
             )
         }
     }
+    // An interval is a finite set held by its bounds, and an
+    // overridden set compared with a model value is simply
+    // unequal (Int # mv, Nat # mv), as in TLC.
+    if case .interval = leftInfinite ?? rightInfinite { return }
+    if case .modelValue = leftInfinite != nil ? right : left { return }
     throw TLAError.evaluation(
         message: "Attempted to compare overridden value "
             + "\(leftInfinite != nil ? left : right) with non-overridden value: "
@@ -37,23 +43,33 @@ func infiniteSetMembership(
     _ element: Value, in set: InfiniteSet
 ) throws(TLAError) -> Bool {
     switch set {
+    case .interval(let low, let high):
+        guard case .int(let value) = element else {
+            throw TLAError.evaluation(
+                message: "Attempted to check if the value \(element) "
+                    + "is an element of \(low)..\(high)")
+        }
+        return value >= low && value <= high
     case .nat:
         if case .int(let value) = element { return value >= 0 }
-        if case .modelValue = element { return false }
+        if case .modelValue(let modelName) = element,
+           !isTypedModelValue(modelName) { return false }
         throw TLAError.evaluation(
             message: "Attempted to check if the value \(element) "
                 + "is an element of Nat"
         )
     case .int:
         if case .int = element { return true }
-        if case .modelValue = element { return false }
+        if case .modelValue(let modelName) = element,
+           !isTypedModelValue(modelName) { return false }
         throw TLAError.evaluation(
             message: "Attempted to check if the value \(element) "
                 + "is an element of Int"
         )
     case .string:
         if case .string = element { return true }
-        if case .modelValue = element { return false }
+        if case .modelValue(let modelName) = element,
+           !isTypedModelValue(modelName) { return false }
         throw TLAError.evaluation(
             message: "Attempted to check if the value \(element) "
                 + "is an element of STRING"
@@ -72,13 +88,26 @@ func infiniteSetMembership(
         }
         return true
     case .subset(let base):
-        guard case .set(let members) = element else { return false }
+        guard case .set(let members) = element else {
+            throw TLAError.evaluation(
+                message: "Attempted to check if non-set \(element) "
+                    + "is an element of SUBSET")
+        }
         for member in members {
             if try !valueMembership(member, in: base) { return false }
         }
         return true
     case .functionSet(let domain, let codomain):
-        guard case .dictionary(let entries) = element else { return false }
+        let entries: [DictionaryEntry]
+        if case .dictionary(let dictionaryEntries) = element {
+            entries = dictionaryEntries
+        } else if let sequence = sequenceElements(of: element) {
+            entries = sequence.enumerated().map {
+                DictionaryEntry(key: .int($0.offset + 1), value: $0.element)
+            }
+        } else {
+            return false
+        }
         // Domain must match exactly; an infinite domain means no
         // finite function is a member.
         if case .infiniteSet = domain { return false }
@@ -144,26 +173,12 @@ func valueMembership(_ element: Value, in set: Value) throws(TLAError) -> Bool {
         return try infiniteSetMembership(element, in: infinite)
     }
     for candidate in try setElements(of: set, context: "'\\in' right operand") {
-        // TLC equality between a string and a non-string is an
-        // evaluation failure, not false.
-        let candidateIsString: Bool
-        if case .string = candidate { candidateIsString = true }
-        else if case .enumeration = candidate { candidateIsString = true }
-        else { candidateIsString = false }
-        let elementIsString: Bool
-        if case .string = element { elementIsString = true }
-        else if case .enumeration = element { elementIsString = true }
-        else { elementIsString = false }
-        if candidateIsString != elementIsString,
-           !(candidateIsString && isModelValue(element)),
-           !(elementIsString && isModelValue(candidate)) {
-            throw TLAError.evaluation(
-                message: "Attempted to check equality of string "
-                    + "\(candidateIsString ? candidate : element) "
-                    + "with non-string: "
-                    + "\(candidateIsString ? element : candidate)"
-            )
-        }
+        // Searching a normalized set compares the probe with each
+        // element in TLC: an incomparable probe is an evaluation
+        // failure, not FALSE. A model value probe is the exception
+        // (it compares unequal to strings and integers alike,
+        // unless typed, which checkComparable rejects).
+        try checkComparable(candidate, element)
         if valuesEqual(candidate, element) { return true }
     }
     return false
@@ -182,6 +197,14 @@ func infiniteSubsetValues(_ left: Value, _ right: Value) throws(TLAError) -> Boo
         return true
     }
     guard case .infiniteSet(let leftSet) = left else { return false }
+    if case .interval(let low, let high) = leftSet {
+        if case .infiniteSet(.interval(let rightLow, let rightHigh)) = right {
+            return low >= rightLow && high <= rightHigh
+        }
+        if right == .infiniteSet(.int) { return true }
+        if right == .infiniteSet(.nat) { return low >= 0 }
+        return false
+    }
     switch leftSet {
     case .nat:
         return right == .infiniteSet(.int)
@@ -225,7 +248,7 @@ func infiniteSubsetValues(_ left: Value, _ right: Value) throws(TLAError) -> Boo
             return try infiniteSubsetValues(codomain, rightCodomain)
         }
         return false
-    case .int, .string, .recordSet:
+    case .int, .string, .recordSet, .interval:
         return false
     }
 }

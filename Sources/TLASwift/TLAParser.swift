@@ -22,6 +22,9 @@ struct TLAModule {
     var variables: [String] = []
     var definitions: [Definition] = []
     var assumptions: [Expr] = []
+    /// `RECURSIVE F(_, _)` declarations, checked against the
+    /// definition's arity at lowering (SANY rejects a mismatch).
+    var recursiveDeclarations: [(name: String, arity: Int, line: Int)] = []
     /// `\* PROPERTY name` / `\* CONSTRAINT name` /
     /// `\* ACTION_CONSTRAINT name` comments, as our code generator
     /// emits them. Only used when no .cfg says what to check.
@@ -183,9 +186,12 @@ private struct TLALexer {
                     digits.append(inner)
                     advance()
                 }
-                guard let value = Int(digits) else {
+                guard let value = Int(digits), value <= Int(Int32.max) else {
+                    // TLC's integers are 32-bit; a literal above
+                    // 2^31 - 1 is rejected at startup.
                     throw TLAError.parse(
-                        line: tokenLine, message: "integer literal '\(digits)' is too large"
+                        line: tokenLine,
+                        message: "TLC can't handle a number this big: \(digits)"
                     )
                 }
                 tokens.append(token(.number(value)))
@@ -405,7 +411,30 @@ struct TLAParser {
             }
             if isKeyword("RECURSIVE") {
                 advance()
-                _ = try parseNameList(allowOperator: true)
+                while true {
+                    let (name, line) = try expectIdentifier()
+                    var arity = 0
+                    if isSymbol("(") {
+                        advance()
+                        while !isSymbol(")") {
+                            if isSymbol("_") {
+                                arity += 1
+                                advance()
+                            } else if isSymbol(",") {
+                                advance()
+                            } else {
+                                throw error(
+                                    "expected '_' in RECURSIVE declaration",
+                                    at: peek(0))
+                            }
+                        }
+                        advance()
+                    }
+                    module.recursiveDeclarations.append(
+                        (name: name, arity: arity, line: line))
+                    guard isSymbol(",") else { break }
+                    advance()
+                }
                 continue
             }
             if isKeyword("INSTANCE") {
@@ -582,9 +611,12 @@ struct TLAParser {
         }
         if isSymbol("-") {
             advance()
-            // Negation binds tighter than every infix operator here,
-            // so -7 \div 2 is (-7) \div 2 and -3..3 is (-3)..3.
-            let operand = try parseExpr(minPrecedence: 13, bullet: bullet)
+            // Prefix negation has precedence 12 in TLA+: looser
+            // than * and \div (13 in SANY's table, 12 here), so
+            // -7 \div 2 is -(7 \div 2); tighter than %, +, and
+            // .., which then apply outside: -7 % 2 is (-7) % 2
+            // and -3..3 is (-3)..3.
+            let operand = try parseExpr(minPrecedence: 12, bullet: bullet)
             return Expr(.unary(.negate, operand), line: token.line)
         }
         if isSymbol("[]") {
