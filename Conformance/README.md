@@ -273,3 +273,45 @@ remaining gaps: the verdict differences, `ALIAS`, Toolbox/Reals,
 infix operator definitions, and harness `args:`/`includes:`
 support. Semantics are recorded in docs/modeling.md ("VIEW and
 SYMMETRY").
+
+Eighteenth slice (verdict-difference sweep). The 74 verdict
+differences in the 900 batch, classified by shape (counts
+approximate; a test can sit in two shapes). By expected → actual:
+success→evaluation-failure 23, evaluation-failure→safety-violation
+20, evaluation-failure→success 17, assumption-violation→
+assumption-violation 5, success→safety-violation 4,
+parse-error→evaluation-failure 3, tlc-error→safety-violation 1,
+parse-error→success 1.
+
+| Shape | ~Count | Resolution |
+| --- | ---: | --- |
+| Incomparable comparison/equality/membership/normalization | 17 | TLC `compareTo` semantics, stop-at-first-difference |
+| Laziness / avoiding infinite enumeration | 12 | Lazy EXCEPT/DOMAIN, per-element `\subseteq`, interval values, lazy arguments |
+| 32-bit overflow and oversize literals | 11 | Signed 32-bit checker arithmetic (div-wrap bug not reproduced) |
+| Misc standard-module edges | 8 | RandomSubset/Len/SubSeq/Assert/product flattening |
+| Solver logical semantics vs TLC conjunct order | 6 | Deliberate deviation, kept |
+| Harness classification (assumption-violation) | 5 | Harness ACCEPTED set fixed |
+| TLCGet registers (spec/action/-D) | 4 | Implemented |
+| Parse-error classification | 4 | SANY semantic rejections |
+| EXCEPT outside domain | 3 | Warn-and-unchanged, as TLC |
+| CHOOSE ordering | 2 | Size-first canonical order (runtime-string order remains) |
+| Tuple-binder length | 2 | Lazy path crashes; reducible path is a flagged TLC bug, kept as deviation |
+| Int/Nat vs model value | 2 | Unequal, as TLC |
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 41/54 (75.9%) | 50/54 (92.6%) |
+| 180 (standard) | 52/69 (75.4%) | 55/69 (79.7%) |
+| 180 (checker) | 37/57 (64.9%) | 38/57 (66.7%) |
+| 180 total | 130/180 (72.2%) | 143/180 (79.4%) |
+| 900 (expressions) | 214/270 (79.3%) | 249/270 (92.2%) |
+| 900 (standard) | 245/346 (70.8%) | 267/346 (77.2%) |
+| 900 (checker) | 177/284 (62.3%) | 182/284 (64.1%) |
+| 900 total | 636/900 (70.7%) | 698/900 (77.6%) |
+
+Per-test comparison against the pre-slice run: 62 gained, 0
+regressed. Failure categories after, 900 batch: 11 verdict
+difference (the deliberate deviations and flagged TLC bugs in
+docs/modeling.md, "Verdict-difference sweep"), 59
+parser/semantic gap, 25 unsupported feature, 1 timeout, 106
+harness skips. Semantics are recorded in docs/modeling.md.

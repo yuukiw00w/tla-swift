@@ -750,3 +750,21 @@ then implement smallest-first:
       and `--no-parallel`; counter CLI exit 1, TwoPhaseCommit
       exit 0) — this also closes the owed ninth-to-thirteenth
       slice macOS verification above
+
+## Eighteenth slice: verdict-difference sweep
+
+- [x] Classify the 900-batch verdict differences (74) by shape and
+      fix the frequent patterns with TLC semantics: 32-bit
+      overflow, incomparable-value comparison, laziness (EXCEPT /
+      DOMAIN / `\subseteq` / intervals / arguments), TLCGet
+      spec/action/-D registers, standard-module edges, SANY
+      semantic rejections, prefix-negation precedence
+      (docs/modeling.md, "Verdict-difference sweep";
+      Conformance/README.md has the classification table)
+- [x] Corpus remeasured: 180 batch 130→143 (72.2%→79.4%), 900
+      batch 636→698 (70.7%→77.6%), verdict differences 74→11,
+      62 gained and 0 regressed per-test; remaining verdict
+      differences are the recorded deliberate deviations and
+      flagged TLC bugs
+- [ ] Verify on Linux and macOS (305 tests; macOS result recorded
+      in the slice report)

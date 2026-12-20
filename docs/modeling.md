@@ -850,3 +850,55 @@ exactly as in TLC:
   itself returns the set of permutation *functions* on `S`, as in
   TLC; an earlier slice returned sequences and a corpus-derived
   test pinned that — corrected in this slice.
+
+## Verdict-difference sweep (eighteenth slice)
+
+The 900-test corpus batch's 74 verdict differences were classified
+by shape and the frequent patterns fixed with TLC's semantics
+(Conformance/README.md has the table and the before/after rates;
+62 tests gained, none regressed, 11 verdict differences remain).
+What changed semantically:
+
+- **32-bit integers**: TLC's checker arithmetic is signed 32-bit.
+  Literals above 2^31-1 are rejected, and `+`, `-`, `*`, unary
+  negation, `\div`/`%` at the boundary, and oversize `Cardinality`
+  are evaluation failures (crashes with a trace), matching tla-ts.
+  Deviation: TLC wraps `(-2^31) \div -1` (a flagged corpus bug);
+  we report overflow instead of reproducing the wrap.
+- **Incomparable values**: equality, membership search, and set
+  normalization compare values as TLC's `compareTo` does, so
+  `TRUE # 1`, `"a" \in {1, 2}`, and `Cardinality({1, "a"})` fail
+  rather than returning FALSE. Comparison stops at the first
+  difference (domains before values, tuple components in order),
+  set enumerations search in source order, `UNION` tries smaller
+  member sets first, and only `x_rest` model values are typed.
+  Canonical order now compares sets/tuples/records by size first,
+  which is also CHOOSE's order.
+- **Laziness**: `EXCEPT` on a lazy function applies at the indexed
+  key only, and an update outside the domain leaves the value
+  unchanged (TLC warns); `DOMAIN` of a function constructor is
+  its binder domain without evaluating the body; `\subseteq`
+  decides per element and stops at the first miss; huge intervals
+  (`1..2147483647`) are held by their bounds; operator arguments
+  that fail only fail if the parameter is used (side effects such
+  as `PrintT` in an unused argument still happen — a known
+  approximation); a LET-bound or operator-defined function
+  constructor applied at a point stays lazy.
+- **Registers and standard edges**: `TLCGet("spec")` (variables
+  and actions as sets of name records), `TLCGet("action")`, and
+  unset `-D...` properties reading as their own text;
+  `RandomSubset(1, {}) = {}`, strings as sequences for
+  `Len`/`SubSeq` (with TLC's start checks), `Assert` evaluating
+  its message eagerly, products flattening (`S \X T \X U` is a
+  set of triples), and SANY semantic rejections (LAMBDA arity,
+  expression for an operator parameter, RECURSIVE arity mismatch,
+  `ENABLED` of a temporal formula). Prefix negation now has
+  TLA+'s precedence 12: `-7 \div 2` is `-(7 \div 2) = -3`.
+- **Remaining verdict differences (11)** are the recorded
+  deliberate deviations (logical solver semantics vs TLC's
+  conjunct order, four cases), flagged TLC bugs we do not
+  reproduce (BagOfAll, div-wrap, tuple-filter extra components,
+  ENABLED UNCHANGED operator), runtime-string CHOOSE ordering
+  (needs string provenance), and two classification edges
+  (implied-action error reporting, PrintT of an unassigned
+  variable during Init generation).
