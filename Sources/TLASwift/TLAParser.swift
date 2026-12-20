@@ -1,0 +1,1083 @@
+/// A TLA+ module as parsed: declarations and definitions over the
+/// common IR expression language. Lowering (TLALowering.swift) turns
+/// this into an `AnalyzedModel` the existing checker can run.
+///
+/// This is the SANY entry point, scoped to our generated modules and
+/// typical hand-written specs. Constructs outside that scope are a
+/// parse or semantic error with a line number, never a guess.
+struct TLAModule {
+    struct Definition {
+        let name: String
+        let parameters: [String]
+        let body: Expr
+        let line: Int
+    }
+
+    var name: String = ""
+    var extends: [String] = []
+    var constants: [String] = []
+    var variables: [String] = []
+    var definitions: [Definition] = []
+    var assumptions: [Expr] = []
+    /// `\* PROPERTY name` / `\* CONSTRAINT name` /
+    /// `\* ACTION_CONSTRAINT name` comments, as our code generator
+    /// emits them. Only used when no .cfg says what to check.
+    var hints: [(kind: String, name: String)] = []
+}
+
+struct TLAToken {
+    enum Kind: Equatable {
+        case identifier(String)
+        case number(Int)
+        case string(String)
+        case symbol(String)
+        case end
+    }
+
+    let kind: Kind
+    let line: Int
+    let column: Int
+    let isFirstOnLine: Bool
+
+    var text: String {
+        switch kind {
+        case .identifier(let name): return name
+        case .number(let value): return String(value)
+        case .string(let value): return "\"\(value)\""
+        case .symbol(let symbol): return symbol
+        case .end: return "end of file"
+        }
+    }
+}
+
+private struct TLALexer {
+    let characters: [Character]
+    var index = 0
+    var line = 1
+    var column = 1
+    var atLineStart = true
+    var hints: [(kind: String, name: String)] = []
+
+    init(source: String) {
+        characters = Array(source)
+    }
+
+    var current: Character? {
+        index < characters.count ? characters[index] : nil
+    }
+
+    func peek(_ offset: Int) -> Character? {
+        index + offset < characters.count ? characters[index + offset] : nil
+    }
+
+    mutating func advance() {
+        guard let character = current else { return }
+        index += 1
+        if character == "\n" {
+            line += 1
+            column = 1
+            atLineStart = true
+        } else {
+            column += 1
+            if character != " ", character != "\t", character != "\r" {
+                atLineStart = false
+            }
+        }
+    }
+
+    mutating func tokenize() throws(TLAError) -> [TLAToken] {
+        var tokens: [TLAToken] = []
+        while let character = current {
+            if character == " " || character == "\t" || character == "\r"
+                || character == "\n" {
+                advance()
+                continue
+            }
+            let tokenLine = line
+            let tokenColumn = column
+            let firstOnLine = atLineStart
+            func token(_ kind: TLAToken.Kind) -> TLAToken {
+                TLAToken(
+                    kind: kind, line: tokenLine, column: tokenColumn,
+                    isFirstOnLine: firstOnLine
+                )
+            }
+            // Comments: \* to end of line, (* *) nested.
+            if character == "\\", peek(1) == "*" {
+                var text = ""
+                while let inner = current, inner != "\n" {
+                    text.append(inner)
+                    advance()
+                }
+                recordHint(comment: text)
+                continue
+            }
+            if character == "(", peek(1) == "*" {
+                var depth = 0
+                while let inner = current {
+                    if inner == "(", peek(1) == "*" {
+                        depth += 1
+                        advance()
+                        advance()
+                    } else if inner == "*", peek(1) == ")" {
+                        depth -= 1
+                        advance()
+                        advance()
+                        if depth == 0 { break }
+                    } else {
+                        advance()
+                    }
+                }
+                guard depth == 0 else {
+                    throw TLAError.parse(
+                        line: tokenLine, message: "unterminated (* *) comment"
+                    )
+                }
+                continue
+            }
+            if character == "\"" {
+                advance()
+                var value = ""
+                while let inner = current, inner != "\"" {
+                    if inner == "\\" {
+                        advance()
+                        switch current {
+                        case "n": value.append("\n")
+                        case "t": value.append("\t")
+                        case "r": value.append("\r")
+                        case "\"": value.append("\"")
+                        case "\\": value.append("\\")
+                        case let other?:
+                            throw TLAError.parse(
+                                line: tokenLine,
+                                message: "unknown escape '\\\(other)' in string"
+                            )
+                        case nil:
+                            throw TLAError.parse(
+                                line: tokenLine, message: "unterminated string"
+                            )
+                        }
+                        advance()
+                    } else if inner == "\n" {
+                        throw TLAError.parse(
+                            line: tokenLine, message: "unterminated string"
+                        )
+                    } else {
+                        value.append(inner)
+                        advance()
+                    }
+                }
+                guard current == "\"" else {
+                    throw TLAError.parse(line: tokenLine, message: "unterminated string")
+                }
+                advance()
+                tokens.append(token(.string(value)))
+                continue
+            }
+            if character.isNumber {
+                var digits = ""
+                while let inner = current, inner.isNumber {
+                    digits.append(inner)
+                    advance()
+                }
+                guard let value = Int(digits) else {
+                    throw TLAError.parse(
+                        line: tokenLine, message: "integer literal '\(digits)' is too large"
+                    )
+                }
+                tokens.append(token(.number(value)))
+                continue
+            }
+            if character.isLetter || character == "_" {
+                var name = ""
+                while let inner = current,
+                      inner.isLetter || inner.isNumber || inner == "_" {
+                    name.append(inner)
+                    advance()
+                }
+                tokens.append(token(.identifier(name)))
+                continue
+            }
+            // Backslash operators: \in, \cup, \X, \div, \o, ...
+            if character == "\\", let next = peek(1), next.isLetter {
+                var name = "\\"
+                advance()
+                while let inner = current, inner.isLetter {
+                    name.append(inner)
+                    advance()
+                }
+                tokens.append(token(.symbol(name)))
+                continue
+            }
+            // Runs of - or =: ---- (module rule) and ==== (end) versus
+            // the - and == operators.
+            if character == "-" || character == "=" {
+                var run = 0
+                while current == character {
+                    run += 1
+                    advance()
+                }
+                if run >= 4 {
+                    tokens.append(token(.symbol(String(repeating: character, count: 4))))
+                } else if character == "=" {
+                    if run == 2 {
+                        tokens.append(token(.symbol("==")))
+                    } else if run == 1 {
+                        tokens.append(token(.symbol("=")))
+                    } else {
+                        throw TLAError.parse(
+                            line: tokenLine, message: "unexpected '==='"
+                        )
+                    }
+                } else {
+                    for _ in 0..<run {
+                        tokens.append(token(.symbol("-")))
+                    }
+                }
+                continue
+            }
+            let three = String([character, peek(1) ?? " ", peek(2) ?? " "])
+            let two = String([character, peek(1) ?? " "])
+            if ["<=>", "|->", "..."].contains(three) {
+                advance()
+                advance()
+                advance()
+                tokens.append(token(.symbol(three)))
+                continue
+            }
+            if ["=>", "~>", "..", "->", "<<", ">>", "[]", "/\\", "\\/",
+                "<=", ">=", "/="].contains(two) {
+                advance()
+                advance()
+                tokens.append(token(.symbol(two)))
+                continue
+            }
+            if "<>+-*%^()[]{},:;.'!@~|#_".contains(character) {
+                advance()
+                tokens.append(token(.symbol(String(character))))
+                continue
+            }
+            throw TLAError.parse(
+                line: tokenLine, message: "unexpected character '\(character)'"
+            )
+        }
+        tokens.append(TLAToken(
+            kind: .end, line: line, column: column, isFirstOnLine: atLineStart
+        ))
+        return tokens
+    }
+
+    mutating func recordHint(comment: String) {
+        let words = comment.dropFirst(2)
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .map(String.init)
+        guard words.count >= 2,
+              ["PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT"].contains(words[0])
+        else { return }
+        hints.append((kind: words[0], name: words[1]))
+    }
+}
+
+private let tlaKeywords: Set<String> = [
+    "MODULE", "EXTENDS", "CONSTANTS", "CONSTANT", "VARIABLES", "VARIABLE",
+    "ASSUME", "AXIOM", "THEOREM", "LEMMA", "COROLLARY", "PROPOSITION",
+    "PROOF", "INSTANCE", "LOCAL", "RECURSIVE", "LET", "IN", "IF", "THEN",
+    "ELSE", "CASE", "OTHER", "CHOOSE", "EXCEPT", "UNCHANGED", "ENABLED",
+    "DOMAIN", "SUBSET", "UNION", "TRUE", "FALSE",
+]
+
+struct TLAParser {
+    let tokens: [TLAToken]
+    let hints: [(kind: String, name: String)]
+    var position = 0
+
+    init(source: String) throws(TLAError) {
+        var lexer = TLALexer(source: source)
+        tokens = try lexer.tokenize()
+        hints = lexer.hints
+    }
+
+    var current: TLAToken { tokens[min(position, tokens.count - 1)] }
+
+    func peek(_ offset: Int) -> TLAToken {
+        tokens[min(position + offset, tokens.count - 1)]
+    }
+
+    mutating func advance() {
+        if position < tokens.count - 1 { position += 1 }
+    }
+
+    func error(_ message: String, at token: TLAToken? = nil) -> TLAError {
+        .parse(line: (token ?? current).line, message: message)
+    }
+
+    func isSymbol(_ symbol: String, at offset: Int = 0) -> Bool {
+        peek(offset).kind == .symbol(symbol)
+    }
+
+    func isKeyword(_ keyword: String, at offset: Int = 0) -> Bool {
+        peek(offset).kind == .identifier(keyword)
+    }
+
+    mutating func expectSymbol(_ symbol: String) throws(TLAError) {
+        guard isSymbol(symbol) else {
+            throw error("expected '\(symbol)', found '\(current.text)'")
+        }
+        advance()
+    }
+
+    mutating func expectKeyword(_ keyword: String) throws(TLAError) {
+        guard isKeyword(keyword) else {
+            throw error("expected \(keyword), found '\(current.text)'")
+        }
+        advance()
+    }
+
+    mutating func expectIdentifier() throws(TLAError) -> (name: String, line: Int) {
+        guard case .identifier(let name) = current.kind,
+              !tlaKeywords.contains(name) else {
+            throw error("expected an identifier, found '\(current.text)'")
+        }
+        let line = current.line
+        advance()
+        return (name, line)
+    }
+
+    mutating func parseModule() throws(TLAError) -> TLAModule {
+        var module = TLAModule()
+        module.hints = hints
+        try expectSymbol("----")
+        try expectKeyword("MODULE")
+        module.name = try expectIdentifier().name
+        try expectSymbol("----")
+        while !isSymbol("====") {
+            guard current.kind != .end else {
+                throw error("expected '====' at the end of the module")
+            }
+            if isSymbol("----") {
+                advance()
+                continue
+            }
+            if isKeyword("EXTENDS") {
+                advance()
+                module.extends += try parseNameList()
+                continue
+            }
+            if isKeyword("CONSTANTS") || isKeyword("CONSTANT") {
+                advance()
+                module.constants += try parseNameList(allowOperator: true)
+                continue
+            }
+            if isKeyword("VARIABLES") || isKeyword("VARIABLE") {
+                advance()
+                module.variables += try parseNameList()
+                continue
+            }
+            if isKeyword("ASSUME") || isKeyword("AXIOM") {
+                advance()
+                // ASSUME Name == expr, or a bare ASSUME expr.
+                if case .identifier = current.kind, isSymbol("==", at: 1) {
+                    advance()
+                    advance()
+                }
+                module.assumptions.append(try parseExpr(minPrecedence: 0, bullet: nil))
+                continue
+            }
+            if isKeyword("RECURSIVE") {
+                advance()
+                _ = try parseNameList(allowOperator: true)
+                continue
+            }
+            if isKeyword("INSTANCE") {
+                throw error(
+                    "INSTANCE is not supported yet (no module loading); "
+                        + "inline the instantiated module"
+                )
+            }
+            if isKeyword("THEOREM") || isKeyword("LEMMA")
+                || isKeyword("COROLLARY") || isKeyword("PROPOSITION") {
+                throw error(
+                    "theorems and proofs are not supported yet "
+                        + "(the TLAPM equivalent is a later slice)"
+                )
+            }
+            var isLocal = false
+            if isKeyword("LOCAL") {
+                advance()
+                isLocal = true
+            }
+            _ = isLocal
+            module.definitions.append(try parseDefinition())
+        }
+        advance()
+        guard current.kind == .end else {
+            throw error("unexpected '\(current.text)' after '===='")
+        }
+        return module
+    }
+
+    mutating func parseNameList(allowOperator: Bool = false) throws(TLAError) -> [String] {
+        var names: [String] = []
+        while true {
+            let (name, line) = try expectIdentifier()
+            if isSymbol("(") {
+                guard allowOperator else {
+                    throw error("'\(name)(...)' is not supported here", at: peek(0))
+                }
+                // An operator constant C(_, _): recorded by name; using
+                // it as an operator is rejected at lowering.
+                advance()
+                while !isSymbol(")") {
+                    if isSymbol("_") || isSymbol(",") {
+                        advance()
+                    } else {
+                        throw error("expected '_' in operator declaration", at: peek(0))
+                    }
+                }
+                advance()
+                _ = line
+            }
+            names.append(name)
+            guard isSymbol(",") else { break }
+            advance()
+        }
+        return names
+    }
+
+    mutating func parseDefinition() throws(TLAError) -> TLAModule.Definition {
+        let (name, line) = try expectIdentifier()
+        var parameters: [String] = []
+        if isSymbol("(") {
+            advance()
+            while !isSymbol(")") {
+                if isSymbol("_") {
+                    throw error(
+                        "operator parameters ('\(name)(_)') are not supported yet"
+                    )
+                }
+                parameters.append(try expectIdentifier().name)
+                if isSymbol(",") { advance() }
+            }
+            advance()
+        }
+        guard isSymbol("==") else {
+            throw error(
+                "expected '==' after '\(name)', found '\(current.text)' "
+                    + "(infix operator definitions are not supported yet)"
+            )
+        }
+        advance()
+        let body = try parseExpr(minPrecedence: 0, bullet: nil)
+        return TLAModule.Definition(
+            name: name, parameters: parameters, body: body, line: line
+        )
+    }
+
+    // MARK: Expressions
+
+    /// Binary operators by symbol: (operator, precedence, rightAssoc).
+    /// Precedence follows TLA+: <=> lowest, then =>, then /\ and \/
+    /// at one level, comparisons, set operators, + -, * \div %.
+    static let binaryOperators: [String: (BinaryOperator, Int, Bool)] = [
+        "<=>": (.iff, 1, false),
+        "=>": (.implies, 2, true),
+        "~>": (.implies, 2, false),
+        "/\\": (.and, 3, false),
+        "\\/": (.or, 3, false),
+        "=": (.equal, 4, false),
+        "/=": (.notEqual, 4, false),
+        "#": (.notEqual, 4, false),
+        "<": (.less, 4, false),
+        "<=": (.lessOrEqual, 4, false),
+        ">": (.greater, 4, false),
+        ">=": (.greaterOrEqual, 4, false),
+        "\\in": (.membership, 4, false),
+        "\\notin": (.notMembership, 4, false),
+        "\\subseteq": (.subsetEq, 4, false),
+        "..": (.range, 5, false),
+        "\\cup": (.union, 6, false),
+        "\\cap": (.intersect, 6, false),
+        "\\X": (.product, 6, false),
+        "\\o": (.concat, 6, false),
+        "+": (.add, 7, false),
+        "-": (.subtract, 7, false),
+        "*": (.multiply, 8, false),
+        "\\div": (.tlaDivide, 8, false),
+        "%": (.tlaRemainder, 8, false),
+    ]
+
+    mutating func parseExpr(
+        minPrecedence: Int, bullet: Int?
+    ) throws(TLAError) -> Expr {
+        var left = try parsePrefix(bullet: bullet)
+        while case .symbol(let symbol) = current.kind,
+              let (binaryOperator, precedence, rightAssoc)
+                = Self.binaryOperators[symbol],
+              precedence >= minPrecedence {
+            // A bullet at or left of the enclosing list's column ends
+            // this item; the list parser consumes it.
+            if (symbol == "/\\" || symbol == "\\/"), current.isFirstOnLine,
+               let bullet, current.column <= bullet {
+                break
+            }
+            let line = current.line
+            advance()
+            let right = try parseExpr(
+                minPrecedence: rightAssoc ? precedence : precedence + 1,
+                bullet: bullet
+            )
+            if symbol == "~>" {
+                left = Expr(.leadsTo(left, right), line: line)
+            } else {
+                left = Expr(.binary(binaryOperator, left, right), line: line)
+            }
+        }
+        return left
+    }
+
+    mutating func parsePrefix(bullet: Int?) throws(TLAError) -> Expr {
+        let token = current
+        if isSymbol("/\\") || isSymbol("\\/") {
+            return try parseBulletList()
+        }
+        if isSymbol("~") {
+            advance()
+            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            return Expr(.unary(.not, operand), line: token.line)
+        }
+        if isSymbol("-") {
+            advance()
+            let operand = try parseExpr(minPrecedence: 9, bullet: bullet)
+            return Expr(.unary(.negate, operand), line: token.line)
+        }
+        if isSymbol("[]") {
+            // [][A]_vars is an action property; []P is always.
+            if isSymbol("[", at: 1) {
+                let saved = position
+                advance()
+                advance()
+                let body = try parseExpr(minPrecedence: 0, bullet: nil)
+                if isSymbol("]") {
+                    advance()
+                    if let subscriptExpression = try parseSubscript() {
+                        return Expr(.actionBox(
+                            body: body, subscript: subscriptExpression, isAlways: true
+                        ), line: token.line)
+                    }
+                }
+                position = saved
+            }
+            advance()
+            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            return Expr(.always(operand), line: token.line)
+        }
+        if isSymbol("<>") {
+            advance()
+            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            return Expr(.eventually(operand), line: token.line)
+        }
+        if isKeyword("DOMAIN") || isKeyword("SUBSET") || isKeyword("UNION") {
+            let keyword = token.text
+            advance()
+            let operand = try parseExpr(minPrecedence: 9, bullet: bullet)
+            let unary: UnaryOperator = keyword == "DOMAIN"
+                ? .domain : keyword == "SUBSET" ? .subset : .unionSet
+            return Expr(.unary(unary, operand), line: token.line)
+        }
+        if isKeyword("UNCHANGED") {
+            advance()
+            let operand = try parseExpr(minPrecedence: 9, bullet: bullet)
+            return Expr(.unchanged(operand), line: token.line)
+        }
+        if isKeyword("ENABLED") {
+            throw error(
+                "ENABLED is not supported yet; write the enabling "
+                    + "condition as a guard"
+            )
+        }
+        if isSymbol("\\E") || isSymbol("\\A") {
+            let isUniversal = isSymbol("\\A")
+            advance()
+            let binders = try parseBinders()
+            try expectSymbol(":")
+            let body = try parseExpr(minPrecedence: 0, bullet: bullet)
+            return Expr(
+                .quantified(isUniversal: isUniversal, binders: binders, body: body),
+                line: token.line
+            )
+        }
+        if isKeyword("CHOOSE") {
+            advance()
+            let name = try expectIdentifier().name
+            guard isSymbol("\\in") else {
+                throw error(
+                    "CHOOSE without a finite domain ('CHOOSE \(name) : ...') "
+                        + "is not supported; write 'CHOOSE \(name) \\in S : ...'"
+                )
+            }
+            advance()
+            let domain = try parseExpr(minPrecedence: 5, bullet: bullet)
+            try expectSymbol(":")
+            let body = try parseExpr(minPrecedence: 0, bullet: bullet)
+            return Expr(
+                .choose(binder: TLABinder(name: name, domain: domain), body: body),
+                line: token.line
+            )
+        }
+        if isKeyword("LET") {
+            advance()
+            var bindings: [TLALetBinding] = []
+            while !isKeyword("IN") {
+                let name = try expectIdentifier().name
+                var parameters: [String] = []
+                if isSymbol("(") {
+                    advance()
+                    while !isSymbol(")") {
+                        parameters.append(try expectIdentifier().name)
+                        if isSymbol(",") { advance() }
+                    }
+                    advance()
+                }
+                try expectSymbol("==")
+                let value = try parseExpr(minPrecedence: 0, bullet: bullet)
+                bindings.append(TLALetBinding(
+                    name: name, parameters: parameters, value: value
+                ))
+            }
+            advance()
+            let body = try parseExpr(minPrecedence: 0, bullet: bullet)
+            return Expr(.letIn(bindings: bindings, body: body), line: token.line)
+        }
+        if isKeyword("IF") {
+            advance()
+            let condition = try parseExpr(minPrecedence: 0, bullet: bullet)
+            try expectKeyword("THEN")
+            let thenExpr = try parseExpr(minPrecedence: 0, bullet: bullet)
+            try expectKeyword("ELSE")
+            let elseExpr = try parseExpr(minPrecedence: 0, bullet: bullet)
+            return Expr(
+                .conditional(condition: condition, then: thenExpr, else: elseExpr),
+                line: token.line
+            )
+        }
+        if isKeyword("CASE") {
+            advance()
+            var arms: [(condition: Expr?, value: Expr)] = []
+            while true {
+                if isKeyword("OTHER") {
+                    advance()
+                    try expectSymbol("->")
+                    arms.append((nil, try parseExpr(minPrecedence: 0, bullet: bullet)))
+                } else {
+                    let condition = try parseExpr(minPrecedence: 0, bullet: bullet)
+                    try expectSymbol("->")
+                    arms.append((
+                        condition,
+                        try parseExpr(minPrecedence: 0, bullet: bullet)
+                    ))
+                }
+                guard isSymbol("[]") else { break }
+                advance()
+            }
+            var result = Expr(
+                .trap("CASE with no matching arm (undefined in TLA+)"),
+                line: token.line
+            )
+            for arm in arms.reversed() {
+                if let condition = arm.condition {
+                    result = Expr(.conditional(
+                        condition: condition, then: arm.value, else: result
+                    ), line: token.line)
+                } else {
+                    result = arm.value
+                }
+            }
+            return result
+        }
+        return try parsePostfix(bullet: bullet)
+    }
+
+    /// A bullet list: `/\` or `\/` items aligned in one column.
+    /// The first bullet may be inline (`Spec == /\ Init`); the rest
+    /// must start a line at the same column.
+    mutating func parseBulletList() throws(TLAError) -> Expr {
+        let first = current
+        let symbol = first.text
+        let column = first.column
+        var items: [Expr] = []
+        while isSymbol(symbol),
+              items.isEmpty
+                || (current.isFirstOnLine && current.column == column) {
+            advance()
+            items.append(try parseExpr(minPrecedence: 0, bullet: column))
+        }
+        let binaryOperator: BinaryOperator = symbol == "/\\" ? .and : .or
+        return items.dropFirst().reduce(items[0]) { result, next in
+            Expr(.binary(binaryOperator, result, next), line: next.line)
+        }
+    }
+
+    /// `x \in S, y \in T` and the shared-domain form `x, y \in S`.
+    mutating func parseBinders() throws(TLAError) -> [TLABinder] {
+        var binders: [TLABinder] = []
+        while true {
+            var names = [try expectIdentifier().name]
+            while isSymbol(","), case .identifier = peek(1).kind,
+                  !isSymbol("\\in", at: 2) {
+                // `x, y \in S`: a comma followed by a name that is
+                // not itself starting a binder means shared domain.
+                // Look ahead: name , name \in is shared; name \in is not.
+                if isSymbol(",", at: 2) || isSymbol("\\in", at: 2) {
+                    advance()
+                    names.append(try expectIdentifier().name)
+                } else {
+                    break
+                }
+            }
+            guard isSymbol("\\in") else {
+                throw error("expected '\\in' after binder '\(names[0])'")
+            }
+            advance()
+            let domain = try parseExpr(minPrecedence: 5, bullet: nil)
+            for name in names {
+                binders.append(TLABinder(name: name, domain: domain))
+            }
+            guard isSymbol(",") else { break }
+            advance()
+        }
+        return binders
+    }
+
+    /// `_vars`, `_<<x, y>>`, or nil when there is no subscript.
+    mutating func parseSubscript() throws(TLAError) -> Expr? {
+        if isSymbol("_") {
+            advance()
+            return try parsePostfix(bullet: nil)
+        }
+        if case .identifier(let name) = current.kind,
+           name.hasPrefix("_"), name.count > 1 {
+            let line = current.line
+            advance()
+            return Expr(.identifier(String(name.dropFirst())), line: line)
+        }
+        return nil
+    }
+
+    mutating func parsePostfix(bullet: Int?) throws(TLAError) -> Expr {
+        var expression = try parsePrimary(bullet: bullet)
+        while true {
+            if isSymbol("'") {
+                let line = current.line
+                advance()
+                expression = Expr(.prime(expression), line: line)
+                continue
+            }
+            if isSymbol("[") {
+                // Function application f[x] or f[x, y] (= f[<<x, y>>]).
+                let line = current.line
+                advance()
+                var keys = [try parseExpr(minPrecedence: 0, bullet: nil)]
+                while isSymbol(",") {
+                    advance()
+                    keys.append(try parseExpr(minPrecedence: 0, bullet: nil))
+                }
+                try expectSymbol("]")
+                let key = keys.count == 1
+                    ? keys[0]
+                    : Expr(.arrayLiteral(keys), line: line)
+                expression = Expr(
+                    .tlaIndex(base: expression, key: key), line: line
+                )
+                continue
+            }
+            if isSymbol(".") {
+                let line = current.line
+                advance()
+                if case .number(let field) = current.kind {
+                    advance()
+                    expression = Expr(.tlaIndex(
+                        base: expression,
+                        key: Expr(.literal(.int(field)), line: line)
+                    ), line: line)
+                } else {
+                    let field = try expectIdentifier().name
+                    expression = Expr(.tlaIndex(
+                        base: expression,
+                        key: Expr(.literal(.string(field)), line: line)
+                    ), line: line)
+                }
+                continue
+            }
+            break
+        }
+        return expression
+    }
+
+    mutating func parsePrimary(bullet: Int?) throws(TLAError) -> Expr {
+        let token = current
+        switch token.kind {
+        case .number(let value):
+            advance()
+            return Expr(.literal(.int(value)), line: token.line)
+        case .string(let value):
+            advance()
+            return Expr(.literal(.string(value)), line: token.line)
+        case .identifier(let name):
+            switch name {
+            case "TRUE":
+                advance()
+                return Expr(.literal(.bool(true)), line: token.line)
+            case "FALSE":
+                advance()
+                return Expr(.literal(.bool(false)), line: token.line)
+            case "BOOLEAN":
+                advance()
+                return Expr(.setLiteral([
+                    Expr(.literal(.bool(true)), line: token.line),
+                    Expr(.literal(.bool(false)), line: token.line),
+                ]), line: token.line)
+            case "WF_vars", "SF_vars":
+                advance()
+                try expectSymbol("(")
+                let action = try parseExpr(minPrecedence: 0, bullet: nil)
+                try expectSymbol(")")
+                return Expr(.fairness(
+                    isStrong: name == "SF_vars",
+                    subscript: Expr(.identifier("vars"), line: token.line),
+                    action: action
+                ), line: token.line)
+            case "WF_", "SF_":
+                advance()
+                var subscriptExpression = try parseSubscript()
+                if subscriptExpression == nil {
+                    subscriptExpression = try parseTupleOrNil()
+                }
+                guard let subscriptExpression else {
+                    throw error("expected a subscript after '\(name)'")
+                }
+                try expectSymbol("(")
+                let action = try parseExpr(minPrecedence: 0, bullet: nil)
+                try expectSymbol(")")
+                return Expr(.fairness(
+                    isStrong: name == "SF_",
+                    subscript: subscriptExpression, action: action
+                ), line: token.line)
+            default:
+                break
+            }
+            if tlaKeywords.contains(name) {
+                throw error("unexpected keyword \(name)")
+            }
+            advance()
+            if isSymbol("(") {
+                advance()
+                var arguments: [CallArgument] = []
+                if !isSymbol(")") {
+                    while true {
+                        if isSymbol("_") {
+                            throw error(
+                                "operator arguments ('\(name)(_)') are not supported yet"
+                            )
+                        }
+                        arguments.append(CallArgument(
+                            label: nil,
+                            value: try parseExpr(minPrecedence: 0, bullet: nil)
+                        ))
+                        guard isSymbol(",") else { break }
+                        advance()
+                    }
+                }
+                try expectSymbol(")")
+                return Expr(
+                    .functionCall(name: name, arguments: arguments),
+                    line: token.line
+                )
+            }
+            return Expr(.identifier(name), line: token.line)
+        case .symbol("("):
+            advance()
+            let inner = try parseExpr(minPrecedence: 0, bullet: nil)
+            try expectSymbol(")")
+            return inner
+        case .symbol("{"):
+            return try parseSetLiteral()
+        case .symbol("<<"):
+            return try parseTuple()
+        case .symbol("["):
+            return try parseBracket()
+        default:
+            throw error("expected an expression, found '\(token.text)'")
+        }
+    }
+
+    mutating func parseTupleOrNil() throws(TLAError) -> Expr? {
+        guard isSymbol("<<") else { return nil }
+        return try parseTuple()
+    }
+
+    mutating func parseTuple() throws(TLAError) -> Expr {
+        let line = current.line
+        try expectSymbol("<<")
+        var elements: [Expr] = []
+        if !isSymbol(">>") {
+            while true {
+                elements.append(try parseExpr(minPrecedence: 0, bullet: nil))
+                guard isSymbol(",") else { break }
+                advance()
+            }
+        }
+        try expectSymbol(">>")
+        if elements.count == 1, let subscriptExpression = try parseSubscript() {
+            return Expr(.actionDiamond(
+                body: elements[0], subscript: subscriptExpression
+            ), line: line)
+        }
+        return Expr(.arrayLiteral(elements), line: line)
+    }
+
+    mutating func parseSetLiteral() throws(TLAError) -> Expr {
+        let line = current.line
+        try expectSymbol("{")
+        if isSymbol("}") {
+            advance()
+            return Expr(.setLiteral([]), line: line)
+        }
+        // {x \in S : P}
+        if case .identifier = current.kind, isSymbol("\\in", at: 1) {
+            let binders = try parseBinders()
+            if isSymbol(":") {
+                advance()
+                let predicate = try parseExpr(minPrecedence: 0, bullet: nil)
+                try expectSymbol("}")
+                return Expr(.setBuilder(
+                    element: Expr(.identifier(binders[0].name), line: line),
+                    binders: binders, predicate: predicate
+                ), line: line)
+            }
+            // {x \in S} alone is a one-element set of a Bool; fall
+            // through by rewinding is complex, so reject clearly.
+            throw error(
+                "expected ':' in set builder '{x \\in S : P}'"
+            )
+        }
+        var elements = [try parseExpr(minPrecedence: 0, bullet: nil)]
+        if isSymbol(":") {
+            // {e : x \in S, y \in T}
+            advance()
+            let binders = try parseBinders()
+            try expectSymbol("}")
+            return Expr(.setBuilder(
+                element: elements[0], binders: binders, predicate: nil
+            ), line: line)
+        }
+        while isSymbol(",") {
+            advance()
+            elements.append(try parseExpr(minPrecedence: 0, bullet: nil))
+        }
+        try expectSymbol("}")
+        return Expr(.setLiteral(elements), line: line)
+    }
+
+    /// The `[...]` family: records, functions, function/record sets,
+    /// EXCEPT, and `[A]_vars`.
+    mutating func parseBracket() throws(TLAError) -> Expr {
+        let line = current.line
+        try expectSymbol("[")
+        // [x \in S |-> e]
+        if case .identifier = current.kind, isSymbol("\\in", at: 1) {
+            let binders = try parseBinders()
+            try expectSymbol("|->")
+            let body = try parseExpr(minPrecedence: 0, bullet: nil)
+            try expectSymbol("]")
+            return Expr(
+                .functionConstructor(binders: binders, body: body), line: line
+            )
+        }
+        // [a |-> 1, b |-> 2]
+        if case .identifier = current.kind, isSymbol("|->", at: 1) {
+            var entries: [DictionaryLiteralEntry] = []
+            while true {
+                let field = try expectIdentifier().name
+                try expectSymbol("|->")
+                entries.append(DictionaryLiteralEntry(
+                    key: Expr(.literal(.string(field)), line: line),
+                    value: try parseExpr(minPrecedence: 0, bullet: nil)
+                ))
+                guard isSymbol(",") else { break }
+                advance()
+            }
+            try expectSymbol("]")
+            return Expr(.dictionaryLiteral(entries), line: line)
+        }
+        // [a : S, b : T]
+        if case .identifier = current.kind, isSymbol(":", at: 1) {
+            var fields: [TLARecordField] = []
+            while true {
+                let field = try expectIdentifier().name
+                try expectSymbol(":")
+                fields.append(TLARecordField(
+                    name: field,
+                    domain: try parseExpr(minPrecedence: 0, bullet: nil)
+                ))
+                guard isSymbol(",") else { break }
+                advance()
+            }
+            try expectSymbol("]")
+            return Expr(.recordSet(fields: fields), line: line)
+        }
+        let inner = try parseExpr(minPrecedence: 0, bullet: nil)
+        if isKeyword("EXCEPT") {
+            advance()
+            var updates: [TLAExceptUpdate] = []
+            while true {
+                try expectSymbol("!")
+                var path: [TLAExceptUpdate.Component] = []
+                while true {
+                    if isSymbol("[") {
+                        advance()
+                        path.append(.key(
+                            try parseExpr(minPrecedence: 0, bullet: nil)
+                        ))
+                        try expectSymbol("]")
+                    } else if isSymbol(".") {
+                        advance()
+                        path.append(.field(try expectIdentifier().name))
+                    } else {
+                        break
+                    }
+                }
+                guard !path.isEmpty else {
+                    throw error("expected '![...]' or '!.field' after EXCEPT")
+                }
+                try expectSymbol("=")
+                updates.append(TLAExceptUpdate(
+                    path: path,
+                    value: try parseExpr(minPrecedence: 0, bullet: nil)
+                ))
+                guard isSymbol(",") else { break }
+                advance()
+            }
+            try expectSymbol("]")
+            return Expr(.except(base: inner, updates: updates), line: line)
+        }
+        if isSymbol("->") {
+            advance()
+            let codomain = try parseExpr(minPrecedence: 0, bullet: nil)
+            try expectSymbol("]")
+            return Expr(
+                .functionSet(domain: inner, codomain: codomain), line: line
+            )
+        }
+        try expectSymbol("]")
+        if let subscriptExpression = try parseSubscript() {
+            return Expr(.actionBox(
+                body: inner, subscript: subscriptExpression, isAlways: false
+            ), line: line)
+        }
+        throw error(
+            "'[expr]' alone is not a TLA+ expression; expected a record, "
+                + "function, EXCEPT, or [A]_vars"
+        )
+    }
+}
+
