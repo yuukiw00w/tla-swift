@@ -90,8 +90,9 @@ tla-ts queue benchmark in miniature (arrays as TLA+ sequences), and
 with a set; each has a violating and a guarded version.
 [docs/modeling.md](docs/modeling.md)
 records the design:
-a common IR with a source frontend (this one) and planned result-builder
-DSL and Swift Macros frontends, the bounds table, and guard semantics.
+a common IR with a source frontend (this one), a result-builder DSL
+frontend, and a planned Swift Macros frontend, the bounds table, and
+guard semantics.
 
 Name a model that is separate from your app code `[name].tla.swift`, such as
 `counter.tla.swift`; the module name is derived from the file name either
@@ -313,9 +314,53 @@ associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point, string interpolation, the remaining tla-ts
 tag `@refines`,
-checking real app code in place, and the result-builder DSL / Swift
-Macros frontends. Type checking is lightweight inference over the subset,
-not the Swift type checker.
+checking real app code in place, and the Swift Macros frontend. Type
+checking in the source frontend is lightweight inference over the
+subset, not the Swift type checker; the DSL frontend below is checked
+by the Swift type checker.
+
+## The result-builder DSL frontend
+
+The same model can be declared as a Swift value with result builders
+and typed symbolic expressions, for use from library code instead of
+the CLI. It lowers to the same IR, so the generated TLA+ and the
+check result are identical to the source spelling (the equivalence
+tests pin that for the counter, bank, queue, job, view, and symmetric
+examples):
+
+```swift
+import TLASwift
+
+enum Account: ModelEnum { case alice, bob }
+
+let bank = TLAModel {
+    let balances = Var("balances", initial: [Account.alice: 2, .bob: 2])
+    Action(
+        "transfer",
+        Param<Account>("from"), Param<Account>("to"),
+        Param<Int>("amount")
+    ) { from, to, amount in
+        Guard(amount > 0)
+        Guard(balances[from] >= amount)
+        Assign(balances, from, balances[from] - amount)
+        Assign(balances, to, balances[to] + amount)
+    }
+    Invariant("noOverdraft", balances[.alice] >= 0 && balances[.bob] >= 0)
+}
+
+let result = try check(bank, moduleName: "Bank")
+let tla = try compile(bank, moduleName: "Bank")
+```
+
+What this buys over parsing source: the Swift type checker checks the
+model (`Term<Bool>` cannot be assigned to a `Var<Int>`), models are
+values a function can parameterise (a limit passed through a
+`Constant`) or compose from fragments, an enum's cases are its finite
+domain, and `Param<Int>("amount", in: 1...2)` narrows a parameter to
+an explicit domain the source frontend cannot spell. Names are still
+strings, so duplicate or unknown names are semantic errors, and
+helpers, locals, loops, and switch are source-frontend-only for now.
+See `Examples/dsl-bank.swift` and [docs/modeling.md](docs/modeling.md).
 
 ## TLA+ input
 

@@ -581,27 +581,27 @@ candidate frontend, recorded here so the option is not lost:
       TLASwift and carry annotations, so this is not the zero-setup
       `tla file.swift` CLI story — it is a library-integration story
 
-## Next slice candidate: result-builder DSL frontend
+## Result-builder DSL frontend (landed, twenty-fourth slice)
 
 Same IR, second frontend (docs/modeling.md). Design from call sites first,
 then implement smallest-first:
 
-- [ ] Symbolic expressions: `Expr<T>` / `Var<T>` with operator overloads
+- [x] Symbolic expressions: `Expr<T>` / `Var<T>` with operator overloads
       (`+ - *`, comparisons, `&& || !`) building expression trees instead
       of evaluating; decide assignment spelling inside an action
-- [ ] `Domain` type for parameter bounds: the tla-ts bounds as values
+- [x] `Domain` type for parameter bounds: the tla-ts bounds as values
       (Int -3..3, Bool, String {"", "a", "b"}), plus an enum's `allCases`
       (`CaseIterable`) as a finite domain — the literal-union analogue
-- [ ] Action declaration with a statement result builder: assignments,
+- [x] Action declaration with a statement result builder: assignments,
       `Guard(...)` as the enabling condition, parameter declarations with
       their domains
-- [ ] Model builder: state variables, constants, actions, invariants as
+- [x] Model builder: state variables, constants, actions, invariants as
       builder components; models as values that can be parameterised and
       composed (e.g. a function returning one account fragment)
-- [ ] Equivalence tests: the same model written in the source frontend and
+- [x] Equivalence tests: the same model written in the source frontend and
       the DSL produces identical TLA+ output and identical check results
       (counter, guarded counter, bank transfer)
-- [ ] Decide the public API shape (what is exported, naming) before
+- [x] Decide the public API shape (what is exported, naming) before
       freezing it; keep the source frontend's `compile` / `check` as-is
 
 ## Swift -> TLA+ language coverage (grow toward tla-ts)
@@ -928,3 +928,36 @@ then implement smallest-first:
       unreachable; slices 20-23 await macOS verification)
 - [ ] Next performance steps: name interning / compiled
       guards, parallel checking with deterministic results
+
+## Twenty-fourth slice: result-builder DSL frontend
+
+- [x] `Sources/TLASwift/DSL.swift`: typed symbolic expressions
+      (`Term<T>` / `Var<T>` / `Constant<T>` / `Param<T>` over
+      `ModelValue` / `ModelEnum`), operator overloads, collection
+      and optional members, statement builder (`Guard`, `Assign`
+      incl. subscript assignment, `Append` / `RemoveFirst` /
+      `Insert` / `Remove`, `If`, `IfLet`, `Return`), model builder
+      (`Action` with up to three parameters and fairness,
+      `Invariant`, `Constraint`, `Eventually` / `AlwaysEventually`
+      / `EventuallyAlways` / `LeadsTo`, `Computed`, `View`,
+      `Symmetric`, `Declare`); lowers to the same `Model` AST and
+      `analyze` as the source frontend
+- [x] Explicit parameter bounds (`Param<Int>("amount", in: 1...2)`,
+      `in: [T]`) ride on `AnalyzedParameter.domainOverride`; the
+      checker already read it and codegen now prints it in `Next`
+      and fairness binders as the set ranged over
+- [x] Equivalence tests (DSLTests, 10 tests): counter, guarded
+      dictionary bank, bounded queue, fair job with LeadsTo, view,
+      symmetric users — byte-identical TLA+ and identical check
+      results both ways; parameterised family via `Constant`,
+      fragment composition, bound narrowing, semantic errors
+- [x] `Examples/dsl-bank.swift`; docs/modeling.md and README
+      record the surface and what the type checker does/does not
+      buy (names are strings; helpers/locals/loops/switch remain
+      source-frontend-only)
+- [x] Verify on Linux (424 tests green); corpus 900 batch
+      unchanged at 893/900 (99.2%); macOS pending (Mac
+      unreachable; slices 20-24 await macOS verification)
+- [ ] DSL gaps to close or document further: helper functions,
+      locals, loops, switch, `@always` / `@actionConstraint`
+      step predicates, actions with more than three parameters

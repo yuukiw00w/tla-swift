@@ -33,21 +33,50 @@ There are two frontends, because they serve different purposes:
    specification. It also keeps the correspondence with tla-ts one-to-one,
    which is what parity work (examples, bounds, trace shape) maps onto.
 
-2. **Result-builder DSL frontend** (designed, not yet implemented): declare
-   the model with Swift result builders and symbolic expressions, and build
-   the same IR directly. What this buys that parsing source cannot:
+2. **Result-builder DSL frontend** (implemented, twenty-fourth slice):
+   declare the model with Swift result builders and typed symbolic
+   expressions (`Term<T>`, `Var<T>`, `Param<T>`), lowered to the same
+   `Model` AST the source frontend produces and analysed by the same
+   `analyze`. What this buys that parsing source cannot:
 
-   - The Swift type checker checks the model: an `Expr<Int>` cannot be
-     assigned to a `Var<Bool>`, and mistakes are compile errors in the
-     editor instead of semantic errors from our parser.
+   - The Swift type checker checks the model: a `Term<Bool>` cannot be
+     assigned to a `Var<Int>`, a dictionary subscript reads the value
+     type, `count` exists only on arrays and sets, and mistakes are
+     compile errors in the editor instead of semantic errors from our
+     parser.
    - Models become values, so they can be parameterised and composed: a
-     function can return a model fragment (say, one bank account), and a
-     larger model can instantiate it several times or combine fragments.
+     function can return a model family member (the same counter at a
+     different limit, passed through a `Constant`) or a fragment (an
+     array of components) that a larger model splices in several times.
      The source frontend, reading one file of declarations, cannot do this.
-   - Bounds can be expressed in types. An `enum` conforming to
-     `CaseIterable` is a finite domain (`allCases`), which is the
-     Swift-native analogue of tla-ts's literal unions for narrowing a
-     parameter (see "Narrowing a domain" below).
+   - Bounds can be expressed in types and values. A `ModelEnum`'s cases
+     are its finite domain (`allCases`), the Swift-native analogue of
+     tla-ts's literal unions for narrowing a parameter (see "Narrowing a
+     domain" below), and `Param<Int>("amount", in: 1...2)` narrows a
+     parameter to an explicit finite domain the source frontend cannot
+     spell; `Next` quantifies over the set it ranges over.
+
+   The DSL surface, smallest-complete for the examples: `Var` /
+   `Constant` handles; `Action` (up to three `Param`s, optional
+   fairness) with a statement builder (`Guard`, `Assign` including
+   dictionary/array subscript assignment, `Append` / `RemoveFirst` /
+   `Insert` / `Remove`, `If`, `IfLet`, `Return`); `Invariant`,
+   `Constraint`, `Eventually` / `AlwaysEventually` /
+   `EventuallyAlways` / `LeadsTo`, `Computed`, `View`, `Symmetric`,
+   and `Declare` to pin a declaration's place. Expressions are the
+   operators (`+ - * / %`, comparisons, `&& || !`, string `+`),
+   collection members (`count`, `isEmpty`, `first`, `contains`,
+   subscripts), `??`, and `Conditional` for the ternary. Declarations
+   travel with the terms that reference them and are collected in
+   first-reference order, so declaration order in the generated module
+   is the order components first mention each variable.
+
+   What the type checker does not buy: names are strings, so a
+   duplicate, reserved, or unknown name (a `LeadsTo` target) is still
+   a semantic error from `analyze`, with the component's `#line`.
+   There are no helper functions, locals, loops, or switch in the DSL
+   yet; a model that needs them is a source-frontend model for now,
+   and closing that gap is a TODO item, not a semantic fork.
 
 Both frontends lower to the same IR and therefore to the same TLA+ module
 and the same check result. The equivalence test for the DSL slice is
@@ -56,6 +85,12 @@ generated TLA+ (and identical check outcomes). Neither frontend is "the
 real one" that the other imitates; the IR is the contract, and a feature
 that only one frontend can express is a gap to close or document, not a
 reason to fork the semantics.
+
+The equivalence tests are the contract, and they hold as written:
+counter, the guarded dictionary bank transfer, the bounded queue,
+the fair job (with `LeadsTo`), the view example, and the symmetric
+users generate byte-identical TLA+ and identical check results from
+both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
 
 A third candidate frontend is Swift Macros: attached macros such as
 `@Model`, `@Action`, and `@Invariant` on real declarations, generating IR
@@ -160,9 +195,9 @@ prints as `"alice"`. Traces stay Swift-like: `transfer(from: .alice,
 amount: -3)`. Enum state variables and constants work the same way
 (`var owner: Account = .alice`); `.alice` needs an expected type, as in
 Swift, and `Account.alice` is always available. Raw values and
-associated values are a semantic error for now. (In the DSL frontend the
-same narrowing is a `Domain` value — an enum's `allCases` — over the
-same IR.)
+associated values are a semantic error for now. (In the DSL frontend
+the same narrowing is a `ModelEnum` conformance — an enum's
+`allCases` are the domain — over the same IR.)
 
 Reaching values outside the Int bounds (`0 | 5 | 100` in tla-ts) has no
 Swift spelling yet; that stays a TODO item.
