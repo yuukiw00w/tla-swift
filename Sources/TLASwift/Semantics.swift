@@ -3052,6 +3052,9 @@ func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
         // A TLA+ model value has no Swift type; .string is a dummy
         // that only the TLA+ frontend's dummy types ever see.
         return .string
+    case .infiniteSet:
+        // Likewise no Swift type; a set of ints is the dummy.
+        return .set(element: .int)
     }
 }
 
@@ -4117,6 +4120,12 @@ private func evaluatePrimary(
                 return .dictionary([])
             case "_Counts":
                 return TLCRuntime.shared.counts()
+            case "Nat":
+                return .infiniteSet(.nat)
+            case "Int":
+                return .infiniteSet(.int)
+            case "STRING":
+                return .infiniteSet(.string)
             default:
                 break
             }
@@ -4410,14 +4419,24 @@ private func evaluateCallAndSet(
         }
         return .dictionary(entries)
     case .functionSet(let domain, let codomain):
-        let domainValues = try setElements(
-            of: evaluate(domain, environment: environment, operators: operators, depth: depth, variables: variables),
-            context: "function-set domain"
-        )
-        let codomainValues = try setElements(
-            of: evaluate(codomain, environment: environment, operators: operators, depth: depth, variables: variables),
-            context: "function-set codomain"
-        )
+        let domainValue = try evaluate(domain, environment: environment, operators: operators, depth: depth, variables: variables)
+        let codomainValue = try evaluate(codomain, environment: environment, operators: operators, depth: depth, variables: variables)
+        // [{} -> T] is the singleton empty function and
+        // [S -> {}] (S non-empty) is empty, even over Nat.
+        if domainValue == .set([]) {
+            return .set([.dictionary([])])
+        }
+        if codomainValue == .set([]) {
+            return .set([])
+        }
+        if case .infiniteSet = domainValue {
+            return .infiniteSet(.functionSet(domain: domainValue, codomain: codomainValue))
+        }
+        if case .infiniteSet = codomainValue {
+            return .infiniteSet(.functionSet(domain: domainValue, codomain: codomainValue))
+        }
+        let domainValues = try setElements(of: domainValue, context: "function-set domain")
+        let codomainValues = try setElements(of: codomainValue, context: "function-set codomain")
         var functions: [[DictionaryEntry]] = [[]]
         for key in domainValues {
             functions = functions.flatMap { prefix in
@@ -4431,6 +4450,24 @@ private func evaluateCallAndSet(
         }
         return .set(canonicalSetElements(functions.map(Value.dictionary)))
     case .recordSet(let fields):
+        var fieldValues: [(name: String, value: Value)] = []
+        for field in fields {
+            fieldValues.append((field.name, try evaluate(
+                field.domain, environment: environment,
+                operators: operators, depth: depth, variables: variables
+            )))
+        }
+        if fieldValues.contains(where: { $0.value == .set([]) }) {
+            return .set([])
+        }
+        if fieldValues.contains(where: {
+            if case .infiniteSet = $0.value { return true }
+            return false
+        }) {
+            return .infiniteSet(.recordSet(fieldValues.map {
+                DictionaryEntry(key: .string($0.name), value: $0.value)
+            }))
+        }
         var records: [[DictionaryEntry]] = [[]]
         for field in fields {
             let values = try setElements(
@@ -4675,10 +4712,11 @@ private func evaluateUnary(
             throw TLAError.evaluation(message: "DOMAIN of a non-function value \(value)")
         }
     case .unary(.subset, let inner):
-        let elements = try setElements(
-            of: evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables),
-            context: "SUBSET operand"
-        )
+        let innerValue = try evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables)
+        if case .infiniteSet = innerValue {
+            return .infiniteSet(.subset(innerValue))
+        }
+        let elements = try setElements(of: innerValue, context: "SUBSET operand")
         guard elements.count <= 17 else {
             throw TLAError.evaluation(
                 message: "SUBSET of \(elements.count) elements is too large to enumerate"
@@ -4751,34 +4789,16 @@ private func evaluateBinary(
         )
         return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
     case .binary(.subsetEq, let left, let right):
-        // A finite set can be tested against an infinite one
-        // ({-1, 1} \subseteq Int) without enumerating the right side.
-        if isInfiniteSetExpression(right, environment: environment, operators: operators) {
-            if isInfiniteSetExpression(left, environment: environment, operators: operators) {
-                return .bool(infiniteSubset(left, right))
-            }
-            let leftElements = try setElements(
-                of: evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables),
-                context: "'\\subseteq' left operand"
-            )
-            for element in leftElements {
-                if try !isMember(
-                    element, ofSetExpression: right,
-                    environment: environment, operators: operators, depth: depth, variables: variables
-                ) {
-                    return .bool(false)
-                }
-            }
-            return .bool(true)
+        let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
+        let rightValue = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables)
+        if case .infiniteSet = leftValue {
+            return .bool(try infiniteSubsetValues(leftValue, rightValue))
         }
-        let leftElements = try setElements(
-            of: evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables),
-            context: "'\\subseteq' left operand"
-        )
-        let rightElements = try setElements(
-            of: evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables),
-            context: "'\\subseteq' right operand"
-        )
+        if case .infiniteSet = rightValue {
+            return .bool(try infiniteSubsetValues(leftValue, rightValue))
+        }
+        let leftElements = try setElements(of: leftValue, context: "'\\subseteq' left operand")
+        let rightElements = try setElements(of: rightValue, context: "'\\subseteq' right operand")
         return .bool(leftElements.allSatisfy { element in
             rightElements.contains { valuesEqual($0, element) }
         })
@@ -4841,9 +4861,11 @@ private func evaluateBinary(
             return .bool(pair.0 >= pair.1)
         case .equal:
             try checkModelValueComparison(leftValue, rightValue)
+            try checkInfiniteComparison(leftValue, rightValue)
             return .bool(valuesEqual(leftValue, rightValue))
         case .notEqual:
             try checkModelValueComparison(leftValue, rightValue)
+            try checkInfiniteComparison(leftValue, rightValue)
             return .bool(!valuesEqual(leftValue, rightValue))
         case .iff:
             guard case .bool(let leftBool) = leftValue,
@@ -4876,21 +4898,47 @@ private func evaluateBinary(
         case .subsetEq:
             throw TLAError.evaluation(message: "unreachable")
         case .union:
+            if leftValue == .set([]) { return rightValue }
+            if rightValue == .set([]) { return leftValue }
+            if valuesEqual(leftValue, rightValue) { return leftValue }
+            if case .infiniteSet = leftValue {
+                return .infiniteSet(.union([leftValue, rightValue]))
+            }
+            if case .infiniteSet = rightValue {
+                return .infiniteSet(.union([leftValue, rightValue]))
+            }
             let leftElements = try setElements(of: leftValue, context: "'\\cup' left operand")
             let rightElements = try setElements(of: rightValue, context: "'\\cup' right operand")
             return .set(canonicalSetElements(leftElements + rightElements))
         case .intersect:
-            let leftElements = try setElements(of: leftValue, context: "'\\cap' left operand")
-            let rightElements = try setElements(of: rightValue, context: "'\\cap' right operand")
-            return .set(canonicalSetElements(leftElements.filter { element in
-                rightElements.contains { valuesEqual($0, element) }
-            }))
+            // One finite side enumerates: Nat \\cap {1, 2} is {1, 2}.
+            if case .set(let elements) = leftValue {
+                return .set(canonicalSetElements(
+                    try filterMembers(elements, in: rightValue, keepMembers: true)
+                ))
+            }
+            if case .set(let elements) = rightValue {
+                return .set(canonicalSetElements(
+                    try filterMembers(elements, in: leftValue, keepMembers: true)
+                ))
+            }
+            if valuesEqual(leftValue, rightValue) { return leftValue }
+            if leftValue == .infiniteSet(.nat), rightValue == .infiniteSet(.int) {
+                return leftValue
+            }
+            if leftValue == .infiniteSet(.int), rightValue == .infiniteSet(.nat) {
+                return rightValue
+            }
+            return .infiniteSet(.intersection([leftValue, rightValue]))
         case .setMinus:
-            let leftElements = try setElements(of: leftValue, context: "'\\' left operand")
-            let rightElements = try setElements(of: rightValue, context: "'\\' right operand")
-            return .set(canonicalSetElements(leftElements.filter { element in
-                !rightElements.contains { valuesEqual($0, element) }
-            }))
+            if valuesEqual(leftValue, rightValue) { return .set([]) }
+            if case .set(let elements) = leftValue {
+                return .set(canonicalSetElements(
+                    try filterMembers(elements, in: rightValue, keepMembers: false)
+                ))
+            }
+            if rightValue == .set([]) { return leftValue }
+            return .infiniteSet(.difference(leftValue, rightValue))
         case .range:
             let pair = try intPair(leftValue, rightValue, "..")
             guard pair.1 - pair.0 <= 1_000_000 else {
@@ -4900,6 +4948,15 @@ private func evaluateBinary(
             }
             return .set(pair.0 <= pair.1 ? (pair.0...pair.1).map(Value.int) : [])
         case .product:
+            if leftValue == .set([]) || rightValue == .set([]) {
+                return .set([])
+            }
+            if case .infiniteSet = leftValue {
+                return .infiniteSet(.product([leftValue, rightValue]))
+            }
+            if case .infiniteSet = rightValue {
+                return .infiniteSet(.product([leftValue, rightValue]))
+            }
             let leftElements = try setElements(of: leftValue, context: "'\\X' left operand")
             let rightElements = try setElements(of: rightValue, context: "'\\X' right operand")
             guard leftElements.count * rightElements.count <= 100_000 else {
@@ -5436,6 +5493,23 @@ func isMember(
     ) {
         return member
     }
+    // A set expression that evaluates to an infinite set value
+    // (a variable holding Nat, a union/difference/product with an
+    // infinite side) decides membership symbolically.
+    switch setExpression.kind {
+    case .identifier, .binary(.union, _, _), .binary(.intersect, _, _),
+         .binary(.setMinus, _, _), .binary(.product, _, _),
+         .unary(.subset, _), .functionSet, .recordSet:
+        let setValue = try evaluate(
+            setExpression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+        if case .infiniteSet = setValue {
+            return try valueMembership(element, in: setValue)
+        }
+    default:
+        break
+    }
     let elements = try setElements(
         of: evaluate(
             setExpression, environment: environment,
@@ -5471,6 +5545,33 @@ func tlaToString(_ value: Value) -> String {
         return caseName
     case .modelValue(let name):
         return name
+    case .infiniteSet(let set):
+        switch set {
+        case .seq(let range):
+            return "Seq(\(tlaToString(range)))"
+        case .subset(let base):
+            return "SUBSET \(tlaToString(base))"
+        case .functionSet(let domain, let codomain):
+            return "[\(tlaToString(domain)) -> \(tlaToString(codomain))]"
+        case .recordSet(let fields):
+            let body = fields.map { entry in
+                if case .string(let field) = entry.key {
+                    return "\(field): \(tlaToString(entry.value))"
+                }
+                return tlaToString(entry.value)
+            }.joined(separator: ", ")
+            return "[\(body)]"
+        case .product(let parts):
+            return parts.map(tlaToString).joined(separator: " \\X ")
+        case .union(let parts):
+            return parts.map(tlaToString).joined(separator: " \\cup ")
+        case .intersection(let parts):
+            return parts.map(tlaToString).joined(separator: " \\cap ")
+        case .difference(let left, let right):
+            return "\(tlaToString(left)) \\ \(tlaToString(right))"
+        case .nat, .int, .string:
+            return set.description
+        }
     case .optional(let wrapped):
         return wrapped.map(tlaToString) ?? "Null"
     case .array(let elements):
@@ -5487,6 +5588,7 @@ func tlaToString(_ value: Value) -> String {
             case .enumeration: return "enum"
             case .modelValue: return "model"
             case .optional: return "optional"
+            case .infiniteSet: return "infinite"
             }
         })
         guard kinds.count <= 1 else { return "" }
@@ -5690,6 +5792,23 @@ private func evaluateBuiltin(
         )
     }
     switch name {
+    case "Seq":
+        guard arguments.count == 1 else {
+            throw TLAError.evaluation(message: "'Seq' takes 1 argument")
+        }
+        let range = try argument(0)
+        if range == .set([]) {
+            return .set([.array([])])
+        }
+        guard case .set = range else {
+            if case .infiniteSet = range {
+                return .infiniteSet(.seq(range))
+            }
+            throw TLAError.evaluation(
+                message: "Seq of a non-set value \(range)"
+            )
+        }
+        return .infiniteSet(.seq(range))
     case "Len":
         guard let elements = sequenceElements(of: try argument(0)) else {
             throw TLAError.evaluation(message: "Len of a non-sequence value")
@@ -5732,27 +5851,23 @@ private func evaluateBuiltin(
         ) {
             return .int(count)
         }
-        return .int(try setElements(of: argument(0), context: "Cardinality operand").count)
+        let cardinalityValue = try argument(0)
+        if case .infiniteSet = cardinalityValue {
+            throw TLAError.evaluation(
+                message: "Attempted to compute cardinality of the value "
+                    + "\(cardinalityValue)"
+            )
+        }
+        return .int(try setElements(of: cardinalityValue, context: "Cardinality operand").count)
     case "IsFiniteSet":
         guard arguments.count == 1 else {
             throw TLAError.evaluation(message: "'IsFiniteSet' takes 1 argument")
         }
-        if isInfiniteSetExpression(
-            arguments[0], environment: environment, operators: operators
-        ) {
+        let value = try argument(0)
+        if case .infiniteSet = value {
             return .bool(false)
         }
-        // Finite by the syntactic check above (Seq({}) is {<<>>});
-        // evaluating Seq itself is not a value.
-        switch arguments[0].kind {
-        case .unary(.subset, _), .functionSet, .recordSet:
-            return .bool(true)
-        case .functionCall(let name, _) where name == "Seq":
-            return .bool(true)
-        default:
-            break
-        }
-        _ = try setElements(of: argument(0), context: "IsFiniteSet operand")
+        _ = try setElements(of: value, context: "IsFiniteSet operand")
         return .bool(true)
     case "SelectSeq":
         guard arguments.count == 2,
@@ -6284,6 +6399,7 @@ func valueKind(_ value: Value) -> String {
     case .array: return "Tuple"
     case .set: return "Set"
     case .dictionary: return "Function"
+    case .infiniteSet: return "Set"
     }
 }
 

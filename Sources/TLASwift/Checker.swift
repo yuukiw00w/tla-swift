@@ -290,11 +290,57 @@ private func runCheckSearch(
         runtime.queueStates = graph.states.count - index
     }
 
-    // Seed every initial state in Init's domain order, checking
-    // invariants as each is generated, so a violation in a later
-    // initial state reports that state and the count up to it.
+    // Seed every initial state in Init's domain order. TLC checks
+    // the invariant on each generated initial state even when a
+    // state constraint excludes it; an excluded initial state is
+    // not a distinct state and is not explored.
     for initialState in model.initialStates {
         if indexByState[initialState] != nil { continue }
+        TLCRuntime.shared.generatedStates += 1
+        let runtime = TLCRuntime.shared
+        runtime.level = 1
+        runtime.trace = [zip(model.variables, initialState).map {
+            VariableValue(name: $0.name, value: $1)
+        }]
+        runtime.distinctStates = graph.states.count
+        let initialTrace = [TraceStep(
+            action: nil,
+            state: zip(model.variables, initialState).map {
+                VariableValue(name: $0.name, value: $1)
+            }
+        )]
+        let initialCheck = violatedInvariant(in: initialState)
+        if let crash = initialCheck.crash {
+            return .crashed(Crash(
+                message: crash,
+                trace: initialTrace,
+                exploredStates: graph.states.count + 1
+            ))
+        }
+        if let invariant = initialCheck.invariant {
+            return .violated(Violation(
+                invariant: invariant,
+                trace: initialTrace,
+                exploredStates: graph.states.count + 1
+            ))
+        }
+        let initialConstraint = constraintHolds(in: initialState)
+        if let crash = initialConstraint.crash {
+            return .crashed(Crash(
+                message: crash,
+                trace: initialTrace,
+                exploredStates: graph.states.count + 1
+            ))
+        }
+        guard initialConstraint.holds else { continue }
+        if let infiniteName = infiniteSetName(in: initialState) {
+            return .crashed(Crash(
+                message: "TLC has found a state in which the value of "
+                    + "a variable contains \(infiniteName)",
+                trace: initialTrace,
+                exploredStates: graph.states.count
+            ))
+        }
         if graph.states.count >= maxStates {
             return boundReached()
         }
@@ -307,36 +353,9 @@ private func runCheckSearch(
         graph.edges.append([])
         graph.enabledFairInstances.append(nil)
         graph.hasEnabledAction.append(false)
+        expandable.append(true)
         TLCRuntime.shared.initialStates = graph.states.count
-        TLCRuntime.shared.generatedStates += 1
         setRuntimeContext(to: index)
-        let initialCheck = violatedInvariant(in: initialState)
-        if let crash = initialCheck.crash {
-            return .crashed(Crash(
-                message: crash,
-                trace: graph.traceSteps(to: index, model: model),
-                exploredStates: graph.states.count
-            ))
-        }
-        if let invariant = initialCheck.invariant {
-            return .violated(Violation(
-                invariant: invariant,
-                trace: graph.traceSteps(to: index, model: model),
-                exploredStates: graph.states.count
-            ))
-        }
-        let initialConstraint = constraintHolds(in: initialState)
-        if let crash = initialConstraint.crash {
-            return .crashed(Crash(
-                message: crash,
-                trace: graph.traceSteps(to: index, model: model),
-                exploredStates: graph.states.count
-            ))
-        }
-        // An initial state that violates a constraint is still a
-        // start of the model: it is explored (and checked above),
-        // but the search does not go past it.
-        expandable.append(initialConstraint.holds)
     }
 
     var frontier = 0
@@ -384,10 +403,48 @@ private func runCheckSearch(
                         ))
                         return trace
                     }
-                    // `@actionConstraint` prunes the transition: it is
-                    // not a step of the searched model, so it is not
-                    // enabled (deadlock, fairness) and `@always` does
-                    // not check it.
+                    // Generating a successor counts for deadlock
+                    // even when a constraint excludes it (TLC).
+                    graph.hasEnabledAction[frontier] = true
+                    // TLC checks the invariant on a generated
+                    // successor before constraints exclude it. A
+                    // successor already in the graph passed when it
+                    // was first generated, so it is not rechecked
+                    // (a PrintT side effect there is the deviation).
+                    if indexByState[successor] == nil {
+                        let successorCheck = violatedInvariant(in: successor)
+                        if let crash = successorCheck.crash {
+                            return .crashed(Crash(
+                                message: crash,
+                                trace: traceToSuccessor(),
+                                exploredStates: graph.states.count + 1
+                            ))
+                        }
+                        if let invariant = successorCheck.invariant {
+                            return .violated(Violation(
+                                invariant: invariant,
+                                trace: traceToSuccessor(),
+                                exploredStates: graph.states.count + 1
+                            ))
+                        }
+                    }
+                    // State constraints evaluate before action
+                    // constraints; a false state constraint means
+                    // the action constraint is not reached.
+                    let successorConstraint = constraintHolds(in: successor)
+                    if let crash = successorConstraint.crash {
+                        return .crashed(Crash(
+                            message: crash,
+                            trace: traceToSuccessor(),
+                            exploredStates: graph.states.count
+                        ))
+                    }
+                    guard successorConstraint.holds else { continue }
+                    // `@actionConstraint` prunes the transition: it
+                    // is not a step of the searched model, so it is
+                    // not enabled for fairness and `@always` does
+                    // not check it. It still counts for deadlock,
+                    // above.
                     var isPruned = false
                     for name in model.actionConstraints {
                         let result = stepPredicateHolds(
@@ -407,7 +464,6 @@ private func runCheckSearch(
                         }
                     }
                     if isPruned { continue }
-                    graph.hasEnabledAction[frontier] = true
                     if successor != state, let fairness = action.fairness {
                         // Fairness is WF_vars / SF_vars: only a step
                         // that changes a variable counts as enabled
@@ -419,22 +475,6 @@ private func runCheckSearch(
                         }
                         graph.fairnessByInstance[instance] = fairness
                     }
-                    let successorConstraint = constraintHolds(in: successor)
-                    if let crash = successorConstraint.crash {
-                        var crashTrace = graph.traceSteps(to: frontier, model: model)
-                        crashTrace.append(TraceStep(
-                            action: step.call,
-                            state: zip(model.variables, successor).map {
-                                VariableValue(name: $0.name, value: $1)
-                            }
-                        ))
-                        return .crashed(Crash(
-                            message: crash,
-                            trace: crashTrace,
-                            exploredStates: graph.states.count
-                        ))
-                    }
-                    guard successorConstraint.holds else { continue }
                     // `@always` is `[][P]_vars`: a step that changes
                     // no variable is exempt, stuttering included.
                     if successor != state {
@@ -460,6 +500,15 @@ private func runCheckSearch(
                             }
                         }
                     }
+                    if indexByState[successor] == nil,
+                       let infiniteName = infiniteSetName(in: successor) {
+                        return .crashed(Crash(
+                            message: "TLC has found a state in which the "
+                                + "value of a variable contains \(infiniteName)",
+                            trace: traceToSuccessor(),
+                            exploredStates: graph.states.count
+                        ))
+                    }
                     let successorIndex: Int
                     if let existing = indexByState[successor] {
                         successorIndex = existing
@@ -477,26 +526,6 @@ private func runCheckSearch(
                         graph.enabledFairInstances.append(nil)
                         graph.hasEnabledAction.append(false)
                         expandable.append(true)
-                        setRuntimeContext(to: successorIndex)
-                        let successorCheck = violatedInvariant(in: successor)
-                        if let crash = successorCheck.crash {
-                            return .crashed(Crash(
-                                message: crash,
-                                trace: graph.traceSteps(
-                                    to: successorIndex, model: model
-                                ),
-                                exploredStates: graph.states.count
-                            ))
-                        }
-                        if let invariant = successorCheck.invariant {
-                            return .violated(Violation(
-                                invariant: invariant,
-                                trace: graph.traceSteps(
-                                    to: successorIndex, model: model
-                                ),
-                                exploredStates: graph.states.count
-                            ))
-                        }
                     }
                     // Edges are only read by liveness checking; a
                     // safety-only search (the benchmark shape) does
@@ -530,6 +559,39 @@ private func runCheckSearch(
         return temporal
     }
     return .noViolationExhausted(exploredStates: graph.states.count)
+}
+
+
+/// The name of an infinite set contained in a value, if any. TLC
+/// cannot fingerprint Nat / Int / STRING / Seq(S), so a state
+/// variable holding one (nested included) is an evaluation failure.
+func infiniteSetName(in value: Value) -> String? {
+    switch value {
+    case .infiniteSet(let set):
+        return set.description
+    case .dictionary(let entries):
+        for entry in entries {
+            if let name = infiniteSetName(in: entry.key) { return name }
+            if let name = infiniteSetName(in: entry.value) { return name }
+        }
+        return nil
+    case .optional(let wrapped):
+        return wrapped.flatMap { infiniteSetName(in: $0) }
+    case .array(let elements), .set(let elements):
+        for element in elements {
+            if let name = infiniteSetName(in: element) { return name }
+        }
+        return nil
+    case .int, .bool, .string, .enumeration, .modelValue:
+        return nil
+    }
+}
+
+func infiniteSetName(in state: [Value]) -> String? {
+    for value in state {
+        if let name = infiniteSetName(in: value) { return name }
+    }
+    return nil
 }
 
 func crashMessage(_ error: TLAError) -> String {

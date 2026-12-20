@@ -10,6 +10,28 @@ public struct DictionaryEntry: Equatable, Hashable, Sendable {
     }
 }
 
+/// A set too large to enumerate, held symbolically: `Nat`, `Int`,
+/// `STRING`, `Seq(S)`, `SUBSET S`, a function or record set over an
+/// infinite part, and unions / differences / products / intersections
+/// involving one. TLC holds these as values too (they compare equal
+/// to themselves, print by name, and decide membership without
+/// enumeration); what TLC cannot do is fingerprint one, so a state
+/// variable holding an infinite set is an evaluation failure.
+public indirect enum InfiniteSet: Equatable, Hashable, Sendable {
+    case nat
+    case int
+    case string
+    case seq(Value)
+    case subset(Value)
+    case functionSet(domain: Value, codomain: Value)
+    /// Fields as dictionary entries (string key, domain value).
+    case recordSet([DictionaryEntry])
+    case product([Value])
+    case union([Value])
+    case intersection([Value])
+    case difference(Value, Value)
+}
+
 public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     case int(Int)
     case bool(Bool)
@@ -33,6 +55,8 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
     /// `CONSTANTS Null = Null` or `RM = {rm1, rm2}`. Distinct from the
     /// string of the same spelling, as in TLC.
     case modelValue(String)
+    /// An infinite set held symbolically (see `InfiniteSet`).
+    case infiniteSet(InfiniteSet)
 
     public var description: String {
         switch self {
@@ -50,7 +74,50 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
             return "[\(elements.map { "\($0)" }.joined(separator: ", "))]"
         case .modelValue(let name):
             return name
+        case .infiniteSet(let set):
+            return set.description
         }
+    }
+}
+
+extension InfiniteSet: CustomStringConvertible {
+    public var description: String {
+        switch self {
+        case .nat: return "Nat"
+        case .int: return "Int"
+        case .string: return "STRING"
+        case .seq(let range): return "Seq(\(range.setDescription))"
+        case .subset(let base): return "SUBSET \(base.setDescription)"
+        case .functionSet(let domain, let codomain):
+            return "[\(domain.setDescription) -> \(codomain.setDescription)]"
+        case .recordSet(let fields):
+            let body = fields.map { entry in
+                if case .string(let field) = entry.key {
+                    return "\(field): \(entry.value.setDescription)"
+                }
+                return entry.value.setDescription
+            }.joined(separator: ", ")
+            return "[\(body)]"
+        case .product(let parts):
+            return parts.map(\.setDescription).joined(separator: " \\X ")
+        case .union(let parts):
+            return parts.map(\.setDescription).joined(separator: " \\cup ")
+        case .intersection(let parts):
+            return parts.map(\.setDescription).joined(separator: " \\cap ")
+        case .difference(let left, let right):
+            return "\(left.setDescription) \\ \(right.setDescription)"
+        }
+    }
+}
+
+extension Value {
+    /// A set value printed as a set (`{1, 2}`), for infinite-set
+    /// descriptions; other values use their plain description.
+    var setDescription: String {
+        if case .set(let elements) = self {
+            return "{\(elements.map { "\($0)" }.joined(separator: ", "))}"
+        }
+        return description
     }
 }
 

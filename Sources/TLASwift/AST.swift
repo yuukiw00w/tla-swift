@@ -560,6 +560,14 @@ private func setElementSortKey(_ value: Value) -> String {
     case .enumeration(let typeName, let caseName): return "3\(typeName).\(caseName)"
     case .optional(let wrapped): return wrapped.map { "4" + setElementSortKey($0) } ?? "4"
     case .modelValue(let name): return "45\(name)"
+    case .infiniteSet(let set):
+        // TLC's value order puts Nat before Int.
+        switch set {
+        case .nat: return "460"
+        case .int: return "461"
+        case .string: return "462"
+        default: return "463\(set)"
+        }
     case .dictionary, .array, .set: return "5\(value)"
     }
 }

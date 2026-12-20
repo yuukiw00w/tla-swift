@@ -251,6 +251,8 @@ private func print(
             return "{\(elements.map(tlaLiteralValue).joined(separator: ", "))}"
         case .modelValue(let name):
             return name
+        case .infiniteSet(let set):
+            return set.description
         }
     case .memberAccess(_, let caseName):
         // Resolved to a literal during analysis; this is only a fallback.

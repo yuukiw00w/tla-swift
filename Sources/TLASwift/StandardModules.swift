@@ -239,6 +239,8 @@ func fingerprintKey(_ value: Value) -> String {
                 fingerprintKey($0.key) + "->" + fingerprintKey($0.value)
             }.joined()
             + "];"
+    case .infiniteSet(let set):
+        return "I\(set);"
     }
 }
 
@@ -292,6 +294,10 @@ func jsonText(of value: Value) throws(TLAError) -> String {
         return "[" + parts.joined(separator: ",") + "]"
     case .dictionary:
         return try jsonFunctionText(of: value)
+    case .infiniteSet:
+        throw TLAError.evaluation(
+            message: "Cannot convert value: unsupported value type \(value)"
+        )
     }
 }
 

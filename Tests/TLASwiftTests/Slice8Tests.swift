@@ -213,9 +213,10 @@ func maxFive() -> Bool { count <= 5 }
 }
 
 @Test func prunedTransitionsAreNotEnabledForDeadlockOrFairness() throws {
-    // Every jump is pruned, so no action can run: a deadlock when
-    // asked, and fairness does not force the pruned call, so the
-    // liveness property stalls.
+    // Every jump is pruned by the action constraint. TLC does not
+    // call that a deadlock (a successor was generated, then
+    // excluded; conformance corpus, slice 16), and fairness does
+    // not force the pruned call, so the liveness property stalls.
     let source = """
     var count = 0
     /// @fair
@@ -231,8 +232,8 @@ func maxFive() -> Bool { count <= 5 }
     let deadlocked = try check(
         source: source, moduleName: "Counter", maxStates: 100, checkDeadlock: true
     )
-    guard case .deadlocked = deadlocked else {
-        Issue.record("expected deadlock, got \(deadlocked)")
+    guard case .temporalViolated = deadlocked else {
+        Issue.record("expected temporal violation, got \(deadlocked)")
         return
     }
     let stalled = try check(source: source, moduleName: "Counter", maxStates: 100)

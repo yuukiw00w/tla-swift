@@ -270,8 +270,9 @@ struct TLAParserTests {
             OneStep == count' - count <= 1
             ====
             """
-        // CONSTRAINT cuts the search at the cap, so Small holds over
-        // the explored part.
+        // CONSTRAINT cuts the search at the cap, but TLC still
+        // checks the invariant on the excluded successor count = 3,
+        // where Small fails (conformance corpus, slice 16).
         let constrained = try checkTLA(
             source: module,
             config: """
@@ -280,7 +281,12 @@ struct TLAParserTests {
                 CONSTRAINT Cap
                 """
         )
-        #expect(constrained == .noViolationExhausted(exploredStates: 3))
+        guard case .violated(let constrainedViolation) = constrained else {
+            Issue.record("expected violation, got \(constrained)")
+            return
+        }
+        #expect(constrainedViolation.invariant == "Small")
+        #expect(constrainedViolation.trace.count == 4)
 
         // ACTION_CONSTRAINT with a primed predicate prunes steps.
         let actionConstrained = try checkTLA(
@@ -292,7 +298,10 @@ struct TLAParserTests {
                 CONSTRAINT Cap
                 """
         )
-        #expect(actionConstrained == .noViolationExhausted(exploredStates: 3))
+        guard case .violated = actionConstrained else {
+            Issue.record("expected violation, got \(actionConstrained)")
+            return
+        }
 
         // CHECK_DEADLOCK in the .cfg, on a terminating spec.
         let job = """

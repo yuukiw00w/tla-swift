@@ -220,9 +220,10 @@ private func signalSource(tag: String) -> String {
 }
 
 @Test func constraintIsNotAnInvariant() throws {
-    // The state where the constraint turns false is outside the search,
-    // so a bug that needs count = 3 is not reported (tla-ts says the
-    // same). The constraint function itself is not checked per state.
+    // TLC checks invariants on a generated successor even when a
+    // state constraint excludes it from the search (conformance
+    // corpus, slice 16), so count = 3 is reported even though it is
+    // never explored. The constraint itself is not an invariant.
     let result = try check(source: """
     var count = 0
     func increment() { count += 1 }
@@ -230,7 +231,12 @@ private func signalSource(tag: String) -> String {
     func small() -> Bool { count < 3 }
     func neverThree() -> Bool { count != 3 }
     """, moduleName: "Counter", maxStates: 100)
-    #expect(result == .noViolationExhausted(exploredStates: 3))
+    guard case .violated(let violation) = result else {
+        Issue.record("expected violation, got \(result)")
+        return
+    }
+    #expect(violation.invariant == "neverThree")
+    #expect(violation.trace.count == 4)
 }
 
 @Test func temporalPredicateIsNotAnInvariant() throws {
@@ -524,8 +530,8 @@ private func signalSource(tag: String) -> String {
 }
 
 @Test func constraintFalseInInitialStateStopsThere() throws {
-    // The initial state is explored and checked, but the search does
-    // not go past a state where the constraint fails.
+    // A constraint-excluded initial state is invariant-checked but
+    // never added to the search: TLC reports 0 distinct states.
     let result = try check(source: """
     var count = 5
     func increment() { count += 1 }
@@ -533,7 +539,7 @@ private func signalSource(tag: String) -> String {
     func small() -> Bool { count < 3 }
     func notNegative() -> Bool { count >= 0 }
     """, moduleName: "Counter", maxStates: 100)
-    #expect(result == .noViolationExhausted(exploredStates: 1))
+    #expect(result == .noViolationExhausted(exploredStates: 0))
 }
 
 @Test func temporalPredicateCrashIsACrash() throws {
