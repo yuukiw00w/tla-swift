@@ -4491,6 +4491,16 @@ func evaluate(
             }
             return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
         }
+        // Function sets, record sets, and SUBSET are decided
+        // elementwise too: enumerating [S -> T] to test one function
+        // is the TypeOK shape in every benchmark model, and the set
+        // is exponential in |S| while the check is linear.
+        if let member = try structuredSetMembership(
+            element: element, setExpression: right,
+            environment: environment, operators: operators, depth: depth
+        ) {
+            return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
+        }
         let elements = try setElements(
             of: evaluate(right, environment: environment, operators: operators, depth: depth),
             context: "'\\in' right operand"
@@ -4638,6 +4648,65 @@ func evaluate(
         case .and, .or, .implies, .membership, .notMembership:
             throw TLAError.evaluation(message: "unreachable")
         }
+    }
+}
+
+/// Membership in a function set `[S -> T]`, a record set
+/// `[a : S, b : T]`, or `SUBSET S`, decided without enumerating the
+/// set. Returns nil for any other set expression, whose membership
+/// the caller decides by enumeration. A function is in `[S -> T]`
+/// exactly when its domain is S and every value is in T; a record
+/// likewise per field; a set is in `SUBSET S` exactly when every
+/// element is in S.
+func structuredSetMembership(
+    element: Value,
+    setExpression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int
+) throws(TLAError) -> Bool? {
+    func elements(of expression: Expr, context: String) throws(TLAError) -> [Value] {
+        try setElements(
+            of: evaluate(
+                expression, environment: environment,
+                operators: operators, depth: depth
+            ),
+            context: context
+        )
+    }
+    switch setExpression.kind {
+    case .functionSet(let domain, let codomain):
+        guard case .dictionary(let entries) = element else { return false }
+        let domainValues = try elements(of: domain, context: "function-set domain")
+        let codomainValues = try elements(of: codomain, context: "function-set codomain")
+        guard entries.count == domainValues.count else { return false }
+        return domainValues.allSatisfy { key in
+            entries.contains { valuesEqual($0.key, key) }
+        } && entries.allSatisfy { entry in
+            codomainValues.contains { valuesEqual($0, entry.value) }
+        }
+    case .recordSet(let fields):
+        guard case .dictionary(let entries) = element,
+              entries.count == fields.count else { return false }
+        for field in fields {
+            guard let entry = entries.first(where: {
+                valuesEqual($0.key, .string(field.name))
+            }) else { return false }
+            let values = try elements(
+                of: field.domain, context: "record-set field '\(field.name)'"
+            )
+            guard values.contains(where: { valuesEqual($0, entry.value) })
+            else { return false }
+        }
+        return true
+    case .unary(.subset, let inner):
+        guard case .set(let members) = element else { return false }
+        let values = try elements(of: inner, context: "SUBSET operand")
+        return members.allSatisfy { member in
+            values.contains { valuesEqual($0, member) }
+        }
+    default:
+        return nil
     }
 }
 

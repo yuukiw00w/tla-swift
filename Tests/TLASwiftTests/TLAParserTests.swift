@@ -472,6 +472,38 @@ struct TLAParserTests {
         }
     }
 
+    @Test func largeFunctionSetMembershipIsDecidedElementwise() throws {
+        // [1..10 -> 1..10] has 10^10 functions; membership must not
+        // enumerate the function set (the TypeOK shape in the
+        // conformance benchmarks). Same for record sets and SUBSET.
+        let module = """
+            ---- MODULE Membership ----
+            VARIABLES f, ok
+            vars == <<f, ok>>
+            Init == /\\ f = [x \\in 1..10 |-> x]
+                    /\\ ok = TRUE
+            Next == /\\ f' = [f EXCEPT ![1] = 99]
+                    /\\ ok' = ok
+            Spec == Init /\\ [][Next]_vars
+            TypeOK == /\\ f \\in [1..10 -> 1..10]
+                      /\\ [a |-> 1, b |-> 2] \\in [a : 1..10, b : 1..10]
+                      /\\ {1, 2} \\in SUBSET (1..10)
+                      /\\ ~(99 \\in SUBSET (1..10))
+            ====
+            """
+        let result = try checkTLA(
+            source: module,
+            config: "SPECIFICATION Spec\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
+        )
+        // Init satisfies TypeOK; the one Next step breaks it (99).
+        guard case .violated(let violation) = result else {
+            Issue.record("expected a TypeOK violation, got \(result)")
+            return
+        }
+        #expect(violation.invariant == "TypeOK")
+        #expect(violation.exploredStates == 2)
+    }
+
     private func verdict(of result: CheckResult) -> String {
         switch result {
         case .violated: return "violated"

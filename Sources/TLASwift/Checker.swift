@@ -21,7 +21,9 @@ struct StateGraph {
     var parents: [Int?] = []
     var parentCalls: [String?] = []
     var edges: [[GraphEdge]] = []
-    var enabledFairInstances: [Set<ActionInstance>] = []
+    /// Nil for states with no enabled fair instance (the common
+    /// case in a safety-only search), so no set is allocated.
+    var enabledFairInstances: [Set<ActionInstance>?] = []
     var hasEnabledAction: [Bool] = []
     var fairnessByInstance: [ActionInstance: Fairness] = [:]
 
@@ -61,17 +63,30 @@ struct StateGraph {
 func runCheck(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool
 ) throws(TLAError) -> CheckResult {
+    // Computed once: operatorsByName builds a dictionary, and the
+    // argument combinations and variable indices are fixed for the
+    // whole search. Rebuilding any of them per state or per successor
+    // dominated the conformance benchmarks.
+    let operators = model.operatorsByName
+    let combinationsByAction = model.actions.map {
+        argumentCombinations($0.parameters)
+    }
+    let variableIndexByName = Dictionary(
+        uniqueKeysWithValues: model.variables.enumerated().map {
+            ($0.element.name, $0.offset)
+        }
+    )
     func evaluatePredicate(
         named name: String, in state: [Value]
     ) -> (holds: Bool?, crash: String?) {
-        guard let predicate = model.operatorsByName[name] else {
+        guard let predicate = operators[name] else {
             return (nil, "unknown predicate '\(name)'")
         }
         do throws(TLAError) {
             let value = try evaluate(
                 predicate.expression,
                 environment: environment(for: state, model: model),
-                operators: model.operatorsByName
+                operators: operators
             )
             guard case .bool(let holds) = value else {
                 return (nil, "predicate '\(name)' did not evaluate to Bool")
@@ -90,7 +105,7 @@ func runCheck(
             do throws(TLAError) {
                 let value = try evaluate(
                     invariant.expression, environment: environment,
-                    operators: model.operatorsByName
+                    operators: operators
                 )
                 guard case .bool(let holds) = value else {
                     return (nil, "invariant '\(invariant.name)' did not evaluate to Bool")
@@ -124,7 +139,7 @@ func runCheck(
     func stepPredicateHolds(
         named name: String, kind: String, before: [Value], after: [Value]
     ) -> (holds: Bool, crash: String?) {
-        guard let predicate = model.operatorsByName[name] else {
+        guard let predicate = operators[name] else {
             return (false, "unknown predicate '\(name)'")
         }
         var environment = environment(for: after, model: model)
@@ -136,7 +151,7 @@ func runCheck(
         do throws(TLAError) {
             let value = try evaluate(
                 predicate.expression, environment: environment,
-                operators: model.operatorsByName
+                operators: operators
             )
             guard case .bool(let holds) = value else {
                 return (false, "\(kind) '\(name)' did not evaluate to Bool")
@@ -152,7 +167,7 @@ func runCheck(
     graph.parents = [nil]
     graph.parentCalls = [nil]
     graph.edges = [[]]
-    graph.enabledFairInstances = [[]]
+    graph.enabledFairInstances = [nil]
     graph.hasEnabledAction = [false]
     var indexByState: [[Value]: Int] = [model.initialValues: 0]
 
@@ -208,8 +223,15 @@ func runCheck(
     while frontier < graph.states.count {
         let state = graph.states[frontier]
         if expandable[frontier] {
+            let baseEnvironment = environment(for: state, model: model)
             for (actionIndex, action) in model.actions.enumerated() {
-                for step in successors(of: state, action: action, model: model) {
+                for step in successors(
+                    of: state, action: action, model: model,
+                    combinations: combinationsByAction[actionIndex],
+                    baseEnvironment: baseEnvironment,
+                    operators: operators,
+                    variableIndexByName: variableIndexByName
+                ) {
                     if let crash = step.crash {
                         // The crashing call is the last trace step, in
                         // the state it crashed in (the action did not
@@ -266,7 +288,11 @@ func runCheck(
                         // Fairness is WF_vars / SF_vars: only a step
                         // that changes a variable counts as enabled
                         // or taken.
-                        graph.enabledFairInstances[frontier].insert(instance)
+                        if graph.enabledFairInstances[frontier] == nil {
+                            graph.enabledFairInstances[frontier] = [instance]
+                        } else {
+                            graph.enabledFairInstances[frontier]?.insert(instance)
+                        }
                         graph.fairnessByInstance[instance] = fairness
                     }
                     let successorConstraint = constraintHolds(in: successor)
@@ -323,7 +349,7 @@ func runCheck(
                         graph.parents.append(frontier)
                         graph.parentCalls.append(step.call)
                         graph.edges.append([])
-                        graph.enabledFairInstances.append([])
+                        graph.enabledFairInstances.append(nil)
                         graph.hasEnabledAction.append(false)
                         expandable.append(true)
                         let successorCheck = violatedInvariant(in: successor)
@@ -346,11 +372,17 @@ func runCheck(
                             ))
                         }
                     }
-                    let edge = GraphEdge(
-                        to: successorIndex, instance: instance, call: step.call
-                    )
-                    if !graph.edges[frontier].contains(edge) {
-                        graph.edges[frontier].append(edge)
+                    // Edges are only read by liveness checking; a
+                    // safety-only search (the benchmark shape) does
+                    // not store the graph.
+                    if !model.temporalProperties.isEmpty {
+                        let edge = GraphEdge(
+                            to: successorIndex, instance: instance,
+                            call: step.call
+                        )
+                        if !graph.edges[frontier].contains(edge) {
+                            graph.edges[frontier].append(edge)
+                        }
                     }
                 }
             }
@@ -400,12 +432,15 @@ func environment(for state: [Value], model: AnalyzedModel) -> [String: Value] {
 private func successors(
     of state: [Value],
     action: AnalyzedAction,
-    model: AnalyzedModel
+    model: AnalyzedModel,
+    combinations: [[Value]],
+    baseEnvironment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    variableIndexByName: [String: Int]
 ) -> [(call: String, arguments: [Value], state: [Value]?, crash: String?)] {
     var results: [(call: String, arguments: [Value], state: [Value]?, crash: String?)] = []
-    for arguments in argumentCombinations(action.parameters) {
-        let call = action.callDescription(arguments: arguments)
-        var environment = environment(for: state, model: model)
+    for arguments in combinations {
+        var environment = baseEnvironment
         for (parameter, value) in zip(action.parameters, arguments) {
             environment[parameter.name] = value
         }
@@ -415,7 +450,7 @@ private func successors(
                 for guardExpression in path.guards {
                     let value = try evaluate(
                         guardExpression, environment: environment,
-                        operators: model.operatorsByName
+                        operators: operators
                     )
                     guard case .bool(let holds) = value else {
                         throw TLAError.evaluation(
@@ -430,16 +465,14 @@ private func successors(
                 guard enabled else { continue }
                 var next = state
                 for assignment in path.assignments {
-                    guard let index = model.variables.firstIndex(
-                        where: { $0.name == assignment.name }
-                    ) else {
+                    guard let index = variableIndexByName[assignment.name] else {
                         throw TLAError.evaluation(
                             message: "unknown variable '\(assignment.name)'"
                         )
                     }
                     let assigned = try evaluate(
                         assignment.value, environment: environment,
-                        operators: model.operatorsByName
+                        operators: operators
                     )
                     if let type = model.variableTypes[assignment.name] {
                         next[index] = normalized(assigned, as: type)
@@ -447,9 +480,9 @@ private func successors(
                         next[index] = assigned
                     }
                 }
-                results.append((call: call, arguments: arguments, state: next, crash: nil))
+                results.append((call: action.callDescription(arguments: arguments), arguments: arguments, state: next, crash: nil))
             } catch {
-                results.append((call: call, arguments: arguments, state: nil, crash: crashMessage(error)))
+                results.append((call: action.callDescription(arguments: arguments), arguments: arguments, state: nil, crash: crashMessage(error)))
             }
         }
     }

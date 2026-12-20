@@ -55,7 +55,8 @@ private func checkTemporalProperty(
     graph: StateGraph
 ) -> TemporalOutcome {
     func predicateValues(named name: String) -> (values: [Bool]?, crash: Crash?) {
-        guard let predicate = model.operatorsByName[name] else {
+        let operators = model.operatorsByName
+        guard let predicate = operators[name] else {
             return (nil, Crash(
                 message: "unknown predicate '\(name)'",
                 trace: graph.traceSteps(to: 0, model: model),
@@ -68,7 +69,7 @@ private func checkTemporalProperty(
                 let value = try evaluate(
                     predicate.expression,
                     environment: environment(for: state, model: model),
-                    operators: model.operatorsByName
+                    operators: operators
                 )
                 guard case .bool(let holds) = value else {
                     return (nil, Crash(
@@ -246,7 +247,7 @@ private func fairCycle(
             var takenInstances: Set<ActionInstance> = []
             var enabledInstances: Set<ActionInstance> = []
             for node in component {
-                enabledInstances.formUnion(graph.enabledFairInstances[node])
+                enabledInstances.formUnion(graph.enabledFairInstances[node] ?? [])
                 for edge in graph.edges[node]
                 where edge.to != node && componentSet.contains(edge.to)
                     && graph.fairnessByInstance[edge.instance] != nil {
@@ -257,7 +258,7 @@ private func fairCycle(
                 guard let fairness = graph.fairnessByInstance[instance],
                       !takenInstances.contains(instance) else { continue }
                 let enabledNodes = component.filter {
-                    graph.enabledFairInstances[$0].contains(instance)
+                    graph.enabledFairInstances[$0]?.contains(instance) == true
                 }
                 switch fairness {
                 case .strong:
@@ -307,7 +308,7 @@ private func fairCycle(
     var takenEdges: [ActionInstance: (from: Int, edge: GraphEdge)] = [:]
     var enabledInstances: Set<ActionInstance> = []
     for node in component {
-        enabledInstances.formUnion(graph.enabledFairInstances[node])
+        enabledInstances.formUnion(graph.enabledFairInstances[node] ?? [])
         for edge in graph.edges[node]
         where edge.to != node && componentSet.contains(edge.to)
             && graph.fairnessByInstance[edge.instance] != nil
@@ -338,7 +339,7 @@ private func fairCycle(
     }) where takenEdges[instance] == nil
         && graph.fairnessByInstance[instance] == .weak {
         if let disabled = component.first(where: {
-            !graph.enabledFairInstances[$0].contains(instance)
+            graph.enabledFairInstances[$0]?.contains(instance) != true
         }) {
             walkTo(disabled)
         }
