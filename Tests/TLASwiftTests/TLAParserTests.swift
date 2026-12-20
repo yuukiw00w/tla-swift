@@ -198,6 +198,30 @@ struct TLAParserTests {
         #expect(result == .noViolationExhausted(exploredStates: 4))
     }
 
+    @Test func deepConjunctionDoesNotOverflowStack() throws {
+        // Regression: on macOS the cooperative-thread stack is small
+        // and evaluating a long left-deep conjunction recursed once
+        // per conjunct through the giant evaluate switch, overflowing
+        // the stack (SIGBUS) at roughly a dozen conjuncts. A few
+        // hundred conjuncts must evaluate in constant stack.
+        let conjuncts = (0..<300).map { _ in "x >= 0" }.joined(separator: " /\\ ")
+        let module = """
+            ---- MODULE Deep ----
+            VARIABLES x
+            vars == <<x>>
+            Init == x = 0
+            Next == x' = x
+            Spec == Init /\\ [][Next]_vars
+            TypeOK == \(conjuncts)
+            ====
+            """
+        let result = try checkTLA(
+            source: module,
+            config: "SPECIFICATION Spec\nINVARIANT TypeOK\n"
+        )
+        #expect(result == .noViolationExhausted(exploredStates: 1))
+    }
+
     @Test func bulletListsAndInlineOperators() throws {
         // Bullet lists nest by indentation; the same formula written
         // inline with parentheses means the same thing.

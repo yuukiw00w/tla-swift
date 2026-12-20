@@ -4043,12 +4043,54 @@ func inferType(
     }
 }
 
+/// Evaluates an expression. The dispatch is split into one
+/// function per expression family on purpose: a single giant switch
+/// gives every recursive call a huge stack frame in unoptimised
+/// builds, and a long conjunction then overflows the small
+/// cooperative-thread stack on macOS after about a dozen conjuncts.
 func evaluate(
     _ expression: Expr,
     environment: [String: Value],
     operators: [String: AnalyzedOperator] = [:],
     depth: Int = 0,
     variables: [String] = []
+) throws(TLAError) -> Value {
+    switch expression.kind {
+    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _):
+        return try evaluatePrimary(
+            expression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+    case .functionCall(_, _), .quantified(_, _, _), .setBuilder(_, _, _), .functionConstructor(_, _), .functionSet(_, _), .recordSet(_):
+        return try evaluateCallAndSet(
+            expression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+    case .except(_, _), .tlaIndex(_, _), .choose(_, _), .letIn(_, _), .prime(_), .enabled(_), .unchanged(_), .always(_), .eventually(_), .leadsTo(_, _), .actionBox(_, _, _), .actionDiamond(_, _), .fairness(_, _, _), .trap(_), .lambda(_, _):
+        return try evaluateExceptAndControl(
+            expression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+    case .unary(_, _):
+        return try evaluateUnary(
+            expression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+    case .binary(_, _, _):
+        return try evaluateBinary(
+            expression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+    }
+}
+
+@inline(never)
+private func evaluatePrimary(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String]
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .literal(let value):
@@ -4242,6 +4284,20 @@ func evaluate(
             holds ? thenExpr : elseExpr,
             environment: environment, operators: operators, depth: depth, variables: variables
         )
+    default:
+        throw TLAError.evaluation(message: "unreachable")
+    }
+}
+
+@inline(never)
+private func evaluateCallAndSet(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String]
+) throws(TLAError) -> Value {
+    switch expression.kind {
     case .functionCall(let name, let arguments):
         guard let analyzedOperator = operators[name] else {
             // Standard-module operators (Sequences, FiniteSets, TLC)
@@ -4392,6 +4448,20 @@ func evaluate(
             }
         }
         return .set(canonicalSetElements(records.map(Value.dictionary)))
+    default:
+        throw TLAError.evaluation(message: "unreachable")
+    }
+}
+
+@inline(never)
+private func evaluateExceptAndControl(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String]
+) throws(TLAError) -> Value {
+    switch expression.kind {
     case .except(let base, let updates):
         var result = try evaluate(
             base, environment: environment, operators: operators, depth: depth, variables: variables
@@ -4578,6 +4648,20 @@ func evaluate(
             message: "a LAMBDA is not a value; pass it to an operator "
                 + "parameter or a higher-order builtin"
         )
+    default:
+        throw TLAError.evaluation(message: "unreachable")
+    }
+}
+
+@inline(never)
+private func evaluateUnary(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String]
+) throws(TLAError) -> Value {
+    switch expression.kind {
     case .unary(.domain, let inner):
         let value = try evaluate(
             inner, environment: environment, operators: operators, depth: depth, variables: variables
@@ -4628,24 +4712,25 @@ func evaluate(
             throw TLAError.evaluation(message: "integer overflow negating \(value)")
         }
         return .int(-value)
-    case .binary(.and, let left, let right):
-        guard case .bool(let leftValue) = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables) else {
-            throw TLAError.evaluation(message: "'&&' requires Bool")
-        }
-        if !leftValue { return .bool(false) }
-        guard case .bool(let rightValue) = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables) else {
-            throw TLAError.evaluation(message: "'&&' requires Bool")
-        }
-        return .bool(rightValue)
-    case .binary(.or, let left, let right):
-        guard case .bool(let leftValue) = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables) else {
-            throw TLAError.evaluation(message: "'||' requires Bool")
-        }
-        if leftValue { return .bool(true) }
-        guard case .bool(let rightValue) = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables) else {
-            throw TLAError.evaluation(message: "'||' requires Bool")
-        }
-        return .bool(rightValue)
+    default:
+        throw TLAError.evaluation(message: "unreachable")
+    }
+}
+
+@inline(never)
+private func evaluateBinary(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String]
+) throws(TLAError) -> Value {
+    switch expression.kind {
+    case .binary(.and, _, _), .binary(.or, _, _):
+        return try evaluateBooleanChain(
+            expression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
     case .binary(.implies, let left, let right):
         guard case .bool(let leftValue) = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables) else {
             throw TLAError.evaluation(message: "'=>' requires Bool operands")
@@ -4859,7 +4944,47 @@ func evaluate(
         case .and, .or, .implies, .membership, .notMembership:
             throw TLAError.evaluation(message: "unreachable")
         }
+    default:
+        throw TLAError.evaluation(message: "unreachable")
     }
+}
+
+/// `a /\ b /\ c ...` and `a \/ b \/ c ...` evaluated
+/// iteratively over the left spine, so a long conjunction (a
+/// TypeOK invariant, say) uses constant stack instead of one
+/// recursive frame per conjunct. Operand order and short-circuit
+/// behaviour match the recursive reading.
+@inline(never)
+private func evaluateBooleanChain(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String]
+) throws(TLAError) -> Value {
+    guard case .binary(let chainOperator, _, _) = expression.kind else {
+        throw TLAError.evaluation(message: "unreachable")
+    }
+    var operands: [Expr] = []
+    var spine = expression
+    while case .binary(let spineOperator, let left, let right) = spine.kind,
+          spineOperator == chainOperator {
+        operands.append(right)
+        spine = left
+    }
+    operands.append(spine)
+    let symbol = chainOperator == .and ? "&&" : "||"
+    for operand in operands.reversed() {
+        guard case .bool(let value) = try evaluate(
+            operand, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        ) else {
+            throw TLAError.evaluation(message: "'\(symbol)' requires Bool")
+        }
+        if chainOperator == .and, !value { return .bool(false) }
+        if chainOperator == .or, value { return .bool(true) }
+    }
+    return .bool(chainOperator == .and)
 }
 
 /// Membership in a function set `[S -> T]`, a record set
