@@ -481,17 +481,51 @@ domain-inference scope and caps).
       87 to 92 on the 900 batch, from TLC evaluation-order quirks
       the logical semantics deliberately does not copy; recorded
       in Conformance/README.md
-- [ ] Next corpus gaps, re-ranked by the 900-test batch: standard
-      modules beyond the five built in (TLCExt, Json, Bags,
-      Randomization, Toolbox, Reals), `.cfg` `POSTCONDITION` /
-      `ALIAS` / `VIEW` / `SYMMETRY`, infix operator definitions and
-      other unknown-operator shapes, `TLCGet`/`TLCSet` registers,
-      recursive function definitions, TLC laziness and 32-bit
-      overflow / value-ordering quirks, `RandomElement` semantics,
-      the other four expression contexts, harness
-      `args:`/`includes:` support
-- [ ] Verify the twelfth slice on macOS, together with the ninth
-      to eleventh slices' owed verification
+- [x] Standard modules TLCExt / Json / Bags / Randomization (plus
+      `_Possible`, `_JsonTrace`): the operators the corpus actually
+      uses — `AssertEq`, `AssertError` (exact TLC error messages,
+      e.g. `The second argument of \\div is 0.`), `TLCCache`,
+      `TLCFP` (value-only fingerprint; TLC's exact polynomial and
+      pinned values are not reproduced), `TLCModelValue` (typed
+      model values cannot compare across types),
+      `TLCEvalDefinition`, `TLCGetOrDefault`, `Trace`,
+      `CounterExample` / `ToTrace`, `PickSuccessor` (seen successor
+      skips the guard; a false guard needs interactive input and
+      fails), `Print`, `ToJson` / `ToJsonArray` / `ToJsonObject`,
+      `JsonSerialize` / `ndJsonSerialize` / `JsonDeserialize` /
+      `ndJsonDeserialize` (real files, parent directories created),
+      the Bags operators, and `RandomSubset` /
+      `RandomSetOfSubsets` / `RandomElement`. Randomization
+      decision: deterministic canonical-first choice instead of
+      TLC's seeded RNG — a model may only rely on properties that
+      hold for every choice, and the validation failures match
+- [x] `TLCGet`/`TLCSet` registers (numbered and `s:` named), plus
+      the statistic keys `level` / `distinct` / `generated` /
+      `initial` / `diameter` / `queue` / `worker` / `stats` /
+      `all:named`; one check at a time, since the runtime state is
+      run-global as in TLC
+- [x] `.cfg` `POSTCONDITION`: evaluated after the search with no
+      state, whatever the outcome; false is its own result
+      (`postconditionViolated`, CLI exit 1) only when the search
+      found nothing worse, an evaluation failure is a crash, and
+      `CounterExample` is readable there. `ALIAS` / `VIEW` /
+      `SYMMETRY` remain clear errors
+- [x] Corpus remeasured, same batches: 180 tests 100/180 (55.6%)
+      to 124/180 (68.9%), 900 tests 482/900 (53.6%) to 604/900
+      (67.1%), standard 133/346 to 234/346, no regressions.
+      Recorded in Conformance/README.md
+- [ ] Next corpus gaps, re-ranked by the 900-test batch: `Nat` /
+      `Int` / `Seq(S)` as values (infinite-set value semantics,
+      ~13 verdict differences), invariant verdict differences (29
+      at one state), `.cfg` `ALIAS` / `VIEW` / `SYMMETRY`, Toolbox /
+      Reals modules, infix operator definitions and other
+      unknown-operator shapes, recursive function definitions, TLC
+      laziness and 32-bit overflow / value-ordering quirks, the
+      other four expression contexts, harness `args:`/`includes:`
+      support
+- [ ] Verify the thirteenth slice on macOS (bundle sync; the
+      `String.contains` macOS 13 availability fix is in), together
+      with the ninth to twelfth slices' owed verification
 
 ## Future frontends over the same IR (not this slice)
 

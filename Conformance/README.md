@@ -174,6 +174,37 @@ overflow/value-ordering quirks, `RandomElement` semantics, the
 other expression contexts, and harness `args:`/`includes:`
 support (102 of the 106 skips).
 
+The thirteenth slice (2026-12-21) closed the top of that list:
+the TLCExt, Json, Bags, and Randomization standard modules (the
+operators the corpus actually uses, plus `_Possible` and
+`_JsonTrace`), `TLCGet`/`TLCSet` registers with the statistic
+keys, and `.cfg` `POSTCONDITION`. Same batches, before and after:
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 38/54 (70.4%) | 39/54 (72.2%) |
+| 180 (standard) | 32/69 (46.4%) | 52/69 (75.4%) |
+| 180 (checker) | 30/57 (52.6%) | 33/57 (57.9%) |
+| 180 total | 100/180 (55.6%) | 124/180 (68.9%) |
+| 900 (expressions) | 200/270 (74.1%) | 207/270 (76.7%) |
+| 900 (standard) | 133/346 (38.4%) | 234/346 (67.6%) |
+| 900 (checker) | 149/284 (52.5%) | 163/284 (57.4%) |
+| 900 total | 482/900 (53.6%) | 604/900 (67.1%) |
+
+Harness skips unchanged (18 and 106); no previously matching
+test regressed. Failure categories after, 900 batch: 97 verdict
+difference, 57 parser/semantic gap, 35 unsupported feature, 1
+timeout, plus the harness skips. Semantics decisions recorded in
+docs/modeling.md: `RandomSubset` / `RandomSetOfSubsets` /
+`RandomElement` choose deterministically (canonical first)
+instead of TLC's seeded RNG, `TLCFP` is a value-only fingerprint
+without TLC's exact polynomial or pinned values, and the
+`BagOfAll` TLC bug the corpus itself flags as wrong is not
+reproduced (that test counts as a verdict difference here).
+Largest remaining gaps: `Nat`/`Int`/`Seq(S)` as values,
+invariant verdict differences, `ALIAS`/`VIEW`/`SYMMETRY`,
+Toolbox/Reals, and harness `args:`/`includes:` support.
+
 What the eleventh slice fixed, each pinned by a derived test in
 `CorpusSliceTests`: the TLC function operators `:>` and `@@` (and
 `\leq`/`\geq`), `LAMBDA` and operator parameters `f(_)` with

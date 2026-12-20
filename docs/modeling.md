@@ -633,7 +633,11 @@ Design decisions:
   `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`,
   `ACTION_CONSTRAINT(S)`, `CONSTANTS` assignments, `CHECK_DEADLOCK`.
   Undeclared names in a `CONSTANTS` value are model values, as in TLC.
-  `SYMMETRY`, `VIEW`, `POSTCONDITION`, `ALIAS`, and constant
+  `POSTCONDITION` runs after the search with no state, whatever
+  the outcome: a false postcondition is its own result only when
+  the search found nothing worse, an evaluation failure (reading
+  a variable, dividing by zero) is a crash, and `CounterExample`
+  is readable there. `SYMMETRY`, `VIEW`, `ALIAS`, and constant
   overrides (`<-`) are clear errors. With a `.cfg`, every declared
   constant must be assigned.
 - **Without a `.cfg`, checks are inferred** — a deliberate deviation
@@ -672,3 +676,45 @@ Design decisions:
   parsed back, checks with the same verdict and explored-state count
   as the direct Swift check. The generated comments for properties
   and constraints exist precisely so this holds without a `.cfg`.
+
+
+## Standard modules beyond the core five (thirteenth slice)
+
+`TLCExt`, `Json`, `Bags`, `Randomization` (and the internal
+`_Possible` / `_JsonTrace`) are built in, scoped to the operators
+the corpus uses. Decisions worth recording:
+
+- **Registers are run-global**, as in TLC: `TLCGet`/`TLCSet`
+  (numbered and `s:` named), the statistic keys (`level`,
+  `distinct`, `generated`, `initial`, `diameter`, `queue`,
+  `worker`, `stats`, `all:named`), `Trace`, and `CounterExample`
+  describe the current run, and checks are serialized so
+  concurrent runs cannot corrupt each other. `level` is 1 in an
+  initial state, +1 per step, 0 in a postcondition.
+- **`AssertError` matches TLC's exact messages** where the corpus
+  pins them (`The second argument of \\div is 0.`); the
+  `TLCGet(99)` failure keeps TLC's wrapped wording, so the bare
+  message does not match, as in TLC.
+- **`TLCFP` is a value-only fingerprint** (a tuple and the equal
+  function, a range and the equal set, share one), but TLC's
+  exact polynomial and pinned values are not reproduced.
+- **Typed model values** (`T_a` vs `U_a`) cannot be compared
+  across types; the comparison is an evaluation failure.
+- **Json** follows Json.tla: a function on `1..n` is an array,
+  any other function an object (string keys bare, other keys via
+  `ToString`), a set an array in canonical order, a record an
+  object, a model value its name. Infinite sets fail instead of
+  enumerating. Serialize writes real files (creating parent
+  directories); deserialize yields records/tuples, 32-bit
+  integers only, and `null` fails.
+- **Randomization is deterministic**: `RandomSubset`,
+  `RandomSetOfSubsets`, and `RandomElement` pick the canonical
+  first choice instead of TLC's seeded RNG. A model may only
+  rely on properties that hold for every choice; the validation
+  failures (negative, too large, infinite) match TLC's.
+- **`PickSuccessor`** skips its guard for an already-seen
+  successor, as in TLC; a false guard would prompt on stdin,
+  which a checker run does not have, so it fails.
+- The `BagOfAll` TLC bug the corpus itself flags as wrong
+  (a literal-only mapping body) is **not** reproduced; the
+  correct behavior counts as a verdict difference there.
