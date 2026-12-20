@@ -426,3 +426,37 @@ expressions/sets 10, expressions/operators 9,
 standard/tlc_get_set 9), 3 parser/semantic gaps, 2 timeouts,
 2 bound-exceeded, 1 harness-files, 1 unsupported. Semantics are
 recorded in docs/modeling.md ("Twenty-first slice").
+
+Twenty-second slice (6000-test batch = the whole corpus). The
+three directories hold only 3280 tests of at most 8 KiB
+(expressions 984, standard 1264, checker 1032), so `--limit 6000`
+runs all of them; the batch is a superset of the 3000 batch (280
+new tests). The harness now resolves `correct:` per context and
+classifies temporal violations before invariant ones. Checker
+modes (`-continue`, `-dfid`, `-invlevel`, `-tool`), simulation
+constraint/liveness/reward/`file=` semantics, AssertError's
+literal check, Trace/TLCCache/TLCGet records, membership type
+errors, SANY and config rejections, Bags/Json/CHOOSE/SubSeq
+edges, and module availability (AnySet, RandomSubsetSet) match
+TLC. Semantics are recorded in docs/modeling.md ("Twenty-second
+slice").
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 6000 (expressions) | 937/984 (95.2%) | 971/984 (98.7%) |
+| 6000 (standard) | 1182/1264 (93.5%) | 1260/1264 (99.7%) |
+| 6000 (checker) | 979/1032 (94.9%) | 1013/1032 (98.2%) |
+| 6000 total (3280) | 3098/3280 (94.5%) | 3244/3280 (98.9%) |
+| 3000 total | 2841/3000 (94.7%) | 2968/3000 (98.9%) |
+| 900 total | 889/900 (98.8%) | 893/900 (99.2%) |
+
+Per-test comparison: 146 gained and 0 regressed on the 6000
+batch, 127 gained and 0 regressed on the 3000 batch. Remaining
+failures, 6000 batch: 34 verdict differences and 2
+parser/semantic gaps, no skips or timeouts. Largest clusters:
+checker/next 8 and checker/init 5 and checker/unchanged 3 (the
+predicate solver's logical semantics where TLC fails on
+left-to-right evaluation order; deliberately not reproduced),
+expressions/choose 4 (string/model-value intern order),
+expressions/functions 4 (lazy function edges).
+

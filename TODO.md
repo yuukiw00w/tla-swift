@@ -840,3 +840,62 @@ then implement smallest-first:
       2 bound-exceeded, 1 harness-files, 1 unsupported
 - [x] Verify on Linux (368 tests green); macOS pending (Mac
       unreachable; slices 20-21 both await macOS verification)
+
+## Twenty-second slice: 6000-test corpus batch (all 3280)
+
+- [x] Stride sample widened to 6000: the three directories hold
+      only 3280 tests at most 8 KiB (expressions 984, standard
+      1264, checker 1032), so the 6000 batch is the whole corpus
+      and a superset of the 3000 batch (280 new tests, 257/280
+      passing before): 3098/3280 (94.5%) before, skips 0
+- [x] Checker modes: `-continue` stops on a crash and reports
+      deadlock/_POSSIBLE/liveness/postcondition before the
+      recorded violation; `-dfid` reaching its depth is success,
+      `-dfid 1` and dfid+temporal are rejected, property
+      conjunctions split; `-invlevel N`; ASSUME-only modules
+      explore 0 states; ASSUME-referenced definitions are not
+      inferred invariants; `-tool` wraps AssertError messages
+- [x] Simulation: state/action constraints filter traces (empty
+      initial pool crashes, all successors filtered is deadlock),
+      liveness on the stuttering extension, `sched=rl` reward per
+      candidate successor, `file=` trace modules (num required),
+      stats behavior/distinctvalues/levelmean/levelvariance and
+      spec inits/invariants/constraints/properties records
+- [x] TLCExt/TLC: AssertError literal-string check and exact
+      messages, Trace unassigned-variable failure, primed
+      expressions and TLCGet("level")', TLCCache per state,
+      TLCSet("-D...") merged with CLI defines (model wins),
+      constant-level POSTCONDITION rejected, worker id 0/1
+- [x] Membership type errors (Seq/record/function sets, product
+      model values, set-builder tuple domain-first), SANY
+      rejections (LAMBDA as value, RECURSIVE last-parameter
+      operator, undeclared recursion, duplicate record fields,
+      LET forward reference, same-quantifier binder domains,
+      operator for a value parameter, ENABLED in ASSUME,
+      Naturals unary minus), config validation (constant FALSE
+      invariant/constraint/Init, duplicate CHECK_DEADLOCK,
+      parameterized ACTION_CONSTRAINT, temporal _POSSIBLE)
+- [x] Bags unchecked merge with Int32-checked counts (the (-)
+      wrap is a flagged TLC bug, now checked subtraction),
+      IsFiniteSet/Cardinality edges (Seq({}) finite but not
+      enumerable, [Nat -> {1}] finite, [Nat -> {}] empty,
+      intersection/difference of infinites undecidable), Json
+      (empty function is [], mixed set fails, record is no array,
+      trailing comment rejected, Serialize charset/openOptions),
+      CHOOSE normalization and lazy SUBSET, SubSeq bounds,
+      parenthesized product nesting, cross-representation set
+      dedup, `a ++ b` definitions, recursion depth 10000,
+      Randomization lazy combinations and bounds, AnySet /
+      RandomSubsetSet module availability, N!+ instance operators
+- [x] Corpus remeasured: 6000 batch (3280) 3098->3244
+      (94.5%->98.9%), 146 gained and 0 regressed per-test; 3000
+      batch 2841->2968 (94.7%->98.9%), 127 gained, 0 regressed;
+      900 batch 889->893 (98.8%->99.2%). Remaining 36 failures:
+      34 verdict differences (16 are the predicate solver's
+      logical semantics vs TLC's left-to-right evaluation order,
+      deliberately not reproduced; 4 CHOOSE intern order; the
+      rest lazy-function and primed-argument edges) and 2
+      parser/semantic gaps
+- [x] Verify on Linux (410 tests green); macOS pending (Mac
+      unreachable; slices 20-22 await macOS verification)
+

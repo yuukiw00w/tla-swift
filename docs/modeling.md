@@ -1084,3 +1084,94 @@ name, now implemented in `CheckOptions` and the CLI:
   does not enumerate, with Int32 overflow checked. JSON parsing
   is Gson-lenient (comments, single quotes, unquoted names,
   duplicate keys last-wins).
+
+## Twenty-second slice (6000-test corpus batch)
+
+- The 6000 batch is the whole corpus: 3280 tests of at most
+  8 KiB in expressions/standard/checker, a superset of the 3000
+  batch. The harness resolves `correct:` for the context it
+  actually ran and classifies a temporal violation before an
+  invariant one.
+- Checker modes follow TLC: `-continue` records invariant and
+  action violations but stops on a crash, and deadlock, an
+  unwitnessed `_POSSIBLE`, a liveness failure, or a false
+  postcondition is reported before the recorded violation (the
+  recorded violation itself is still reported when nothing else
+  fires; TLC exits 0 there, a kept deviation). `-dfid` reaching
+  its depth is success, not a bound report; `-dfid 1` is a
+  semantic error (reversing the slice-20 deviation) and dfid
+  with a temporal property is rejected up front. `-invlevel N`
+  fails at the first state generated at level N. An ASSUME-only
+  module explores 0 states, and a definition an ASSUME
+  references is not inferred as an invariant. `-tool` makes
+  AssertError's exact-message match fail, as TLC's tool markup
+  does.
+- Simulation filters initial states and successors by the
+  state/action constraints (an empty initial pool crashes; all
+  successors filtered is deadlock, unlike BFS), checks temporal
+  properties on the trace plus its stuttering extension (fair
+  actions that could still move excuse the extension), evaluates
+  the `sched=rl` reward per candidate successor with primed
+  reads bound to the candidate, writes `file=<prefix>` trace
+  modules (`num=` required), and reports stats
+  behavior/distinctvalues (-1)/levelmean/levelvariance and the
+  spec record's inits/invariants/constraints/properties.
+- AssertError's first argument must be a literal string node;
+  its messages and Head/Len's match TLC exactly. Trace with an
+  unassigned variable fails. A primed expression evaluates in
+  the successor state, and TLCGet("level")' is level+1.
+  TLCCache keys include the state values. TLCSet("-Dname", v)
+  stores a system property, merged over the CLI's `-D` defines.
+  A constant-level POSTCONDITION is a config error (state-level
+  builtins exempt). TLCGet("worker") is 0 in ASSUME/postcondition
+  evaluation and 1 in the search.
+- Membership in Seq(S), record sets, and function sets throws
+  on a wrong-typed element; an untyped model value is simply
+  not a member, including of a product. A set-builder tuple
+  binder checks the domain before destructuring. SANY rejects
+  LAMBDA as a value, a RECURSIVE operator whose last parameter
+  is an operator parameter (earlier ones are accepted, as SANY
+  checks only the last), undeclared recursion (function
+  constructors exempt), duplicate record fields, LET forward
+  references, a same-quantifier binder domain using an earlier
+  binder, an operator passed for a value parameter, ENABLED in
+  an ASSUME, and unary minus without Integers. Config
+  validation rejects a constant FALSE invariant, constraint, or
+  Init, a duplicate CHECK_DEADLOCK, a parameterized
+  ACTION_CONSTRAINT, and a temporal _POSSIBLE predicate; an
+  action-level _POSSIBLE is witnessed by a transition.
+- Bags merge unchecked (a singleton BagUnion returns its
+  element as-is; a non-integer count passes through until it
+  collides), with Int32-checked addition; BagCardinality
+  requires positive counts and checks overflow. The `(-)` 32-bit
+  wrap is a flagged TLC bug and is now checked subtraction.
+  IsFiniteSet: a function/record/tuple value is finite, Seq({})
+  is finite but not enumerable (Cardinality fails), [Nat -> {1}]
+  is finite, [Nat -> {}] is empty, and an intersection or
+  difference of two infinite sets is undecidable. Nat, Int, and
+  STRING order among themselves in a set; any other overridden
+  value mixed with other elements cannot normalize, and Any
+  does not compare with itself. A tuple is not a set.
+  `Nat \subseteq Int` fails (the left side cannot enumerate).
+- Json: the empty function is `[]`, a mixed set fails to
+  convert, a record literal is no array (the equal singleton
+  function is an object), a trailing comment is rejected, and
+  Serialize honors charset and openOptions (APPEND, WRITE
+  without CREATE). CHOOSE normalizes its domain and enumerates
+  SUBSET lazily by size. SubSeq's empty range is empty anywhere
+  and a non-empty range must lie inside the sequence; Head has
+  no string case. A parenthesized product nests instead of
+  flattening. Set dedup is by TLA+ equality across
+  representations. `a ++ b` definitions and passing `++` by
+  name work; operator recursion depth is 10000.
+  RandomSetOfSubsets generates combinations lazily;
+  RandomSubsetSet checks k <= 2^|S| and accepts a `d`/`f`
+  probability suffix. EXTENDS AnySet and naming RandomSubsetSet
+  need a stub beside the module, as in TLC. A named INSTANCE's
+  arithmetic operators apply as functions (`N!+(1, 2)`).
+- Kept deviations: the predicate solver's logical semantics
+  (16 corpus tests where TLC fails on evaluation order), CHOOSE
+  over strings/model values in canonical rather than intern
+  order (4 tests), deterministic Randomization, deadlock off
+  by default, and `-continue` reporting the recorded violation.
+
