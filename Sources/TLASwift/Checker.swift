@@ -300,6 +300,108 @@ private func evaluatePostconditions(
     return result
 }
 
+/// Whether anything in the model can read the runtime behavior
+/// trace: the `Trace` identifier, or `PickSuccessor` (whose
+/// no-behavior signal is an empty trace). Building the trace is
+/// O(depth) per state and per new successor, which dominated the
+/// conformance benchmarks once `Trace` support landed; a model
+/// that never mentions either name cannot observe it, so the
+/// search skips building it. A user operator shadowing either
+/// name only costs the building, never correctness.
+func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
+    func isTraceName(_ name: String) -> Bool {
+        let plain = name.split(separator: "!").last.map(String.init) ?? name
+        return plain == "Trace" || plain == "PickSuccessor"
+    }
+    func reads(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .literal, .memberAccess, .nilLiteral, .trap:
+            return false
+        case .identifier(let name):
+            return isTraceName(name)
+        case .functionCall(let name, let arguments):
+            return isTraceName(name)
+                || arguments.contains { reads($0.value) }
+        case .unary(_, let inner), .unwrap(let inner),
+             .tail(let inner), .prime(let inner),
+             .unchanged(let inner), .always(let inner),
+             .eventually(let inner), .enabled(let inner):
+            return reads(inner)
+        case .binary(_, let left, let right),
+             .coalesce(let left, let right),
+             .leadsTo(let left, let right):
+            return reads(left) || reads(right)
+        case .dictionaryLiteral(let entries):
+            return entries.contains { reads($0.key) || reads($0.value) }
+        case .index(let base, let key), .tlaIndex(let base, let key):
+            return reads(base) || reads(key)
+        case .dictionaryUpdate(let base, let key, let value),
+             .arrayUpdate(let base, let key, let value):
+            return reads(base) || reads(key) || reads(value)
+        case .arrayLiteral(let elements), .setLiteral(let elements):
+            return elements.contains(where: reads)
+        case .member(let base, _):
+            return reads(base)
+        case .call(let base, _, let arguments):
+            return reads(base) || arguments.contains(where: reads)
+        case .append(let base, let element),
+             .setInsert(let base, let element),
+             .setRemove(let base, let element):
+            return reads(base) || reads(element)
+        case .conditional(let condition, let then, let otherwise):
+            return reads(condition) || reads(then) || reads(otherwise)
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            return binders.contains { reads($0.domain) } || reads(body)
+        case .setBuilder(let element, let binders, let predicate):
+            return reads(element)
+                || binders.contains { reads($0.domain) }
+                || predicate.map(reads) == true
+        case .functionSet(let domain, let codomain):
+            return reads(domain) || reads(codomain)
+        case .recordSet(let fields):
+            return fields.contains { reads($0.domain) }
+        case .except(let base, let updates):
+            return reads(base) || updates.contains { update in
+                update.path.contains { component in
+                    if case .key(let key) = component { return reads(key) }
+                    return false
+                } || reads(update.value)
+            }
+        case .choose(let binder, let body):
+            return reads(binder.domain) || reads(body)
+        case .letIn(let bindings, let body):
+            return bindings.contains { reads($0.value) } || reads(body)
+        case .actionBox(let body, let subscriptExpression, _),
+             .actionDiamond(let body, let subscriptExpression):
+            return reads(body) || reads(subscriptExpression)
+        case .fairness(_, let subscriptExpression, let action):
+            return reads(subscriptExpression) || reads(action)
+        case .lambda(_, let body):
+            return reads(body)
+        case .label(_, let body):
+            return reads(body)
+        case .subexpression(let base, _):
+            return reads(base)
+        }
+    }
+    if model.allOperators.contains(where: { reads($0.expression) }) {
+        return true
+    }
+    if model.invariants.contains(where: { reads($0.expression) }) {
+        return true
+    }
+    if let alias = model.aliasExpression, reads(alias) { return true }
+    return model.actions.contains { action in
+        action.paths.contains { path in
+            path.guards.contains(where: reads)
+                || path.primeConstraints.contains(where: reads)
+                || path.assignments.contains { reads($0.value) }
+                || path.bindings.contains { reads($0.value) }
+        }
+    }
+}
+
 private func runCheckSearch(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool,
     options: CheckOptions = CheckOptions()
@@ -309,6 +411,8 @@ private func runCheckSearch(
     // whole search. Rebuilding any of them per state or per successor
     // dominated the conformance benchmarks.
     let operators = model.operatorsByName
+    let variableNames = model.variables.map(\.name)
+    let trackTrace = modelReadsRuntimeTrace(model)
     let combinationsByAction = model.actions.map {
         argumentCombinations($0.parameters)
     }
@@ -318,7 +422,8 @@ private func runCheckSearch(
         }
     )
     func evaluatePredicate(
-        named name: String, in state: [Value]
+        named name: String, in state: [Value],
+        environment providedEnvironment: [String: Value]? = nil
     ) -> (holds: Bool?, crash: String?) {
         guard let predicate = operators[name] else {
             return (nil, "unknown predicate '\(name)'")
@@ -326,9 +431,10 @@ private func runCheckSearch(
         do throws(TLAError) {
             let value = try evaluate(
                 predicate.expression,
-                environment: environment(for: state, model: model),
+                environment: providedEnvironment
+                    ?? environment(for: state, model: model),
                 operators: operators,
-                variables: model.variables.map(\.name)
+                variables: variableNames
             )
             guard case .bool(let holds) = value else {
                 return (nil, "predicate '\(name)' did not evaluate to Bool")
@@ -342,16 +448,18 @@ private func runCheckSearch(
     /// The violated invariant's name, or a crash message when evaluating
     /// an invariant traps (e.g. it reads `queue[0]` of an empty queue).
     func violatedInvariant(
-        in state: [Value], initial: Bool = false
+        in state: [Value], initial: Bool = false,
+        environment providedEnvironment: [String: Value]? = nil
     ) -> (invariant: AnalyzedInvariant?, crash: String?) {
-        let environment = environment(for: state, model: model)
+        let environment = providedEnvironment
+            ?? environment(for: state, model: model)
         for invariant in model.invariants
         where initial || !invariant.initialOnly {
             do throws(TLAError) {
                 let value = try evaluate(
                     invariant.expression, environment: environment,
                     operators: operators,
-                    variables: model.variables.map(\.name)
+                    variables: variableNames
                 )
                 guard case .bool(let holds) = value else {
                     return (nil, "invariant '\(invariant.name)' did not evaluate to Bool")
@@ -370,9 +478,18 @@ private func runCheckSearch(
     /// fails is outside the search: it is not explored, and invariants
     /// are not checked there (tla-ts: "a bug that needs count = 3 is
     /// outside the search").
-    func constraintHolds(in state: [Value]) -> (holds: Bool, crash: String?) {
+    func constraintHolds(
+        in state: [Value],
+        environment providedEnvironment: [String: Value]? = nil
+    ) -> (holds: Bool, crash: String?) {
+        // One environment for every constraint, not one per name.
+        let environment = model.constraints.isEmpty
+            ? providedEnvironment
+            : (providedEnvironment
+                ?? environment(for: state, model: model))
         for name in model.constraints {
-            let result = evaluatePredicate(named: name, in: state)
+            let result = evaluatePredicate(
+                named: name, in: state, environment: environment)
             if let crash = result.crash { return (false, crash) }
             if result.holds != true { return (false, nil) }
         }
@@ -398,7 +515,7 @@ private func runCheckSearch(
             let value = try evaluate(
                 predicate.expression, environment: environment,
                 operators: operators,
-                variables: model.variables.map(\.name)
+                variables: variableNames
             )
             guard case .bool(let holds) = value else {
                 return (false, "\(kind) '\(name)' did not evaluate to Bool")
@@ -426,7 +543,7 @@ private func runCheckSearch(
                     view.expression,
                     environment: environment(for: state, model: model),
                     operators: operators,
-                    variables: model.variables.map(\.name)
+                    variables: variableNames
                 )
                 if let infiniteName = infiniteSetName(in: value) {
                     return (nil, "TLC has found a state in which the "
@@ -471,10 +588,15 @@ private func runCheckSearch(
     }
     // `_POSSIBLE` predicates witnessed so far.
     var witnessedPossible: Set<String> = []
-    func trackPossible(in state: [Value]) {
+    func trackPossible(
+        in state: [Value],
+        environment providedEnvironment: [String: Value]? = nil
+    ) {
         for name in model.possiblePredicates
         where !witnessedPossible.contains(name) {
-            if evaluatePredicate(named: name, in: state).holds == true {
+            if evaluatePredicate(
+                named: name, in: state, environment: providedEnvironment
+            ).holds == true {
                 witnessedPossible.insert(name)
             }
         }
@@ -494,7 +616,7 @@ private func runCheckSearch(
             let value = try? evaluate(
                 predicate.expression, environment: environment,
                 operators: operators,
-                variables: model.variables.map(\.name))
+                variables: variableNames)
             if value == .bool(true) {
                 witnessedPossible.insert(name)
             }
@@ -526,7 +648,12 @@ private func runCheckSearch(
     func setRuntimeContext(to index: Int) {
         let runtime = TLCRuntime.shared
         runtime.level = graph.depths[index] + 1
-        runtime.trace = graph.traceSteps(to: index, model: model).map(\.state)
+        // The behavior trace is O(depth) to build; only a model
+        // that can read it pays for it (modelReadsRuntimeTrace).
+        if trackTrace {
+            runtime.trace = graph.traceSteps(to: index, model: model)
+                .map(\.state)
+        }
         runtime.distinctStates = graph.states.count
         runtime.diameter = max(runtime.diameter, graph.depths[index] + 1)
         runtime.queueStates = graph.states.count - index
@@ -557,9 +684,11 @@ private func runCheckSearch(
            indexByIdentity[key] != nil { continue }
         let runtime = TLCRuntime.shared
         runtime.level = 1
-        runtime.trace = [zip(model.variables, initialState).map {
-            VariableValue(name: $0.name, value: $1)
-        }]
+        if trackTrace {
+            runtime.trace = [zip(model.variables, initialState).map {
+                VariableValue(name: $0.name, value: $1)
+            }]
+        }
         runtime.distinctStates = graph.states.count
         let initialCheck = violatedInvariant(in: initialState, initial: true)
         if let crash = initialCheck.crash,
@@ -634,7 +763,8 @@ private func runCheckSearch(
                     combinations: combinationsByAction[actionIndex],
                     baseEnvironment: baseEnvironment,
                     operators: operators,
-                    variableIndexByName: variableIndexByName
+                    variableIndexByName: variableIndexByName,
+                    variableNames: variableNames
                 ) {
                     if let crash = step.crash {
                         // The crashing call is the last trace step, in
@@ -642,7 +772,10 @@ private func runCheckSearch(
                         // complete).
                         var crashTrace = graph.traceSteps(to: frontier, model: model)
                         crashTrace.append(graph.traceStep(
-                            nodeIndex: frontier, action: step.call, model: model
+                            nodeIndex: frontier,
+                            action: action.callDescription(
+                                arguments: step.arguments),
+                            model: model
                         ))
                         if let outcome = report(.crashed(Crash(
                             message: crash,
@@ -659,7 +792,8 @@ private func runCheckSearch(
                     func traceToSuccessor() -> [TraceStep] {
                         var trace = graph.traceSteps(to: frontier, model: model)
                         trace.append(TraceStep(
-                            action: step.call,
+                            action: action.callDescription(
+                                arguments: step.arguments),
                             state: displayState(successor, model: model)
                         ))
                         return trace
@@ -681,7 +815,18 @@ private func runCheckSearch(
                         continue
                     }
                     let successorKey = successorIdentity.key ?? successor
-                    let isNewIdentity = indexByIdentity[successorKey] == nil
+                    // One hash lookup per successor, reused at
+                    // insertion below.
+                    let existingIndex = indexByIdentity[successorKey]
+                    let isNewIdentity = existingIndex == nil
+                    // One environment shared by the invariant,
+                    // constraint, and _POSSIBLE evaluations of a
+                    // new successor.
+                    let successorEnvironment = isNewIdentity
+                        && (!model.invariants.isEmpty
+                            || !model.constraints.isEmpty
+                            || !model.possiblePredicates.isEmpty)
+                        ? environment(for: successor, model: model) : nil
                     TLCRuntime.shared.successorSeen = !isNewIdentity
                     // Deferred PickSuccessor guards: a seen
                     // successor skips them; a new one evaluates
@@ -704,7 +849,7 @@ private func runCheckSearch(
                                     guardExpression,
                                     environment: pickEnvironment,
                                     operators: operators,
-                                    variables: model.variables.map(\.name)
+                                    variables: variableNames
                                 )
                                 if value != .bool(true) {
                                     pickCrash = "PickSuccessor asked "
@@ -737,9 +882,13 @@ private func runCheckSearch(
                         // sees the generated state).
                         let runtime = TLCRuntime.shared
                         runtime.level = graph.depths[frontier] + 2
-                        runtime.trace = traceToSuccessor().map(\.state)
+                        if trackTrace {
+                            runtime.trace = traceToSuccessor().map(\.state)
+                        }
                         runtime.distinctStates = graph.states.count
-                        let successorCheck = violatedInvariant(in: successor)
+                        let successorCheck = violatedInvariant(
+                            in: successor,
+                            environment: successorEnvironment)
                         setRuntimeContext(to: frontier)
                         if let crash = successorCheck.crash,
                            let outcome = report(.crashed(Crash(
@@ -762,7 +911,7 @@ private func runCheckSearch(
                                exploredStates: graph.states.count + 1,
                                isProperty: false
                            ))) { return outcome }
-                        trackPossible(in: successor)
+                        trackPossible(in: successor, environment: successorEnvironment)
                     }
                     trackPossibleTransition(
                         from: graph.states[frontier], to: successor)
@@ -772,7 +921,9 @@ private func runCheckSearch(
                     // merged successor is seen, so they are not
                     // evaluated on it at all.
                     if isNewIdentity {
-                        let successorConstraint = constraintHolds(in: successor)
+                        let successorConstraint = constraintHolds(
+                            in: successor,
+                            environment: successorEnvironment)
                         if let crash = successorConstraint.crash {
                             if let outcome = report(.crashed(Crash(
                                 message: crash,
@@ -809,7 +960,7 @@ private func runCheckSearch(
                         }
                     }
                     if isPruned { continue }
-                    if successor != state, let fairness = action.fairness {
+                    if let fairness = action.fairness, successor != state {
                         // Fairness is WF_vars / SF_vars: only a step
                         // that changes a variable counts as enabled
                         // or taken.
@@ -822,7 +973,8 @@ private func runCheckSearch(
                     }
                     // `@always` is `[][P]_vars`: a step that changes
                     // no variable is exempt, stuttering included.
-                    if successor != state {
+                    if !model.actionProperties.isEmpty,
+                       successor != state {
                         for name in model.actionProperties {
                             let result = stepPredicateHolds(
                                 named: name, kind: "action property",
@@ -872,7 +1024,7 @@ private func runCheckSearch(
                         continue
                     }
                     let successorIndex: Int
-                    if let existing = indexByIdentity[successorKey] {
+                    if let existing = existingIndex {
                         successorIndex = existing
                     } else {
                         if graph.states.count >= maxStates {
@@ -883,7 +1035,8 @@ private func runCheckSearch(
                         graph.states.append(successor)
                         graph.depths.append(graph.depths[frontier] + 1)
                         graph.parents.append(frontier)
-                        graph.parentCalls.append(step.call)
+                        graph.parentCalls.append(action.callDescription(
+                            arguments: step.arguments))
                         graph.edges.append([])
                         graph.enabledFairInstances.append(nil)
                         graph.hasEnabledAction.append(false)
@@ -896,7 +1049,8 @@ private func runCheckSearch(
                     if !model.temporalProperties.isEmpty {
                         let edge = GraphEdge(
                             to: successorIndex, instance: instance,
-                            call: step.call
+                            call: action.callDescription(
+                                arguments: step.arguments)
                         )
                         if !graph.edges[frontier].contains(edge) {
                             graph.edges[frontier].append(edge)
@@ -965,7 +1119,8 @@ private func simulationTemporalViolation(
             combinations: combinationsByAction[actionIndex],
             baseEnvironment: environment(for: finalState, model: model),
             operators: operators,
-            variableIndexByName: variableIndexByName)
+            variableIndexByName: variableIndexByName,
+            variableNames: model.variables.map(\.name))
         if steps.contains(where: {
             $0.state != nil && $0.state != finalState
         }) {
@@ -1042,6 +1197,7 @@ private func runSimulation(
             ($0.element.name, $0.offset)
         }
     )
+    let variableNames = model.variables.map(\.name)
     var rngState = UInt64(bitPattern: Int64(options.seed)) &* 2_654_435_761 + 1
     func nextRandom(_ bound: Int) -> Int {
         rngState = rngState &* 6_364_136_223_846_793_005
@@ -1227,10 +1383,12 @@ private func runSimulation(
                     combinations: combinationsByAction[actionIndex],
                     baseEnvironment: baseEnvironment,
                     operators: operators,
-                    variableIndexByName: variableIndexByName
+                    variableIndexByName: variableIndexByName,
+                    variableNames: variableNames
                 ) {
                     entries.append((
-                        call: successor.call, actionName: action.name,
+                        call: action.callDescription(arguments: successor.arguments),
+                        actionName: action.name,
                         state: successor.state, crash: successor.crash,
                         pickGuards: successor.pickGuards,
                         arguments: successor.arguments))
@@ -1546,14 +1704,19 @@ private func successors(
     combinations: [[Value]],
     baseEnvironment: [String: Value],
     operators: [String: AnalyzedOperator],
-    variableIndexByName: [String: Int]
-) -> [(call: String, arguments: [Value], state: [Value]?,
+    variableIndexByName: [String: Int],
+    variableNames: [String]
+) -> [(arguments: [Value], state: [Value]?,
         crash: String?, pickGuards: [Expr])] {
     // PickSuccessor guards defer until the finished successor is
     // known to be new or seen (see TLCRuntime.deferPickSuccessor).
     TLCRuntime.shared.deferPickSuccessor = true
     defer { TLCRuntime.shared.deferPickSuccessor = false }
-    var results: [(call: String, arguments: [Value], state: [Value]?,
+    // The call description is not built here: most generated
+    // successors are already seen and never display it. Callers
+    // build it from the action and arguments when a trace, a
+    // parent link, or an edge actually needs it.
+    var results: [(arguments: [Value], state: [Value]?,
                    crash: String?, pickGuards: [Expr])] = []
     func pickGuards(of path: ActionPath) -> [Expr] {
         path.guards.compactMap { guardExpression in
@@ -1576,7 +1739,7 @@ private func successors(
                     let value = try evaluate(
                         guardExpression, environment: environment,
                         operators: operators,
-                        variables: model.variables.map(\.name)
+                        variables: variableNames
                     )
                     guard case .bool(let holds) = value else {
                         throw TLAError.evaluation(
@@ -1621,7 +1784,7 @@ private func successors(
                         Expr(.binary(.and, $0, $1), line: $1.line)
                     }
                     var solver = PredicateSolver(
-                        variables: model.variables.map(\.name),
+                        variables: variableNames,
                         operators: operators, primed: true
                     )
                     let solutions = try solver.solve(
@@ -1645,7 +1808,7 @@ private func successors(
                             }
                         }
                         if seen.insert(next).inserted {
-                            results.append((call: action.callDescription(arguments: arguments), arguments: arguments, state: next, crash: nil, pickGuards: pickGuards(of: path)))
+                            results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuards(of: path)))
                         }
                     }
                     continue
@@ -1660,7 +1823,7 @@ private func successors(
                     let assigned = try evaluate(
                         assignment.value, environment: environment,
                         operators: operators,
-                        variables: model.variables.map(\.name)
+                        variables: variableNames
                     )
                     if let type = model.variableTypes[assignment.name] {
                         next[index] = normalized(assigned, as: type)
@@ -1668,9 +1831,9 @@ private func successors(
                         next[index] = assigned
                     }
                 }
-                results.append((call: action.callDescription(arguments: arguments), arguments: arguments, state: next, crash: nil, pickGuards: pickGuards(of: path)))
+                results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuards(of: path)))
             } catch {
-                results.append((call: action.callDescription(arguments: arguments), arguments: arguments, state: nil, crash: crashMessage(error), pickGuards: []))
+                results.append((arguments: arguments, state: nil, crash: crashMessage(error), pickGuards: []))
             }
         }
     }

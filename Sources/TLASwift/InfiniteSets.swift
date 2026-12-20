@@ -180,7 +180,9 @@ func valueMembership(_ element: Value, in set: Value) throws(TLAError) -> Bool {
         // failure, not FALSE. A model value probe is the exception
         // (it compares unequal to strings and integers alike,
         // unless typed, which checkComparable rejects).
-        try checkComparable(candidate, element)
+        if !areTriviallyComparable(candidate, element) {
+            try checkComparable(candidate, element)
+        }
         if valuesEqual(candidate, element) { return true }
     }
     return false

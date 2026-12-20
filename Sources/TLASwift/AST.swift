@@ -578,7 +578,15 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
         }
         unique = merged
     }
-    return unique.sorted { setElementSortKey($0) < setElementSortKey($1) }
+    // Decorate-sort: each sort key is a built string, so compute
+    // it once per element, not once per comparison. An already
+    // canonical set (the common case for state values) returns
+    // as-is.
+    let keyed = unique.map { (key: setElementSortKey($0), value: $0) }
+    if zip(keyed, keyed.dropFirst()).allSatisfy({ $0.key < $1.key }) {
+        return unique
+    }
+    return keyed.sorted { $0.key < $1.key }.map(\.value)
 }
 
 func setElementSortKey(_ value: Value) -> String {

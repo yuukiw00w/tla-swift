@@ -4653,21 +4653,79 @@ private func evaluateCallAndSet(
             }
             return .bool(isUniversal)
         }
-        for binding in try binderCombinations(
-            binders, environment: environment, operators: operators, depth: depth, variables: variables
-        ) {
-            var inner = environment
-            for (name, value) in binding { inner[name] = value }
-            let value = try evaluate(
-                body, environment: inner, operators: operators, depth: depth, variables: variables
-            )
-            guard case .bool(let holds) = value else {
+        // Iterate binder domains recursively instead of
+        // materialising the combinations array-of-arrays per
+        // evaluation (\\A first, second \\in Participants in an
+        // invariant built 49 bindings per successor). Domains
+        // are evaluated up front, in binder order, as
+        // binderCombinations does; the first binder varies
+        // slowest, matching its order.
+        var domains: [[Value]] = []
+        var combinationCount = 1
+        var sawEmptyDomain = false
+        for binder in binders {
+            if case .identifier(let name) = binder.domain.kind,
+               ["Nat", "Int", "STRING"].contains(name),
+               environment[name] == nil, operators[name] == nil {
                 throw TLAError.evaluation(
-                    message: "quantifier body did not evaluate to Bool"
+                    message: "cannot enumerate the infinite set \(name) "
+                        + "for binder '\(binder.name)'; bound it with a finite set"
                 )
             }
-            if isUniversal, !holds { return .bool(false) }
-            if !isUniversal, holds { return .bool(true) }
+            let domain = try setElements(
+                of: evaluate(
+                    binder.domain, environment: environment,
+                    operators: operators, depth: depth,
+                    variables: variables),
+                context: "domain of binder '\(binder.name)'")
+            try validateComparableElements(domain)
+            domains.append(domain)
+            if domain.isEmpty { sawEmptyDomain = true }
+            combinationCount *= max(domain.count, 1)
+            guard sawEmptyDomain || combinationCount <= 1_000_000 else {
+                throw TLAError.evaluation(
+                    message: "binder domains are too large to enumerate")
+            }
+        }
+        func search(
+            _ index: Int, _ inner: [String: Value]
+        ) throws(TLAError) -> Bool? {
+            if index == binders.count {
+                guard case .bool(let holds) = try evaluate(
+                    body, environment: inner, operators: operators,
+                    depth: depth, variables: variables
+                ) else {
+                    throw TLAError.evaluation(
+                        message: "quantifier body did not evaluate to Bool")
+                }
+                if isUniversal, !holds { return false }
+                if !isUniversal, holds { return true }
+                return nil
+            }
+            let binder = binders[index]
+            for element in domains[index] {
+                var next = inner
+                if let tupleNames = binder.tupleNames {
+                    guard let components = sequenceElements(of: element),
+                          components.count == tupleNames.count else {
+                        throw TLAError.evaluation(
+                            message: "tuple binder '\(binder.name)' "
+                                + "cannot destructure \(element)")
+                    }
+                    for (name, component) in zip(tupleNames, components) {
+                        next[name] = component
+                    }
+                } else {
+                    next[binder.name] = element
+                }
+                if let decided = try search(index + 1, next) {
+                    return decided
+                }
+            }
+            return nil
+        }
+        if let decided = try search(0, environment) {
+            return .bool(decided)
         }
         return .bool(isUniversal)
     case .setBuilder(let element, let binders, let predicate):
@@ -5510,8 +5568,9 @@ private func evaluateBinary(
             throw TLAError.evaluation(message: "'=>' requires Bool operands")
         }
         return .bool(rightValue)
-    case .binary(.membership, let left, let right),
-         .binary(.notMembership, let left, let right):
+    case .binary(let membershipOperator, let left, let right)
+        where membershipOperator == .membership
+            || membershipOperator == .notMembership:
         let element = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
         // Membership is decided without enumerating infinite or
         // structured sets (Nat, Seq(S), [S -> T], {x \in Nat : P}).
@@ -5519,7 +5578,7 @@ private func evaluateBinary(
             element, ofSetExpression: right,
             environment: environment, operators: operators, depth: depth, variables: variables
         )
-        return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
+        return .bool(membershipOperator == .membership ? member : !member)
     case .binary(.subsetEq, let left, let right):
         let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
         if case .infiniteSet(.subset(let base)) = leftValue,
@@ -5529,12 +5588,16 @@ private func evaluateBinary(
                     + "in the overridden value \(base)")
         }
         if case .set(let leftElements) = leftValue {
+            if leftElements.isEmpty { return .bool(true) }
+            // The right side is evaluated once for all elements
+            // when its shape allows (messages \\subseteq Messages
+            // re-enumerated the record sets per element before).
+            let inRight = try setMembershipChecker(
+                for: right, environment: environment,
+                operators: operators, depth: depth,
+                variables: variables)
             for element in leftElements {
-                if try !isMember(
-                    element, ofSetExpression: right,
-                    environment: environment, operators: operators,
-                    depth: depth, variables: variables
-                ) {
+                if try !inRight(element) {
                     return .bool(false)
                 }
             }
@@ -5877,6 +5940,77 @@ private func evaluateBooleanChain(
     return .bool(chainOperator == .and)
 }
 
+// Membership of many elements in one set expression (a
+// function set's codomain, a record field's domain, SUBSET's
+// base, the right side of \\subseteq): evaluate the set once
+// when its shape has no expression-level membership semantics
+// of its own (a set literal's source-order search, an
+// operator-defined builder, Seq/product/intersect
+// short-circuits keep the per-element isMember path).
+// Re-evaluating the set per element dominated TypeOK
+// invariant checks in the benchmarks.
+func setMembershipChecker(
+    for setExpression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int,
+    variables: [String] = []
+) throws(TLAError) -> (Value) throws(TLAError) -> Bool {
+    func evaluatesOnce(_ expression: Expr, hops: Int) -> Bool {
+        switch expression.kind {
+        case .literal, .binary(.range, _, _), .binary(.union, _, _),
+             .unary(.subset, _), .functionSet, .recordSet,
+             .index, .tlaIndex, .member:
+            return true
+        case .identifier(let name):
+            // Bound in the environment, or a named infinite set.
+            // An operator-defined set evaluates once when its
+            // body has no expression-level membership semantics
+            // of its own (Messages == record sets unioned); a
+            // builder body keeps the substitution path.
+            if environment[name] != nil { return true }
+            guard let analyzedOperator = operators[name]
+            else { return true }
+            guard analyzedOperator.parameters.isEmpty, hops < 8
+            else { return false }
+            return evaluatesOnce(
+                analyzedOperator.expression, hops: hops + 1)
+        case .setLiteral(let elementExpressions):
+            // All-literal, one kind: canonicalisation cannot
+            // reorder a hit past an incomparable element.
+            let kinds = elementExpressions.map { expression -> String? in
+                guard case .literal(let value) = expression.kind
+                else { return nil }
+                switch value {
+                case .int: return "int"
+                case .bool: return "bool"
+                case .string: return "string"
+                case .modelValue: return "model"
+                default: return nil
+                }
+            }
+            return !kinds.isEmpty
+                && kinds.allSatisfy { $0 != nil && $0 == kinds[0] }
+        default:
+            return false
+        }
+    }
+    if evaluatesOnce(setExpression, hops: 0) {
+        let setValue = try evaluate(
+            setExpression, environment: environment,
+            operators: operators, depth: depth, variables: variables
+        )
+        return { try valueMembership($0, in: setValue) }
+    }
+    return {
+        try isMember(
+            $0, ofSetExpression: setExpression,
+            environment: environment, operators: operators,
+            depth: depth, variables: variables
+        )
+    }
+}
+
 /// Membership in a function set `[S -> T]`, a record set
 /// `[a : S, b : T]`, or `SUBSET S`, decided without enumerating the
 /// set. Returns nil for any other set expression, whose membership
@@ -5892,15 +6026,6 @@ func structuredSetMembership(
     depth: Int,
     variables: [String] = []
 ) throws(TLAError) -> Bool? {
-    func elements(of expression: Expr, context: String) throws(TLAError) -> [Value] {
-        try setElements(
-            of: evaluate(
-                expression, environment: environment,
-                operators: operators, depth: depth, variables: variables
-            ),
-            context: context
-        )
-    }
     switch setExpression.kind {
     case .functionSet(let domain, let codomain):
         // A tuple is a function on 1..n, so it can be a member.
@@ -5933,17 +6058,15 @@ func structuredSetMembership(
         let domainValues = try setElements(
             of: domainValue, context: "function-set domain")
         guard entries.count == domainValues.count else { return false }
+        if entries.isEmpty { return true }
+        let inCodomain = try setMembershipChecker(for: codomain, environment: environment, operators: operators, depth: depth, variables: variables)
         for entry in entries {
-            guard try isMember(
-                entry.key, ofSetExpression: domain,
-                environment: environment, operators: operators,
-                depth: depth, variables: variables
-            ) else { return false }
-            guard try isMember(
-                entry.value, ofSetExpression: codomain,
-                environment: environment, operators: operators,
-                depth: depth, variables: variables
-            ) else { return false }
+            // The domain is already evaluated above; membership
+            // in it is value membership, not a re-evaluation of
+            // the domain expression per entry.
+            guard try valueMembership(entry.key, in: domainValue)
+            else { return false }
+            guard try inCodomain(entry.value) else { return false }
         }
         return true
     case .recordSet(let fields):
@@ -5962,11 +6085,8 @@ func structuredSetMembership(
             guard let entry = entries.first(where: {
                 valuesEqual($0.key, .string(field.name))
             }) else { return false }
-            guard try isMember(
-                entry.value, ofSetExpression: field.domain,
-                environment: environment, operators: operators,
-                depth: depth, variables: variables
-            ) else { return false }
+            guard try setMembershipChecker(for: field.domain, environment: environment, operators: operators, depth: depth, variables: variables)(entry.value)
+            else { return false }
         }
         return true
     case .unary(.subset, let inner):
@@ -5975,12 +6095,10 @@ func structuredSetMembership(
                 message: "Attempted to check if non-set \(element) "
                     + "is an element of SUBSET")
         }
+        if members.isEmpty { return true }
+        let inBase = try setMembershipChecker(for: inner, environment: environment, operators: operators, depth: depth, variables: variables)
         for member in members {
-            guard try isMember(
-                member, ofSetExpression: inner,
-                environment: environment, operators: operators,
-                depth: depth, variables: variables
-            ) else { return false }
+            guard try inBase(member) else { return false }
         }
         return true
     default:
@@ -6080,7 +6198,9 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
         // is an evaluation failure.
         var found: DictionaryEntry?
         for entry in entries {
-            try checkComparable(entry.key, key)
+            if !areTriviallyComparable(entry.key, key) {
+                try checkComparable(entry.key, key)
+            }
             if valuesEqual(entry.key, key) {
                 found = entry
                 break
@@ -6417,11 +6537,13 @@ func isMember(
     // H(k) == {y \in Nat : y > k}): membership substitutes into
     // the builder instead of enumerating it.
     var resolvedSet = setExpression
+    var didResolve = false
     if case .identifier(let name) = setExpression.kind,
        environment[name] == nil,
        let analyzedOperator = operators[name],
        analyzedOperator.parameters.isEmpty {
         resolvedSet = analyzedOperator.expression
+        didResolve = true
     } else if case .functionCall(let name, let arguments)
         = setExpression.kind,
        let analyzedOperator = operators[name],
@@ -6430,8 +6552,9 @@ func isMember(
             analyzedOperator.expression,
             assignments: zip(analyzedOperator.parameters, arguments)
                 .map { (name: $0.name, value: $1.value) })
+        didResolve = true
     }
-    if resolvedSet != setExpression {
+    if didResolve {
         return try isMember(
             element, ofSetExpression: resolvedSet,
             environment: environment, operators: operators,
@@ -8225,6 +8348,20 @@ func deepNormalize(_ value: Value) throws(TLAError) {
     }
 }
 
+/// Scalar pairs checkComparable always accepts; the linear
+/// searches (function application, set membership) test this
+/// inline instead of paying the full comparison walk per entry.
+func areTriviallyComparable(_ left: Value, _ right: Value) -> Bool {
+    switch (left, right) {
+    case (.bool, .bool), (.int, .int),
+         (.string, .string), (.string, .enumeration),
+         (.enumeration, .string), (.enumeration, .enumeration):
+        return true
+    default:
+        return false
+    }
+}
+
 func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
     func fail() throws(TLAError) -> Never {
         throw TLAError.evaluation(
@@ -8265,12 +8402,12 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
         return
     case (.dictionary(let leftEntries), .dictionary(let rightEntries)):
         guard leftEntries.count == rightEntries.count else { return }
-        let leftSorted = leftEntries.sorted {
-            setElementSortKey($0.key) < setElementSortKey($1.key)
-        }
-        let rightSorted = rightEntries.sorted {
-            setElementSortKey($0.key) < setElementSortKey($1.key)
-        }
+        let leftSorted = leftEntries
+            .map { (key: setElementSortKey($0.key), entry: $0) }
+            .sorted { $0.key < $1.key }.map(\.entry)
+        let rightSorted = rightEntries
+            .map { (key: setElementSortKey($0.key), entry: $0) }
+            .sorted { $0.key < $1.key }.map(\.entry)
         // Domains are compared before values: differing keys
         // decide the comparison without reaching the values.
         for (leftEntry, rightEntry) in zip(leftSorted, rightSorted) {
