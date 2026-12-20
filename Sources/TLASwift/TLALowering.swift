@@ -168,6 +168,20 @@ public func checkTLA(
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
     }
+    return try runWithLargeStack { () throws(TLAError) -> CheckResult in
+        try checkTLAImpl(
+            source: source, config: config,
+            maxStates: maxStates, checkDeadlock: checkDeadlock
+        )
+    }
+}
+
+private func checkTLAImpl(
+    source: String,
+    config: String?,
+    maxStates: Int,
+    checkDeadlock: Bool
+) throws(TLAError) -> CheckResult {
     TLCRuntime.shared.runLock.lock()
     defer { TLCRuntime.shared.runLock.unlock() }
     var parser = try TLAParser(source: source)

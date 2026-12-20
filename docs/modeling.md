@@ -718,3 +718,19 @@ the corpus uses. Decisions worth recording:
 - The `BagOfAll` TLC bug the corpus itself flags as wrong
   (a literal-only mapping body) is **not** reproduced; the
   correct behavior counts as a verdict difference there.
+
+## Execution stack
+
+Parsing, lowering, and evaluation recurse over expression depth
+with large debug frames; on macOS a few dozen nested
+`evaluate`/`validate` frames overflowed the small
+cooperative-thread stack (SIGBUS in Swift Testing, and the same
+crash reproduces on Linux at a few thousand conjuncts). Rather
+than rewriting every recursive walk iteratively — and waiting for
+the next recursive path to reintroduce the crash — the public
+entry points (`compile`, `check`, `checkTLA`) run their whole
+pipeline on a dedicated thread with a 512 MiB stack (virtual,
+committed as touched). The API stays synchronous, errors
+propagate unchanged, and the run-global TLC lock is taken inside
+the worker, so concurrent checks serialise as before. Regression
+tests (`StackTests`) pin depths that crashed the old code.

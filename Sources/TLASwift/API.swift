@@ -305,8 +305,10 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
 /// Transpiles a Swift model (the supported subset; see README) to a TLA+
 /// module with the given name.
 public func compile(source: String, moduleName: String) throws(TLAError) -> String {
-    let model = try parseAndAnalyze(source: source, moduleName: moduleName)
-    return generateTLA(model: model, moduleName: moduleName)
+    try runWithLargeStack { () throws(TLAError) -> String in
+        let model = try parseAndAnalyze(source: source, moduleName: moduleName)
+        return generateTLA(model: model, moduleName: moduleName)
+    }
 }
 
 func parseAndAnalyze(source: String, moduleName: String) throws(TLAError) -> AnalyzedModel {
@@ -362,9 +364,11 @@ public func check(
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
     }
-    TLCRuntime.shared.runLock.lock()
-    defer { TLCRuntime.shared.runLock.unlock() }
-    TLCRuntime.shared.reset()
-    let model = try parseAndAnalyze(source: source, moduleName: moduleName)
-    return try runCheck(model: model, maxStates: maxStates, checkDeadlock: checkDeadlock)
+    return try runWithLargeStack { () throws(TLAError) -> CheckResult in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        let model = try parseAndAnalyze(source: source, moduleName: moduleName)
+        return try runCheck(model: model, maxStates: maxStates, checkDeadlock: checkDeadlock)
+    }
 }
