@@ -214,3 +214,31 @@ struct Slice16Tests {
                 "action constraints gave \(actionConstraint)")
     }
 }
+
+extension Slice16Tests {
+    @Test func membershipTypeMismatchFails() throws {
+        // "a" in Nat, TRUE in Int, 1 in STRING, and the union shapes
+        // where TLC consults the enumerated side first are
+        // evaluation failures; a model value is simply not a member.
+        try expectCrashes(#"Test == "a" \in Nat"#)
+        try expectCrashes(#"Test == TRUE \in Int"#)
+        try expectCrashes(#"Test == 1 \in STRING"#)
+        try expectCrashes(#"Test == 1 \in (Nat \cup {"a"})"#)
+        try expectCrashes(#"Test == "a" \in (Nat \cup STRING)"#)
+        try expectHolds(#"Test == 1 \in UNION {Nat} /\ -1 \notin UNION {Nat}"#)
+    }
+
+    @Test func invariantSeesSuccessorLevel() throws {
+        // TLCGet("level") in an invariant reads the generated
+        // state's level, not the frontier's.
+        let result = try checkModel("""
+            Init == x = 0
+            Next == x' = 1
+            Inv == TLCGet("level") < 2
+            """, config: "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+        guard case .violated = result else {
+            Issue.record("level invariant gave \(result)")
+            return
+        }
+    }
+}

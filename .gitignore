@@ -1,2 +1,6 @@
 .build/
 .swiftpm/
+# Written by corpus Json tests run from the repo root.
+/out.json
+/out.ndjson
+/sub/

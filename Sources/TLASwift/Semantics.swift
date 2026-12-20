@@ -4732,6 +4732,12 @@ private func evaluateUnary(
             of: evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables),
             context: "UNION operand"
         )
+        if sets.contains(where: {
+            if case .infiniteSet = $0 { return true }
+            return false
+        }) {
+            return .infiniteSet(.union(sets))
+        }
         var elements: [Value] = []
         for set in sets {
             elements += try setElements(of: set, context: "UNION element")
@@ -5401,7 +5407,12 @@ func isMember(
         case ("Nat", .int(let value)): return value >= 0
         case ("Int", .int): return true
         case ("STRING", .string): return true
-        default: return false
+        case (_, .modelValue): return false
+        default:
+            throw TLAError.evaluation(
+                message: "Attempted to check if the value \(element) "
+                    + "is an element of \(name)"
+            )
         }
     }
     if case .functionCall(let name, let arguments) = setExpression.kind,
@@ -5499,7 +5510,8 @@ func isMember(
     switch setExpression.kind {
     case .identifier, .binary(.union, _, _), .binary(.intersect, _, _),
          .binary(.setMinus, _, _), .binary(.product, _, _),
-         .unary(.subset, _), .functionSet, .recordSet:
+         .unary(.subset, _), .unary(.unionSet, _),
+         .functionSet, .recordSet:
         let setValue = try evaluate(
             setExpression, environment: environment,
             operators: operators, depth: depth, variables: variables

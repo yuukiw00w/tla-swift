@@ -412,7 +412,15 @@ private func runCheckSearch(
                     // was first generated, so it is not rechecked
                     // (a PrintT side effect there is the deviation).
                     if indexByState[successor] == nil {
+                        // The invariant reads the successor's level
+                        // and trace (TLCGet("level") in an invariant
+                        // sees the generated state).
+                        let runtime = TLCRuntime.shared
+                        runtime.level = graph.depths[frontier] + 2
+                        runtime.trace = traceToSuccessor().map(\.state)
+                        runtime.distinctStates = graph.states.count
                         let successorCheck = violatedInvariant(in: successor)
+                        setRuntimeContext(to: frontier)
                         if let crash = successorCheck.crash {
                             return .crashed(Crash(
                                 message: crash,

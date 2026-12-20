@@ -39,13 +39,25 @@ func infiniteSetMembership(
     switch set {
     case .nat:
         if case .int(let value) = element { return value >= 0 }
-        return false
+        if case .modelValue = element { return false }
+        throw TLAError.evaluation(
+            message: "Attempted to check if the value \(element) "
+                + "is an element of Nat"
+        )
     case .int:
         if case .int = element { return true }
-        return false
+        if case .modelValue = element { return false }
+        throw TLAError.evaluation(
+            message: "Attempted to check if the value \(element) "
+                + "is an element of Int"
+        )
     case .string:
         if case .string = element { return true }
-        return false
+        if case .modelValue = element { return false }
+        throw TLAError.evaluation(
+            message: "Attempted to check if the value \(element) "
+                + "is an element of STRING"
+        )
     case .seq(let range):
         if case .string = element {
             throw TLAError.evaluation(
@@ -101,7 +113,16 @@ func infiniteSetMembership(
         }
         return true
     case .union(let parts):
-        for part in parts {
+        // TLC consults an enumerated side before a non-reducible
+        // one, so 1 \in Nat \cup {"a"} fails on the string.
+        let ordered = parts.filter {
+            if case .set = $0 { return true }
+            return false
+        } + parts.filter {
+            if case .set = $0 { return false }
+            return true
+        }
+        for part in ordered {
             if try valueMembership(element, in: part) { return true }
         }
         return false
@@ -122,8 +143,30 @@ func valueMembership(_ element: Value, in set: Value) throws(TLAError) -> Bool {
     if case .infiniteSet(let infinite) = set {
         return try infiniteSetMembership(element, in: infinite)
     }
-    return try setElements(of: set, context: "'\\in' right operand")
-        .contains { valuesEqual($0, element) }
+    for candidate in try setElements(of: set, context: "'\\in' right operand") {
+        // TLC equality between a string and a non-string is an
+        // evaluation failure, not false.
+        let candidateIsString: Bool
+        if case .string = candidate { candidateIsString = true }
+        else if case .enumeration = candidate { candidateIsString = true }
+        else { candidateIsString = false }
+        let elementIsString: Bool
+        if case .string = element { elementIsString = true }
+        else if case .enumeration = element { elementIsString = true }
+        else { elementIsString = false }
+        if candidateIsString != elementIsString,
+           !(candidateIsString && isModelValue(element)),
+           !(elementIsString && isModelValue(candidate)) {
+            throw TLAError.evaluation(
+                message: "Attempted to check equality of string "
+                    + "\(candidateIsString ? candidate : element) "
+                    + "with non-string: "
+                    + "\(candidateIsString ? element : candidate)"
+            )
+        }
+        if valuesEqual(candidate, element) { return true }
+    }
+    return false
 }
 
 /// Inclusion between set values where at least one side is
@@ -200,4 +243,9 @@ func filterMembers(
         }
     }
     return kept
+}
+
+private func isModelValue(_ value: Value) -> Bool {
+    if case .modelValue = value { return true }
+    return false
 }
