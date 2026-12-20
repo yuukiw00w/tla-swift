@@ -23,6 +23,12 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
     case dictionary([DictionaryEntry])
     /// An optional value: `nil`, or the wrapped value.
     case optional(Value?)
+    /// An array, in order. Printed Swift-like: `[1, 2]`; in TLA+ it is a
+    /// sequence, `<<1, 2>>`.
+    case array([Value])
+    /// A set, in canonical order so state equality does not depend on
+    /// insertion order. Printed Swift-like: `[.a, .b]`.
+    case set([Value])
 
     public var description: String {
         switch self {
@@ -36,6 +42,8 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
             return "[\(body)]"
         case .optional(let wrapped):
             return wrapped.map { "\($0)" } ?? "nil"
+        case .array(let elements), .set(let elements):
+            return "[\(elements.map { "\($0)" }.joined(separator: ", "))]"
         }
     }
 }
@@ -81,6 +89,28 @@ public struct Violation: Equatable, Sendable {
     }
 }
 
+/// A trap during checking: an out-of-bounds subscript, `removeFirst()`
+/// on an empty array, integer overflow. As in tla-ts, where an
+/// engine-raised error fails the run, a crash is a check failure with
+/// the trace that reaches it -- never a silently disabled action. The
+/// last trace step is the crashing call, with the state it crashed in.
+public struct Crash: Equatable, Sendable {
+    public let message: String
+    public let trace: [TraceStep]
+    public let exploredStates: Int
+
+    public init(message: String, trace: [TraceStep], exploredStates: Int) {
+        self.message = message
+        self.trace = trace
+        self.exploredStates = exploredStates
+    }
+
+    /// The action names that lead to the crash, crashing call last.
+    public var actions: [String] {
+        trace.compactMap(\.action)
+    }
+}
+
 /// The outcome of a model check.
 ///
 /// Unlike tla-ts (which reimplements TLC and explores the whole reachable
@@ -91,6 +121,7 @@ public struct Violation: Equatable, Sendable {
 /// reachable state was explored, so the invariants hold for this model.
 public enum CheckResult: Equatable, Sendable {
     case violated(Violation)
+    case crashed(Crash)
     case noViolationWithinBound(exploredStates: Int, bound: Int)
     case noViolationExhausted(exploredStates: Int)
 
@@ -99,9 +130,15 @@ public enum CheckResult: Equatable, Sendable {
         return false
     }
 
+    public var isCrash: Bool {
+        if case .crashed = self { return true }
+        return false
+    }
+
     public var exploredStates: Int {
         switch self {
         case .violated(let violation): return violation.exploredStates
+        case .crashed(let crash): return crash.exploredStates
         case .noViolationWithinBound(let exploredStates, _): return exploredStates
         case .noViolationExhausted(let exploredStates): return exploredStates
         }

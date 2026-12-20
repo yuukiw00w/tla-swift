@@ -82,23 +82,33 @@ struct Parser {
         return try parseType()
     }
 
-    /// `Int`, `Account`, `Int?`, `[Account: Int]`, `Optional<Int>`.
+    /// `Int`, `Account`, `Int?`, `[Account: Int]`, `[Int]`,
+    /// `Set<Account>`, `Optional<Int>`.
     private mutating func parseType() throws(TLAError) -> TypeAnnotation {
         let base: TypeAnnotation
         if isSymbol("[") {
             index += 1
-            let key = try parseType()
-            try expectSymbol(":")
-            let value = try parseType()
-            try expectSymbol("]")
-            base = .dictionary(key: key, value: value)
+            let first = try parseType()
+            if isSymbol(":") {
+                index += 1
+                let value = try parseType()
+                try expectSymbol("]")
+                base = .dictionary(key: first, value: value)
+            } else {
+                try expectSymbol("]")
+                base = .array(element: first)
+            }
         } else {
             let (name, _) = try expectIdentifier(what: "a type name")
-            if name == "Optional", isSymbol("<") {
+            if isSymbol("<"), ["Optional", "Array", "Set"].contains(name) {
                 index += 1
                 let wrapped = try parseType()
                 try expectSymbol(">")
-                base = .optional(wrapped)
+                switch name {
+                case "Optional": base = .optional(wrapped)
+                case "Array": base = .array(element: wrapped)
+                default: base = .set(element: wrapped)
+                }
             } else {
                 base = .named(name)
             }
@@ -629,11 +639,26 @@ struct Parser {
             return Expr(.literal(.bool(false)), line: token.line)
         case .identifier(let name):
             if isSymbol(".") {
-                index += 1
-                let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
-                return try parsePostfix(
-                    Expr(.memberAccess(typeName: name, caseName: caseName), line: token.line)
-                )
+                // `Account.alice` is an enum case; `queue.count`,
+                // `queue.append(x)` are members of a value. The member
+                // names and call shape decide, since the parser does not
+                // know which identifiers are enum types.
+                let memberName: String?
+                if case .identifier(let candidate) = peek(1).kind {
+                    memberName = candidate
+                } else {
+                    memberName = nil
+                }
+                let isValueMember = memberName.map {
+                    ["count", "isEmpty", "first"].contains($0)
+                } ?? false
+                if !isValueMember, !isSymbol("(", at: 2) {
+                    index += 1
+                    let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
+                    return try parsePostfix(
+                        Expr(.memberAccess(typeName: name, caseName: caseName), line: token.line)
+                    )
+                }
             }
             return try parsePostfix(Expr(.identifier(name), line: token.line))
         case .symbol("."):
@@ -644,7 +669,7 @@ struct Parser {
             try expectSymbol(")")
             return try parsePostfix(expression)
         case .symbol("["):
-            return try parseDictionaryLiteral(line: token.line)
+            return try parseBracketLiteral(line: token.line)
         default:
             throw TLAError.parse(
                 line: token.line,
@@ -653,7 +678,8 @@ struct Parser {
         }
     }
 
-    /// Subscript reads after a primary: `balances[from]`. A postfix `!`
+    /// Subscript reads and collection members after a primary:
+    /// `balances[from]`, `queue.count`, `seen.contains(x)`. A postfix `!`
     /// is force unwrap, which a model must not do (it would crash).
     private mutating func parsePostfix(_ base: Expr) throws(TLAError) -> Expr {
         var result = base
@@ -664,6 +690,28 @@ struct Parser {
                 let key = try parseExpression()
                 try expectSymbol("]")
                 result = Expr(.index(base: result, key: key), line: line)
+            } else if isSymbol(".") {
+                let line = current.line
+                index += 1
+                let (member, _) = try expectIdentifier(what: "a member name after '.'")
+                if isSymbol("(") {
+                    index += 1
+                    var arguments: [Expr] = []
+                    if !isSymbol(")") {
+                        arguments.append(try parseExpression())
+                        while isSymbol(",") {
+                            index += 1
+                            arguments.append(try parseExpression())
+                        }
+                    }
+                    try expectSymbol(")")
+                    result = Expr(
+                        .call(base: result, method: member, arguments: arguments),
+                        line: line
+                    )
+                } else {
+                    result = Expr(.member(base: result, name: member), line: line)
+                }
             } else if isSymbol("!") {
                 throw TLAError.parse(
                     line: current.line,
@@ -676,35 +724,44 @@ struct Parser {
         }
     }
 
-    /// `[.alice: 2, .bob: 2]`, `["alice": 2]`, or `[:]` for empty.
-    /// Array literals are not supported yet and fail here clearly.
-    private mutating func parseDictionaryLiteral(line: Int) throws(TLAError) -> Expr {
+    /// `[.alice: 2, .bob: 2]` / `[:]` (dictionary) or `[1, 2]` / `[]`
+    /// (array; also a set literal where a set is expected).
+    private mutating func parseBracketLiteral(line: Int) throws(TLAError) -> Expr {
         if isSymbol(":") {
             index += 1
             try expectSymbol("]")
             return Expr(.dictionaryLiteral([]), line: line)
         }
-        var entries: [DictionaryLiteralEntry] = []
-        while true {
-            let key = try parseExpression()
-            guard isSymbol(":") else {
-                throw TLAError.parse(
-                    line: current.line,
-                    message: "array literals are not supported yet; "
-                        + "only dictionary literals like [.alice: 2] are"
-                )
-            }
+        if isSymbol("]") {
             index += 1
-            let value = try parseExpression()
-            entries.append(DictionaryLiteralEntry(key: key, value: value))
-            if isSymbol(",") {
-                index += 1
-                if isSymbol("]") { break }
-            } else {
-                break
+            return try parsePostfix(Expr(.arrayLiteral([]), line: line))
+        }
+        let first = try parseExpression()
+        if isSymbol(":") {
+            var entries: [DictionaryLiteralEntry] = []
+            var key = first
+            while true {
+                try expectSymbol(":")
+                let value = try parseExpression()
+                entries.append(DictionaryLiteralEntry(key: key, value: value))
+                if isSymbol(",") {
+                    index += 1
+                    if isSymbol("]") { break }
+                    key = try parseExpression()
+                } else {
+                    break
+                }
             }
+            try expectSymbol("]")
+            return try parsePostfix(Expr(.dictionaryLiteral(entries), line: line))
+        }
+        var elements = [first]
+        while isSymbol(",") {
+            index += 1
+            if isSymbol("]") { break }
+            elements.append(try parseExpression())
         }
         try expectSymbol("]")
-        return try parsePostfix(Expr(.dictionaryLiteral(entries), line: line))
+        return try parsePostfix(Expr(.arrayLiteral(elements), line: line))
     }
 }

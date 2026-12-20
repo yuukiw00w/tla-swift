@@ -62,7 +62,7 @@ private func definition(name: String, conjuncts: [String], empty: String) -> Str
 private func nextDisjunct(_ action: AnalyzedAction) -> String {
     guard !action.parameters.isEmpty else { return action.name }
     let binders = action.parameters
-        .map { "\($0.name) \\in \($0.type.tlaDomain)" }
+        .map { "\($0.name) \\in \($0.type.tlaDomain(binder: $0.name))" }
         .joined(separator: ", ")
     let arguments = action.parameters.map(\.name).joined(separator: ", ")
     return "\\E \(binders) : \(action.name)(\(arguments))"
@@ -141,6 +141,10 @@ private func print(
             })
         case .optional(let wrapped):
             return wrapped.map(tlaLiteralValue) ?? "Null"
+        case .array(let elements):
+            return "<<\(elements.map(tlaLiteralValue).joined(separator: ", "))>>"
+        case .set(let elements):
+            return "{\(elements.map(tlaLiteralValue).joined(separator: ", "))}"
         }
     case .memberAccess(_, let caseName):
         // Resolved to a literal during analysis; this is only a fallback.
@@ -154,8 +158,75 @@ private func print(
                 valueText: print(entry.value, types: types, parentPrecedence: 0, isRightChild: false)
             )
         })
+    case .arrayLiteral(let elements):
+        let body = elements
+            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false) }
+            .joined(separator: ", ")
+        return "<<\(body)>>"
+    case .setLiteral(let elements):
+        let body = elements
+            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false) }
+            .joined(separator: ", ")
+        return "{\(body)}"
+    case .member(let base, let name):
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        let baseType = inferredType(of: base, types: types)
+        switch (name, baseType) {
+        case ("count", .array):
+            return "Len(\(baseText))"
+        case ("count", .set):
+            return "Cardinality(\(baseText))"
+        case ("isEmpty", .array):
+            let text = "\(baseText) = <<>>"
+            return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
+        case ("isEmpty", .set):
+            let text = "\(baseText) = {}"
+            return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
+        case ("first", .array):
+            let text = "IF Len(\(baseText)) = 0 THEN Null ELSE Head(\(baseText))"
+            return parentPrecedence > 0 ? "(\(text))" : text
+        default:
+            return baseText
+        }
+    case .call(let base, _, let arguments):
+        // Only contains reaches code generation; mutating calls were
+        // lowered to assignments during analysis.
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        let argumentText = arguments.first.map {
+            print($0, types: types, parentPrecedence: 0, isRightChild: false)
+        } ?? ""
+        if case .array = inferredType(of: base, types: types) {
+            let text = "\\E index \\in DOMAIN \(baseText) : \(baseText)[index] = \(argumentText)"
+            return parentPrecedence > 0 ? "(\(text))" : text
+        }
+        let text = "\(argumentText) \\in \(baseText)"
+        return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
+    case .append(let base, let element):
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false)
+        return "Append(\(baseText), \(elementText))"
+    case .tail(let base):
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+        return "Tail(\(baseText))"
+    case .arrayUpdate(let base, let index, let value):
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false)
+        return "[\(baseText) EXCEPT ![\(tlaArrayIndex(index, types: types))] = \(valueText)]"
+    case .setInsert(let base, let element):
+        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false)
+        let text = "\(baseText) \\cup {\(elementText)}"
+        return parentPrecedence > 5 ? "(\(text))" : text
+    case .setRemove(let base, let element):
+        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false)
+        let text = "\(baseText) \\ {\(elementText)}"
+        return parentPrecedence > 5 ? "(\(text))" : text
     case .index(let base, let key):
         let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false)
+        if case .array = inferredType(of: base, types: types) {
+            return "\(baseText)[\(tlaArrayIndex(key, types: types))]"
+        }
         let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false)
         return "\(baseText)[\(keyText)]"
     case .dictionaryUpdate(let base, let key, let value):
@@ -169,6 +240,12 @@ private func print(
         let text = "IF \(leftText) = Null THEN \(rightText) ELSE \(leftText)"
         return parentPrecedence > 0 ? "(\(text))" : text
     case .unwrap(let inner):
+        // An unwrapped `queue.first` is just Head(queue): the binding
+        // path already guards non-emptiness.
+        if case .member(let base, "first") = inner.kind {
+            let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false)
+            return "Head(\(baseText))"
+        }
         return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild)
     case .identifier(let name):
         return name
@@ -269,6 +346,14 @@ private func tlaDictionaryLiteral(_ entries: [(key: Value?, valueText: String)])
     return "[key \\in {\(keyTexts.joined(separator: ", "))} |-> CASE \(cases)]"
 }
 
+/// A Swift 0-based array index as a TLA+ 1-based sequence index.
+private func tlaArrayIndex(_ index: Expr, types: [String: ValueType]) -> String {
+    if case .literal(.int(let value)) = index.kind {
+        return String(value + 1)
+    }
+    return "\(print(index, types: types, parentPrecedence: 5, isRightChild: false)) + 1"
+}
+
 private func isTLAIdentifier(_ name: String) -> Bool {
     guard let first = name.first, first.isLetter || first == "_" else { return false }
     return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
@@ -281,12 +366,55 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
         switch type {
         case .optional: return true
         case .dictionary(_, let value, _): return typeUsesNull(value)
+        case .array(let element), .set(let element): return typeUsesNull(element)
         case .int, .bool, .string, .enumeration: return false
         }
     }
     if model.variableTypes.values.contains(where: typeUsesNull) { return true }
     if model.constantTypes.values.contains(where: typeUsesNull) { return true }
-    return model.actions.contains { action in
+    if model.actions.contains(where: { action in
         action.parameters.contains { typeUsesNull($0.type) }
+    }) {
+        return true
+    }
+    // `queue.first` prints Null even when no optional is declared.
+    func expressionUsesNull(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .nilLiteral, .member(_, "first"):
+            return true
+        case .literal(let value):
+            if case .optional(nil) = value { return true }
+            return false
+        case .identifier, .memberAccess, .member:
+            return false
+        case .unary(_, let inner), .unwrap(let inner), .tail(let inner):
+            return expressionUsesNull(inner)
+        case .binary(_, let left, let right), .coalesce(let left, let right):
+            return expressionUsesNull(left) || expressionUsesNull(right)
+        case .dictionaryLiteral(let entries):
+            return entries.contains {
+                expressionUsesNull($0.key) || expressionUsesNull($0.value)
+            }
+        case .arrayLiteral(let elements), .setLiteral(let elements):
+            return elements.contains(where: expressionUsesNull)
+        case .index(let base, let key), .append(let base, let key),
+             .setInsert(let base, let key), .setRemove(let base, let key):
+            return expressionUsesNull(base) || expressionUsesNull(key)
+        case .dictionaryUpdate(let base, let key, let value),
+             .arrayUpdate(let base, let key, let value):
+            return expressionUsesNull(base) || expressionUsesNull(key)
+                || expressionUsesNull(value)
+        case .call(let base, _, let arguments):
+            return expressionUsesNull(base) || arguments.contains(where: expressionUsesNull)
+        }
+    }
+    if model.variables.contains(where: { expressionUsesNull($0.initial) }) { return true }
+    if model.constants.contains(where: { expressionUsesNull($0.value) }) { return true }
+    if model.invariants.contains(where: { expressionUsesNull($0.expression) }) { return true }
+    return model.actions.contains { action in
+        action.paths.contains { path in
+            path.guards.contains(where: expressionUsesNull)
+                || path.assignments.contains { expressionUsesNull($0.value) }
+        }
     }
 }

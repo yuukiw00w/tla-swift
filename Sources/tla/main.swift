@@ -18,7 +18,8 @@ options:
 
 exit codes:
   0  no violation (state space exhausted, or none within the bound)
-  1  an invariant is violated; a counterexample trace is printed
+  1  an invariant is violated or the model crashes (a trap such as an
+     out-of-bounds subscript); a counterexample trace is printed
   2  usage, file, parse, or semantic error
 """
 
@@ -93,6 +94,17 @@ case .violated(let violation):
         + "(explored \(violation.exploredStates) states)")
     print("Counterexample trace:")
     for step in violation.trace {
+        let state = step.state.isEmpty
+            ? "(no state)"
+            : step.state.map { "\($0.name) = \($0.value)" }.joined(separator: ", ")
+        print("  \(step.action ?? "Init"): \(state)")
+    }
+    exit(1)
+case .crashed(let crash):
+    print("Check: model crashed: \(crash.message) "
+        + "(explored \(crash.exploredStates) states)")
+    print("Trace to the crash:")
+    for step in crash.trace {
         let state = step.state.isEmpty
             ? "(no state)"
             : step.state.map { "\($0.name) = \($0.value)" }.joined(separator: ", ")

@@ -12,6 +12,12 @@ indirect enum ValueType: Equatable, Sendable {
     case dictionary(key: ValueType, value: ValueType, keys: [Value])
     /// `Int?` and friends: nil plus the wrapped type's values.
     case optional(ValueType)
+    /// `[Int]`: a TLA+ sequence. A parameter ranges over every array up
+    /// to 3 long, the tla-ts bound for `T[]`.
+    case array(element: ValueType)
+    /// `Set<Account>`: a TLA+ set. A parameter ranges over every subset
+    /// when the element domain is small enough.
+    case set(element: ValueType)
 
     var swiftName: String {
         switch self {
@@ -22,6 +28,8 @@ indirect enum ValueType: Equatable, Sendable {
         case .dictionary(let key, let value, _):
             return "[\(key.swiftName): \(value.swiftName)]"
         case .optional(let wrapped): return "\(wrapped.swiftName)?"
+        case .array(let element): return "[\(element.swiftName)]"
+        case .set(let element): return "Set<\(element.swiftName)>"
         }
     }
 
@@ -42,11 +50,52 @@ indirect enum ValueType: Equatable, Sendable {
         case .optional(let wrapped):
             // As in tla-ts, a union with null adds null (first).
             return [.optional(nil)] + wrapped.domain.map { .optional($0) }
+        case .array(let element):
+            // Every array up to 3 long, by length then element order:
+            // 15 for [Bool], 400 for [Int], as in tla-ts.
+            let values = element.domain
+            var arrays: [Value] = [.array([])]
+            var lengthOne: [[Value]] = [[]]
+            for _ in 1...3 {
+                lengthOne = lengthOne.flatMap { prefix in values.map { prefix + [$0] } }
+                arrays.append(contentsOf: lengthOne.map(Value.array))
+            }
+            return arrays
+        case .set(let element):
+            // Every subset, in element-domain order. Analysis rejects a
+            // set parameter whose subsets would explode.
+            let values = element.domain
+            var subsets: [[Value]] = [[]]
+            for value in values {
+                subsets += subsets.map { $0 + [value] }
+            }
+            return subsets.map { .set(canonicalSetElements($0)) }
         }
     }
 
-    /// The domain as a TLA+ set, for the `\E` in `Next`.
-    var tlaDomain: String {
+    /// How many values a parameter of this type ranges over, without
+    /// building them. Capped above the argument-combination limit.
+    var domainCount: Int {
+        switch self {
+        case .int: return 7
+        case .bool: return 2
+        case .string: return 3
+        case .enumeration(_, let cases): return cases.count
+        case .dictionary: return 0
+        case .optional(let wrapped): return wrapped.domainCount + 1
+        case .array(let element):
+            let count = element.domainCount
+            return 1 + count + count * count + count * count * count
+        case .set(let element):
+            let count = element.domainCount
+            return count >= 31 ? Int.max : 1 << count
+        }
+    }
+
+    /// The domain as a TLA+ set, for the `\E` in `Next`. `binder` names
+    /// the length variable an array domain needs, uniquified per
+    /// parameter as tla-ts uniquifies its frame binders (`length_3`).
+    func tlaDomain(binder: String) -> String {
         switch self {
         case .int: return "-3..3"
         case .bool: return "BOOLEAN"
@@ -65,9 +114,17 @@ indirect enum ValueType: Equatable, Sendable {
             case .enumeration(_, let cases):
                 let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
                 return "{Null, " + quoted + "}"
-            case .dictionary, .optional:
+            case .dictionary, .optional, .array, .set:
                 return "{Null}"
             }
+        case .array(let element):
+            // The tla-ts frame shape for T[].
+            return "UNION {[1..length_\(binder) -> (\(element.tlaDomain(binder: binder)))]"
+                + " : length_\(binder) \\in 0..3}"
+        case .set(let element):
+            let domain = element.tlaDomain(binder: binder)
+            let needsParentheses = domain.hasPrefix("-") || domain.contains("\\cup")
+            return needsParentheses ? "SUBSET (\(domain))" : "SUBSET \(domain)"
         }
     }
 
@@ -143,6 +200,29 @@ struct Expr: Equatable, Sendable {
         /// The unwrapped value bound by `if let` / `guard let`; built by
         /// analysis, not written in source.
         case unwrap(Expr)
+        /// `[1, 2]`; an empty literal's element type comes from context.
+        case arrayLiteral([Expr])
+        /// `[.a, .b]` where a set is expected; built by analysis from an
+        /// array literal, since Swift spells set literals the same way.
+        case setLiteral([Expr])
+        /// `queue.count`, `queue.isEmpty`, `queue.first`,
+        /// `seen.count`, `seen.isEmpty`.
+        case member(base: Expr, name: String)
+        /// `seen.contains(x)` / `queue.contains(x)` in an expression, and
+        /// the mutating `append` / `insert` / `remove` / `removeFirst`
+        /// as a statement (lowered by analysis, never evaluated).
+        case call(base: Expr, method: String, arguments: [Expr])
+        /// `Append(queue, item)`, built by analysis from `append`.
+        case append(base: Expr, element: Expr)
+        /// `Tail(queue)`, built by analysis from `removeFirst()`.
+        case tail(base: Expr)
+        /// `[queue EXCEPT ![index + 1] = value]`, built by analysis from
+        /// a subscript assignment; not written in source.
+        case arrayUpdate(base: Expr, index: Expr, value: Expr)
+        /// `seen \cup {x}`, built by analysis from `insert`.
+        case setInsert(base: Expr, element: Expr)
+        /// `seen \ {x}`, built by analysis from `remove`.
+        case setRemove(base: Expr, element: Expr)
     }
 
     let kind: Kind
@@ -197,6 +277,8 @@ indirect enum TypeAnnotation: Equatable, Sendable {
     case named(String)
     case dictionary(key: TypeAnnotation, value: TypeAnnotation)
     case optional(TypeAnnotation)
+    case array(element: TypeAnnotation)
+    case set(element: TypeAnnotation)
 }
 
 struct VariableDecl: Equatable, Sendable {
@@ -245,4 +327,31 @@ struct Model: Equatable, Sendable {
     var variables: [VariableDecl] = []
     var constants: [ConstantDecl] = []
     var functions: [FunctionDecl] = []
+}
+
+/// A set's elements deduplicated and in canonical order, so two states
+/// that differ only in insertion order are the same state.
+func canonicalSetElements(_ elements: [Value]) -> [Value] {
+    var unique: [Value] = []
+    for element in elements where !unique.contains(element) {
+        unique.append(element)
+    }
+    return unique.sorted { setElementSortKey($0) < setElementSortKey($1) }
+}
+
+private func setElementSortKey(_ value: Value) -> String {
+    switch value {
+    case .bool(let bool): return "0\(bool ? 1 : 0)"
+    case .int(let int):
+        // Sign bucket plus zero-padded magnitude, so numeric order
+        // survives string comparison.
+        let magnitude = String(int.magnitude)
+        let padded = String(repeating: "0", count: max(0, 20 - magnitude.count)) + magnitude
+        return int < 0 ? "10" + padded.map { String(9 - Int(String($0))!) }.joined()
+            : "11" + padded
+    case .string(let string): return "2\(string)"
+    case .enumeration(let typeName, let caseName): return "3\(typeName).\(caseName)"
+    case .optional(let wrapped): return wrapped.map { "4" + setElementSortKey($0) } ?? "4"
+    case .dictionary, .array, .set: return "5\(value)"
+    }
 }

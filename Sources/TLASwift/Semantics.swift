@@ -299,10 +299,32 @@ private func analyzeAction(
                     + "the domain would be every combination of values"
             )
         }
+        if case .set = type, type.domainCount > 1024 {
+            throw TLAError.semantic(
+                line: parameter.line,
+                message: "a \(type.swiftName) parameter would range over "
+                    + "\(type.domainCount) subsets; narrow the element type "
+                    + "(at most 1024 subsets are enumerated)"
+            )
+        }
         parameterTypes[parameter.name] = type
         analyzedParameters.append(AnalyzedParameter(
             label: parameter.label, name: parameter.name, type: type, line: parameter.line
         ))
+    }
+    // tla-ts skips a function whose parameters make more than 1,000,000
+    // argument lists and reports the skip; until that report exists,
+    // refuse clearly instead of enumerating forever.
+    var combinations = 1
+    for parameter in analyzedParameters {
+        combinations *= parameter.type.domainCount
+        if combinations > 1_000_000 {
+            throw TLAError.semantic(
+                line: function.line,
+                message: "action '\(function.name)' would be called with more than "
+                    + "1,000,000 argument combinations; narrow a parameter type"
+            )
+        }
     }
     let context = AnalysisContext(
         variableNames: variableNames,
@@ -390,12 +412,30 @@ private func expand(
         if context.parameterNames.contains(name) {
             throw TLAError.semantic(line: statement.line, message: "cannot assign to parameter '\(name)'")
         }
-        guard context.variableNames.contains(name),
-              case .dictionary(let keyType, let valueType, _) = types[name] else {
+        guard context.variableNames.contains(name) else {
             throw TLAError.semantic(
                 line: statement.line,
-                message: "'\(name)' is not a dictionary state variable; "
-                    + "declare it like 'var \(name): [Account: Int] = [...]'"
+                message: "cannot assign to undeclared name '\(name)'; declare it with 'var' at top level"
+            )
+        }
+        let keyType: ValueType
+        let valueType: ValueType
+        let isArray: Bool
+        switch types[name] {
+        case .dictionary(let dictionaryKey, let dictionaryValue, _):
+            keyType = dictionaryKey
+            valueType = dictionaryValue
+            isArray = false
+        case .array(let element):
+            keyType = .int
+            valueType = element
+            isArray = true
+        default:
+            throw TLAError.semantic(
+                line: statement.line,
+                message: "'\(name)' is not a dictionary or array state variable; "
+                    + "declare it like 'var \(name): [Account: Int] = [...]' "
+                    + "or 'var \(name): [Int] = []'"
             )
         }
         let substitutedKey = try resolveEnumLiterals(
@@ -431,10 +471,15 @@ private func expand(
         let base = substituting(
             Expr(.identifier(name), line: statement.line), assignments: path.substitutions
         )
-        let update = Expr(
-            .dictionaryUpdate(base: base, key: substitutedKey, value: substitutedValue),
-            line: statement.line
-        )
+        let update = isArray
+            ? Expr(
+                .arrayUpdate(base: base, index: substitutedKey, value: substitutedValue),
+                line: statement.line
+            )
+            : Expr(
+                .dictionaryUpdate(base: base, key: substitutedKey, value: substitutedValue),
+                line: statement.line
+            )
         var result = path
         if let existing = result.assignments.firstIndex(where: { $0.name == name }) {
             result.assignments[existing] = (name: name, value: update)
@@ -549,14 +594,120 @@ private func expand(
                 + "actions return nothing (invariants return their Bool expression)"
         )
     case .expression(let expression):
-        let resolved = try resolveEnumLiterals(expression, expected: nil, types: types, enums: enums)
-        _ = try inferType(of: resolved, types: types, enums: enums)
-        throw TLAError.semantic(
-            line: statement.line,
-            message: "expression statements in actions are not supported; "
-                + "assign to a state variable instead"
+        return try expandMutatingCall(
+            expression, into: path, line: statement.line, context: context
         )
     }
+}
+
+/// A mutating collection call as a statement: `queue.append(x)`,
+/// `queue.removeFirst()`, `seen.insert(x)`, `seen.remove(x)`. Each
+/// lowers to an assignment of the updated collection, referring to the
+/// pre-state like every other assignment. The return values of
+/// `removeFirst()` / `remove(_:)` are not supported; read
+/// `queue.first` / `seen.contains(x)` first.
+private func expandMutatingCall(
+    _ expression: Expr,
+    into path: ActionPath,
+    line: Int,
+    context: AnalysisContext
+) throws(TLAError) -> [ActionPath] {
+    let types = context.types.merging(path.localTypes) { _, local in local }
+    guard case .call(let base, let method, let arguments) = expression.kind,
+          ["append", "removeFirst", "insert", "remove"].contains(method) else {
+        let resolved = try resolveEnumLiterals(
+            expression, expected: nil, types: types, enums: context.enums
+        )
+        _ = try inferType(of: resolved, types: types, enums: context.enums)
+        throw TLAError.semantic(
+            line: line,
+            message: "expression statements in actions are not supported; "
+                + "assign to a state variable, or call append / removeFirst / "
+                + "insert / remove on one"
+        )
+    }
+    guard case .identifier(let name) = base.kind else {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(method)' must be called on a state variable directly"
+        )
+    }
+    if context.constantNames.contains(name) {
+        throw TLAError.semantic(line: line, message: "cannot mutate constant '\(name)'")
+    }
+    if context.parameterNames.contains(name) {
+        throw TLAError.semantic(line: line, message: "cannot mutate parameter '\(name)'")
+    }
+    guard context.variableNames.contains(name), let variableType = types[name] else {
+        throw TLAError.semantic(
+            line: line,
+            message: "cannot mutate undeclared name '\(name)'; declare it with 'var' at top level"
+        )
+    }
+    let elementType: ValueType
+    switch (method, variableType) {
+    case ("append", .array(let element)), ("removeFirst", .array(let element)),
+         ("insert", .set(let element)), ("remove", .set(let element)):
+        elementType = element
+    case ("append", _), ("removeFirst", _):
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(method)' requires an array, but '\(name)' is \(variableType.swiftName)"
+        )
+    default:
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(method)' requires a set, but '\(name)' is \(variableType.swiftName)"
+        )
+    }
+    let expectedArguments = method == "removeFirst" ? 0 : 1
+    guard arguments.count == expectedArguments else {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(method)' takes \(expectedArguments) argument(s), "
+                + "found \(arguments.count)"
+        )
+    }
+    var resolvedArgument: Expr?
+    if let argument = arguments.first {
+        let substituted = try resolveEnumLiterals(
+            substituting(argument, assignments: path.substitutions),
+            expected: elementType, types: types, enums: context.enums
+        )
+        let argumentType = try inferType(of: substituted, types: types, enums: context.enums)
+        if let argumentType, !assignmentCompatible(expected: elementType, actual: argumentType) {
+            throw TLAError.semantic(
+                line: line,
+                message: "'\(method)' argument is \(argumentType.swiftName) "
+                    + "but '\(name)' holds \(elementType.swiftName)"
+            )
+        }
+        resolvedArgument = substituted
+    }
+    if path.terminated {
+        return [path]
+    }
+    let currentValue = substituting(
+        Expr(.identifier(name), line: line), assignments: path.substitutions
+    )
+    let updated: Expr
+    switch method {
+    case "append":
+        updated = Expr(.append(base: currentValue, element: resolvedArgument!), line: line)
+    case "removeFirst":
+        updated = Expr(.tail(base: currentValue), line: line)
+    case "insert":
+        updated = Expr(.setInsert(base: currentValue, element: resolvedArgument!), line: line)
+    default:
+        updated = Expr(.setRemove(base: currentValue, element: resolvedArgument!), line: line)
+    }
+    var result = path
+    if let existing = result.assignments.firstIndex(where: { $0.name == name }) {
+        result.assignments[existing] = (name: name, value: updated)
+    } else {
+        result.assignments.append((name: name, value: updated))
+    }
+    return [result]
 }
 
 func isOptional(_ type: ValueType) -> Bool {
@@ -702,7 +853,7 @@ private func expandSwitch(
                 message: "switch over \(subjectType.swiftName) is not exhaustive; "
                     + "add a 'default' case"
             )
-        case .dictionary, .optional:
+        case .dictionary, .optional, .array, .set:
             throw TLAError.semantic(
                 line: line,
                 message: "switch over \(subjectType.swiftName) is not supported yet; "
@@ -745,7 +896,9 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
         }
         return value
     case .memberAccess, .unary, .binary, .dictionaryLiteral, .index,
-         .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap:
+         .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap,
+         .arrayLiteral, .setLiteral, .member, .call, .append, .tail,
+         .arrayUpdate, .setInsert, .setRemove:
         throw TLAError.semantic(
             line: pattern.line,
             message: "switch patterns must be literals, enum cases, or constants"
@@ -803,6 +956,65 @@ func substituting(_ expression: Expr, assignments: [(name: String, value: Expr)]
         )
     case .unwrap(let inner):
         return Expr(.unwrap(substituting(inner, assignments: assignments)), line: expression.line)
+    case .arrayLiteral(let elements):
+        return Expr(
+            .arrayLiteral(elements.map { substituting($0, assignments: assignments) }),
+            line: expression.line
+        )
+    case .setLiteral(let elements):
+        return Expr(
+            .setLiteral(elements.map { substituting($0, assignments: assignments) }),
+            line: expression.line
+        )
+    case .member(let base, let name):
+        return Expr(
+            .member(base: substituting(base, assignments: assignments), name: name),
+            line: expression.line
+        )
+    case .call(let base, let method, let arguments):
+        return Expr(
+            .call(
+                base: substituting(base, assignments: assignments),
+                method: method,
+                arguments: arguments.map { substituting($0, assignments: assignments) }
+            ),
+            line: expression.line
+        )
+    case .append(let base, let element):
+        return Expr(
+            .append(
+                base: substituting(base, assignments: assignments),
+                element: substituting(element, assignments: assignments)
+            ),
+            line: expression.line
+        )
+    case .tail(let base):
+        return Expr(.tail(base: substituting(base, assignments: assignments)), line: expression.line)
+    case .arrayUpdate(let base, let index, let value):
+        return Expr(
+            .arrayUpdate(
+                base: substituting(base, assignments: assignments),
+                index: substituting(index, assignments: assignments),
+                value: substituting(value, assignments: assignments)
+            ),
+            line: expression.line
+        )
+    case .setInsert(let base, let element):
+        return Expr(
+            .setInsert(
+                base: substituting(base, assignments: assignments),
+                element: substituting(element, assignments: assignments)
+            ),
+            line: expression.line
+        )
+    case .setRemove(let base, let element):
+        return Expr(
+            .setRemove(
+                base: substituting(base, assignments: assignments),
+                element: substituting(element, assignments: assignments)
+            ),
+            line: expression.line
+        )
     case .identifier(let name):
         if let assignment = assignments.first(where: { $0.name == name }) {
             return assignment.value
@@ -851,6 +1063,10 @@ func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
         )
     case .optional(let wrapped):
         return .optional(wrapped.map { valueType(of: $0, enums: enums) } ?? .int)
+    case .array(let elements):
+        return .array(element: elements.first.map { valueType(of: $0, enums: enums) } ?? .int)
+    case .set(let elements):
+        return .set(element: elements.first.map { valueType(of: $0, enums: enums) } ?? .int)
     }
 }
 
@@ -881,6 +1097,14 @@ func assignmentCompatible(expected: ValueType, actual: ValueType) -> Bool {
     if case .optional(let wrapped) = expected {
         return assignmentCompatible(expected: wrapped, actual: actual)
     }
+    if case .array(let expectedElement) = expected,
+       case .array(let actualElement) = actual {
+        return assignmentCompatible(expected: expectedElement, actual: actualElement)
+    }
+    if case .set(let expectedElement) = expected,
+       case .set(let actualElement) = actual {
+        return assignmentCompatible(expected: expectedElement, actual: actualElement)
+    }
     return false
 }
 
@@ -895,6 +1119,22 @@ func equalityCompatible(_ left: ValueType, _ right: ValueType) -> Bool {
     if case .dictionary(let leftKey, let leftValue, _) = left,
        case .dictionary(let rightKey, let rightValue, _) = right {
         return leftKey == rightKey && equalityCompatible(leftValue, rightValue)
+    }
+    if case .array(let leftElement) = left, case .array(let rightElement) = right {
+        return equalityCompatible(leftElement, rightElement)
+    }
+    if case .set(let leftElement) = left, case .set(let rightElement) = right {
+        return equalityCompatible(leftElement, rightElement)
+    }
+    // An array literal compares against a set variable: Swift spells
+    // set literals as array literals, so `[.a, .b] == seen` is a set
+    // comparison. Analysis rewrites the literal where it can; this
+    // covers the cases where the expected type was not yet known.
+    if case .set(let leftElement) = left, case .array(let rightElement) = right {
+        return equalityCompatible(leftElement, rightElement)
+    }
+    if case .array(let leftElement) = left, case .set(let rightElement) = right {
+        return equalityCompatible(leftElement, rightElement)
     }
     return false
 }
@@ -1010,16 +1250,39 @@ func resolveAnnotation(
             throw TLAError.semantic(
                 line: line, message: "optional dictionaries are not supported yet"
             )
+        case .array, .set:
+            throw TLAError.semantic(
+                line: line, message: "optional collections are not supported yet"
+            )
         case .int, .bool, .string, .enumeration:
             return .optional(wrappedType)
         }
+    case .array(let element), .set(let element):
+        let elementType = try resolveAnnotation(element, line: line, enums: enums)
+        switch elementType {
+        case .dictionary, .array, .set:
+            throw TLAError.semantic(
+                line: line,
+                message: "nested collections are not supported yet; "
+                    + "elements must be Int, Bool, String, an enum, or an optional of those"
+            )
+        case .int, .bool, .string, .enumeration, .optional:
+            break
+        }
+        if case .array = annotation {
+            return .array(element: elementType)
+        }
+        return .set(element: elementType)
     case .dictionary(let key, let value):
         let keyType = try resolveAnnotation(key, line: line, enums: enums)
         let valueType = try resolveAnnotation(value, line: line, enums: enums)
-        if case .dictionary = valueType {
+        switch valueType {
+        case .dictionary, .array, .set:
             throw TLAError.semantic(
-                line: line, message: "nested dictionaries are not supported yet"
+                line: line, message: "nested collections are not supported yet"
             )
+        case .int, .bool, .string, .enumeration, .optional:
+            break
         }
         switch keyType {
         case .enumeration(let name, let cases):
@@ -1051,7 +1314,7 @@ func resolveType(
     throw TLAError.semantic(
         line: line,
         message: "unsupported type '\(name)'; only Int, Bool, String, "
-            + "and enums declared in the model are supported yet"
+            + "enums declared in the model, and collections of those are supported yet"
     )
 }
 
@@ -1089,9 +1352,15 @@ func resolveEnumLiterals(
     case .index(let base, let key):
         let resolvedBase = try resolve(base, nil)
         var keyExpected: ValueType?
-        if let baseType = try? inferType(of: resolvedBase, types: types, enums: enums),
-           case .dictionary(let keyType, _, _) = baseType {
-            keyExpected = keyType
+        if let baseType = try? inferType(of: resolvedBase, types: types, enums: enums) {
+            switch baseType {
+            case .dictionary(let keyType, _, _):
+                keyExpected = keyType
+            case .array:
+                keyExpected = .int
+            default:
+                break
+            }
         }
         return Expr(
             .index(base: resolvedBase, key: try resolve(key, keyExpected)),
@@ -1111,6 +1380,90 @@ func resolveEnumLiterals(
                 key: try resolve(key, keyExpected),
                 value: try resolve(value, valueExpected)
             ),
+            line: expression.line
+        )
+    case .arrayLiteral(let elements), .setLiteral(let elements):
+        // A set literal is written as an array literal; the expected
+        // type decides which one this is.
+        var elementExpected: ValueType?
+        var isSet = false
+        if case .setLiteral = expression.kind { isSet = true }
+        switch expected {
+        case .array(let element):
+            elementExpected = element
+        case .set(let element):
+            elementExpected = element
+            isSet = true
+        default:
+            break
+        }
+        var resolved: [Expr] = []
+        for element in elements {
+            resolved.append(try resolve(element, elementExpected))
+        }
+        return Expr(
+            isSet ? .setLiteral(resolved) : .arrayLiteral(resolved),
+            line: expression.line
+        )
+    case .member(let base, let name):
+        return Expr(
+            .member(base: try resolve(base, nil), name: name),
+            line: expression.line
+        )
+    case .call(let base, let method, let arguments):
+        let resolvedBase = try resolve(base, nil)
+        var argumentExpected: ValueType?
+        if let baseType = try? inferType(of: resolvedBase, types: types, enums: enums) {
+            switch baseType {
+            case .array(let element), .set(let element):
+                argumentExpected = element
+            default:
+                break
+            }
+        }
+        var resolvedArguments: [Expr] = []
+        for argument in arguments {
+            resolvedArguments.append(try resolve(argument, argumentExpected))
+        }
+        return Expr(
+            .call(base: resolvedBase, method: method, arguments: resolvedArguments),
+            line: expression.line
+        )
+    case .append(let base, let element):
+        return Expr(
+            .append(base: try resolve(base, expected), element: try resolve(element, nil)),
+            line: expression.line
+        )
+    case .tail(let base):
+        return Expr(.tail(base: try resolve(base, expected)), line: expression.line)
+    case .arrayUpdate(let base, let index, let value):
+        var valueExpected: ValueType?
+        if case .array(let element) = expected {
+            valueExpected = element
+        }
+        return Expr(
+            .arrayUpdate(
+                base: try resolve(base, expected),
+                index: try resolve(index, .int),
+                value: try resolve(value, valueExpected)
+            ),
+            line: expression.line
+        )
+    case .setInsert(let base, let element), .setRemove(let base, let element):
+        var elementExpected: ValueType?
+        if case .set(let setElement) = expected {
+            elementExpected = setElement
+        }
+        let resolvedBase = try resolve(base, expected)
+        let resolvedElement = try resolve(element, elementExpected)
+        if case .setInsert = expression.kind {
+            return Expr(
+                .setInsert(base: resolvedBase, element: resolvedElement),
+                line: expression.line
+            )
+        }
+        return Expr(
+            .setRemove(base: resolvedBase, element: resolvedElement),
             line: expression.line
         )
     case .coalesce(let left, let right):
@@ -1319,10 +1672,20 @@ func inferType(
         )
     case .index(let base, let key):
         let baseType = try inferType(of: base, types: types, enums: enums)
+        if case .array(let element) = baseType {
+            let indexType = try inferType(of: key, types: types, enums: enums)
+            if let indexType, indexType != .int {
+                throw TLAError.semantic(
+                    line: key.line,
+                    message: "array index is \(indexType.swiftName), expected Int"
+                )
+            }
+            return element
+        }
         guard case .dictionary(let keyType, let valueType, let keys) = baseType else {
             throw TLAError.semantic(
                 line: expression.line,
-                message: "subscript requires a dictionary, found "
+                message: "subscript requires a dictionary or array, found "
                     + (baseType?.swiftName ?? "an unknown type")
             )
         }
@@ -1354,6 +1717,110 @@ func inferType(
         }
         return valueType
     case .dictionaryUpdate(let base, _, _):
+        return try inferType(of: base, types: types, enums: enums)
+    case .arrayLiteral(let elements), .setLiteral(let elements):
+        guard !elements.isEmpty else { return nil }
+        var accumulated: ValueType?
+        for element in elements {
+            let elementType = try inferType(of: element, types: types, enums: enums)
+            if let accumulated, let elementType,
+               !equalityCompatible(accumulated, elementType) {
+                throw TLAError.semantic(
+                    line: element.line,
+                    message: "collection elements must all have the same type; "
+                        + "found \(accumulated.swiftName) and \(elementType.swiftName)"
+                )
+            }
+            if let elementType {
+                if let accumulated,
+                   assignmentCompatible(expected: accumulated, actual: elementType) {
+                    // keep the wider type
+                } else {
+                    accumulated = elementType
+                }
+            }
+        }
+        guard let accumulated else { return nil }
+        switch accumulated {
+        case .dictionary, .array, .set:
+            throw TLAError.semantic(
+                line: expression.line, message: "nested collections are not supported yet"
+            )
+        case .int, .bool, .string, .enumeration, .optional:
+            break
+        }
+        if case .setLiteral = expression.kind {
+            return .set(element: accumulated)
+        }
+        return .array(element: accumulated)
+    case .member(let base, let name):
+        let baseType = try inferType(of: base, types: types, enums: enums)
+        switch (name, baseType) {
+        case ("count", .array), ("count", .set):
+            return .int
+        case ("isEmpty", .array), ("isEmpty", .set):
+            return .bool
+        case ("first", .array(let element)):
+            return .optional(element)
+        case ("count", _), ("isEmpty", _), ("first", _):
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "'.\(name)' requires \(name == "first" ? "an array" : "an array or set"), "
+                    + "found \(baseType?.swiftName ?? "an unknown type")"
+            )
+        default:
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "member '.\(name)' is not supported; collections support "
+                    + ".count, .isEmpty, and .first (arrays)"
+            )
+        }
+    case .call(let base, let method, let arguments):
+        let baseType = try inferType(of: base, types: types, enums: enums)
+        switch method {
+        case "contains":
+            let elementType: ValueType
+            switch baseType {
+            case .array(let element), .set(let element):
+                elementType = element
+            default:
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'contains' requires an array or set, "
+                        + "found \(baseType?.swiftName ?? "an unknown type")"
+                )
+            }
+            guard arguments.count == 1 else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'contains' takes 1 argument, found \(arguments.count)"
+                )
+            }
+            let argumentType = try inferType(of: arguments[0], types: types, enums: enums)
+            if let argumentType, !equalityCompatible(elementType, argumentType) {
+                throw TLAError.semantic(
+                    line: arguments[0].line,
+                    message: "'contains' argument is \(argumentType.swiftName) "
+                        + "but the collection holds \(elementType.swiftName)"
+                )
+            }
+            return .bool
+        case "append", "removeFirst", "insert", "remove":
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "'\(method)' is only supported as a statement on a state "
+                    + "variable; its return value is not supported "
+                    + "(read .first / .contains first)"
+            )
+        default:
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "method '\(method)' is not supported; collections support "
+                    + "append, removeFirst, insert, remove, and contains"
+            )
+        }
+    case .append(let base, _), .tail(let base), .arrayUpdate(let base, _, _),
+         .setInsert(let base, _), .setRemove(let base, _):
         return try inferType(of: base, types: types, enums: enums)
     case .coalesce(let left, let right):
         let leftType = try inferType(of: left, types: types, enums: enums)
@@ -1470,9 +1937,101 @@ func evaluate(_ expression: Expr, environment: [String: Value]) throws(TLAError)
             ))
         }
         return .dictionary(evaluated)
+    case .arrayLiteral(let elements):
+        var evaluated: [Value] = []
+        for element in elements {
+            evaluated.append(try evaluate(element, environment: environment))
+        }
+        return .array(evaluated)
+    case .setLiteral(let elements):
+        var evaluated: [Value] = []
+        for element in elements {
+            evaluated.append(try evaluate(element, environment: environment))
+        }
+        return .set(canonicalSetElements(evaluated))
+    case .member(let base, let name):
+        let baseValue = try evaluate(base, environment: environment)
+        switch (name, baseValue) {
+        case ("count", .array(let elements)), ("count", .set(let elements)):
+            return .int(elements.count)
+        case ("isEmpty", .array(let elements)), ("isEmpty", .set(let elements)):
+            return .bool(elements.isEmpty)
+        case ("first", .array(let elements)):
+            return .optional(elements.first)
+        default:
+            throw TLAError.evaluation(message: "member '.\(name)' on \(baseValue)")
+        }
+    case .call(let base, let method, let arguments):
+        guard method == "contains", arguments.count == 1 else {
+            throw TLAError.evaluation(message: "method '\(method)' is not an expression")
+        }
+        let baseValue = try evaluate(base, environment: environment)
+        let element = try evaluate(arguments[0], environment: environment)
+        switch baseValue {
+        case .array(let elements), .set(let elements):
+            return .bool(elements.contains { valuesEqual($0, element) })
+        default:
+            throw TLAError.evaluation(message: "'contains' on \(baseValue)")
+        }
+    case .append(let base, let element):
+        let baseValue = try evaluate(base, environment: environment)
+        guard case .array(let elements) = baseValue else {
+            throw TLAError.evaluation(message: "append on a non-array value")
+        }
+        return .array(elements + [try evaluate(element, environment: environment)])
+    case .tail(let base):
+        let baseValue = try evaluate(base, environment: environment)
+        guard case .array(let elements) = baseValue else {
+            throw TLAError.evaluation(message: "removeFirst on a non-array value")
+        }
+        guard !elements.isEmpty else {
+            throw TLAError.evaluation(
+                message: "removeFirst() on an empty array (Swift traps here)"
+            )
+        }
+        return .array(Array(elements.dropFirst()))
+    case .arrayUpdate(let base, let index, let value):
+        let baseValue = try evaluate(base, environment: environment)
+        let indexValue = try evaluate(index, environment: environment)
+        guard case .array(var elements) = baseValue, case .int(let position) = indexValue else {
+            throw TLAError.evaluation(message: "array update on a non-array value")
+        }
+        guard elements.indices.contains(position) else {
+            throw TLAError.evaluation(
+                message: "array index \(position) out of bounds (count \(elements.count))"
+            )
+        }
+        elements[position] = try evaluate(value, environment: environment)
+        return .array(elements)
+    case .setInsert(let base, let element):
+        let baseValue = try evaluate(base, environment: environment)
+        guard case .set(let elements) = baseValue else {
+            throw TLAError.evaluation(message: "insert on a non-set value")
+        }
+        return .set(canonicalSetElements(
+            elements + [try evaluate(element, environment: environment)]
+        ))
+    case .setRemove(let base, let element):
+        let baseValue = try evaluate(base, environment: environment)
+        guard case .set(let elements) = baseValue else {
+            throw TLAError.evaluation(message: "remove on a non-set value")
+        }
+        let removed = try evaluate(element, environment: environment)
+        return .set(elements.filter { !valuesEqual($0, removed) })
     case .index(let base, let key):
         let baseValue = try evaluate(base, environment: environment)
         let keyValue = try evaluate(key, environment: environment)
+        if case .array(let elements) = baseValue {
+            guard case .int(let position) = keyValue else {
+                throw TLAError.evaluation(message: "array index is not an Int")
+            }
+            guard elements.indices.contains(position) else {
+                throw TLAError.evaluation(
+                    message: "array index \(position) out of bounds (count \(elements.count))"
+                )
+            }
+            return elements[position]
+        }
         guard case .dictionary(let entries) = baseValue,
               let entry = entries.first(where: { $0.key == keyValue }) else {
             throw TLAError.evaluation(message: "dictionary has no value for key \(keyValue)")
@@ -1614,6 +2173,28 @@ func valuesEqual(_ left: Value, _ right: Value) -> Bool {
                 .map { valuesEqual(entry.value, $0.value) } ?? false
         }
     }
+    if case .array(let leftElements) = left, case .array(let rightElements) = right {
+        guard leftElements.count == rightElements.count else { return false }
+        return zip(leftElements, rightElements).allSatisfy { valuesEqual($0, $1) }
+    }
+    // A set literal may reach comparison as an array literal.
+    let leftSet: [Value]?
+    let rightSet: [Value]?
+    switch (left, right) {
+    case (.set(let elements), .set(let other)), (.set(let elements), .array(let other)),
+         (.array(let elements), .set(let other)):
+        leftSet = elements
+        rightSet = other
+    default:
+        leftSet = nil
+        rightSet = nil
+    }
+    if let leftSet, let rightSet {
+        let canonicalLeft = canonicalSetElements(leftSet)
+        let canonicalRight = canonicalSetElements(rightSet)
+        guard canonicalLeft.count == canonicalRight.count else { return false }
+        return zip(canonicalLeft, canonicalRight).allSatisfy { valuesEqual($0, $1) }
+    }
     return false
 }
 
@@ -1635,6 +2216,18 @@ func normalized(_ value: Value, as type: ValueType) -> Value {
             })
         }
         return value
+    case .array(let element):
+        if case .array(let elements) = value {
+            return .array(elements.map { normalized($0, as: element) })
+        }
+        return value
+    case .set(let element):
+        switch value {
+        case .set(let elements), .array(let elements):
+            return .set(canonicalSetElements(elements.map { normalized($0, as: element) }))
+        default:
+            return value
+        }
     case .int, .bool, .string, .enumeration:
         return value
     }
