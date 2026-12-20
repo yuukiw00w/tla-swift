@@ -86,7 +86,8 @@ func runCheck(
             let value = try evaluate(
                 predicate.expression,
                 environment: environment(for: state, model: model),
-                operators: operators
+                operators: operators,
+                variables: model.variables.map(\.name)
             )
             guard case .bool(let holds) = value else {
                 return (nil, "predicate '\(name)' did not evaluate to Bool")
@@ -105,7 +106,8 @@ func runCheck(
             do throws(TLAError) {
                 let value = try evaluate(
                     invariant.expression, environment: environment,
-                    operators: operators
+                    operators: operators,
+                    variables: model.variables.map(\.name)
                 )
                 guard case .bool(let holds) = value else {
                     return (nil, "invariant '\(invariant.name)' did not evaluate to Bool")
@@ -151,7 +153,8 @@ func runCheck(
         do throws(TLAError) {
             let value = try evaluate(
                 predicate.expression, environment: environment,
-                operators: operators
+                operators: operators,
+                variables: model.variables.map(\.name)
             )
             guard case .bool(let holds) = value else {
                 return (false, "\(kind) '\(name)' did not evaluate to Bool")
@@ -163,41 +166,8 @@ func runCheck(
     }
 
     var graph = StateGraph()
-    graph.states = [model.initialValues]
-    graph.parents = [nil]
-    graph.parentCalls = [nil]
-    graph.edges = [[]]
-    graph.enabledFairInstances = [nil]
-    graph.hasEnabledAction = [false]
-    var indexByState: [[Value]: Int] = [model.initialValues: 0]
-
-    let initialCheck = violatedInvariant(in: model.initialValues)
-    if let crash = initialCheck.crash {
-        return .crashed(Crash(
-            message: crash,
-            trace: graph.traceSteps(to: 0, model: model),
-            exploredStates: 1
-        ))
-    }
-    if let invariant = initialCheck.invariant {
-        return .violated(Violation(
-            invariant: invariant,
-            trace: graph.traceSteps(to: 0, model: model),
-            exploredStates: 1
-        ))
-    }
-    let initialConstraint = constraintHolds(in: model.initialValues)
-    if let crash = initialConstraint.crash {
-        return .crashed(Crash(
-            message: crash,
-            trace: graph.traceSteps(to: 0, model: model),
-            exploredStates: 1
-        ))
-    }
-    // An initial state that violates a constraint is still the start
-    // of the model: it is explored (and checked above), but the
-    // search does not go past it.
-    var expandable: [Bool] = [initialConstraint.holds]
+    var indexByState: [[Value]: Int] = [:]
+    var expandable: [Bool] = []
     var firstDeadlock: Int?
 
     func boundReached() -> CheckResult {
@@ -217,6 +187,51 @@ func runCheck(
         return .noViolationWithinBound(
             exploredStates: graph.states.count, bound: maxStates
         )
+    }
+
+    // Seed every initial state in Init's domain order, checking
+    // invariants as each is generated, so a violation in a later
+    // initial state reports that state and the count up to it.
+    for initialState in model.initialStates {
+        if indexByState[initialState] != nil { continue }
+        if graph.states.count >= maxStates {
+            return boundReached()
+        }
+        let index = graph.states.count
+        indexByState[initialState] = index
+        graph.states.append(initialState)
+        graph.parents.append(nil)
+        graph.parentCalls.append(nil)
+        graph.edges.append([])
+        graph.enabledFairInstances.append(nil)
+        graph.hasEnabledAction.append(false)
+        let initialCheck = violatedInvariant(in: initialState)
+        if let crash = initialCheck.crash {
+            return .crashed(Crash(
+                message: crash,
+                trace: graph.traceSteps(to: index, model: model),
+                exploredStates: graph.states.count
+            ))
+        }
+        if let invariant = initialCheck.invariant {
+            return .violated(Violation(
+                invariant: invariant,
+                trace: graph.traceSteps(to: index, model: model),
+                exploredStates: graph.states.count
+            ))
+        }
+        let initialConstraint = constraintHolds(in: initialState)
+        if let crash = initialConstraint.crash {
+            return .crashed(Crash(
+                message: crash,
+                trace: graph.traceSteps(to: index, model: model),
+                exploredStates: graph.states.count
+            ))
+        }
+        // An initial state that violates a constraint is still a
+        // start of the model: it is explored (and checked above),
+        // but the search does not go past it.
+        expandable.append(initialConstraint.holds)
     }
 
     var frontier = 0
@@ -425,7 +440,9 @@ func environment(for state: [Value], model: AnalyzedModel) -> [String: Value] {
 /// values from their bounded domains. A path whose guards do not hold is
 /// disabled for that combination; paths are mutually exclusive by
 /// construction (if/else), so each combination yields at most one
-/// successor. A trap while evaluating a guard or an assignment (an
+/// successor — except a relational path (primed variables
+/// constrained rather than assigned), whose successors are every
+/// predicate-solver solution. A trap while evaluating a guard or an assignment (an
 /// out-of-bounds subscript, `removeFirst()` on an empty array, overflow)
 /// is reported as a crash for that call, never as a disabled action:
 /// silently disabling it would let a buggy model pass.
@@ -450,7 +467,8 @@ private func successors(
                 for guardExpression in path.guards {
                     let value = try evaluate(
                         guardExpression, environment: environment,
-                        operators: operators
+                        operators: operators,
+                        variables: model.variables.map(\.name)
                     )
                     guard case .bool(let holds) = value else {
                         throw TLAError.evaluation(
@@ -463,6 +481,67 @@ private func successors(
                     }
                 }
                 guard enabled else { continue }
+                if !path.primeConstraints.isEmpty {
+                    // Relational path: successors are the solver's
+                    // solutions for the constraints plus the
+                    // assignments and UNCHANGED variables, read as
+                    // primed equalities.
+                    var conjuncts = path.primeConstraints
+                    for assignment in path.assignments {
+                        conjuncts.append(Expr(
+                            .binary(
+                                .equal,
+                                Expr(
+                                    .prime(Expr(
+                                        .identifier(assignment.name),
+                                        line: assignment.value.line
+                                    )),
+                                    line: assignment.value.line
+                                ),
+                                assignment.value
+                            ),
+                            line: assignment.value.line
+                        ))
+                    }
+                    for name in path.unchangedNames {
+                        conjuncts.append(Expr(
+                            .unchanged(Expr(.identifier(name), line: path.guards.first?.line ?? 0)),
+                            line: path.guards.first?.line ?? 0
+                        ))
+                    }
+                    let predicate = conjuncts.dropFirst().reduce(conjuncts[0]) {
+                        Expr(.binary(.and, $0, $1), line: $1.line)
+                    }
+                    var solver = PredicateSolver(
+                        variables: model.variables.map(\.name),
+                        operators: operators, primed: true
+                    )
+                    let solutions = try solver.solve(
+                        predicate, environment: environment, bound: [],
+                        assignment: [:], domains: [:], depth: 0
+                    )
+                    var seen: Set<[Value]> = []
+                    for solution in solutions {
+                        var next = state
+                        for (index, variable) in model.variables.enumerated() {
+                            guard let value = solution[variable.name] else {
+                                throw TLAError.evaluation(
+                                    message: "action '\(action.name)' does "
+                                        + "not determine '\(variable.name)'"
+                                )
+                            }
+                            if let type = model.variableTypes[variable.name] {
+                                next[index] = normalized(value, as: type)
+                            } else {
+                                next[index] = value
+                            }
+                        }
+                        if seen.insert(next).inserted {
+                            results.append((call: action.callDescription(arguments: arguments), arguments: arguments, state: next, crash: nil))
+                        }
+                    }
+                    continue
+                }
                 var next = state
                 for assignment in path.assignments {
                     guard let index = variableIndexByName[assignment.name] else {
@@ -472,7 +551,8 @@ private func successors(
                     }
                     let assigned = try evaluate(
                         assignment.value, environment: environment,
-                        operators: operators
+                        operators: operators,
+                        variables: model.variables.map(\.name)
                     )
                     if let type = model.variableTypes[assignment.name] {
                         next[index] = normalized(assigned, as: type)

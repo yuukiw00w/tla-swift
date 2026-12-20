@@ -318,6 +318,10 @@ struct Expr: Equatable, Sendable {
         case actionDiamond(body: Expr, subscript: Expr)
         /// `WF_vars(A)` / `SF_vars(A)`.
         case fairness(isStrong: Bool, subscript: Expr, action: Expr)
+        /// `ENABLED A`: some next state satisfies the action `A`.
+        /// The primes inside are bound by the existential, so this
+        /// is a state predicate wherever it appears.
+        case enabled(Expr)
         /// An evaluation trap with a message: a CASE with no matching
         /// arm, a CHOOSE with no witness.
         case trap(String)

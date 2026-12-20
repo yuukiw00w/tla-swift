@@ -472,6 +472,10 @@ private func print(
     case .lambda(let parameters, let body):
         return "LAMBDA " + parameters.joined(separator: ", ") + " : "
             + print(body, types: types, parentPrecedence: 0, isRightChild: false)
+    case .enabled(let inner):
+        return "ENABLED ("
+            + print(inner, types: types, parentPrecedence: 0, isRightChild: false)
+            + ")" 
     case .unary(.domain, let inner):
         return "DOMAIN "
             + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
@@ -705,7 +709,7 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
             return bindings.contains { expressionUsesNull($0.value) }
                 || expressionUsesNull(body)
         case .prime(let inner), .unchanged(let inner), .always(let inner),
-             .eventually(let inner):
+             .eventually(let inner), .enabled(let inner):
             return expressionUsesNull(inner)
         case .leadsTo(let left, let right):
             return expressionUsesNull(left) || expressionUsesNull(right)
@@ -835,7 +839,7 @@ private func primed(
         case .quantified, .setBuilder, .functionConstructor, .functionSet,
              .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
              .unchanged, .always, .eventually, .leadsTo, .actionBox,
-             .actionDiamond, .fairness, .trap, .lambda:
+             .actionDiamond, .fairness, .trap, .lambda, .enabled:
             // TLA+ frontend constructs never reach a Swift step
             // predicate; leave them as written.
             return inner

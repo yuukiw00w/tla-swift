@@ -626,10 +626,11 @@ struct TLAParser {
             return Expr(.unchanged(operand), line: token.line)
         }
         if isKeyword("ENABLED") {
-            throw error(
-                "ENABLED is not supported yet; write the enabling "
-                    + "condition as a guard"
-            )
+            advance()
+            // Like []: the operand may be an equality (ENABLED x' = 1)
+            // but a following /\ or \/ stays outside.
+            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            return Expr(.enabled(operand), line: token.line)
         }
         if isSymbol("\\E") || isSymbol("\\A") {
             let isUniversal = isSymbol("\\A")

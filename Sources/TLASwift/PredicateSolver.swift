@@ -1,0 +1,1595 @@
+/// Solving a predicate for the values of its target variables:
+/// the primed variables of an action (`ENABLED A`, relational
+/// `Next`), or the plain variables of `Init`. This is the
+/// existential reading of TLA+: a solution is an assignment to the
+/// targets that makes the whole predicate true, whatever order the
+/// conjuncts are written in. (TLC evaluates conjuncts left to
+/// right and fails when a primed variable is read before it is
+/// assigned; that is an evaluation-order quirk, not the semantics,
+/// and is not copied here.)
+///
+/// Candidates come from the finite domains the predicate itself
+/// determines, collected from its conjunction spine:
+///
+/// - `x' \in S` / `x \in S` for a finite set `S` (a range, a set
+///   literal, `BOOLEAN`, a function or record set, `SUBSET S`
+///   through `x' \subseteq S`),
+/// - `x' = e` with `e` not mentioning a target,
+/// - two-sided integer bounds `x' > e /\ x' <= f` (either spelling,
+///   `e`/`f` may read the current state and action parameters),
+/// - `UNCHANGED x`, and generators under `\/`, `\E`, `IF`/`CASE`,
+///   which the structural recursion reaches.
+///
+/// A target with no finite domain from those shapes — `x' > x`
+/// alone, `x' \in Nat`, an unconstrained `Init` variable — is a
+/// clear error naming the variable, never a guessed value or an
+/// unbounded enumeration. Candidate combinations are capped.
+struct PredicateSolver {
+    let variables: [String]
+    var operators: [String: AnalyzedOperator]
+    /// True when targets are primed variables (an action), false
+    /// when they are the plain variables of `Init`.
+    let primed: Bool
+    private var budget = 1_000_000
+
+    enum Domain {
+        case values([Value])
+        /// Evaluating the domain failed; the error surfaces only
+        /// if the domain is actually needed for enumeration (a
+        /// variable assigned elsewhere is checked, not enumerated:
+        /// `x' = 1 /\ x' \in Nat` is true).
+        case failure(TLAError)
+    }
+
+    private func targetKey(_ name: String) -> String { "\u{1}\(name)" }
+
+    private func targetName(ofKey key: String) -> String? {
+        key.hasPrefix("\u{1}") ? String(key.dropFirst()) : nil
+    }
+
+    private func display(_ name: String) -> String {
+        primed ? "\(name)'" : name
+    }
+
+    // MARK: Entry
+
+    /// Every assignment to target variables satisfying `expression`
+    /// in `environment` (constants, plus the current state and
+    /// action parameters for an action predicate). Assignments may
+    /// be partial when the predicate does not mention every
+    /// variable; callers that need complete states check that.
+    mutating func solve(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        guard depth < 200 else {
+            throw TLAError.evaluation(
+                message: "predicate nesting too deep (recursive definition?)"
+            )
+        }
+        let rewritten = rewriteTargets(expression, bound: bound)
+        return try solveRewritten(
+            rewritten, environment: environment, bound: bound,
+            assignment: assignment, domains: domains, depth: depth
+        )
+    }
+
+    private mutating func solveRewritten(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        let expanded = try expand(
+            expression, environment: environment, bound: bound, depth: depth
+        )
+        switch expanded.kind {
+        case .binary(.and, _, _):
+            return try solveConjunction(
+                expanded, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        case .binary(.or, let left, let right):
+            let leftSolutions = try solveRewritten(
+                left, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+            let rightSolutions = try solveRewritten(
+                right, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+            return deduplicated(leftSolutions + rightSolutions)
+        case .binary(.implies, let left, let right):
+            let negated = Expr(.unary(.not, left), line: expanded.line)
+            return try solveRewritten(
+                Expr(.binary(.or, negated, right), line: expanded.line),
+                environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+        case .binary(.iff, let left, let right):
+            let both = Expr(.binary(.and, left, right), line: expanded.line)
+            let neither = Expr(
+                .binary(
+                    .and,
+                    Expr(.unary(.not, left), line: expanded.line),
+                    Expr(.unary(.not, right), line: expanded.line)
+                ),
+                line: expanded.line
+            )
+            return try solveRewritten(
+                Expr(.binary(.or, both, neither), line: expanded.line),
+                environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+        case .unary(.not, let inner):
+            return try solveNegation(
+                inner, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        case .quantified(let isUniversal, let binders, let body):
+            return try solveQuantified(
+                isUniversal: isUniversal, binders: binders, body: body,
+                environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return try solveConditional(
+                condition: condition, thenExpr: thenExpr, elseExpr: elseExpr,
+                environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        case .unchanged(let operand):
+            return try solveUnchanged(
+                operand, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        case .actionDiamond(let body, let subscriptExpression):
+            let solutions = try solveRewritten(
+                body, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+            let subscriptNames = try subscriptVariables(
+                subscriptExpression, environment: environment, bound: bound
+            )
+            return solutions.filter { solution in
+                // <<A>>_vars: A holds and the subscript changes. An
+                // unassigned subscript variable can always be
+                // chosen different, so only an all-equal assignment
+                // is filtered out.
+                subscriptNames.contains { name in
+                    guard let value = solution[name] else { return true }
+                    guard let current = environment[name] else { return true }
+                    return !valuesEqual(value, current)
+                }
+            }
+        case .actionBox(let body, let subscriptExpression, let isAlways):
+            guard !isAlways else {
+                throw temporalError(expanded)
+            }
+            let unchanged = Expr(
+                .unchanged(subscriptExpression), line: expanded.line
+            )
+            return try solveRewritten(
+                Expr(.binary(.or, body, unchanged), line: expanded.line),
+                environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+        case .always, .eventually, .leadsTo, .fairness:
+            throw temporalError(expanded)
+        case .enabled(let inner):
+            // Nested ENABLED binds its own primes; the current
+            // state it reads is the assignment so far over the
+            // environment (for Init, the initial values chosen).
+            var innerEnvironment = environment
+            for (name, value) in assignment { innerEnvironment[name] = value }
+            var innerSolver = PredicateSolver(
+                variables: variables, operators: operators, primed: true
+            )
+            let solutions = try innerSolver.solve(
+                inner, environment: innerEnvironment, bound: bound,
+                assignment: [:], domains: [:], depth: depth + 1
+            )
+            return solutions.isEmpty ? [] : [assignment]
+        default:
+            if let generated = try solveGenerator(
+                expanded, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            ) {
+                return generated
+            }
+            return try solveLeaf(
+                expanded, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        }
+    }
+
+    private func temporalError(_ expression: Expr) -> TLAError {
+        .evaluation(
+            message: "a temporal formula cannot be solved for "
+                + (primed ? "next-state" : "initial") + " values"
+        )
+    }
+
+    // MARK: Conjunction and domain inference
+
+    private mutating func solveConjunction(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        var conjuncts: [Expr] = []
+        func flatten(_ expr: Expr) throws(TLAError) {
+            let expanded = try expand(
+                expr, environment: environment, bound: bound, depth: depth
+            )
+            if case .binary(.and, let left, let right) = expanded.kind {
+                try flatten(left)
+                try flatten(right)
+            } else {
+                conjuncts.append(expanded)
+            }
+        }
+        try flatten(expression)
+        var merged = domains
+        for (name, domain) in collectDomains(
+            conjuncts, environment: environment, bound: bound, depth: depth
+        ) {
+            merged[name] = intersect(merged[name], domain)
+        }
+        var assignments = [assignment]
+        for conjunct in conjuncts {
+            var next: [[String: Value]] = []
+            for current in assignments {
+                next += try solveRewritten(
+                    conjunct, environment: environment, bound: bound,
+                    assignment: current, domains: merged, depth: depth + 1
+                )
+                try spend(next.count)
+            }
+            assignments = deduplicated(next)
+            if assignments.isEmpty { break }
+        }
+        return assignments
+    }
+
+    /// Finite domains from the conjunction spine, as documented on
+    /// the type. Evaluation failures are deferred (see `Domain`).
+    private func collectDomains(
+        _ conjuncts: [Expr],
+        environment: [String: Value],
+        bound: Set<String>,
+        depth: Int
+    ) -> [String: Domain] {
+        var domains: [String: Domain] = [:]
+        var lowerBounds: [String: Int] = [:]
+        var upperBounds: [String: Int] = [:]
+
+        func record(_ name: String, _ domain: Domain) {
+            domains[name] = intersect(domains[name], domain)
+        }
+        // Targets an equality on the spine fixes to one value can
+        // be substituted into other conjuncts' domains and bounds
+        // (`x' = x + 1 /\ y' >= x' /\ y' <= x' + 1` bounds y').
+        var singletons: [String: Value] = [:]
+        for conjunct in conjuncts {
+            guard case .binary(.equal, let left, let right) = conjunct.kind
+            else { continue }
+            let pair: (String, Expr)?
+            if let name = targetVariable(left) {
+                pair = (name, right)
+            } else if let name = targetVariable(right) {
+                pair = (name, left)
+            } else {
+                pair = nil
+            }
+            guard let pair,
+                  mentionsTargets(pair.1, bound: bound).isEmpty,
+                  let value = try? evaluate(
+                      pair.1, environment: environment,
+                      operators: operators, depth: depth,
+                      variables: variables
+                  ) else { continue }
+            singletons[pair.0] = value
+        }
+        func substituted(_ expr: Expr) -> Expr {
+            substitutingTargets(expr, assignment: singletons)
+        }
+        func evaluatedDomain(
+            _ setExpression: Expr, context: String
+        ) -> Domain {
+            if case .identifier(let name) = setExpression.kind,
+               ["Nat", "Int", "STRING"].contains(name),
+               environment[name] == nil, operators[name] == nil {
+                return .failure(.evaluation(
+                    message: "cannot enumerate the infinite set \(name) "
+                        + "for \(context); bound it with a finite set"
+                ))
+            }
+            do throws(TLAError) {
+                let value = try evaluate(
+                    substituted(setExpression), environment: environment,
+                    operators: operators, depth: depth, variables: variables
+                )
+                return .values(try setElements(of: value, context: context))
+            } catch {
+                return .failure(error)
+            }
+        }
+        func boundValue(_ expr: Expr) -> Int? {
+            let substitutedExpr = substituted(expr)
+            guard mentionsTargets(substitutedExpr, bound: bound).isEmpty
+            else { return nil }
+            let value = try? evaluate(
+                substitutedExpr, environment: environment,
+                operators: operators, depth: depth, variables: variables
+            )
+            guard case .int(let int) = value else { return nil }
+            return int
+        }
+
+        for conjunct in conjuncts {
+            if case .unchanged(let operand) = conjunct.kind, primed,
+               let names = try? unchangedVariables(
+                   operand, environment: environment, bound: bound
+               ) {
+                for name in names {
+                    if let current = environment[name] {
+                        record(name, .values([current]))
+                    }
+                }
+                continue
+            }
+            guard case .binary(let binaryOperator, let left, let right)
+                = conjunct.kind else { continue }
+            let leftTarget = targetVariable(left)
+            let rightTarget = targetVariable(right)
+            switch binaryOperator {
+            case .membership where leftTarget != nil:
+                if mentionsTargets(substituted(right), bound: bound).isEmpty {
+                    record(
+                        leftTarget!,
+                        evaluatedDomain(
+                            right, context: "'\(display(leftTarget!))'"
+                        )
+                    )
+                }
+            case .subsetEq where leftTarget != nil:
+                if mentionsTargets(substituted(right), bound: bound).isEmpty {
+                    switch evaluatedDomain(
+                        right, context: "'\(display(leftTarget!))'"
+                    ) {
+                    case .values(let elements):
+                        if elements.count > 20 {
+                            record(leftTarget!, .failure(.evaluation(
+                                message: "SUBSET domain of "
+                                    + "'\(display(leftTarget!))' is too "
+                                    + "large to enumerate"
+                            )))
+                        } else {
+                            var subsets: [[Value]] = [[]]
+                            for element in elements {
+                                subsets += subsets.map { $0 + [element] }
+                            }
+                            record(
+                                leftTarget!,
+                                .values(subsets.map {
+                                    .set(canonicalSetElements($0))
+                                })
+                            )
+                        }
+                    case .failure(let error):
+                        record(leftTarget!, .failure(error))
+                    }
+                }
+            case .equal:
+                if let name = leftTarget,
+                   mentionsTargets(substituted(right), bound: bound).isEmpty {
+                    do throws(TLAError) {
+                        record(name, .values([try evaluate(
+                            substituted(right), environment: environment,
+                            operators: operators, depth: depth,
+                            variables: variables
+                        )]))
+                    } catch {
+                        record(name, .failure(error))
+                    }
+                } else if let name = rightTarget,
+                          mentionsTargets(substituted(left), bound: bound).isEmpty {
+                    do throws(TLAError) {
+                        record(name, .values([try evaluate(
+                            substituted(left), environment: environment,
+                            operators: operators, depth: depth,
+                            variables: variables
+                        )]))
+                    } catch {
+                        record(name, .failure(error))
+                    }
+                }
+            case .less, .lessOrEqual, .greater, .greaterOrEqual:
+                // Normalise to target <op> bound.
+                let normalised: (name: String, op: BinaryOperator, bound: Expr)?
+                if let name = leftTarget {
+                    normalised = (name, binaryOperator, right)
+                } else if let name = rightTarget {
+                    let flipped: BinaryOperator = switch binaryOperator {
+                    case .less: .greater
+                    case .lessOrEqual: .greaterOrEqual
+                    case .greater: .less
+                    default: .lessOrEqual
+                    }
+                    normalised = (name, flipped, left)
+                } else {
+                    normalised = nil
+                }
+                guard let normalised,
+                      let value = boundValue(normalised.bound) else {
+                    continue
+                }
+                switch normalised.op {
+                case .greater:
+                    lowerBounds[normalised.name] = max(
+                        lowerBounds[normalised.name] ?? Int.min, value + 1
+                    )
+                case .greaterOrEqual:
+                    lowerBounds[normalised.name] = max(
+                        lowerBounds[normalised.name] ?? Int.min, value
+                    )
+                case .less:
+                    upperBounds[normalised.name] = min(
+                        upperBounds[normalised.name] ?? Int.max, value - 1
+                    )
+                case .lessOrEqual:
+                    upperBounds[normalised.name] = min(
+                        upperBounds[normalised.name] ?? Int.max, value
+                    )
+                default:
+                    break
+                }
+            default:
+                break
+            }
+        }
+        for name in Set(lowerBounds.keys).union(upperBounds.keys) {
+            guard let lower = lowerBounds[name],
+                  let upper = upperBounds[name] else { continue }
+            if upper < lower {
+                record(name, .values([]))
+            } else if upper - lower >= 1_000_000 {
+                record(name, .failure(.evaluation(
+                    message: "the domain of '\(display(name))' "
+                        + "(\(lower)..\(upper)) is too large to enumerate"
+                )))
+            } else {
+                record(name, .values((lower...upper).map(Value.int)))
+            }
+        }
+        return domains
+    }
+
+    private func intersect(_ existing: Domain?, _ new: Domain) -> Domain {
+        guard let existing else { return new }
+        switch (existing, new) {
+        case (.values(let left), .values(let right)):
+            return .values(left.filter { value in
+                right.contains { valuesEqual($0, value) }
+            })
+        case (.failure, _):
+            return existing
+        case (_, .failure):
+            return new
+        }
+    }
+
+    // MARK: Structural shapes
+
+    private mutating func solveNegation(
+        _ inner: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        let unassigned = mentionsTargets(inner, bound: bound)
+            .filter { assignment[$0] == nil }
+        let candidates = try enumerate(
+            Array(unassigned), assignment: assignment, domains: domains,
+            line: inner.line
+        )
+        var result: [[String: Value]] = []
+        for candidate in candidates {
+            let solutions = try solveRewritten(
+                inner, environment: environment, bound: bound,
+                assignment: candidate, domains: domains, depth: depth + 1
+            )
+            if solutions.isEmpty { result.append(candidate) }
+        }
+        return result
+    }
+
+    private mutating func solveQuantified(
+        isUniversal: Bool,
+        binders: [TLABinder],
+        body: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        // Binder domains may read assigned targets; substitute
+        // those, and enumerate unassigned ones from context domains.
+        let domainTargets = binders.reduce(into: Set<String>()) {
+            $0.formUnion(mentionsTargets($1.domain, bound: bound))
+        }.filter { assignment[$0] == nil }
+        let seeds = try enumerate(
+            Array(domainTargets), assignment: assignment,
+            domains: domains, line: body.line
+        )
+        var result: [[String: Value]] = []
+        for seed in seeds {
+            var seedEnvironment = environment
+            for (name, value) in seed { seedEnvironment[name] = value }
+            let substitutedBinders = binders.map { binder in
+                var copy = binder
+                copy = TLABinder(
+                    name: binder.name,
+                    domain: substitutingTargets(
+                        binder.domain, assignment: seed
+                    )
+                )
+                copy.tupleNames = binder.tupleNames
+                return copy
+            }
+            let combinations = try binderCombinations(
+                substitutedBinders, environment: seedEnvironment,
+                operators: operators, depth: depth, variables: variables
+            )
+            let innerBound = bound.union(binders.flatMap(\.boundNames))
+            if isUniversal {
+                var assignments = [seed]
+                for combination in combinations {
+                    var inner = seedEnvironment
+                    for (name, value) in combination { inner[name] = value }
+                    var next: [[String: Value]] = []
+                    for current in assignments {
+                        next += try solveRewritten(
+                            body, environment: inner, bound: innerBound,
+                            assignment: current, domains: domains,
+                            depth: depth + 1
+                        )
+                    }
+                    assignments = deduplicated(next)
+                    if assignments.isEmpty { break }
+                }
+                result += assignments
+            } else {
+                for combination in combinations {
+                    var inner = seedEnvironment
+                    for (name, value) in combination { inner[name] = value }
+                    result += try solveRewritten(
+                        body, environment: inner, bound: innerBound,
+                        assignment: seed, domains: domains,
+                        depth: depth + 1
+                    )
+                }
+            }
+            try spend(result.count)
+        }
+        return deduplicated(result)
+    }
+
+    private mutating func solveConditional(
+        condition: Expr,
+        thenExpr: Expr,
+        elseExpr: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        let unassigned = mentionsTargets(condition, bound: bound)
+            .filter { assignment[$0] == nil }
+        let candidates = try enumerate(
+            Array(unassigned), assignment: assignment, domains: domains,
+            line: condition.line
+        )
+        var result: [[String: Value]] = []
+        for candidate in candidates {
+            let value = try evaluateLeaf(
+                condition, environment: environment, bound: bound,
+                assignment: candidate, depth: depth
+            )
+            guard case .bool(let holds) = value else {
+                throw TLAError.evaluation(
+                    message: "IF condition did not evaluate to Bool"
+                )
+            }
+            result += try solveRewritten(
+                holds ? thenExpr : elseExpr, environment: environment,
+                bound: bound, assignment: candidate, domains: domains,
+                depth: depth + 1
+            )
+        }
+        return deduplicated(result)
+    }
+
+    private mutating func solveUnchanged(
+        _ operand: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        guard primed else {
+            throw TLAError.evaluation(
+                message: "UNCHANGED cannot appear in Init"
+            )
+        }
+        let names = try unchangedVariables(
+            operand, environment: environment, bound: bound
+        )
+        guard let names else {
+            // UNCHANGED e for a general e is e' = e.
+            let primedOperand = Expr(.prime(operand), line: operand.line)
+            let equality = Expr(
+                .binary(.equal, primedOperand, operand), line: operand.line
+            )
+            return try solve(
+                equality, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth + 1
+            )
+        }
+        var result = assignment
+        for name in names {
+            guard let current = environment[name] else {
+                throw TLAError.evaluation(
+                    message: "UNCHANGED \(name) with no current value"
+                )
+            }
+            if let existing = result[name],
+               !valuesEqual(existing, current) {
+                return []
+            }
+            result[name] = current
+        }
+        return [result]
+    }
+
+    /// The variables an UNCHANGED / subscript operand lists, when it
+    /// is a variable, a tuple of variables, or a definition of one
+    /// (`vars == <<x, y>>`). Nil for a general expression.
+    private func unchangedVariables(
+        _ operand: Expr, environment: [String: Value], bound: Set<String>
+    ) throws(TLAError) -> [String]? {
+        let expanded = try expand(
+            operand, environment: environment, bound: bound, depth: 0
+        )
+        switch expanded.kind {
+        case .identifier(let name) where variables.contains(name):
+            return [name]
+        case .arrayLiteral(let elements):
+            var names: [String] = []
+            for element in elements {
+                guard let nested = try unchangedVariables(
+                    element, environment: environment, bound: bound
+                ) else { return nil }
+                names += nested
+            }
+            return names
+        default:
+            return nil
+        }
+    }
+
+    private func subscriptVariables(
+        _ operand: Expr, environment: [String: Value], bound: Set<String>
+    ) throws(TLAError) -> [String] {
+        guard let names = try unchangedVariables(
+            operand, environment: environment, bound: bound
+        ) else {
+            throw TLAError.evaluation(
+                message: "the _vars subscript must list variables"
+            )
+        }
+        return names
+    }
+
+    // MARK: Generators and leaves
+
+    /// Equality, membership, and subset shapes that assign a
+    /// target. Nil when the shape is not a generator.
+    private mutating func solveGenerator(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]]? {
+        guard case .binary(let binaryOperator, let left, let right)
+            = expression.kind else { return nil }
+        switch binaryOperator {
+        case .equal:
+            if let name = targetVariable(left) {
+                return try assignTarget(
+                    name, from: right, expression: expression,
+                    environment: environment, bound: bound,
+                    assignment: assignment, domains: domains, depth: depth
+                )
+            }
+            if let name = targetVariable(right) {
+                return try assignTarget(
+                    name, from: left, expression: expression,
+                    environment: environment, bound: bound,
+                    assignment: assignment, domains: domains, depth: depth
+                )
+            }
+            if let names = tupleTargets(left) {
+                return try assignTuple(
+                    names, from: right, expression: expression,
+                    environment: environment, bound: bound,
+                    assignment: assignment, domains: domains, depth: depth
+                )
+            }
+            if let names = tupleTargets(right) {
+                return try assignTuple(
+                    names, from: left, expression: expression,
+                    environment: environment, bound: bound,
+                    assignment: assignment, domains: domains, depth: depth
+                )
+            }
+            return nil
+        case .membership, .subsetEq:
+            guard let name = targetVariable(left) else { return nil }
+            if assignment[name] != nil {
+                return try solveLeaf(
+                    expression, environment: environment, bound: bound,
+                    assignment: assignment, domains: domains, depth: depth
+                )
+            }
+            // Enumerate from the set itself; a context domain from
+            // the spine (bounds, another membership) filters it.
+            // The set may read other primed variables
+            // (`y' \in 1..2 /\ x' \in 1..y'`): enumerate those
+            // first, then generate from the evaluated set.
+            let unassigned = mentionsTargets(right, bound: bound)
+                .filter { assignment[$0] == nil && $0 != name }
+            if !mentionsTargets(right, bound: bound).isEmpty {
+                let seeds = try enumerate(
+                    Array(unassigned), assignment: assignment,
+                    domains: domains, line: expression.line
+                )
+                var result: [[String: Value]] = []
+                for seed in seeds {
+                    let setValue = try evaluateLeaf(
+                        right, environment: environment, bound: bound,
+                        assignment: seed, depth: depth
+                    )
+                    var elements = try setElements(
+                        of: setValue, context: "'\(display(name))'"
+                    )
+                    if binaryOperator == .subsetEq {
+                        guard elements.count <= 20 else {
+                            throw TLAError.evaluation(
+                                message: "SUBSET domain of "
+                                    + "'\(display(name))' is too "
+                                    + "large to enumerate"
+                            )
+                        }
+                        var subsets: [[Value]] = [[]]
+                        for element in elements {
+                            subsets += subsets.map { $0 + [element] }
+                        }
+                        elements = subsets.map {
+                            .set(canonicalSetElements($0))
+                        }
+                    }
+                    for element in elements {
+                        if let domain = domains[name],
+                           case .values(let allowed) = domain,
+                           !allowed.contains(where: {
+                               valuesEqual($0, element)
+                           }) {
+                            continue
+                        }
+                        var extended = seed
+                        extended[name] = element
+                        result.append(extended)
+                    }
+                    try spend(result.count)
+                }
+                return deduplicated(result)
+            }
+            let spine = collectDomains(
+                [expression], environment: environment, bound: bound,
+                depth: depth
+            )
+            var merged = domains
+            if let domain = spine[name] {
+                merged[name] = intersect(merged[name], domain)
+            }
+            return try enumerate(
+                [name], assignment: assignment, domains: merged,
+                line: expression.line
+            )
+        default:
+            return nil
+        }
+    }
+
+    private mutating func assignTarget(
+        _ name: String,
+        from valueExpression: Expr,
+        expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        if assignment[name] != nil {
+            return try solveLeaf(
+                expression, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        }
+        let unassigned = mentionsTargets(valueExpression, bound: bound)
+            .filter { assignment[$0] == nil && $0 != name }
+        if mentionsTargets(valueExpression, bound: bound).contains(name) {
+            // x' = x' + 1: only candidate enumeration can decide.
+            return try solveLeaf(
+                expression, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        }
+        let seeds = try enumerate(
+            Array(unassigned), assignment: assignment, domains: domains,
+            line: expression.line
+        )
+        var result: [[String: Value]] = []
+        for seed in seeds {
+            let value = try evaluateLeaf(
+                valueExpression, environment: environment, bound: bound,
+                assignment: seed, depth: depth
+            )
+            var extended = seed
+            extended[name] = value
+            result.append(extended)
+        }
+        return deduplicated(result)
+    }
+
+    private mutating func assignTuple(
+        _ names: [String],
+        from valueExpression: Expr,
+        expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        if names.contains(where: { assignment[$0] != nil }) {
+            return try solveLeaf(
+                expression, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
+        }
+        let unassigned = mentionsTargets(valueExpression, bound: bound)
+            .filter { assignment[$0] == nil }
+        let seeds = try enumerate(
+            Array(unassigned), assignment: assignment, domains: domains,
+            line: expression.line
+        )
+        var result: [[String: Value]] = []
+        for seed in seeds {
+            let value = try evaluateLeaf(
+                valueExpression, environment: environment, bound: bound,
+                assignment: seed, depth: depth
+            )
+            guard case .array(let elements) = value,
+                  elements.count == names.count else {
+                continue
+            }
+            var extended = seed
+            for (name, element) in zip(names, elements) {
+                extended[name] = element
+            }
+            result.append(extended)
+        }
+        return deduplicated(result)
+    }
+
+    private mutating func solveLeaf(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        domains: [String: Domain],
+        depth: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        let unassigned = mentionsTargets(expression, bound: bound)
+            .filter { assignment[$0] == nil }
+        let candidates = try enumerate(
+            Array(unassigned), assignment: assignment, domains: domains,
+            line: expression.line
+        )
+        var result: [[String: Value]] = []
+        for candidate in candidates {
+            let value = try evaluateLeaf(
+                expression, environment: environment, bound: bound,
+                assignment: candidate, depth: depth
+            )
+            guard case .bool(let holds) = value else {
+                throw TLAError.evaluation(
+                    message: "expected a boolean expression in "
+                        + (primed ? "the action" : "Init")
+                        + ", got \(value)"
+                )
+            }
+            if holds { result.append(candidate) }
+        }
+        return result
+    }
+
+    /// Evaluates an expression with target occurrences replaced by
+    /// their assigned values. Operator calls whose bodies mention
+    /// targets are expanded first, since substitution cannot reach
+    /// inside a definition.
+    private func evaluateLeaf(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        assignment: [String: Value],
+        depth: Int
+    ) throws(TLAError) -> Value {
+        let expanded = expandCallsMentioningTargets(
+            expression, bound: bound, depth: depth
+        )
+        let substituted = substitutingTargets(expanded, assignment: assignment)
+        var leafEnvironment = environment
+        if !primed {
+            // Operator bodies may read the initial variables plainly.
+            for (name, value) in assignment { leafEnvironment[name] = value }
+        }
+        return try evaluate(
+            substituted, environment: leafEnvironment,
+            operators: operators, depth: depth, variables: variables
+        )
+    }
+
+    private func expandCallsMentioningTargets(
+        _ expression: Expr, bound: Set<String>, depth: Int
+    ) -> Expr {
+        guard depth < 100 else { return expression }
+        if let expanded = try? expand(
+            expression, environment: [:], bound: bound, depth: depth
+        ), expanded != expression,
+           !mentionsTargets(expanded, bound: bound).isEmpty
+            || !mentionsTargets(expression, bound: bound).isEmpty {
+            // Only expand when targets are involved; plain calls
+            // evaluate through the operator table as usual.
+            if mentionsTargets(expanded, bound: bound)
+                != mentionsTargets(expression, bound: bound)
+                || expanded.kind != expression.kind {
+                return expandCallsMentioningTargets(
+                    expanded, bound: bound, depth: depth + 1
+                )
+            }
+        }
+        return expression
+    }
+
+    // MARK: Enumeration
+
+    private mutating func enumerate(
+        _ names: [String],
+        assignment: [String: Value],
+        domains: [String: Domain],
+        line: Int
+    ) throws(TLAError) -> [[String: Value]] {
+        var assignments = [assignment]
+        for name in names.sorted(by: {
+            (variables.firstIndex(of: $0) ?? 0)
+                < (variables.firstIndex(of: $1) ?? 0)
+        }) {
+            guard let domain = domains[name] else {
+                throw TLAError.evaluation(
+                    message: "cannot determine a finite domain for "
+                        + "'\(display(name))'; constrain it with "
+                        + "'\(display(name)) \\in S' for a finite set S, "
+                        + "an equality, or two-sided bounds"
+                )
+            }
+            switch domain {
+            case .failure(let error):
+                throw error
+            case .values(let values):
+                assignments = assignments.flatMap { current in
+                    values.map { value in
+                        var extended = current
+                        extended[name] = value
+                        return extended
+                    }
+                }
+                try spend(assignments.count)
+            }
+        }
+        return assignments
+    }
+
+    private mutating func spend(_ count: Int) throws(TLAError) {
+        budget -= count
+        guard budget >= 0 else {
+            throw TLAError.evaluation(
+                message: "candidate enumeration for "
+                    + (primed ? "the action" : "Init")
+                    + " is too large (over 1,000,000 combinations)"
+            )
+        }
+    }
+
+    private func deduplicated(
+        _ assignments: [[String: Value]]
+    ) -> [[String: Value]] {
+        var seen: Set<[Value]> = []
+        var result: [[String: Value]] = []
+        for assignment in assignments {
+            let key = variables.map { assignment[$0] ?? .modelValue("\u{1}unassigned") }
+                + assignment.keys.sorted()
+                    .filter { !variables.contains($0) }
+                    .map { assignment[$0]! }
+            if seen.insert(key).inserted { result.append(assignment) }
+        }
+        return result
+    }
+
+    private func containsEnabled(_ expression: Expr) -> Bool {
+        if case .enabled = expression.kind { return true }
+        return children(of: expression).contains(where: containsEnabled)
+    }
+
+    // MARK: Target occurrences
+
+    /// The variable a rewritten target occurrence names, when the
+    /// expression is exactly that occurrence.
+    private func targetVariable(_ expression: Expr) -> String? {
+        guard case .identifier(let key) = expression.kind else { return nil }
+        return targetName(ofKey: key)
+    }
+
+    private func tupleTargets(_ expression: Expr) -> [String]? {
+        guard case .arrayLiteral(let elements) = expression.kind,
+              !elements.isEmpty else { return nil }
+        var names: [String] = []
+        for element in elements {
+            guard let name = targetVariable(element) else { return nil }
+            names.append(name)
+        }
+        return names
+    }
+
+    /// Target variables mentioned, expanding operator definitions
+    /// (a definition body may mention primed variables the call
+    /// site does not spell).
+    private func mentionsTargets(
+        _ expression: Expr, bound: Set<String>, depth: Int = 0
+    ) -> Set<String> {
+        guard depth < 100 else { return [] }
+        if let expanded = try? expand(
+            expression, environment: [:], bound: bound, depth: depth
+        ), expanded != expression {
+            return mentionsTargets(expanded, bound: bound, depth: depth + 1)
+        }
+        var result: Set<String> = []
+        func walk(_ expr: Expr, _ bound: Set<String>) {
+            switch expr.kind {
+            case .identifier(let key):
+                if let name = targetName(ofKey: key) { result.insert(name) }
+            case .enabled(let inner):
+                // Inner primes are bound by the inner ENABLED; in
+                // Init mode plain variables inside still read the
+                // initial state being solved for.
+                if !primed { walk(inner, bound) }
+            case .quantified(_, let binders, let body),
+                 .functionConstructor(let binders, let body):
+                for binder in binders { walk(binder.domain, bound) }
+                walk(body, bound.union(binders.flatMap(\.boundNames)))
+            case .setBuilder(let element, let binders, let predicate):
+                for binder in binders { walk(binder.domain, bound) }
+                let inner = bound.union(binders.flatMap(\.boundNames))
+                walk(element, inner)
+                if let predicate { walk(predicate, inner) }
+            case .choose(let binder, let body):
+                walk(binder.domain, bound)
+                walk(body, bound.union(binder.boundNames))
+            case .letIn(let bindings, let body):
+                let names = bound.union(bindings.map(\.name))
+                for binding in bindings {
+                    walk(binding.value, names.union(binding.parameters))
+                }
+                walk(body, names)
+            case .lambda(let parameters, let body):
+                walk(body, bound.union(parameters))
+            case .actionBox(let body, _, _), .actionDiamond(let body, _):
+                walk(body, bound)
+            case .fairness(_, _, let action):
+                walk(action, bound)
+            default:
+                for child in children(of: expr) { walk(child, bound) }
+            }
+        }
+        walk(expression, bound)
+        return result
+    }
+
+    private func substitutingTargets(
+        _ expression: Expr, assignment: [String: Value]
+    ) -> Expr {
+        substituting(
+            expression,
+            assignments: assignment.map {
+                (name: targetKey($0.key),
+                 value: Expr(.literal($0.value), line: expression.line))
+            }
+        )
+    }
+
+    // MARK: Definition expansion
+
+    /// Expands a definition reference or call, and LET bindings,
+    /// one layer, rewriting target occurrences in the body.
+    private func expand(
+        _ expression: Expr,
+        environment: [String: Value],
+        bound: Set<String>,
+        depth: Int
+    ) throws(TLAError) -> Expr {
+        guard depth < 200 else {
+            throw TLAError.evaluation(
+                message: "definition expansion is too deep (recursive definition?)"
+            )
+        }
+        switch expression.kind {
+        case .identifier(let name):
+            guard !bound.contains(name), environment[name] == nil,
+                  !variables.contains(name),
+                  let definition = operators[name],
+                  definition.parameters.isEmpty,
+                  definition.operatorParameters.isEmpty else {
+                return expression
+            }
+            return rewriteTargets(definition.expression, bound: bound)
+        case .functionCall(let name, let arguments):
+            guard !bound.contains(name),
+                  let definition = operators[name],
+                  definition.parameters.count == arguments.count,
+                  definition.operatorParameters.isEmpty else {
+                return expression
+            }
+            let body = rewriteTargets(
+                definition.expression,
+                bound: bound.union(definition.parameters.map(\.name))
+            )
+            return substituting(
+                body,
+                assignments: zip(
+                    definition.parameters, arguments.map(\.value)
+                ).map { (name: $0.0.name, value: $0.1) }
+            )
+        case .letIn(let bindings, let body):
+            var result = body
+            for binding in bindings where binding.parameters.isEmpty
+                && binding.operatorParameters.isEmpty {
+                result = substituting(
+                    result,
+                    assignments: [(
+                        name: binding.name,
+                        value: rewriteTargets(
+                            binding.value,
+                            bound: bound.union(bindings.map(\.name))
+                        )
+                    )]
+                )
+            }
+            let parameterized = bindings.filter { !$0.parameters.isEmpty }
+            if parameterized.isEmpty { return result }
+            // Parameterized LET operators evaluate through a local
+            // operator table in evaluate(); the solver keeps the
+            // LET when its body mentions targets by expanding the
+            // call sites it can see.
+            return Expr(
+                .letIn(bindings: parameterized, body: result),
+                line: expression.line
+            )
+        default:
+            return expression
+        }
+    }
+
+    // MARK: Rewriting target occurrences
+
+    /// Rewrites target occurrences to `\u{1}name` identifiers:
+    /// `x'` in an action predicate, plain `x` in Init. Shadowing
+    /// binders, LET names, and lambda parameters are respected;
+    /// subscript operands and (in an action) nested `ENABLED`
+    /// bodies are not rewritten.
+    private func rewriteTargets(
+        _ expression: Expr, bound: Set<String>
+    ) -> Expr {
+        func rewrite(_ expr: Expr, _ bound: Set<String>) -> Expr {
+            switch expr.kind {
+            case .prime(let inner):
+                if primed, case .identifier(let name) = inner.kind,
+                   variables.contains(name), !bound.contains(name) {
+                    return Expr(.identifier(targetKey(name)), line: expr.line)
+                }
+                if primed, case .identifier(let name) = inner.kind,
+                   !bound.contains(name),
+                   let definition = operators[name],
+                   definition.parameters.isEmpty {
+                    // V' where V == x: prime of a definition.
+                    let expanded = rewriteTargets(
+                        definition.expression, bound: bound
+                    )
+                    if let target = targetVariable(expanded) {
+                        return Expr(
+                            .identifier(targetKey(target)), line: expr.line
+                        )
+                    }
+                    // C' where C == 3 is 3; V' where V == x + 1
+                    // reads the next x. Prime distributes over
+                    // the definition body.
+                    if containsEnabled(expanded) {
+                        return Expr(.prime(expanded), line: expr.line)
+                    }
+                    return substituting(
+                        expanded,
+                        assignments: variables
+                            .filter { !bound.contains($0) }
+                            .map {
+                                (name: $0, value: Expr(
+                                    .identifier(targetKey($0)),
+                                    line: expr.line
+                                ))
+                            }
+                    )
+                }
+                if primed {
+                    // Prime distributes: (<<x, y>>)' reads the
+                    // next values, C' is C, Inc(x)' is Inc of the
+                    // next x. Plain variables become targets.
+                    // ENABLED inside is a state predicate whose
+                    // prime is not this distribution; keep it.
+                    if containsEnabled(inner) {
+                        return Expr(
+                            .prime(rewrite(inner, bound)), line: expr.line
+                        )
+                    }
+                    return substituting(
+                        inner,
+                        assignments: variables
+                            .filter { !bound.contains($0) }
+                            .map {
+                                (name: $0, value: Expr(
+                                    .identifier(targetKey($0)),
+                                    line: expr.line
+                                ))
+                            }
+                    )
+                }
+                return Expr(.prime(rewrite(inner, bound)), line: expr.line)
+            case .identifier(let name):
+                if !primed, variables.contains(name),
+                   !bound.contains(name) {
+                    return Expr(.identifier(targetKey(name)), line: expr.line)
+                }
+                return expr
+            case .enabled(let inner):
+                if primed { return expr }
+                return Expr(
+                    .enabled(rewrite(inner, bound)), line: expr.line
+                )
+            case .quantified(let isUniversal, let binders, let body):
+                return Expr(.quantified(
+                    isUniversal: isUniversal,
+                    binders: binders.map { binder in
+                        var copy = TLABinder(
+                            name: binder.name,
+                            domain: rewrite(binder.domain, bound)
+                        )
+                        copy.tupleNames = binder.tupleNames
+                        return copy
+                    },
+                    body: rewrite(
+                        body, bound.union(binders.flatMap(\.boundNames))
+                    )
+                ), line: expr.line)
+            case .setBuilder(let element, let binders, let predicate):
+                let inner = bound.union(binders.flatMap(\.boundNames))
+                return Expr(.setBuilder(
+                    element: rewrite(element, inner),
+                    binders: binders.map { binder in
+                        var copy = TLABinder(
+                            name: binder.name,
+                            domain: rewrite(binder.domain, bound)
+                        )
+                        copy.tupleNames = binder.tupleNames
+                        return copy
+                    },
+                    predicate: predicate.map { rewrite($0, inner) }
+                ), line: expr.line)
+            case .functionConstructor(let binders, let body):
+                return Expr(.functionConstructor(
+                    binders: binders.map { binder in
+                        var copy = TLABinder(
+                            name: binder.name,
+                            domain: rewrite(binder.domain, bound)
+                        )
+                        copy.tupleNames = binder.tupleNames
+                        return copy
+                    },
+                    body: rewrite(
+                        body, bound.union(binders.flatMap(\.boundNames))
+                    )
+                ), line: expr.line)
+            case .choose(let binder, let body):
+                var copy = TLABinder(
+                    name: binder.name, domain: rewrite(binder.domain, bound)
+                )
+                copy.tupleNames = binder.tupleNames
+                return Expr(.choose(
+                    binder: copy,
+                    body: rewrite(body, bound.union(binder.boundNames))
+                ), line: expr.line)
+            case .letIn(let bindings, let body):
+                let names = bound.union(bindings.map(\.name))
+                return Expr(.letIn(
+                    bindings: bindings.map { binding in
+                        var copy = TLALetBinding(
+                            name: binding.name,
+                            parameters: binding.parameters,
+                            value: rewrite(
+                                binding.value,
+                                names.union(binding.parameters)
+                            )
+                        )
+                        copy.operatorParameters = binding.operatorParameters
+                        return copy
+                    },
+                    body: rewrite(body, names)
+                ), line: expr.line)
+            case .lambda(let parameters, let body):
+                return Expr(.lambda(
+                    parameters: parameters,
+                    body: rewrite(body, bound.union(parameters))
+                ), line: expr.line)
+            case .actionBox(let body, let subscriptExpression, let isAlways):
+                return Expr(.actionBox(
+                    body: rewrite(body, bound),
+                    subscript: subscriptExpression, isAlways: isAlways
+                ), line: expr.line)
+            case .actionDiamond(let body, let subscriptExpression):
+                return Expr(.actionDiamond(
+                    body: rewrite(body, bound),
+                    subscript: subscriptExpression
+                ), line: expr.line)
+            case .fairness(let isStrong, let subscriptExpression, let action):
+                return Expr(.fairness(
+                    isStrong: isStrong, subscript: subscriptExpression,
+                    action: rewrite(action, bound)
+                ), line: expr.line)
+            case .unchanged:
+                // The operand lists variables; it is not a value
+                // occurrence of them.
+                return expr
+            default:
+                return rebuilding(expr) { rewrite($0, bound) }
+            }
+        }
+        return rewrite(expression, bound)
+    }
+
+    /// Rebuilds an expression with every child replaced, for the
+    /// shapes without shadowing or special operands.
+    private func rebuilding(
+        _ expression: Expr, _ transform: (Expr) -> Expr
+    ) -> Expr {
+        let line = expression.line
+        switch expression.kind {
+        case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
+            return expression
+        case .unary(let unaryOperator, let inner):
+            return Expr(.unary(unaryOperator, transform(inner)), line: line)
+        case .binary(let binaryOperator, let left, let right):
+            return Expr(
+                .binary(binaryOperator, transform(left), transform(right)),
+                line: line
+            )
+        case .dictionaryLiteral(let entries):
+            return Expr(.dictionaryLiteral(entries.map {
+                DictionaryLiteralEntry(
+                    key: transform($0.key), value: transform($0.value)
+                )
+            }), line: line)
+        case .index(let base, let key):
+            return Expr(
+                .index(base: transform(base), key: transform(key)), line: line
+            )
+        case .dictionaryUpdate(let base, let key, let value):
+            return Expr(.dictionaryUpdate(
+                base: transform(base), key: transform(key),
+                value: transform(value)
+            ), line: line)
+        case .coalesce(let left, let right):
+            return Expr(
+                .coalesce(transform(left), transform(right)), line: line
+            )
+        case .unwrap(let inner):
+            return Expr(.unwrap(transform(inner)), line: line)
+        case .arrayLiteral(let elements):
+            return Expr(.arrayLiteral(elements.map(transform)), line: line)
+        case .setLiteral(let elements):
+            return Expr(.setLiteral(elements.map(transform)), line: line)
+        case .member(let base, let name):
+            return Expr(
+                .member(base: transform(base), name: name), line: line
+            )
+        case .call(let base, let method, let arguments):
+            return Expr(.call(
+                base: transform(base), method: method,
+                arguments: arguments.map(transform)
+            ), line: line)
+        case .append(let base, let element):
+            return Expr(
+                .append(base: transform(base), element: transform(element)),
+                line: line
+            )
+        case .tail(let base):
+            return Expr(.tail(base: transform(base)), line: line)
+        case .arrayUpdate(let base, let index, let value):
+            return Expr(.arrayUpdate(
+                base: transform(base), index: transform(index),
+                value: transform(value)
+            ), line: line)
+        case .setInsert(let base, let element):
+            return Expr(.setInsert(
+                base: transform(base), element: transform(element)
+            ), line: line)
+        case .setRemove(let base, let element):
+            return Expr(.setRemove(
+                base: transform(base), element: transform(element)
+            ), line: line)
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return Expr(.conditional(
+                condition: transform(condition), then: transform(thenExpr),
+                else: transform(elseExpr)
+            ), line: line)
+        case .functionCall(let name, let arguments):
+            return Expr(.functionCall(
+                name: name,
+                arguments: arguments.map {
+                    CallArgument(label: $0.label, value: transform($0.value))
+                }
+            ), line: line)
+        case .functionSet(let domain, let codomain):
+            return Expr(.functionSet(
+                domain: transform(domain), codomain: transform(codomain)
+            ), line: line)
+        case .recordSet(let fields):
+            return Expr(.recordSet(fields: fields.map {
+                TLARecordField(name: $0.name, domain: transform($0.domain))
+            }), line: line)
+        case .except(let base, let updates):
+            return Expr(.except(
+                base: transform(base),
+                updates: updates.map { update in
+                    TLAExceptUpdate(
+                        path: update.path.map { component in
+                            switch component {
+                            case .key(let key): return .key(transform(key))
+                            case .field: return component
+                            }
+                        },
+                        value: transform(update.value)
+                    )
+                }
+            ), line: line)
+        case .tlaIndex(let base, let key):
+            return Expr(
+                .tlaIndex(base: transform(base), key: transform(key)),
+                line: line
+            )
+        case .prime(let inner):
+            return Expr(.prime(transform(inner)), line: line)
+        case .unchanged(let inner):
+            return Expr(.unchanged(transform(inner)), line: line)
+        case .always(let inner):
+            return Expr(.always(transform(inner)), line: line)
+        case .eventually(let inner):
+            return Expr(.eventually(transform(inner)), line: line)
+        case .leadsTo(let left, let right):
+            return Expr(
+                .leadsTo(transform(left), transform(right)), line: line
+            )
+        case .enabled(let inner):
+            return Expr(.enabled(transform(inner)), line: line)
+        case .quantified, .setBuilder, .functionConstructor, .choose,
+             .letIn, .lambda, .actionBox, .actionDiamond, .fairness:
+            // Handled by the caller, which knows the shadowing.
+            return expression
+        }
+    }
+
+    private func children(of expression: Expr) -> [Expr] {
+        switch expression.kind {
+        case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
+            return []
+        case .unary(_, let inner), .unwrap(let inner), .tail(let inner),
+             .prime(let inner), .unchanged(let inner),
+             .always(let inner), .eventually(let inner),
+             .enabled(let inner):
+            return [inner]
+        case .binary(_, let left, let right), .coalesce(let left, let right),
+             .index(let left, let right), .append(let left, let right),
+             .setInsert(let left, let right), .setRemove(let left, let right),
+             .tlaIndex(let left, let right), .leadsTo(let left, let right),
+             .functionSet(let left, let right):
+            return [left, right]
+        case .dictionaryLiteral(let entries):
+            return entries.flatMap { [$0.key, $0.value] }
+        case .dictionaryUpdate(let base, let key, let value),
+             .arrayUpdate(let base, let key, let value):
+            return [base, key, value]
+        case .arrayLiteral(let elements), .setLiteral(let elements):
+            return elements
+        case .member(let base, _):
+            return [base]
+        case .call(let base, _, let arguments):
+            return [base] + arguments
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return [condition, thenExpr, elseExpr]
+        case .functionCall(_, let arguments):
+            return arguments.map(\.value)
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            return binders.map(\.domain) + [body]
+        case .setBuilder(let element, let binders, let predicate):
+            return [element] + binders.map(\.domain)
+                + (predicate.map { [$0] } ?? [])
+        case .recordSet(let fields):
+            return fields.map(\.domain)
+        case .except(let base, let updates):
+            return [base] + updates.flatMap { update in
+                update.path.compactMap { component in
+                    if case .key(let key) = component { return key }
+                    return nil
+                } + [update.value]
+            }
+        case .choose(let binder, let body):
+            return [binder.domain, body]
+        case .letIn(let bindings, let body):
+            return bindings.map(\.value) + [body]
+        case .actionBox(let body, let subscriptExpression, _),
+             .actionDiamond(let body, let subscriptExpression):
+            return [body, subscriptExpression]
+        case .fairness(_, let subscriptExpression, let action):
+            return [subscriptExpression, action]
+        case .lambda(_, let body):
+            return [body]
+        }
+    }
+}

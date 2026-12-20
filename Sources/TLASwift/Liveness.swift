@@ -69,7 +69,8 @@ private func checkTemporalProperty(
                 let value = try evaluate(
                     predicate.expression,
                     environment: environment(for: state, model: model),
-                    operators: operators
+                    operators: operators,
+                    variables: model.variables.map(\.name)
                 )
                 guard case .bool(let holds) = value else {
                     return (nil, Crash(

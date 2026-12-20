@@ -224,7 +224,7 @@ private struct TLALowering {
         }
 
         let (initExpr, nextExpr) = try resolveSpec()
-        let initialValues = try solveInit(initExpr)
+        let initialStates = try solveInit(initExpr)
         var actions = try extractActions(nextExpr)
         try applyFairness(to: &actions)
 
@@ -310,7 +310,7 @@ private struct TLALowering {
             }
         } else {
             let inferred = try inferChecks(
-                initialValues: initialValues, actions: actions,
+                initialStates: initialStates, actions: actions,
                 addProperty: addProperty,
                 constraints: &constraints,
                 actionConstraints: &actionConstraints
@@ -361,7 +361,7 @@ private struct TLALowering {
             variableTypes: Dictionary(
                 uniqueKeysWithValues: module.variables.map { ($0, ValueType.int) }
             ),
-            initialValues: initialValues,
+            initialStates: initialStates,
             constants: [],
             constantValues: constantValues,
             constantTypes: Dictionary(
@@ -649,7 +649,7 @@ private struct TLALowering {
             return []
         case .unary(_, let inner), .unwrap(let inner), .tail(let inner),
              .prime(let inner), .unchanged(let inner), .always(let inner),
-             .eventually(let inner):
+             .eventually(let inner), .enabled(let inner):
             return [inner]
         case .binary(_, let left, let right), .coalesce(let left, let right),
              .leadsTo(let left, let right):
@@ -706,6 +706,9 @@ private struct TLALowering {
 
     func containsPrime(_ expression: Expr) -> Bool {
         if case .prime = expression.kind { return true }
+        // Primes inside ENABLED are bound by its existential; the
+        // ENABLED itself is a state predicate.
+        if case .enabled = expression.kind { return false }
         return children(of: expression).contains(where: containsPrime)
     }
 
@@ -714,9 +717,18 @@ private struct TLALowering {
         case .always, .eventually, .leadsTo, .actionBox, .actionDiamond,
              .fairness:
             return true
+        case .enabled:
+            // ENABLED binds its action; a diamond inside it is
+            // part of the action, not a temporal property.
+            return false
         default:
             return children(of: expression).contains(where: containsTemporal)
         }
+    }
+
+    func containsEnabled(_ expression: Expr) -> Bool {
+        if case .enabled = expression.kind { return true }
+        return children(of: expression).contains(where: containsEnabled)
     }
 
     // MARK: Definition expansion
@@ -973,111 +985,63 @@ private struct TLALowering {
         }
     }
 
-    func solveInit(_ initExpr: Expr) throws(TLAError) -> [Value] {
-        var assigned: [String: Value] = [:]
-        var pending: [(name: String, value: Expr)] = []
-        var guards: [Expr] = []
-        for conjunct in try flatten(initExpr, operator: .and) {
-            switch conjunct.kind {
-            case .binary(.equal, let left, let right):
-                if case .identifier(let name) = left.kind,
-                   variableNames.contains(name) {
-                    pending.append((name, right))
-                } else if case .identifier(let name) = right.kind,
-                          variableNames.contains(name) {
-                    pending.append((name, left))
-                } else {
-                    guards.append(conjunct)
-                }
-            case .binary(.membership, let left, let right):
-                guard case .identifier(let name) = left.kind,
-                      variableNames.contains(name) else {
-                    guards.append(conjunct)
-                    continue
-                }
-                let domain = try setElements(
-                    of: evaluate(
-                        right, environment: constantValues,
-                        operators: definitionOperators()
-                    ),
-                    context: "initial domain of '\(name)'"
-                )
-                guard domain.count == 1 else {
-                    throw semanticError(
-                        "Init leaves '\(name)' nondeterministic over "
-                            + "\(domain.count) values; multiple initial "
-                            + "states are not supported yet",
-                        line: conjunct.line
-                    )
-                }
-                assigned[name] = domain[0]
-            case .literal(.bool(true)):
-                continue
-            default:
-                if containsPrime(conjunct) {
-                    throw semanticError(
-                        "Init must not mention primed variables",
-                        line: conjunct.line
-                    )
-                }
-                guards.append(conjunct)
-            }
-        }
-        var progress = true
-        while progress {
-            progress = false
-            pending = try pending.filter { (assignment) throws(TLAError) in
-                var calls: Set<String> = []
-                var identifiers: Set<String> = []
-                collectNames(
-                    in: assignment.value, calls: &calls,
-                    identifiers: &identifiers
-                )
-                let unassigned = identifiers.intersection(variableNames)
-                    .subtracting(assigned.keys)
-                guard unassigned.isEmpty else { return true }
-                var environment = constantValues
-                for (name, value) in assigned { environment[name] = value }
-                let value = try evaluate(
-                    assignment.value, environment: environment,
-                    operators: definitionOperators()
-                )
-                if let existing = assigned[assignment.name],
-                   !valuesEqual(existing, value) {
-                    throw semanticError(
-                        "Init assigns '\(assignment.name)' both "
-                            + "\(existing) and \(value)",
-                        line: assignment.value.line
-                    )
-                }
-                assigned[assignment.name] = value
-                progress = true
-                return false
-            }
-        }
-        let missing = module.variables.filter { assigned[$0] == nil }
-        guard missing.isEmpty else {
+    /// Every initial state Init determines, in domain order.
+    /// Init is solved as a predicate over the plain variables
+    /// (see PredicateSolver): membership, disjunction,
+    /// quantification, CASE, and two-sided bounds enumerate;
+    /// an unconstrained or infinitely-ranging variable is a
+    /// clear semantic error.
+    func solveInit(_ initExpr: Expr) throws(TLAError) -> [[Value]] {
+        if containsPrime(initExpr) {
             throw semanticError(
-                "Init does not determine an initial value for "
-                    + missing.joined(separator: ", ")
-                    + " (unconstrained or circular initial values are "
-                    + "not supported yet)"
+                "Init must not mention primed variables",
+                line: initExpr.line
             )
         }
-        var environment = constantValues
-        for (name, value) in assigned { environment[name] = value }
-        for guardExpression in guards {
-            let value = try evaluate(
-                guardExpression, environment: environment,
-                operators: definitionOperators()
+        var solver = PredicateSolver(
+            variables: module.variables,
+            operators: definitionOperators(), primed: false
+        )
+        let solutions: [[String: Value]]
+        do throws(TLAError) {
+            solutions = try solver.solve(
+                initExpr, environment: constantValues, bound: [],
+                assignment: [:], domains: [:], depth: 0
             )
-            guard value == .bool(true) else {
+        } catch {
+            // Domain failures are specification errors (the spec
+            // does not determine finitely many initial states);
+            // other evaluation failures keep their kind.
+            if case .evaluation(let message) = error,
+               message.contains("finite domain")
+                || message.contains("infinite set")
+                || message.contains("too large") {
+                throw semanticError(message, line: initExpr.line)
+            }
+            throw error
+        }
+        guard !solutions.isEmpty else {
+            throw semanticError(
+                "no initial state satisfies Init", line: initExpr.line
+            )
+        }
+        var states: [[Value]] = []
+        var seen: Set<[Value]> = []
+        for solution in solutions {
+            let missing = module.variables.filter { solution[$0] == nil }
+            guard missing.isEmpty else {
                 throw semanticError(
-                    "no initial state satisfies Init", line: guardExpression.line
+                    "Init does not determine an initial value for "
+                        + missing.joined(separator: ", ")
+                        + " (constrain each variable with an equality, "
+                        + "a finite membership, or two-sided bounds)",
+                    line: initExpr.line
                 )
             }
+            let state = module.variables.map { solution[$0]! }
+            if seen.insert(state).inserted { states.append(state) }
         }
-        return module.variables.map { assigned[$0]! }
+        return states
     }
 
     // MARK: Actions
@@ -1325,6 +1289,7 @@ private struct TLALowering {
         var guards: [Expr] = []
         var assignments: [String: Expr] = [:]
         var unchanged: Set<String> = []
+        var primeConstraints: [Expr] = []
     }
 
     func extractPaths(_ body: Expr) throws(TLAError) -> [ActionPath] {
@@ -1341,9 +1306,13 @@ private struct TLALowering {
             )
         }
         return try builders.map { (builder) throws(TLAError) in
+            let mentioned = builder.primeConstraints.reduce(
+                into: Set<String>()
+            ) { $0.formUnion(primedVariablesMentioned(in: $1)) }
             let unconstrained = module.variables.filter {
                 builder.assignments[$0] == nil
                     && !builder.unchanged.contains($0)
+                    && !mentioned.contains($0)
             }
             guard unconstrained.isEmpty else {
                 throw semanticError(
@@ -1354,6 +1323,32 @@ private struct TLALowering {
                     line: body.line
                 )
             }
+            // A relational variable needs a finite domain the
+            // solver can enumerate (see PredicateSolver): an
+            // equality, a finite membership, UNCHANGED, or
+            // two-sided bounds. Anything else is infinite or
+            // undetermined, and is rejected here rather than
+            // guessed at run time.
+            let determined = determinedVariables(
+                in: builder.primeConstraints
+            )
+            let undetermined = module.variables.filter {
+                builder.assignments[$0] == nil
+                    && !builder.unchanged.contains($0)
+                    && !determined.contains($0)
+            }
+            guard undetermined.isEmpty else {
+                throw semanticError(
+                    "cannot determine a finite domain for "
+                        + undetermined.map { "'\($0)'" }
+                            .joined(separator: ", ")
+                        + "; constrain it with an equality, "
+                        + "'\(undetermined[0])' \\in S' for a finite "
+                        + "set S, UNCHANGED, or two-sided bounds",
+                    line: body.line
+                )
+            }
+            try checkFiniteDomains(in: builder.primeConstraints)
             let conflicting = builder.unchanged.filter {
                 builder.assignments[$0] != nil
             }
@@ -1368,6 +1363,10 @@ private struct TLALowering {
             path.guards = builder.guards
             path.assignments = module.variables.compactMap { name in
                 builder.assignments[name].map { (name: name, value: $0) }
+            }
+            path.primeConstraints = builder.primeConstraints
+            path.unchangedNames = module.variables.filter {
+                builder.unchanged.contains($0)
             }
             return path
         }
@@ -1424,6 +1423,9 @@ private struct TLALowering {
             }
             return result
         case .conditional(let condition, let thenExpr, let elseExpr):
+            if containsPrime(condition) {
+                return addingPrimeConstraint(expanded, to: builders)
+            }
             let thenBuilders = try processConjuncts(
                 [condition] + flatten(thenExpr, operator: .and),
                 into: builders
@@ -1448,14 +1450,19 @@ private struct TLALowering {
                 return try addingAssignment(assignment, to: builders, line: conjunct.line)
             }
             if containsPrime(expanded) {
-                throw relationalError(conjunct)
+                return addingPrimeConstraint(expanded, to: builders)
             }
             return addingGuard(expanded, to: builders)
         case .literal(.bool(true)):
             return builders
+        case .actionDiamond, .actionBox(_, _, false):
+            return addingPrimeConstraint(expanded, to: builders)
         default:
-            if containsPrime(expanded) || containsTemporal(expanded) {
+            if containsTemporal(expanded) {
                 throw relationalError(conjunct)
+            }
+            if containsPrime(expanded) {
+                return addingPrimeConstraint(expanded, to: builders)
             }
             return addingGuard(expanded, to: builders)
         }
@@ -1463,11 +1470,174 @@ private struct TLALowering {
 
     func relationalError(_ conjunct: Expr) -> TLAError {
         semanticError(
-            "this Next conjunct is not a guard, a primed equality, or "
-                + "UNCHANGED, so successors cannot be constructed from "
-                + "it; write the action in that shape",
+            "this Next conjunct is a temporal formula, so successors "
+                + "cannot be constructed from it",
             line: conjunct.line
         )
+    }
+
+    func addingPrimeConstraint(
+        _ constraint: Expr, to builders: [PathBuilder]
+    ) -> [PathBuilder] {
+        builders.map { builder in
+            var builder = builder
+            builder.primeConstraints.append(constraint)
+            return builder
+        }
+    }
+
+    /// Primed variables an expression mentions, expanding
+    /// definitions. Primes inside ENABLED are bound there.
+    func primedVariablesMentioned(
+        in expression: Expr, depth: Int = 0
+    ) -> Set<String> {
+        guard depth < 100 else { return [] }
+        if case .enabled = expression.kind { return [] }
+        if case .prime(let inner) = expression.kind,
+           case .identifier(let name) = inner.kind,
+           variableNames.contains(name) {
+            return [name]
+        }
+        if let expanded = try? expanded(expression),
+           expanded != expression {
+            return primedVariablesMentioned(in: expanded, depth: depth + 1)
+        }
+        return children(of: expression).reduce(into: Set<String>()) {
+            $0.formUnion(primedVariablesMentioned(in: $1, depth: depth + 1))
+        }
+    }
+
+    /// Variables whose next value a relational predicate
+    /// determines finitely: assigned by an equality, enumerated
+    /// by a membership or subset constraint, UNCHANGED, or
+    /// bounded on both sides along the conjunction spine.
+    func determinedVariables(in constraints: [Expr]) -> Set<String> {
+        var determined: Set<String> = []
+        var lowerBounded: Set<String> = []
+        var upperBounded: Set<String> = []
+
+        func primeTarget(_ expr: Expr) -> String? {
+            guard case .prime(let inner) = expr.kind,
+                  case .identifier(let name) = inner.kind,
+                  variableNames.contains(name) else { return nil }
+            return name
+        }
+        func walk(_ expr: Expr, spine: Bool, depth: Int) {
+            guard depth < 100 else { return }
+            if case .enabled = expr.kind { return }
+            let expanded = (try? expanded(expr)) ?? expr
+            switch expanded.kind {
+            case .binary(.and, let left, let right):
+                walk(left, spine: spine, depth: depth + 1)
+                walk(right, spine: spine, depth: depth + 1)
+            case .binary(.or, let left, let right):
+                walk(left, spine: false, depth: depth + 1)
+                walk(right, spine: false, depth: depth + 1)
+            case .binary(.equal, let left, let right):
+                if let name = primeTarget(left) { determined.insert(name) }
+                if let name = primeTarget(right) { determined.insert(name) }
+                if case .arrayLiteral(let elements) = left.kind {
+                    for element in elements {
+                        if let name = primeTarget(element) {
+                            determined.insert(name)
+                        }
+                    }
+                }
+                if case .arrayLiteral(let elements) = right.kind {
+                    for element in elements {
+                        if let name = primeTarget(element) {
+                            determined.insert(name)
+                        }
+                    }
+                }
+            case .binary(.membership, let left, _),
+                 .binary(.subsetEq, let left, _):
+                if let name = primeTarget(left) { determined.insert(name) }
+            case .binary(let binaryOperator, let left, let right)
+            where [.less, .lessOrEqual, .greater, .greaterOrEqual]
+                .contains(binaryOperator):
+                guard spine else { return }
+                if let name = primeTarget(left) {
+                    if binaryOperator == .greater
+                        || binaryOperator == .greaterOrEqual {
+                        lowerBounded.insert(name)
+                    } else {
+                        upperBounded.insert(name)
+                    }
+                }
+                if let name = primeTarget(right) {
+                    if binaryOperator == .less
+                        || binaryOperator == .lessOrEqual {
+                        lowerBounded.insert(name)
+                    } else {
+                        upperBounded.insert(name)
+                    }
+                }
+            case .unchanged(let inner):
+                if let names = try? unchangedNames(inner, line: expr.line) {
+                    determined.formUnion(names)
+                }
+            case .quantified(_, _, let body):
+                walk(body, spine: false, depth: depth + 1)
+            case .conditional(_, let thenExpr, let elseExpr):
+                walk(thenExpr, spine: false, depth: depth + 1)
+                walk(elseExpr, spine: false, depth: depth + 1)
+            case .actionDiamond(let body, _), .actionBox(let body, _, _):
+                walk(body, spine: spine, depth: depth + 1)
+            case .unary(.not, _):
+                return
+            default:
+                for child in children(of: expanded) {
+                    walk(child, spine: false, depth: depth + 1)
+                }
+            }
+        }
+        for constraint in constraints {
+            walk(constraint, spine: true, depth: 0)
+        }
+        return determined.union(lowerBounded.intersection(upperBounded))
+    }
+
+    /// A membership domain that is visibly infinite (`Nat`, `Int`,
+    /// `STRING`, `Seq(S)`) is rejected at lowering time.
+    func checkFiniteDomains(in constraints: [Expr]) throws(TLAError) {
+        func walk(_ expr: Expr, depth: Int) throws(TLAError) {
+            guard depth < 100 else { return }
+            if case .enabled = expr.kind { return }
+            let expanded = (try? expanded(expr)) ?? expr
+            if case .binary(.membership, let left, let right)
+                = expanded.kind,
+               case .prime(let inner) = left.kind,
+               case .identifier(let name) = inner.kind,
+               variableNames.contains(name) {
+                if case .identifier(let setName) = right.kind,
+                   ["Nat", "Int", "STRING"].contains(setName),
+                   definitions[setName] == nil,
+                   !module.constants.contains(setName) {
+                    throw semanticError(
+                        "cannot determine a finite domain for "
+                            + "'\(name)': \(setName) is infinite; "
+                            + "bound it with a finite set",
+                        line: expr.line
+                    )
+                }
+                if case .functionCall(let setName, _) = right.kind,
+                   setName == "Seq", definitions[setName] == nil {
+                    throw semanticError(
+                        "cannot determine a finite domain for "
+                            + "'\(name)': Seq(S) is infinite; "
+                            + "bound it with a finite set",
+                        line: expr.line
+                    )
+                }
+            }
+            for child in children(of: expanded) {
+                try walk(child, depth: depth + 1)
+            }
+        }
+        for constraint in constraints {
+            try walk(constraint, depth: 0)
+        }
     }
 
     func primedAssignment(
@@ -1740,6 +1910,13 @@ private struct TLALowering {
                 },
                 body: stepPredicate(body, bound: names)
             ), line: expression.line)
+        case .enabled(let inner):
+            // Inside ENABLED, plain variables read the before
+            // state and primes are the existential's own.
+            return Expr(
+                .enabled(plainToBefore(inner, bound: bound)),
+                line: expression.line
+            )
         case .binary(let binaryOperator, let left, let right):
             return Expr(.binary(
                 binaryOperator,
@@ -1802,6 +1979,91 @@ private struct TLALowering {
         }
     }
 
+    /// Plain state variables to `before.<variable>`, leaving
+    /// primes (an ENABLED existential's) and bound names alone.
+    func plainToBefore(_ expression: Expr, bound: Set<String>) -> Expr {
+        switch expression.kind {
+        case .identifier(let name)
+        where variableNames.contains(name) && !bound.contains(name):
+            return Expr(.identifier("before.\(name)"), line: expression.line)
+        case .quantified(let isUniversal, let binders, let body):
+            return Expr(.quantified(
+                isUniversal: isUniversal,
+                binders: binders.map {
+                    TLABinder(
+                        name: $0.name,
+                        domain: plainToBefore($0.domain, bound: bound)
+                    )
+                },
+                body: plainToBefore(
+                    body, bound: bound.union(binders.flatMap(\.boundNames))
+                )
+            ), line: expression.line)
+        case .prime, .unchanged:
+            return expression
+        default:
+            // Rebuild through stepPredicate's shapes is overkill;
+            // the common binary/unary/conditional/call forms are
+            // rewritten by recursion on children via a fresh
+            // stepPredicate-like walk in the cases below.
+            switch expression.kind {
+            case .binary(let binaryOperator, let left, let right):
+                return Expr(.binary(
+                    binaryOperator,
+                    plainToBefore(left, bound: bound),
+                    plainToBefore(right, bound: bound)
+                ), line: expression.line)
+            case .unary(let unaryOperator, let inner):
+                return Expr(
+                    .unary(unaryOperator, plainToBefore(inner, bound: bound)),
+                    line: expression.line
+                )
+            case .conditional(let condition, let thenExpr, let elseExpr):
+                return Expr(.conditional(
+                    condition: plainToBefore(condition, bound: bound),
+                    then: plainToBefore(thenExpr, bound: bound),
+                    else: plainToBefore(elseExpr, bound: bound)
+                ), line: expression.line)
+            case .functionCall(let name, let arguments):
+                return Expr(.functionCall(
+                    name: name,
+                    arguments: arguments.map {
+                        CallArgument(
+                            label: $0.label,
+                            value: plainToBefore($0.value, bound: bound)
+                        )
+                    }
+                ), line: expression.line)
+            case .enabled(let inner):
+                return Expr(
+                    .enabled(plainToBefore(inner, bound: bound)),
+                    line: expression.line
+                )
+            case .tlaIndex(let base, let key):
+                return Expr(.tlaIndex(
+                    base: plainToBefore(base, bound: bound),
+                    key: plainToBefore(key, bound: bound)
+                ), line: expression.line)
+            case .arrayLiteral(let elements):
+                return Expr(
+                    .arrayLiteral(elements.map {
+                        plainToBefore($0, bound: bound)
+                    }),
+                    line: expression.line
+                )
+            case .setLiteral(let elements):
+                return Expr(
+                    .setLiteral(elements.map {
+                        plainToBefore($0, bound: bound)
+                    }),
+                    line: expression.line
+                )
+            default:
+                return expression
+            }
+        }
+    }
+
     func invariant(named name: String) throws(TLAError) -> AnalyzedInvariant {
         guard let definition = definitions[name] else {
             throw semanticError(
@@ -1828,7 +2090,7 @@ private struct TLALowering {
     }
 
     func inferChecks(
-        initialValues: [Value],
+        initialStates: [[Value]],
         actions: [AnalyzedAction],
         addProperty: (String, Expr) throws(TLAError) -> Void,
         constraints: inout [String],
@@ -1856,7 +2118,9 @@ private struct TLALowering {
             referenced.formUnion(calls.union(identifiers).subtracting([definition.name]))
         }
         var environment = constantValues
-        for (name, value) in zip(module.variables, initialValues) {
+        for (name, value) in zip(
+            module.variables, initialStates.first ?? []
+        ) {
             environment[name] = value
         }
         for definition in module.definitions {
@@ -1895,9 +2159,18 @@ private struct TLALowering {
                   !referenced.contains(name) else { continue }
             // An unreferenced parameterless Bool definition is an
             // invariant, as `small` is in the generated counter.
-            if let value = try? evaluate(
+            // One mentioning ENABLED is inferred even when its
+            // first evaluation crashes (ENABLED of a non-Boolean):
+            // the crash is the check result, not a reason to skip.
+            if containsEnabled(definition.body) {
+                invariants.append(AnalyzedInvariant(
+                    name: name, expression: definition.body,
+                    line: definition.line
+                ))
+            } else if let value = try? evaluate(
                 definition.body, environment: environment,
-                operators: definitionOperators()
+                operators: definitionOperators(),
+                variables: module.variables
             ), case .bool = value {
                 invariants.append(AnalyzedInvariant(
                     name: name, expression: definition.body,
