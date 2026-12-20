@@ -99,6 +99,7 @@ bounds:
 | `Int` | the integers -3 to 3 | `-3..3` |
 | `String` | `""`, `"a"`, `"b"` | `{"", "a", "b"}` |
 | an `enum` | every case | `{"alice", "bob"}` |
+| `T?` | nil, plus `T`'s values | `{Null} \cup -3..3` for `Int?` |
 
 So `deposit` above compiles to an operator with a parameter, and `Next`
 quantifies over the domain:
@@ -228,3 +229,84 @@ cover every value or have a `default`; an Int or String switch requires
 a `default`. Patterns are literals, enum cases, and constants.
 `fallthrough`, `where` clauses, and value-binding patterns
 (`case let value`) are clear errors, not silent miscompilations.
+
+## Dictionaries
+
+A dictionary state variable is a total function over a finite key
+domain:
+
+```swift
+enum Account { case alice, bob }
+var balances: [Account: Int] = [.alice: 2, .bob: 2]
+
+func transfer(from: Account, to: Account, amount: Int) {
+    if balances[from] < amount { return }
+    balances[from] -= amount
+    balances[to] += amount
+}
+```
+
+The key domain is the enum's cases, or — for String keys — the keys of
+the initial value. An enum-keyed dictionary must initialise every case
+exactly once; an unknown literal key, and a dynamic String key (whose
+domain `{"", "a", "b"}` is not a subset of the dictionary's keys), are
+semantic errors. That totality is what makes the checker sound here:
+every read has a value, in every state, for every argument.
+
+Deviation from Swift, deliberate: subscript reads the value type, not
+an Optional, and `balances[from] -= amount` is accepted. Real Swift
+would require `balances[from, default: 0] -= amount`, because a Swift
+dictionary may not contain the key. A model dictionary always does —
+that is the point of the key domain — and the spelling matches tla-ts's
+`balances[from]`. If this deviation ever misleads, the fix is a
+`default:` spelling in the subset, not partial functions in the IR.
+
+In TLA+ a dictionary is a function, printed as a record when the keys
+are identifier-like, exactly as tla-ts prints a TypeScript object:
+`Init == balances = [alice |-> 2, bob |-> 2]`. An update is `EXCEPT`:
+`balances' = [balances EXCEPT ![from] = balances[from] - amount]`.
+Sequential writes nest (`balances[to] += amount` after the first write
+reads the updated dictionary, which matters when `from == to`).
+Non-identifier String keys print as a `CASE` function over the key set,
+since they cannot be record fields. Traces stay Swift-like:
+`balances = [.alice: 5, .bob: -1]`.
+
+Dictionary parameters are not supported yet: their domain would be
+every combination of values, which explodes exactly as tla-ts's
+1,000,000-argument-list cap guards against. Nested dictionaries and
+dictionary iteration are likewise TODO items, not silent gaps.
+
+## Optionals
+
+An optional is nil plus a wrapped value, as tla-ts's `number | null`:
+
+```swift
+var pending: Int? = nil
+
+func submit(amount: Int) {
+    guard pending == nil else { return }
+    pending = amount
+}
+
+func process() {
+    guard let value = pending else { return }
+    processed = value
+    pending = nil
+}
+```
+
+In TLA+, nil is the model value `Null` — the same representation
+tla-ts uses (`null` prints as `Null` in its traces) — and a module that
+uses optionals declares `CONSTANTS Null`; a TLC `.cfg` assigns
+`CONSTANTS Null = Null`. A parameter `amount: Int?` ranges over nil
+plus the Int bounds (`\E amount \in {Null} \cup -3..3`), because a
+union with null adds null to the domain. Assignment promotes
+(`pending = 3`), comparison promotes (`pending == 3`, `pending == nil`),
+and `if let` / `guard let` bind the unwrapped value as an enabling
+condition plus a substitution, so no new IR concept was needed.
+`pending ?? 0` prints as `IF pending = Null THEN 0 ELSE pending`.
+
+Force unwrap `pending!` is a parse error. A model that can crash is a
+model whose crash the checker would have to report as a state; refusing
+the spelling keeps every reachable state a value. Arithmetic on an
+optional without unwrapping is a semantic error, as in Swift.

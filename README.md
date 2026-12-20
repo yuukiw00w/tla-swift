@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: third vertical slice.** This is the beginning of a port, not a
+> **Status: fourth vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -82,7 +82,10 @@ Counterexample trace:
 with no violation. `Examples/bank-transfer-accounts.swift` is the same
 transfer in the tla-ts shape -- `enum Account { case alice, bob }` with
 `from` / `to` parameters and `switch` dispatch -- and its guarded twin
-exhausts too. [docs/modeling.md](docs/modeling.md) records the design:
+exhausts too, and `Examples/bank-transfer-dict.swift` is the full
+tla-ts shape with a dictionary state variable (`balances[from]`); its
+guarded twin exhausts in five states. [docs/modeling.md](docs/modeling.md)
+records the design:
 a common IR with a source frontend (this one) and planned result-builder
 DSL and Swift Macros frontends, the bounds table, and guard semantics.
 
@@ -122,6 +125,24 @@ temporal properties, liveness, and proofs are not supported.
 - State: top-level `var count = 0` with an `Int`, `Bool`, `String`, or
   enum initial value (optional type annotation, e.g. `var count: Int = 0`,
   `var owner: Account = .alice`; `.alice` and `Account.alice` both work).
+- Dictionaries: `var balances: [Account: Int] = [.alice: 2, .bob: 2]`
+  (enum keys, or String keys whose domain is the initial keys). A
+  dictionary is a total function over its key domain: an enum-keyed one
+  must initialise every case, reads are `balances[from]` /
+  `balances[.alice]`, writes are `balances[from] -= amount` or
+  `= expr`, and equality and whole-dictionary assignment work. In TLA+
+  it is a record (`[alice |-> 2, bob |-> 2]`, as tla-ts prints an
+  object) updated with `EXCEPT`. Deviation from Swift: subscript reads
+  the value type, not an Optional, because the function is total over
+  its key domain. Dictionary parameters and nested dictionaries are
+  clear errors for now.
+- Optionals: `var pending: Int? = nil`, assignment `= 3` / `= nil`,
+  `== nil` / `!= nil`, `if let value = pending`, `guard let value =
+  pending else { return }`, and `pending ?? 0`. A parameter
+  `amount: Int?` ranges over nil plus the Int bounds, as tla-ts adds
+  null to a union. In TLA+, nil is the model value `Null`
+  (`CONSTANTS Null` is declared when a model uses optionals). Force
+  unwrap `!` is a clear error: a model must not crash.
 - Constants: top-level `let limit = 3`.
 - Actions: `func increment() { ... }` or with parameters,
   `func deposit(amount: Int) { balance += amount }` (also `_ amount` and
@@ -152,8 +173,8 @@ temporal properties, liveness, and proofs are not supported.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): loops, enum raw / associated values, optionals, arrays /
-dictionaries / sets, helper functions and closures, multiple files and
+item): loops, enum raw / associated values, arrays / sets, dictionary
+parameters and iteration, helper functions and closures, multiple files and
 imports, `/` and `%`, string interpolation, temporal property tags,
 checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,
