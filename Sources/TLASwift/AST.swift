@@ -123,7 +123,13 @@ indirect enum ValueType: Equatable, Sendable {
                 + " : length_\(binder) \\in 0..3}"
         case .set(let element):
             let domain = element.tlaDomain(binder: binder)
-            let needsParentheses = domain.hasPrefix("-") || domain.contains("\\cup")
+            let needsParentheses: Bool
+            switch element {
+            case .int, .optional:
+                needsParentheses = true
+            case .bool, .string, .enumeration, .dictionary, .array, .set:
+                needsParentheses = false
+            }
             return needsParentheses ? "SUBSET (\(domain))" : "SUBSET \(domain)"
         }
     }
