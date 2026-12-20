@@ -6,7 +6,7 @@ Design notes for how a Swift model maps to TLA+. The reference is
 (`packages/website/docs/`) rather than guessed. Deviations forced by Swift
 are called out explicitly.
 
-## The common IR is canonical; there are two frontends
+## The common IR is canonical; there are three frontends
 
 The canonical form of a model is neither Swift syntax nor a DSL: it is the
 common intermediate representation (IR) that both frontends lower to, and
@@ -16,7 +16,7 @@ analysed model in `Semantics.swift` — state variables, constants, actions
 path), and invariants. Everything below this section (bounds, guards,
 traces) is a statement about the IR, whichever frontend produced it.
 
-There are two frontends, because they serve different purposes:
+There are three frontends, because they serve different purposes:
 
 1. **Source frontend** (implemented): parse existing Swift code — top-level
    declarations in the supported subset — and lower it to the IR.
@@ -78,7 +78,7 @@ There are two frontends, because they serve different purposes:
    yet; a model that needs them is a source-frontend model for now,
    and closing that gap is a TODO item, not a semantic fork.
 
-Both frontends lower to the same IR and therefore to the same TLA+ module
+All three frontends lower to the same IR and therefore to the same TLA+ module
 and the same check result. The equivalence test for the DSL slice is
 exactly that: write the same model both ways and require identical
 generated TLA+ (and identical check outcomes). Neither frontend is "the
@@ -92,18 +92,60 @@ the fair job (with `LeadsTo`), the view example, and the symmetric
 users generate byte-identical TLA+ and identical check results from
 both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
 
-A third candidate frontend is Swift Macros: attached macros such as
-`@Model`, `@Action`, and `@Invariant` on real declarations, generating IR
-from the annotated code, with type-safe tags (`@Bounded`, `@Always`,
-`@Fair`) replacing comment tags. It is recorded in TODO.md, not
-implemented. Its constraints are different in kind from the other two:
-a macro sees syntax only, with no type information beyond annotation
-spellings; it needs a SwiftSyntax dependency and a macro target in the
-user's package; and the target code must import TLASwift and carry the
-annotations, so it is a library-integration story rather than the
-zero-setup `tla file.swift` CLI story. The priority decided on
-2026-12-20 is source-frontend parity first; DSL and macros stay future
-frontends over the same IR.
+3. **Swift Macros frontend** (implemented, twenty-fifth slice):
+   `@Model` on a real struct, generating the DSL construction code
+   for the same model as a `tlaModel` member, and `@ModelEnum` on
+   a plain enum, generating its `ModelEnum` conformance. The
+   classification is the source frontend's struct sugar — stored
+   `var` properties are state (an initial value is required),
+   stored `let` properties are constants, computed properties are
+   derived operators, `mutating` methods are actions, and
+   non-mutating `-> Bool` methods are invariants — with type-safe
+   tag attributes replacing the comment tags: `@Action` /
+   `@Invariant` to force a classification, `@Fair` / `@StrongFair`,
+   `@Eventually` / `@AlwaysEventually` / `@EventuallyAlways` /
+   `@LeadsTo("target")`, `@Constraint`, `@View` on a computed
+   property, `@Bounded("amount", 1...2)` to narrow a parameter
+   domain, and `@Model(symmetric: User.self)` for interchangeable
+   enum cases. `@Always` and `@actionConstraint` have no DSL
+   spelling yet (no step predicate), so the macro diagnoses them
+   rather than ignoring them.
+
+   Generating DSL code rather than IR directly is deliberate: the
+   Swift compiler type-checks the generated construction, so a
+   model that does not type-check as a DSL model does not compile,
+   and the checker/codegen path is shared unchanged. Declaration
+   order is passed as the components' `line:`, because generated
+   code shares one `#line` and analysis orders operators by line;
+   without it, operator order in the generated TLA+ would be
+   nondeterministic. The equivalence tests are the same contract
+   as the DSL's: counter, the struct counter with a computed
+   property, the dictionary bank, the fair job, the view, the
+   symmetric users, a bounded deposit, and a queue with locals
+   and branches generate byte-identical TLA+ and identical check
+   results to the source frontend (`Tests/TLASwiftTests/MacroTests.swift`),
+   plus macro-expansion and diagnostic tests.
+
+   Its constraints differ in kind from the other two. A macro
+   sees syntax only, with no type information beyond annotation
+   spellings, so the supported syntax is the model subset and
+   anything outside it — loops, switch, helper methods, force
+   unwrap, string interpolation — is a macro diagnostic at the
+   offending syntax, never a silent misreading. Annotated code
+   must be valid Swift, which forces one spelling difference: a
+   dictionary read carries the `default:` Swift requires
+   (`balances[from, default: 0]`), and the macro drops the
+   default because the model dictionary is total over its key
+   domain; the source frontend, parsing its own subset, accepts
+   the bare spelling. The target code must import TLASwift and
+   carry the annotations, and the package gains a SwiftSyntax
+   dependency for the macro plugin (604.0.0, the toolchain's
+   major version; the library and CLI do not link it, but the
+   first plugin build is minutes on a small VM), so this is a
+   library-integration story rather than the zero-setup
+   `tla file.swift` CLI story. The priority decided on
+   2026-12-20 was source-frontend parity first, then the DSL,
+   then macros, all over the same IR.
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a

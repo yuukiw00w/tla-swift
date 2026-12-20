@@ -561,25 +561,46 @@ domain-inference scope and caps).
       `String.contains` macOS 13 availability fix is in), together
       with the ninth to twelfth slices' owed verification
 
-## Future frontends over the same IR (not this slice)
+## Swift Macros frontend (landed, twenty-fifth slice)
 
-Result-builder DSL: see the next section. Swift Macros are the other
-candidate frontend, recorded here so the option is not lost:
+Same IR, third frontend (docs/modeling.md). `@Model` on a struct
+generates DSL construction code as a `tlaModel` member, so the
+Swift compiler type-checks the generated model; `@ModelEnum`
+generates the `ModelEnum` conformance.
 
-- [ ] Attached macros `@Model` / `@Action` / `@Invariant` on real Swift
-      declarations, generating IR (or a registration the checker consumes)
-      from the annotated code — the source frontend's "verify existing
-      code" value, with the Swift compiler parsing the code for us
-- [ ] Type-safe tags as macros/attributes instead of comment tags:
-      `@Bounded(...)` for parameter domains, `@Always` / `@Fair` /
-      `@Eventually` for temporal properties, checked by the compiler
-      rather than parsed out of comments
-- [ ] Constraints to design around: macros see syntax only, no type
-      information (a macro cannot know `amount` is an `Int` beyond the
-      annotation spelling); they need a SwiftSyntax dependency and a
-      macro target in the user's package; and the target code must import
-      TLASwift and carry annotations, so this is not the zero-setup
-      `tla file.swift` CLI story — it is a library-integration story
+- [x] Attached macros `@Model` / `@ModelEnum` on real Swift
+      declarations: stored properties are state, `mutating`
+      methods are actions, computed properties are derived
+      operators, `-> Bool` methods are invariants — the source
+      frontend's struct sugar, with the Swift compiler parsing
+      and type-checking the code
+- [x] Type-safe tags as attributes instead of comment tags:
+      `@Action` / `@Invariant` classification, `@Fair` /
+      `@StrongFair`, `@Eventually` / `@AlwaysEventually` /
+      `@EventuallyAlways` / `@LeadsTo`, `@Constraint`, `@View`,
+      `@Bounded("amount", 1...2)` for parameter domains,
+      `@Model(symmetric: User.self)`; `@Always` /
+      `@ActionConstraint` are diagnosed (the DSL has no step
+      predicate yet)
+- [x] Equivalence tests: counter, struct counter with a computed
+      property, dictionary bank, fair job, view, symmetric users,
+      bounded deposit, and a queue with locals/branches generate
+      identical TLA+ and check results to the source frontend;
+      macro expansion and diagnostic tests pin the generated
+      code and the unsupported-syntax errors
+- [ ] Macro gaps, each a clear diagnostic today: helper methods,
+      loops and switch in actions, `@always` /
+      `@actionConstraint`, actions with more than four
+      parameters, nested types; dictionary reads need the
+      `default:` spelling real Swift requires
+- [ ] Constraints that remain by design: macros see syntax only,
+      no type information beyond annotation spellings; they need
+      a SwiftSyntax dependency (604.0.0, the toolchain's major
+      version; first build of the plugin is minutes on a small
+      VM, incremental builds are unaffected) and the target code
+      must import TLASwift and carry annotations, so this is a
+      library-integration story, not the zero-setup
+      `tla file.swift` CLI story
 
 ## Result-builder DSL frontend (landed, twenty-fourth slice)
 
@@ -655,7 +676,7 @@ then implement smallest-first:
 ## Temporal properties
 
 - [x] Tag syntax: doc comments mirroring tla-ts tags (seventh slice);
-      attribute spelling belongs to the macros frontend
+      attribute spelling landed with the macros frontend
 - [x] Safety vs. liveness distinction in results and CLI output
 - [x] Fairness assumptions (weak / strong) in `Spec`
 - [x] `@always` (action properties) and `@actionConstraint`

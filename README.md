@@ -91,7 +91,7 @@ with a set; each has a violating and a guarded version.
 [docs/modeling.md](docs/modeling.md)
 records the design:
 a common IR with a source frontend (this one), a result-builder DSL
-frontend, and a planned Swift Macros frontend, the bounds table, and
+frontend, and a Swift Macros frontend, the bounds table, and
 guard semantics.
 
 Name a model that is separate from your app code `[name].tla.swift`, such as
@@ -314,7 +314,7 @@ associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point, string interpolation, the remaining tla-ts
 tag `@refines`,
-checking real app code in place, and the Swift Macros frontend. Type
+checking real app code in place. Type
 checking in the source frontend is lightweight inference over the
 subset, not the Swift type checker; the DSL frontend below is checked
 by the Swift type checker.
@@ -361,6 +361,57 @@ an explicit domain the source frontend cannot spell. Names are still
 strings, so duplicate or unknown names are semantic errors, and
 helpers, locals, loops, and switch are source-frontend-only for now.
 See `Examples/dsl-bank.swift` and [docs/modeling.md](docs/modeling.md).
+
+## The Swift Macros frontend
+
+The same model can be written as real declarations the Swift
+compiler parses and type-checks. `@Model` on a struct generates the
+DSL construction code as a `tlaModel` member; `@ModelEnum` on an
+enum generates its `ModelEnum` conformance. Stored properties are
+state, `mutating` methods are actions, computed properties are
+derived operators, and `-> Bool` methods are invariants, with
+type-safe tag attributes (`@Fair`, `@Eventually`, `@View`,
+`@Bounded("amount", 1...2)`, `@Model(symmetric: User.self)`)
+replacing the source frontend's comment tags:
+
+```swift
+import TLASwift
+
+@ModelEnum
+enum Account { case alice, bob }
+
+@Model
+struct Bank {
+    var balances: [Account: Int] = [.alice: 2, .bob: 2]
+
+    mutating func transfer(from: Account, to: Account, amount: Int) {
+        guard amount > 0 else { return }
+        guard balances[from, default: 0] >= amount else { return }
+        balances[from, default: 0] -= amount
+        balances[to, default: 0] += amount
+    }
+
+    func noOverdraft() -> Bool {
+        balances[.alice, default: 0] >= 0
+            && balances[.bob, default: 0] >= 0
+    }
+}
+
+let result = try check(Bank.tlaModel, moduleName: "Bank")
+let tla = try compile(Bank.tlaModel, moduleName: "Bank")
+```
+
+It lowers to the same IR, so the generated TLA+ and check result
+are identical to the source and DSL spellings (the equivalence
+tests pin that for the counter, bank, queue, job, view, and
+symmetric examples). A macro sees syntax only, so the supported
+syntax is the model subset and anything outside it — loops,
+switch, helper methods — is a macro diagnostic, not a silent
+misreading. Annotated code must be valid Swift, so a dictionary
+read carries the `default:` Swift requires (the model dictionary
+is total, so the default is dropped). The package gains a
+SwiftSyntax dependency for the macro plugin. See
+`Examples/macro-bank.swift` and [docs/modeling.md](docs/modeling.md).
 
 ## TLA+ input
 
