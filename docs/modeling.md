@@ -557,31 +557,78 @@ clear error with a line number, recorded in TODO.md.
 
 Design decisions:
 
-- **Transitions are constructed, not searched.** TLC enumerates
-  successor states by evaluating `Next` against candidate assignments
-  drawn from the primed equalities; tla-swift extracts transitions
-  from the shape both generated modules and hand-written specs
-  actually use: `Next` is a disjunction of actions (named operators,
-  calls, or inline conjunctions), an action may sit under an
-  existential over a finite constant domain (`\E r \in RM :
-  Prepare(r)`), and each path through an action is a conjunction of
-  guards, primed equalities `x' = e`, and `UNCHANGED`. Disjunctions
-  and `IF` inside an action split into paths; a variable neither
-  assigned nor `UNCHANGED` on a path, assigned twice, or only
-  constrained (`x' > x`) is an error naming the variable. A
-  state-dependent binder domain is an error: the checker needs the
-  action's argument domain up front, as it does for Swift parameters.
-  A binder domain may depend on an earlier binder (`\E fork \in
-  {Left(seat), Right(seat)}` under `\E seat \in Seats`): the
+- **One predicate solver serves `ENABLED`, `Init`, and relational
+  `Next`** (`PredicateSolver.swift`). A predicate is solved for
+  target variables — the primed variables of an action, or the
+  plain variables of `Init` — by enumerating candidate values from
+  the finite domains its constraints determine and testing the
+  whole predicate on each candidate. The semantics is the logical
+  one: `ENABLED A` is the existential over primed variables, so
+  conjunct order does not matter (`ENABLED (x' > 0 /\\ x' = 1)` is
+  true here where TLC's left-to-right evaluation fails reading
+  `x'` before its assignment; that evaluation-order quirk is a
+  documented deviation, not copied). Domains are inferred from the
+  conjunction spine and from generators reached through
+  disjunction, existential quantification, `IF`/`CASE`, and
+  `<<A>>_vars` / `[A]_vars`:
+  - an equality `x' = e` (or `x = e` in `Init`) where `e` reads no
+    target, or reads targets already fixed by other conjuncts
+    (`x' = x + 1 /\\ y' >= x' /\\ y' <= x' + 1` bounds `y'`);
+  - a membership `x' \\in S` / subset `x' \\subseteq S` for a finite
+    `S` (`S` may itself read other primed variables:
+    `y' \\in 1..2 /\\ x' \\in 1..y'`), with `SUBSET` capped at 20
+    elements;
+  - two-sided integer bounds (`x' > x /\\ x' <= 3`, either
+    spelling, bounds may read the current state);
+  - `UNCHANGED x` / `UNCHANGED vars`, including through an
+    operator parameter (`Op(p) == UNCHANGED p`, `Next == Op(x)`).
+  Prime distributes over expressions: `<<x, y>>'`, `C'` for a
+  constant `C`, and `Inc(x)'` read next-state values. Candidate
+  enumeration is capped at 1,000,000 combinations. A variable no
+  constraint determines finitely — unconstrained, one-sided bounds
+  only, or ranging over `Nat` / `Int` / `STRING` / `Seq(S)` — is a
+  clear error naming the variable, never a guess or an unbounded
+  search. A membership in an infinite set is only an error when
+  enumeration actually needs it: `x' = 1 /\\ x' \\in Nat` is true.
+- **`ENABLED A` is an expression**: usable in invariants,
+  properties, and action guards (`Next == A \\/ (~ENABLED A /\\
+  x' = x)`), including `ENABLED [Next]_vars` and
+  `ENABLED <<Next>>_vars` (the diamond additionally requires the
+  subscript to change; `[FALSE]_x` is enabled by stuttering). A
+  non-Boolean operand crashes, as in TLC. Inside a step predicate
+  (`@always` / action property), plain variables in `ENABLED` read
+  the before state.
+- **Transitions are constructed, then solved where relational.**
+  `Next` is a disjunction of actions (named operators, calls, or
+  inline conjunctions), an action may sit under an existential
+  over a finite constant domain (`\\E r \\in RM : Prepare(r)`), and
+  each path through an action is a conjunction of guards, primed
+  equalities `x' = e`, `UNCHANGED`, and relational conjuncts
+  constraining primed variables (`x' > x /\\ x' <= 3`,
+  `x' \\in S`, `<<A>>_x` as a whole `Next`). Disjunctions and `IF`
+  inside an action split into paths; the relational conjuncts of a
+  path are handed to the predicate solver with the assignments and
+  `UNCHANGED` list, and every complete solution is a successor. A
+  variable neither assigned, `UNCHANGED`, nor finitely determined
+  by the constraints is an error naming the variable, checked at
+  lowering time where the shape allows. A state-dependent binder
+  domain is still an error: the checker needs the action's
+  argument domain up front, as it does for Swift parameters. A
+  binder domain may depend on an earlier binder (`\\E fork \\in
+  {Left(seat), Right(seat)}` under `\\E seat \\in Seats`): the
   parameter ranges over the union of its domains and a membership
-  guard restores the exact domain per combination, and a disjunction
-  under `Next`'s binders distributes into separate actions. The
-  general relational `Next` stays a TODO item.
-- **`Init` must determine one initial state**: primed-free equalities
-  (and singleton membership `x \in {v}`) assign each variable once;
-  remaining conjuncts are guards evaluated on that state. Several
-  initial states are an error for now (the IR has one initial state;
-  widening it is a TODO item), where TLC would enumerate them.
+  guard restores the exact domain per combination, and a
+  disjunction under `Next`'s binders distributes into separate
+  actions.
+- **`Init` enumerates every initial state it determines**:
+  disjunction, quantification, `CASE`, implication, membership
+  (`x \\in 1..3`), dependent variables (`x \\in 1..3 /\\ y = 2*x`),
+  and two-sided bounds all enumerate, in domain order, deduplicated.
+  Each initial state is checked as it is generated, so a violation
+  in a later initial state reports that state. An unconstrained or
+  infinitely-ranging variable, and an `Init` no state satisfies,
+  are clear semantic errors. Primed variables in `Init` (outside
+  `ENABLED`) are rejected.
 - **The `.cfg` is TLC's**, scoped: `SPECIFICATION` or `INIT`/`NEXT`,
   `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`,
   `ACTION_CONSTRAINT(S)`, `CONSTANTS` assignments, `CHECK_DEADLOCK`.

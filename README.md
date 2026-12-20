@@ -329,10 +329,16 @@ enumerating them, and enumerating an infinite set is a clear error.
 
 Transitions are constructed from the generated / typical shape: `Next`
 as a disjunction of actions, each a conjunction of guards, primed
-equalities, and `UNCHANGED`, possibly under an existential over a
-finite constant domain. A relational `Next` (a primed variable only
-constrained, not assigned), a state-dependent binder domain, or
-several initial states is a clear error, not a guess. The `.cfg`
+equalities, `UNCHANGED`, and relational conjuncts constraining
+primed variables (`x' > x /\ x' <= 3`, `x' \in S`), possibly under
+an existential over a finite constant domain. `ENABLED A` evaluates
+as an expression in invariants, properties, and guards, and `Init`
+may determine several initial states (disjunction, quantification,
+`x \in 1..3`, two-sided bounds), all enumerated. A primed or
+initial variable no constraint determines finitely — unconstrained,
+one-sided bounds, ranging over `Nat` — and a state-dependent binder
+domain are clear errors, not guesses (docs/modeling.md records the
+domain-inference scope). The `.cfg`
 supports `SPECIFICATION` or `INIT` / `NEXT`, `INVARIANT`, `PROPERTY`,
 `CONSTRAINT`, `ACTION_CONSTRAINT`, `CONSTANTS` assignments (model
 values included), and `CHECK_DEADLOCK`; `SYMMETRY`, `VIEW`, and
@@ -365,8 +371,8 @@ counts in the regular test run; the full models are opt-in
 tla-ts's wider conformance corpus (not vendored; the harness in
 [Conformance/run_corpus.py](Conformance/run_corpus.py) takes an
 external checkout), a 900-test batch over expressions / standard /
-checker currently matches the declared outcome on 406 tests
-(45.1%); the ranked gaps are recorded in
+checker currently matches the declared outcome on 482 tests
+(53.6%); the ranked gaps are recorded in
 [Conformance/README.md](Conformance/README.md).
 
 ## API

@@ -120,7 +120,7 @@ A 900-test batch after the same fixes: 406/900 (45.1%) —
 expressions 189/270 (70.0%), standard 133/346 (38.4%), checker
 84/284 (29.6%), with 106 harness skips. Failure categories there:
 196 unsupported feature, 105 parser/semantic gap, 87 verdict
-difference. The largest known gaps, in rough order: standard
+difference. The largest known gaps then, in rough order: standard
 modules beyond the five built in (TLCExt, Json, Bags,
 Randomization, Toolbox, Reals), `ENABLED`, relational `Next`
 shapes the successor construction rejects, several initial states
@@ -129,6 +129,50 @@ and Init shapes the solver rejects, `TLCGet`/`TLCSet` registers,
 function definitions `F[x \in S] == ...`, TLC's laziness and
 32-bit overflow/value-ordering quirks, and `RandomElement`'s
 nondeterministic semantics (a decision, not just code).
+
+The twelfth slice (2026-12-21) closed the middle three: `ENABLED`
+as an expression, several initial states, and relational `Next`
+successor construction, all through one predicate solver
+(docs/modeling.md). Same batches, before and after:
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 180 (expressions) | 35/54 (64.8%) | 38/54 (70.4%) |
+| 180 (standard) | 32/69 (46.4%) | 32/69 (46.4%) |
+| 180 (checker) | 23/57 (40.4%) | 30/57 (52.6%) |
+| 180 total | 90/180 (50.0%) | 100/180 (55.6%) |
+| 900 (expressions) | 189/270 (70.0%) | 200/270 (74.1%) |
+| 900 (standard) | 133/346 (38.4%) | 133/346 (38.4%) |
+| 900 (checker) | 84/284 (29.6%) | 149/284 (52.5%) |
+| 900 total | 406/900 (45.1%) | 482/900 (53.6%) |
+
+Harness skips unchanged (18 and 106). Failure categories after,
+900 batch: 139 unsupported feature, 81 parser/semantic gap, 92
+verdict difference (87 before). The verdict-difference count rose
+while matches rose by 76: several tests TLC records as evaluation
+failures purely from its left-to-right evaluation order — reading
+a primed variable before the conjunct that assigns it
+(`(IF x' = 1 THEN ...) /\ x' = 1`, `LET v == x' + 1 IN v = 2 /\
+x' = 1`), `TRUE <=> x = 1` as `Init`, `PrintT(y)` before `y` is
+assigned in `Init` — now succeed under the logical semantics, and
+two of the 180-batch tests that previously "passed" only because
+the relational shape was rejected outright now count as verdict
+differences for the same reason. That deviation is deliberate
+(docs/modeling.md): the solver implements the existential
+semantics, not TLC's conjunct-order quirks. The remaining
+checker verdict differences are mostly constraint/deadlock
+interaction shapes; the bulk elsewhere is TLC laziness, 32-bit
+overflow, and value-ordering quirks in expressions/standard.
+
+Largest known gaps now, in rough order: standard modules beyond
+the five built in (TLCExt 30 and Json 24 of the 900 batch, Bags,
+Randomization, Toolbox, Reals), `.cfg` `POSTCONDITION` (18) /
+`ALIAS` / `VIEW` / `SYMMETRY`, unknown-operator shapes (infix
+operator definitions among them), `TLCGet`/`TLCSet` registers,
+recursive function definitions, TLC laziness and 32-bit
+overflow/value-ordering quirks, `RandomElement` semantics, the
+other expression contexts, and harness `args:`/`includes:`
+support (102 of the 106 skips).
 
 What the eleventh slice fixed, each pinned by a derived test in
 `CorpusSliceTests`: the TLC function operators `:>` and `@@` (and

@@ -424,7 +424,7 @@ derived cases, and batches are opt-in.
       enumerating infinite or structured sets, lazy function
       application (`[x \in Nat |-> x + 1][41]`), sequence operators
       on the function form of a sequence
-- [ ] Next corpus gaps, ranked by the 900-test batch: standard
+- [x] Next corpus gaps, ranked by the 900-test batch: standard
       modules beyond the five built in (TLCExt, Json, Bags,
       Randomization, Toolbox, Reals), `ENABLED`, relational `Next`
       successor construction, several initial states / wider Init
@@ -432,8 +432,66 @@ derived cases, and batches are opt-in.
       `ALIAS` / `VIEW` / `SYMMETRY`, recursive function definitions,
       TLC laziness and 32-bit overflow / value-ordering quirks,
       `RandomElement` semantics, the other four expression contexts,
-      harness `args:`/`includes:` support
+      harness `args:`/`includes:` support — the middle three
+      (`ENABLED`, relational `Next`, several initial states) landed
+      in the twelfth slice; the rest are re-ranked there
 - [ ] Verify the eleventh slice on macOS (Mac unreachable; VM-only)
+
+## Twelfth slice: ENABLED, several initial states, relational Next
+
+One predicate solver (`PredicateSolver.swift`) for the three core
+semantics gaps the 900-test batch ranked highest: solve a predicate
+for target variables (primed in an action / `ENABLED`, plain in
+`Init`) by enumerating candidates from the finite domains its
+constraints determine and testing the whole predicate. Logical
+(existential) semantics, conjunct order irrelevant — TLC's
+left-to-right prime-read-before-assignment failures are a
+documented deviation (docs/modeling.md records the
+domain-inference scope and caps).
+
+- [x] Test list first (Slice12Tests, 20 tests): `ENABLED` tracking
+      a guard in an invariant, relational/diamond/box `ENABLED`,
+      `ENABLED` as an action guard with deadlock checking,
+      disjunction/quantifier/`UNCHANGED` operands, non-Boolean and
+      infinite-domain `ENABLED` crashing; `Init` by membership,
+      disjunction, quantification, two-sided bounds, dependent
+      variables, `CASE` and implication, violation in a later
+      initial state, unbounded/undetermined/empty `Init` errors;
+      relational `Next` from bounds, membership (including a set
+      reading another primed variable), mixed with assignments,
+      `<<A>>_x` as `Next`, unbounded relational errors; prime
+      distributing over expressions, `UNCHANGED` through an
+      operator parameter
+- [x] `ENABLED A` parsed and evaluated as an expression in
+      invariants, properties, guards, and step predicates (plain
+      variables read the before state there); primes inside
+      `ENABLED` are bound, so it is a state predicate
+- [x] Several initial states: IR carries `initialStates`, checker
+      seeds in domain order checking each as generated; `Init`
+      solved by the predicate solver, undetermined/infinite forms
+      are clear semantic errors
+- [x] Relational `Next`: path extraction collects prime
+      constraints, lowering rejects variables no constraint
+      determines finitely (equality / finite membership / subset /
+      `UNCHANGED` / two-sided bounds), checker generates every
+      solver solution as a successor
+- [x] Corpus remeasured, same batches: 180 tests 90/180 (50.0%)
+      to 100/180 (55.6%), 900 tests 406/900 (45.1%) to 482/900
+      (53.6%), checker 84/284 to 149/284. Verdict differences
+      87 to 92 on the 900 batch, from TLC evaluation-order quirks
+      the logical semantics deliberately does not copy; recorded
+      in Conformance/README.md
+- [ ] Next corpus gaps, re-ranked by the 900-test batch: standard
+      modules beyond the five built in (TLCExt, Json, Bags,
+      Randomization, Toolbox, Reals), `.cfg` `POSTCONDITION` /
+      `ALIAS` / `VIEW` / `SYMMETRY`, infix operator definitions and
+      other unknown-operator shapes, `TLCGet`/`TLCSet` registers,
+      recursive function definitions, TLC laziness and 32-bit
+      overflow / value-ordering quirks, `RandomElement` semantics,
+      the other four expression contexts, harness
+      `args:`/`includes:` support
+- [ ] Verify the twelfth slice on macOS, together with the ninth
+      to eleventh slices' owed verification
 
 ## Future frontends over the same IR (not this slice)
 
@@ -553,11 +611,11 @@ then implement smallest-first:
       (TLAPM)
 - [ ] Match SANY diagnostics where practical (currently line numbers
       and own wording; no columns, snippets, or error codes)
-- [ ] TLC parity beyond the entry point: several initial states,
-      relational Next (primed variables constrained, not assigned),
-      state-dependent action binder domains, SYMMETRY, VIEW,
-      POSTCONDITION, ALIAS, constant overrides (`<-`), fairness for a
-      single action instance, subset `[][Next]_<<x>>` subscripts
+- [ ] TLC parity beyond the entry point: state-dependent action
+      binder domains, SYMMETRY, VIEW, POSTCONDITION, ALIAS,
+      constant overrides (`<-`), fairness for a single action
+      instance, subset `[][Next]_<<x>>` subscripts (several initial
+      states and relational Next landed in the twelfth slice)
 
 ## Model checker (TLC equivalent)
 
@@ -592,8 +650,9 @@ then implement smallest-first:
       recorded expected state counts and verdicts (tenth slice: the
       three tla-ts benchmark models imported under Conformance/,
       recorded counts reproduced exactly; eleventh slice: external-
-      corpus harness, 406/900 on expressions/standard/checker; the
-      wider corpus and the ranked gaps remain)
+      corpus harness, 482/900 on expressions/standard/checker after
+      the twelfth slice; the wider corpus and the ranked gaps
+      remain)
 - [ ] Differential testing against TLC / SANY / TLAPM on the corpus
 - [x] Benchmarks on the same models tla-ts reports (tenth slice:
       counts and verdicts match; wall time is one to two orders of
