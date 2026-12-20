@@ -189,8 +189,10 @@ error model (an engine-raised error fails the run with a trace):
 - [x] Examples: a bounded queue (produce/consume, the tla-ts benchmark
       in miniature) and duplicate delivery prevented by a set, each with
       a violating and a guarded version fixed in ExampleTests
-- [x] README / modeling updates (bounds table gains array/set rows)
-- [ ] Verify on Linux and macOS
+- [x] README / modeling updates (bounds table gains array/set rows);
+      verify on Linux and macOS (100 tests green on both; bounded-queue
+      and duplicate-delivery CLI exit 1, guarded twins exit 0, and a
+      crashing model exits 1 with its trace)
 
 ## Future frontends over the same IR (not this slice)
 
