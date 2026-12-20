@@ -577,4 +577,181 @@ struct Slice22Tests {
         #expect(result == .noViolationExhausted(exploredStates: 3),
                 "\(result)")
     }
+
+    // MARK: Membership, SANY, Bags, finiteness, Json, CHOOSE
+
+    @Test func structuredMembershipTypeErrors() throws {
+        // Wrong-typed elements throw; an untyped model value is
+        // simply not a member.
+        try expectCrashes(
+            "Test == 1 \\in Seq(Nat)", extends: "Sequences, Naturals")
+        try expectCrashes(
+            "Test == 1 \\in [a : Nat]", extends: "Naturals")
+        try expectCrashes(
+            "Test == <<1>> \\in [a : Nat]", extends: "Naturals")
+        try expectCrashes(
+            "Test == 1 \\in [Nat -> Nat]", extends: "Naturals")
+        try expectHolds(
+            "Test == TLCModelValue(\"mv\") \\notin {1} \\X {2}",
+            extends: "Integers, TLC")
+        try expectHolds(
+            "Test == <<1, 2>> \\in {<<a, b>> \\in Seq(Nat) : TRUE}",
+            extends: "Sequences, Naturals")
+        try expectCrashes(
+            "Test == <<1>> \\in {<<a, b>> \\in Seq(Nat) : TRUE}",
+            extends: "Sequences, Naturals")
+    }
+
+    @Test func sanySemanticRejections() throws {
+        // LAMBDA as a value, recursive operator with an operator
+        // parameter, undeclared recursion, duplicate record field.
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                F == LAMBDA x : x
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                """, extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                RECURSIVE Map(_, _)
+                Map(s, f(_)) == s
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                """, extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                R(n) == IF n = 0 THEN 0 ELSE R(n - 1)
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                """, extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                Test == [a |-> 1, a |-> 2]
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                """, extends: "Integers")
+        }
+        #expect(throws: TLAError.self) {
+            _ = try checkModule(
+                """
+                RECURSIVE Missing(_)
+                VARIABLE x
+                Init == x = 0
+                Next == x' = x
+                """, extends: "Integers")
+        }
+    }
+
+    @Test func bagsUncheckedMerge() throws {
+        try expectHolds(
+            "Test == BagOfAll(LAMBDA x : x, 1 :> \"a\") = (1 :> \"a\")",
+            extends: "Bags, TLC, Naturals")
+        try expectHolds(
+            "Test == BagUnion({3}) = 3",
+            extends: "Bags, TLC, Naturals")
+        try expectCrashes(
+            "Test == BagCardinality(1 :> 0) = 0",
+            extends: "Bags, TLC, Naturals")
+        try expectCrashes(
+            "Test == BagUnion({1 :> 2147483647, 1 :> 1}) = EmptyBag",
+            extends: "Bags, TLC, Naturals")
+    }
+
+    @Test func finitenessAndCardinalityEdges() throws {
+        try expectHolds(
+            "Test == IsFiniteSet(<<1>>)",
+            extends: "FiniteSets, Naturals")
+        try expectHolds(
+            "Test == IsFiniteSet([i \\in 1..2 |-> i])",
+            extends: "FiniteSets, Naturals")
+        try expectCrashes(
+            "Test == Cardinality(Seq({})) = 1",
+            extends: "FiniteSets, Sequences")
+        try expectCrashes(
+            "Test == IsFiniteSet(Nat \\cap Nat)",
+            extends: "FiniteSets, Naturals")
+        try expectCrashes(
+            "Test == IsFiniteSet(Nat \\ Nat)",
+            extends: "FiniteSets, Naturals")
+        try expectHolds(
+            "Test == Cardinality([Nat -> {}]) = 0",
+            extends: "FiniteSets, Naturals")
+        try expectHolds(
+            "Test == IsFiniteSet([Nat -> {1}]) = FALSE",
+            extends: "FiniteSets, Naturals")
+    }
+
+    @Test func jsonEdges() throws {
+        try expectHolds(
+            "Test == ToJsonObject([i \\in {} |-> i]) = \"[]\"",
+            extends: "Json, TLC, Naturals")
+        try expectCrashes(
+            "Test == ToJson({1, \"a\"}) = \"\"",
+            extends: "Json, TLC, Naturals")
+    }
+
+    @Test func chooseNormalizationAndLazySubset() throws {
+        try expectCrashes(
+            "Test == (CHOOSE x \\in {1, \"a\"} : TRUE) = 1",
+            extends: "Integers")
+        try expectHolds(
+            "Test == (CHOOSE s \\in SUBSET (1..30) : s # {}) = {1}",
+            extends: "Integers")
+        try expectHolds(
+            "Test == (CHOOSE s \\in SUBSET (1..30) : TRUE) = {}",
+            extends: "Integers")
+    }
+
+    @Test func subSeqBoundsAndHeadString() throws {
+        try expectHolds(
+            "Test == SubSeq(<<1, 2>>, 9, 3) = <<>>",
+            extends: "Sequences, Naturals")
+        try expectCrashes(
+            "Test == SubSeq(<<1, 2>>, 1, 3) = <<1, 2>>",
+            extends: "Sequences, Naturals")
+        try expectCrashes(
+            "Test == SubSeq(\"abc\", 1, 4) = \"abc\"",
+            extends: "Sequences, Naturals")
+        try expectCrashes(
+            "Test == Head(\"abc\") = \"a\"",
+            extends: "Sequences, Naturals")
+    }
+
+    @Test func setRepresentationEdges() throws {
+        try expectHolds(
+            "Test == ({1} \\X {2}) \\X {3} = {<<<<1, 2>>, 3>>}",
+            extends: "Integers")
+        try expectHolds(
+            "Test == Cardinality({<<1, 2>>, [i \\in 1..2 |-> i], "
+                + "(1 :> 1 @@ 2 :> 2)}) = 1",
+            extends: "Integers, FiniteSets, TLC")
+        try expectCrashes(
+            "Test == Nat \\subseteq Int", extends: "Integers")
+    }
+
+    @Test func infixDefinitionByNameAndDepth() throws {
+        try expectHolds(
+            """
+            Apply2(f(_, _), a, b) == f(a, b)
+            a ++ b == a * 10 + b
+            Test == Apply2(++, 1, 2) = 12
+            """, extends: "Integers")
+        try expectHolds(
+            """
+            RECURSIVE R(_)
+            R(n) == IF n = 0 THEN 0 ELSE 1 + R(n - 1)
+            Test == R(500) = 500
+            """, extends: "Integers")
+    }
 }

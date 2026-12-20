@@ -5,6 +5,10 @@ extension Value {
         if case .dictionary = self { return true }
         return false
     }
+    var isInfiniteSet: Bool {
+        if case .infiniteSet = self { return true }
+        return false
+    }
 }
 
 /// The mutable runtime TLC's standard modules expose: registers
@@ -397,6 +401,7 @@ func jsonText(of value: Value) throws(TLAError) -> String {
         for element in elements { parts.append(try jsonText(of: element)) }
         return "[" + parts.joined(separator: ",") + "]"
     case .set(let elements):
+        try validateComparableElements(elements)
         var parts: [String] = []
         for element in canonicalSetElements(elements) {
             parts.append(try jsonText(of: element))
@@ -464,6 +469,8 @@ func jsonArrayText(of value: Value) throws(TLAError) -> String {
 func jsonObjectText(of value: Value) throws(TLAError) -> String {
     switch value {
     case .dictionary(let entries):
+        // The empty function is a sequence, so TLC prints [].
+        if entries.isEmpty { return "[]" }
         if sequenceElements(of: value) != nil,
            !entries.allSatisfy({ if case .string = $0.key { return true }; return false }) {
             return try jsonFunctionText(of: value)
@@ -856,8 +863,9 @@ func bagOperandCounts(
 }
 
 /// `B1 (+) B2` (sign 1) and `B1 (-) B2` (sign -1). `(+)` requires
-/// bags and crashes on 32-bit overflow; `(-)` requires functions,
-/// wraps on overflow, and drops non-positive results.
+/// bags and crashes on 32-bit overflow; `(-)` requires functions
+/// and drops non-positive results (checked subtraction; TLC's
+/// 32-bit wrap is a flagged bug, not reproduced).
 func bagCombine(
     _ left: Value, _ right: Value, sign: Int
 ) throws(TLAError) -> Value {
@@ -879,10 +887,14 @@ func bagCombine(
                 }
                 totals[index].count = combined.partialValue
             } else {
-                // 32-bit wrap, as in TLC: a wrapped-negative
-                // result drops the key.
-                totals[index].count = Int(Int32(
-                    truncatingIfNeeded: totals[index].count - count))
+                // Checked 32-bit subtraction. TLC wraps here;
+                // that is a flagged TLC bug we do not reproduce.
+                let difference = totals[index].count - count
+                guard difference >= Int(Int32.min) else {
+                    throw TLAError.evaluation(
+                        message: "Overflow when computing (-) of bags")
+                }
+                totals[index].count = difference
             }
         } else if sign > 0 {
             totals.append((key, count))

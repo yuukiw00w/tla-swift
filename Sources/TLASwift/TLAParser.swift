@@ -640,6 +640,20 @@ struct TLAParser {
             )
         }
         let (name, line) = try expectIdentifier()
+        // Infix definition with a two-token symbol: `a ++ b == ...`.
+        if isSymbol("+"), isSymbol("+", at: 1),
+           case .identifier = peek(2).kind, isSymbol("==", at: 3) {
+            advance()
+            advance()
+            let right = try expectIdentifier().name
+            try expectSymbol("==")
+            let body = try parseExpr(minPrecedence: 0, bullet: nil)
+            userInfixOperators["++"] = 11
+            return TLAModule.Definition(
+                name: "++", parameters: [name, right], body: body,
+                line: line
+            )
+        }
         // Recursive function definition: `F[x \in S] == body`,
         // a function constructor bound to F (self-reference inside
         // the body applies F at a point, lazily).
@@ -811,6 +825,19 @@ struct TLAParser {
                 CallArgument(label: nil, value: right),
             ]), line: line)
         }
+        while isSymbol("+"), isSymbol("+", at: 1),
+              let precedence = userInfixOperators["++"],
+              precedence >= minPrecedence {
+            let line = current.line
+            advance()
+            advance()
+            let right = try parseExpr(
+                minPrecedence: precedence + 1, bullet: bullet)
+            left = Expr(.functionCall(name: "++", arguments: [
+                CallArgument(label: nil, value: left),
+                CallArgument(label: nil, value: right),
+            ]), line: line)
+        }
         while case .symbol(let symbol) = current.kind,
               let (binaryOperator, precedence, rightAssoc)
                 = Self.binaryOperators[symbol],
@@ -863,6 +890,21 @@ struct TLAParser {
             return Expr(
                 .lambda(parameters: ["_op_a"], body: Expr(
                     .unary(.negate, operand), line: token.line)),
+                line: token.line)
+        }
+        if isSymbol("+"), isSymbol("+", at: 1),
+           userInfixOperators["++"] != nil,
+           isSymbol(",", at: 2) || isSymbol(")", at: 2) {
+            advance()
+            advance()
+            let left = Expr(.identifier("_op_a"), line: token.line)
+            let right = Expr(.identifier("_op_b"), line: token.line)
+            return Expr(
+                .lambda(parameters: ["_op_a", "_op_b"], body: Expr(
+                    .functionCall(name: "++", arguments: [
+                        CallArgument(label: nil, value: left),
+                        CallArgument(label: nil, value: right),
+                    ]), line: token.line)),
                 line: token.line)
         }
         if isSymbol("~") {
@@ -1395,6 +1437,16 @@ struct TLAParser {
             advance()
             let inner = try parseExpr(minPrecedence: 0, bullet: nil)
             try expectSymbol(")")
+            // Parentheses are semantically transparent except for
+            // \X nesting: ({1} \X {2}) \X {3} is a set of pairs
+            // whose first component is a pair, while the bare
+            // {1} \X {2} \X {3} is a set of triples. The marker
+            // label records the parentheses for the product case.
+            if case .binary(.product, _, _) = inner.kind {
+                return Expr(
+                    .label(name: "\u{1}paren", body: inner),
+                    line: token.line)
+            }
             return inner
         case .symbol("{"):
             return try parseSetLiteral()
@@ -1588,8 +1640,13 @@ struct TLAParser {
         // [a |-> 1, b |-> 2]
         if case .identifier = current.kind, isSymbol("|->", at: 1) {
             var entries: [DictionaryLiteralEntry] = []
+            var seenFields: Set<String> = []
             while true {
                 let field = try expectIdentifier().name
+                guard seenFields.insert(field).inserted else {
+                    throw error(
+                        "duplicate field '\(field)' in record")
+                }
                 try expectSymbol("|->")
                 entries.append(DictionaryLiteralEntry(
                     key: Expr(.literal(.string(field)), line: line),
@@ -1604,8 +1661,13 @@ struct TLAParser {
         // [a : S, b : T]
         if case .identifier = current.kind, isSymbol(":", at: 1) {
             var fields: [TLARecordField] = []
+            var seenFields: Set<String> = []
             while true {
                 let field = try expectIdentifier().name
+                guard seenFields.insert(field).inserted else {
+                    throw error(
+                        "duplicate field '\(field)' in record set")
+                }
                 try expectSymbol(":")
                 fields.append(TLARecordField(
                     name: field,

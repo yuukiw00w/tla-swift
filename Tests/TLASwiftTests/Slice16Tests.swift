@@ -47,7 +47,10 @@ struct Slice16Tests {
         try expectHolds(#"Test == Nat = Nat /\ Nat # Int /\ Int = Int /\ STRING = STRING"#)
         try expectHolds(#"Test == Cardinality({Nat, Nat, Int}) = 2"#)
         try expectHolds(#"Test == (CHOOSE s \in {Int, Nat} : TRUE) = Nat"#)
-        try expectHolds(#"Test == Nat \subseteq Int /\ ~(Int \subseteq Nat)"#)
+        // Slice 22: TLC cannot enumerate the left side of
+        // \subseteq, so Nat \subseteq Int is an evaluation
+        // failure (corpus expressions/sets/binary), not TRUE.
+        try expectCrashes(#"Test == Nat \subseteq Int"#)
         try expectHolds(#"Test == ToString(Nat) = "Nat" /\ ToString(Int) = "Int""#)
         try expectHolds(#"Test == ToString(STRING) = "STRING""#, extends: "TLC")
         try expectHolds(#"Test == PrintT(Nat) /\ PrintT(Int)"#)
@@ -56,7 +59,9 @@ struct Slice16Tests {
     @Test func seqIsAValue() throws {
         try expectHolds(#"Test == Seq({1}) = Seq({1}) /\ Seq({1}) # Seq({2})"#,
                         extends: "Sequences, Naturals")
-        try expectHolds(#"Test == Seq({}) = {<<>>}"#, extends: "Sequences")
+        // Slice 22: Seq({}) is not enumerable in TLC, so it
+        // stays symbolic and comparing it with {<<>>} fails.
+        try expectCrashes(#"Test == Seq({}) = {<<>>}"#, extends: "Sequences")
         try expectCrashes(#"Test == Seq({1}) = Nat"#, extends: "Sequences, Naturals")
         try expectCrashes(#"Test == Seq({1}) = {}"#, extends: "Sequences, Naturals")
     }
@@ -73,7 +78,11 @@ struct Slice16Tests {
         try expectHolds(#"Test == Cardinality(Nat \cap {1, 2}) = 2"#)
         try expectHolds(#"Test == {x \in ((SUBSET {1}) \cap (SUBSET Nat)) : TRUE} = {{}, {1}}"#)
         try expectHolds(#"Test == IsFiniteSet(Nat \cap {1}) /\ ~IsFiniteSet(Nat \cup {1})"#)
-        try expectHolds(#"Test == IsFiniteSet(Nat \ Nat) /\ ~IsFiniteSet(Nat \ {1})"#)
+        // Slice 22: IsFiniteSet of a difference of two infinite
+        // sets is an evaluation failure in TLC (corpus
+        // is_finite_diff_both_infinite).
+        try expectCrashes(#"Test == IsFiniteSet(Nat \ Nat)"#)
+        try expectHolds(#"Test == ~IsFiniteSet(Nat \ {1})"#)
         try expectHolds(#"Test == IsFiniteSet({} \X Nat) /\ ~IsFiniteSet(Nat \X {1})"#)
         // Cardinality of an infinite set is an evaluation failure.
         try expectCrashes(#"Test == Cardinality(Nat) = 0"#, extends: "Naturals, FiniteSets")

@@ -502,8 +502,26 @@ private struct TLALowering {
             definitions[definition.name] = definition
         }
         for declaration in module.recursiveDeclarations {
-            if let definition = definitions[declaration.name],
-               definition.parameters.count != declaration.arity {
+            guard let definition = definitions[declaration.name] else {
+                throw semanticError(
+                    "RECURSIVE declares '\(declaration.name)' but "
+                        + "it is never defined",
+                    line: declaration.line
+                )
+            }
+            // SANY checks only the last parameter against the
+            // RECURSIVE declaration's plain _ slots: an operator
+            // parameter there is an arity mismatch, earlier ones
+            // are accepted (corpus operator_parameter_*).
+            if let last = definition.parameters.last,
+               definition.operatorParameters[last] != nil {
+                throw semanticError(
+                    "RECURSIVE declares '\(declaration.name)' but "
+                        + "its last parameter is an operator parameter",
+                    line: declaration.line
+                )
+            }
+            if definition.parameters.count != declaration.arity {
                 throw semanticError(
                     "RECURSIVE declares '\(declaration.name)' with "
                         + "arity \(declaration.arity) but it is defined "
@@ -530,6 +548,57 @@ private struct TLALowering {
                 ),
                 boundOperators: definition.operatorParameters
             )
+        }
+        // SANY rejects recursion without a RECURSIVE declaration
+        // (a function-constructor body is exempt: F[x \in S] ==
+        // ... F[y] is the recursive-function form). A definition
+        // that reaches itself through other definitions counts.
+        let recursiveNames = Set(
+            module.recursiveDeclarations.map(\.name))
+        func calledDefinitions(_ expression: Expr) -> Set<String> {
+            var names: Set<String> = []
+            if case .functionCall(let name, _) = expression.kind,
+               definitions[name] != nil {
+                names.insert(name)
+            }
+            if case .identifier(let name) = expression.kind,
+               let definition = definitions[name],
+               definition.parameters.isEmpty {
+                names.insert(name)
+            }
+            for child in children(of: expression) {
+                names.formUnion(calledDefinitions(child))
+            }
+            return names
+        }
+        var callGraph: [String: Set<String>] = [:]
+        for definition in module.definitions {
+            if case .functionConstructor = definition.body.kind {
+                continue
+            }
+            callGraph[definition.name] =
+                calledDefinitions(definition.body)
+        }
+        for definition in module.definitions
+        where !recursiveNames.contains(definition.name) {
+            var visited: Set<String> = []
+            var stack = Array(callGraph[definition.name] ?? [])
+            var reachesItself = false
+            while let name = stack.popLast() {
+                if name == definition.name {
+                    reachesItself = true
+                    break
+                }
+                guard visited.insert(name).inserted else { continue }
+                stack += callGraph[name] ?? []
+            }
+            if reachesItself {
+                throw semanticError(
+                    "'\(definition.name)' is recursive but has no "
+                        + "RECURSIVE declaration",
+                    line: definition.line
+                )
+            }
         }
         for assumption in module.assumptions {
             try validate(assumption, bound: [])
@@ -1172,10 +1241,20 @@ private struct TLALowering {
                 }
             }
             for argument in arguments {
-                try validate(
-                    argument.value, bound: bound,
-                    boundOperators: boundOperators
-                )
+                if case .lambda(let parameters, let body)
+                    = argument.value.kind {
+                    // An operator argument: the LAMBDA body is
+                    // validated with its parameters bound.
+                    try validate(
+                        body, bound: bound.union(parameters),
+                        boundOperators: boundOperators
+                    )
+                } else {
+                    try validate(
+                        argument.value, bound: bound,
+                        boundOperators: boundOperators
+                    )
+                }
             }
         case .quantified(_, let binders, let body),
              .functionConstructor(let binders, let body):
@@ -1230,11 +1309,15 @@ private struct TLALowering {
         case .subexpression(let base, _):
             try validate(
                 base, bound: bound, boundOperators: boundOperators)
-        case .lambda(let parameters, let body):
-            try checkRebinding(parameters, line: expression.line)
-            try validate(
-                body, bound: bound.union(parameters),
-                boundOperators: boundOperators
+        case .lambda:
+            // A LAMBDA is only an operator argument; reaching
+            // validate means it sits in a value position (the
+            // functionCall case validates operator arguments
+            // through validateOperatorArgument instead).
+            throw semanticError(
+                "LAMBDA used as a value; it is only an operator "
+                    + "argument",
+                line: expression.line
             )
         case .letIn(let bindings, let body):
             try checkRebinding(bindings.map(\.name), line: expression.line)

@@ -557,7 +557,9 @@ struct Model: Equatable, Sendable {
 /// that differ only in insertion order are the same state.
 func canonicalSetElements(_ elements: [Value]) -> [Value] {
     var unique: [Value] = []
-    for element in elements where !unique.contains(element) {
+    for element in elements where !unique.contains(where: {
+        valuesEqual($0, element)
+    }) {
         unique.append(element)
     }
     return unique.sorted { setElementSortKey($0) < setElementSortKey($1) }
