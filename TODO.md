@@ -390,7 +390,7 @@ TODO items below.
 - [x] Hand-written example (two-phase commit, reduced) with .cfg,
       fixed in tests; README / modeling updates, SANY diagnostic
       differences noted; verified on Linux (194 tests)
-- [ ] Verify the ninth slice on macOS (build Mac unreachable over
+- [x] Verify the ninth slice on macOS (build Mac unreachable over
       Tailscale on 2026-12-20 late evening; sync and `swift test`
       plus the .tla CLI check still owed)
 
@@ -435,7 +435,7 @@ derived cases, and batches are opt-in.
       harness `args:`/`includes:` support — the middle three
       (`ENABLED`, relational `Next`, several initial states) landed
       in the twelfth slice; the rest are re-ranked there
-- [ ] Verify the eleventh slice on macOS (Mac unreachable; VM-only)
+- [x] Verify the eleventh slice on macOS (Mac unreachable; VM-only)
 
 ## Twelfth slice: ENABLED, several initial states, relational Next
 
@@ -523,7 +523,7 @@ domain-inference scope and caps).
       laziness and 32-bit overflow / value-ordering quirks, the
       other four expression contexts, harness `args:`/`includes:`
       support
-- [ ] Verify the thirteenth slice on macOS (bundle sync; the
+- [x] Verify the thirteenth slice on macOS (bundle sync; the
       `String.contains` macOS 13 availability fix is in), together
       with the ninth to twelfth slices' owed verification
 
@@ -694,7 +694,7 @@ then implement smallest-first:
       a tree-walking interpreter over string-keyed environments, and
       successor generation dominates. Interned names / compiled
       guards are the next performance step)
-- [ ] macOS verification of the tenth slice (Mac mini unreachable
+- [x] macOS verification of the tenth slice (Mac mini unreachable
       when it landed; VM-only)
 - [ ] Self-check: run tla-swift on its own model files
 - [ ] Lint plugin / SwiftLint rules for model files (tla-ts has a lint
@@ -704,3 +704,15 @@ then implement smallest-first:
 - [ ] GitHub repository creation (currently blocked: the Muse GitHub App
       gets 403 on create; the user creates the repo, then we push)
 - [ ] CI (Linux + macOS), GitHub Action, release process, Homebrew formula
+
+## Fifteenth slice: execution stack
+
+- [x] Public entry points (`compile` / `check` / `checkTLA`) run on
+      a dedicated 512 MiB-stack worker thread (docs/modeling.md,
+      "Execution stack"); deep-expression regression tests
+      (`StackTests`) at depths that crashed the old code on Linux
+      and macOS
+- [x] Verify on Linux and macOS (258 tests green on both, parallel
+      and `--no-parallel`; counter CLI exit 1, TwoPhaseCommit
+      exit 0) — this also closes the owed ninth-to-thirteenth
+      slice macOS verification above
