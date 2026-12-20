@@ -439,6 +439,18 @@ The generated TLA+ does not encode the trap: `Tail(<<>>)` and
 and the checker agree that the model is wrong there, and the checker
 reports it first with a Swift-level message and trace.
 
+Division and remainder follow Swift, not TLA+: `/` truncates toward
+zero and `%` takes the dividend's sign (`-7 / 2` is `-3`, `-7 % 2`
+is `-1`), and a zero divisor is a crash like any other trap. TLA+'s
+`\div` and `%` floor, so generation emits a correction — when the
+flooring remainder is nonzero and the signs disagree, the
+truncating quotient is one more and the truncating remainder is the
+flooring remainder minus the divisor. The generated module does not
+encode the zero-divisor trap (`\div` by zero is undefined in TLA+),
+so there the checker is the only guard. `Double` / `Float` and
+floating-point literals are clear errors: tla-ts's `number` is
+bounded integers, and mapping to TLA+ Reals is a later decision.
+
 ## Temporal properties, fairness, constraints, deadlock
 
 Tags are doc comments, the Swift spelling of tla-ts's JSDoc tags:
@@ -478,6 +490,36 @@ silently become prose. Ordinary `//` comments are always prose.
   `@constraint` with liveness cuts executions at the boundary, which
   can make a property pass vacuously; that is the model's promise to
   keep, as it is in TLC.
+- `@always` is a rule about steps, and `@actionConstraint` prunes
+  transitions. Both take the state before the step as one parameter
+  whose type is a labelled tuple of state variables —
+  `func neverDecreases(before: (count: Int)) -> Bool { count >= before.count }`
+  — mirroring tla-ts's `(before: { count: number }) => ...`. The
+  tuple spelling is real Swift, so the compiler type-checks a model
+  file that is also compiled; the fields listed are exactly the
+  variables read (a subset is fine, as in tla-ts), each spelled with
+  its type, which analysis checks against the variable. Plain names
+  read the after state. `@always` requires the parameter (without
+  it, tla-ts says to remove the tag: a parameterless predicate is
+  already checked in every state); `@actionConstraint` may omit it
+  and read only the after state. Neither combines with another tag,
+  and neither can be referenced as a state predicate.
+  `@always` is the TLA+ action property `[][P]_vars` (tla-ts's frame
+  shape; `P` primes the after-state variables, expanding computed
+  properties, since `total'` is not an operator), so a step that
+  changes no variable is exempt, stuttering included. It is safety:
+  checked on each transition during the search, reported as its own
+  result case before deadlock and liveness, and a bound that cuts
+  the search is the ordinary bounded result. A transition pruned by
+  `@actionConstraint`, or cut by `@constraint`, is not checked: it
+  is not a step of the searched model, the same promise
+  `@constraint` already makes for invariants.
+  `@actionConstraint` is TLC's `ACTION_CONSTRAINT`, recorded as a
+  comment until `.cfg` support lands, like `@constraint`. A pruned
+  transition is not enabled — it does not count against deadlock,
+  and fairness does not force it — which is the difference from
+  `@constraint`, whose cut successors still leave the action
+  enabled.
 - Deadlock — a state where no action can run — is not reported by
   default, matching tla-ts for a source file (`-checkDeadlock` opts
   in; the API is `checkDeadlock: true`). A job that reaches `done`

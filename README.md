@@ -144,6 +144,25 @@ func finishes() -> Bool { status == .done }
   that change a variable count, as in `WF_vars` / `SF_vars`.
 - `@constraint` on a Bool predicate cuts the search: states where it
   is false are not explored, and invariants are not checked there.
+- `@always` is a rule about each step. It takes the state before the
+  step as a labelled tuple of state variables, and plain names read
+  the state after it, mirroring tla-ts's
+  `(before: { count: number }) => count >= before.count`:
+
+  ```swift
+  /// @always
+  func neverDecreases(before: (count: Int)) -> Bool { count >= before.count }
+  ```
+
+  The fields listed are the variables read (a subset is fine), each
+  spelled with its type. In TLA+ it is the action property
+  `[][count' >= count]_vars`, so a step that changes no variable is
+  exempt. A violation is its own result (`.actionViolated`) with the
+  trace ending at the offending step.
+- `@actionConstraint` prunes transitions instead of states, with the
+  same `before` parameter (which it may omit, reading only the after
+  state). A pruned transition is not enabled: it does not count
+  against deadlock, and fairness does not force it.
 
 A violation is a lasso: a prefix trace, then `Back to state N` for a
 loop or a `Stuttering` step for a run that stalls. If the
@@ -158,8 +177,10 @@ terminates intentionally. Pass `-checkDeadlock` to make it fail.
 
 Examples: `Examples/job.swift` stalls without fairness,
 `Examples/job-fair.swift` finishes, `Examples/flap.swift` needs the
-strong fairness of `Examples/flap-strong-fair.swift`, and
-`Examples/signal.swift` repeats but never settles.
+strong fairness of `Examples/flap-strong-fair.swift`,
+`Examples/signal.swift` repeats but never settles,
+`Examples/never-decreases.swift` breaks its step rule at `reset`, and
+`Examples/small-step.swift` prunes large jumps.
 
 ## Supported Swift subset
 
@@ -257,18 +278,23 @@ strong fairness of `Examples/flap-strong-fair.swift`, and
   accepted. Several structs, nested structs, and mixing a struct with
   top-level state/actions are clear errors. See
   `Examples/struct-counter.swift`.
-- Expressions: identifiers, `Int` / `Bool` / `String` literals, `+ - *`
-  (`+` also concatenates strings), `< <= > >= == !=`, `&& || !`,
-  parentheses, unary minus, and the ternary `condition ? a : b`
-  (printed as TLA+ `IF ... THEN ... ELSE ...`).
+- Expressions: identifiers, `Int` / `Bool` / `String` literals,
+  `+ - * / %` (`+` also concatenates strings; `/` and `%` truncate
+  toward zero as in Swift, with a correction in the generated TLA+,
+  whose `\div` and `%` floor; a zero divisor crashes), `< <= > >=
+  == !=`, `&& || !`, parentheses, unary minus, and the ternary
+  `condition ? a : b` (printed as TLA+ `IF ... THEN ... ELSE ...`).
+  Compound assignment works for all five arithmetic operators.
+  `Double` / `Float` and floating-point literals are clear errors:
+  model numbers are `Int`, as tla-ts's `number` is bounded integers.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
 item): `while` loops and dynamic-array iteration, enum raw /
 associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
-imports, `/` and `%`, string interpolation, the remaining tla-ts tags
-(`@always`, `@actionConstraint`, `@view`, `@symmetric`, `@refines`),
+imports, floating point, string interpolation, the remaining tla-ts
+tags (`@view`, `@symmetric`, `@refines`),
 checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,
 not the Swift type checker.
@@ -285,6 +311,8 @@ switch result {
 case .violated(let violation):
     print(violation.invariant, violation.actions) // e.g. "small", ["increment", ...]
     // Parameterised actions appear as calls: "transfer(amount: -3)"
+case .actionViolated(let violation):
+    print(violation.property, violation.actions) // an @always step rule
 case .temporalViolated(let violation):
     print(violation.property, violation.actions, violation.loopBackToState as Any)
 case .deadlocked(let deadlock):

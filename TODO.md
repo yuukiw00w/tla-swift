@@ -297,6 +297,64 @@ flapping server, the signal). Decisions recorded up front:
       exit 1, fair twins exit 0, `-checkDeadlock` on job-fair exit 1)
 
 
+## Eighth slice: `@always`, `@actionConstraint`, division
+
+Test list, from the tla-ts temporal-properties doc (neverDecreases,
+smallStep) and Swift's truncating division. Decisions recorded up
+front:
+
+- The state before the step is one parameter whose type is a labelled
+  tuple of state variables, mirroring tla-ts's
+  `(before: { count: number }) => count >= before.count`:
+  `func neverDecreases(before: (count: Int)) -> Bool { count >= before.count }`.
+  It is real Swift (the compiler type-checks it), the fields listed
+  are exactly the variables read (a subset is fine), and each field's
+  type must match the variable's. The plain names read the state
+  after the step, as in tla-ts. `@always` requires the parameter
+  (without it, tla-ts says to remove the tag: a parameterless Bool
+  predicate is already checked in every state); `@actionConstraint`
+  may omit it, and then reads only the after state.
+- `@always` is the TLA+ action property `[][P]_vars` (tla-ts's frame
+  shape), so a step that changes no variable is exempt, stuttering
+  included. It is safety, checked on each transition during the
+  search, and reported as its own result case (tla-ts: "Action
+  property X is violated"), before deadlock and liveness. A
+  transition pruned by `@actionConstraint`, or cut by `@constraint`,
+  is not checked: it is not a step of the searched model.
+- `@actionConstraint` prunes transitions (TLC's `ACTION_CONSTRAINT`,
+  recorded as a comment until `.cfg` support lands, like
+  `@constraint`). A pruned transition is not enabled: it does not
+  count against deadlock, and fairness does not force it. That is
+  the difference from `@constraint`, whose cut successors still
+  leave the action enabled.
+- `/` and `%` are Swift's truncating division and remainder (sign of
+  the dividend) in the checker; TLA+'s `\div` and `%` floor, so
+  generation emits a correction (`IF a % b = 0 \/ signs agree THEN
+  a \div b ELSE a \div b + 1`, likewise for `%`). Division or
+  remainder by zero is a crash, as in Swift; the generated module
+  does not encode the trap (`\div` by zero is undefined in TLA+).
+  `Double` / `Float` and floating-point literals are a clear error:
+  tla-ts's `number` is bounded integers, and Reals are a later
+  decision.
+
+- [x] `@always` on a Bool predicate taking `before: (field: Type, ...)`;
+      violation trace, stuttering exemption, compile shape
+      `name == [][P]_vars` with primed after-state variables
+- [x] `@actionConstraint` with or without `before`; pruning,
+      deadlock and fairness interaction, compile shape
+      `name == P` plus an `ACTION_CONSTRAINT` comment
+- [x] Signature errors: missing/extra parameters, unknown or
+      mistyped `before` fields, tag combinations, referencing an
+      action property as a state predicate
+- [x] `/`, `%`, `/=`, `%=` with Swift semantics in the checker and
+      the floor-correction in TLA+; zero divisor crashes; `Double`
+      and float literals error clearly
+- [x] Examples: never-decreases (violates at `reset`, the tla-ts
+      trace step for step), small-step (exhausts in 6 states), fixed
+      in ExampleTests; README / modeling updates; verify on Linux
+      and macOS (183 tests green on both; never-decreases CLI exit 1,
+      small-step exit 0)
+
 ## Future frontends over the same IR (not this slice)
 
 Result-builder DSL: see the next section. Swift Macros are the other
@@ -360,7 +418,9 @@ then implement smallest-first:
       the fourth slice; dictionary parameters, nested dictionaries, and
       iteration remain
 - [ ] String operations beyond equality and concatenation; interpolation
-- [ ] `/`, `%`, floating point (decide: reject, or map to Reals)
+- [x] `/` and `%` with Swift truncating semantics and a TLA+
+      floor correction (eighth slice); floating point is rejected
+      clearly for now, mapping to Reals is a later decision
 - [x] Helper functions (pure, emitted as TLA+ operators) and computed
       properties (sixth slice); closures remain
 - [ ] Multiple files, imports, and a story for real app code vs. separate
@@ -392,8 +452,9 @@ then implement smallest-first:
       attribute spelling belongs to the macros frontend
 - [x] Safety vs. liveness distinction in results and CLI output
 - [x] Fairness assumptions (weak / strong) in `Spec`
-- [ ] The remaining tla-ts tags: `@always` (action properties),
-      `@actionConstraint`, `@view`, `@symmetric`, `@refines`
+- [x] `@always` (action properties) and `@actionConstraint`
+      (eighth slice); the remaining tla-ts tags are `@view`,
+      `@symmetric`, and `@refines`
 
 ## TLA+ parser (SANY equivalent)
 
@@ -406,8 +467,9 @@ then implement smallest-first:
 
 - [x] Deadlock detection and reporting (opt-in, as in tla-ts)
 - [x] Liveness checking (temporal properties, fairness, SCC pruning)
-- [ ] Symmetry reduction, view, action constraints; state
-      constraints landed as `@constraint` in the seventh slice
+- [ ] Symmetry reduction and view; state constraints landed as
+      `@constraint` in the seventh slice, action constraints as
+      `@actionConstraint` in the eighth
 - [ ] Fingerprinting and memory-efficient state storage; disk-backed queue
 - [ ] Parallel checking across workers with deterministic results
 - [ ] Counterexample traces in TLC format; trace exploration / replay
