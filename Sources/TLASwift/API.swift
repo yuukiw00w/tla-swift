@@ -205,6 +205,20 @@ public struct Deadlock: Equatable, Sendable {
     }
 }
 
+/// A `.cfg` POSTCONDITION that evaluated to false after the search.
+/// TLC reports this as an assumption violation; the search itself
+/// found no counterexample (or the postcondition would not be the
+/// reported outcome). A postcondition that traps is a `Crash`.
+public struct PostconditionViolation: Equatable, Sendable {
+    public let name: String
+    public let exploredStates: Int
+
+    public init(name: String, exploredStates: Int) {
+        self.name = name
+        self.exploredStates = exploredStates
+    }
+}
+
 /// The outcome of a model check.
 ///
 /// Unlike tla-ts (which reimplements TLC and explores the whole reachable
@@ -218,6 +232,7 @@ public enum CheckResult: Equatable, Sendable {
     case actionViolated(ActionViolation)
     case temporalViolated(TemporalViolation)
     case deadlocked(Deadlock)
+    case postconditionViolated(PostconditionViolation)
     case crashed(Crash)
     case noViolationWithinBound(exploredStates: Int, bound: Int)
     /// The bound cut the search off before liveness could be decided:
@@ -230,7 +245,8 @@ public enum CheckResult: Equatable, Sendable {
 
     public var isViolation: Bool {
         switch self {
-        case .violated, .actionViolated, .temporalViolated, .deadlocked: return true
+        case .violated, .actionViolated, .temporalViolated, .deadlocked,
+             .postconditionViolated: return true
         case .crashed, .noViolationWithinBound,
              .temporalUndecidedWithinBound, .noViolationExhausted:
             return false
@@ -248,6 +264,7 @@ public enum CheckResult: Equatable, Sendable {
         case .actionViolated(let violation): return violation.exploredStates
         case .temporalViolated(let violation): return violation.exploredStates
         case .deadlocked(let deadlock): return deadlock.exploredStates
+        case .postconditionViolated(let violation): return violation.exploredStates
         case .crashed(let crash): return crash.exploredStates
         case .noViolationWithinBound(let exploredStates, _): return exploredStates
         case .temporalUndecidedWithinBound(let exploredStates, _, _): return exploredStates
@@ -345,6 +362,9 @@ public func check(
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
     }
+    TLCRuntime.shared.runLock.lock()
+    defer { TLCRuntime.shared.runLock.unlock() }
+    TLCRuntime.shared.reset()
     let model = try parseAndAnalyze(source: source, moduleName: moduleName)
     return try runCheck(model: model, maxStates: maxStates, checkDeadlock: checkDeadlock)
 }

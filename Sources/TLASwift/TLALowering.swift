@@ -1,3 +1,5 @@
+import Foundation
+
 /// Lowering a parsed TLA+ module (plus an optional .cfg) to the
 /// common IR, so the existing checker and liveness engine run it.
 ///
@@ -17,6 +19,7 @@ struct TLAConfig {
     var properties: [String] = []
     var constraints: [String] = []
     var actionConstraints: [String] = []
+    var postconditions: [String] = []
     var constants: [(name: String, value: Expr)] = []
     var checkDeadlock: Bool?
 }
@@ -55,6 +58,8 @@ func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
             config.constraints += try parseConfigNames(&parser)
         case "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS":
             config.actionConstraints += try parseConfigNames(&parser)
+        case "POSTCONDITION":
+            config.postconditions += try parseConfigNames(&parser)
         case "CONSTANTS", "CONSTANT":
             while case .identifier(let name) = parser.current.kind,
                   !tlaConfigKeywords.contains(name) {
@@ -105,17 +110,46 @@ private func parseConfigNames(
 
 private let tlaStandardModules: Set<String> = [
     "Integers", "Naturals", "Sequences", "FiniteSets", "TLC",
+    "TLCExt", "Json", "Bags", "Randomization",
+    // TLC's internal modules, as the conformance corpus uses them:
+    // _Possible (reachability tracking) and _JsonTrace (writing the
+    // counterexample as JSON from a POSTCONDITION).
+    "_Possible", "_JsonTrace",
 ]
 
 private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "Len": 1...1, "Head": 1...1, "Tail": 1...1, "Append": 2...2,
     "SubSeq": 3...3, "Cardinality": 1...1, "IsFiniteSet": 1...1,
-    "PrintT": 1...1, "Assert": 2...2, "Seq": 1...1,
+    "PrintT": 1...1, "Print": 2...2, "Assert": 2...2, "Seq": 1...1,
     "SelectSeq": 2...2, "SortSeq": 2...2, "ToString": 1...1,
     "Permutations": 1...1,
+    // TLC registers.
+    "TLCGet": 1...1, "TLCSet": 2...2,
+    // TLCExt.
+    "AssertEq": 2...2, "AssertError": 2...2, "TLCCache": 2...2,
+    "TLCFP": 1...1, "TLCModelValue": 1...1, "TLCGetOrDefault": 2...2,
+    "TLCEvalDefinition": 1...1, "ToTrace": 1...1,
+    "PickSuccessor": 1...1, "TLCNoOp": 1...1, "TLCDefer": 1...1,
+    // Json.
+    "ToJson": 1...1, "ToJsonArray": 1...1, "ToJsonObject": 1...1,
+    "JsonSerialize": 2...2, "JsonDeserialize": 1...1,
+    "ndJsonSerialize": 2...2, "ndJsonDeserialize": 1...1,
+    // Bags.
+    "IsABag": 1...1, "BagToSet": 1...1, "SetToBag": 1...1,
+    "BagUnion": 1...1, "BagCardinality": 1...1, "CopiesIn": 2...2,
+    "BagIn": 2...2, "BagOfAll": 2...2,
+    // Randomization.
+    "RandomSubset": 2...2, "RandomSetOfSubsets": 3...3,
+    "RandomElement": 1...1,
+    // _Possible / _JsonTrace.
+    "_Track": 2...2, "_CheckName": 1...1, "_JsonTrace": 0...0,
 ]
 
-private let tlaBuiltinIdentifiers: Set<String> = ["Nat", "Int", "STRING"]
+private let tlaBuiltinIdentifiers: Set<String> = [
+    "Nat", "Int", "STRING",
+    // TLCExt / Bags / _Possible state-level identifiers.
+    "Trace", "CounterExample", "EmptyBag", "_Counts",
+]
 
 /// Model checks a TLA+ module. `config` is the text of the `.cfg`
 /// file (SPECIFICATION / INVARIANT / PROPERTY / CONSTANTS / ...);
@@ -134,6 +168,8 @@ public func checkTLA(
     guard maxStates > 0 else {
         throw TLAError.invalidBound(maxStates)
     }
+    TLCRuntime.shared.runLock.lock()
+    defer { TLCRuntime.shared.runLock.unlock() }
     var parser = try TLAParser(source: source)
     let module = try parser.parseModule()
     let parsedConfig: TLAConfig?
@@ -142,6 +178,9 @@ public func checkTLA(
     } else {
         parsedConfig = nil
     }
+    // Registers, Trace, and statistics start fresh for each run, as
+    // in TLC; ASSUME evaluation during lowering may already set them.
+    TLCRuntime.shared.reset()
     var lowering = TLALowering(module: module, config: parsedConfig)
     let model = try lowering.lower()
     return try runCheck(
@@ -171,7 +210,8 @@ private struct TLALowering {
         for name in module.extends where !tlaStandardModules.contains(name) {
             throw semanticError(
                 "EXTENDS \(name) is not supported yet (standard modules "
-                    + "Integers, Naturals, Sequences, FiniteSets, TLC are); "
+                    + "Integers, Naturals, Sequences, FiniteSets, TLC, "
+                    + "TLCExt, Json, Bags, Randomization are); "
                     + "there is no module loading yet"
             )
         }
@@ -350,7 +390,19 @@ private struct TLALowering {
         }
         allOperators += syntheticOperators
 
-        return AnalyzedModel(
+        var postconditions: [String] = []
+        for name in config?.postconditions ?? [] {
+            guard definitions[name] != nil
+                || (name == "_JsonTrace" && module.extends.contains("_JsonTrace"))
+            else {
+                throw semanticError(
+                    ".cfg POSTCONDITION '\(name)' is not defined in the module"
+                )
+            }
+            postconditions.append(name)
+        }
+
+        var model = AnalyzedModel(
             enums: [],
             variables: module.variables.map {
                 VariableDecl(
@@ -376,6 +428,8 @@ private struct TLALowering {
             operators: [],
             allOperators: allOperators
         )
+        model.postconditions = postconditions
+        return model
     }
 
     func uniqueName(_ base: String) -> String {
@@ -1013,9 +1067,9 @@ private struct TLALowering {
             // does not determine finitely many initial states);
             // other evaluation failures keep their kind.
             if case .evaluation(let message) = error,
-               message.contains("finite domain")
-                || message.contains("infinite set")
-                || message.contains("too large") {
+               message.range(of: "finite domain") != nil
+                || message.range(of: "infinite set") != nil
+                || message.range(of: "too large") != nil {
                 throw semanticError(message, line: initExpr.line)
             }
             throw error

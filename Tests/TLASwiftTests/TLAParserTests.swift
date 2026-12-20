@@ -510,6 +510,7 @@ struct TLAParserTests {
         case .actionViolated: return "actionViolated"
         case .temporalViolated: return "temporalViolated"
         case .deadlocked: return "deadlocked"
+        case .postconditionViolated: return "postconditionViolated"
         case .crashed: return "crashed"
         case .noViolationWithinBound: return "withinBound"
         case .temporalUndecidedWithinBound: return "temporalUndecided"

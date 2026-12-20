@@ -122,6 +122,8 @@ def classify(returncode, stdout, stderr):
             return "liveness-violation", states
         if "action property" in stdout:
             return "safety-violation", states
+        if "postcondition" in stdout:
+            return "assumption-violation", states
         if "deadlock" in stdout:
             return "deadlock", states
         if "crashed" in stdout:

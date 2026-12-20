@@ -155,6 +155,10 @@ case .temporalViolated(let violation):
         print("  Back to state \(loopBackToState): \(violation.loopAction ?? "")")
     }
     exit(1)
+case .postconditionViolated(let violation):
+    print("Check: postcondition \"\(violation.name)\" violated "
+        + "(explored \(violation.exploredStates) states)")
+    exit(1)
 case .deadlocked(let deadlock):
     print("Check: deadlock reached (explored \(deadlock.exploredStates) states)")
     print("Trace to the deadlock:")

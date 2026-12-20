@@ -18,6 +18,7 @@ struct GraphEdge: Equatable, Sendable {
 /// step) in each state, and whether any action is enabled at all.
 struct StateGraph {
     var states: [[Value]] = []
+    var depths: [Int] = []
     var parents: [Int?] = []
     var parentCalls: [String?] = []
     var edges: [[GraphEdge]] = []
@@ -61,6 +62,95 @@ struct StateGraph {
 /// has a shortest counterexample trace, and those are reported before
 /// deadlock or liveness, which need the whole graph.
 func runCheck(
+    model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool
+) throws(TLAError) -> CheckResult {
+    let result = try runCheckSearch(
+        model: model, maxStates: maxStates, checkDeadlock: checkDeadlock
+    )
+    return evaluatePostconditions(model: model, result: result)
+}
+
+/// `.cfg` POSTCONDITIONs run after the search, whatever its
+/// outcome, with no state: reading a variable is an evaluation
+/// failure (a crash result), a false postcondition is reported only
+/// when the search itself found nothing worse, and `CounterExample`
+/// / registers / statistics describe the finished run. Level is 0.
+private func evaluatePostconditions(
+    model: AnalyzedModel, result: CheckResult
+) -> CheckResult {
+    let runtime = TLCRuntime.shared
+    runtime.level = 0
+    runtime.trace = []
+    runtime.successorSeen = false
+    let trace: [TraceStep]
+    switch result {
+    case .violated(let violation): trace = violation.trace
+    case .actionViolated(let violation): trace = violation.trace
+    case .temporalViolated(let violation): trace = violation.trace
+    case .deadlocked(let deadlock): trace = deadlock.trace
+    case .crashed(let crash): trace = crash.trace
+    default: trace = []
+    }
+    runtime.counterExample = trace.isEmpty
+        ? emptyCounterExample()
+        : makeCounterExample(trace: trace)
+    guard !model.postconditions.isEmpty else { return result }
+    let operators = model.operatorsByName
+    for name in model.postconditions {
+        do throws(TLAError) {
+            let value: Value
+            if name == "_JsonTrace", operators[name] == nil {
+                value = try evaluate(
+                    Expr(.functionCall(name: "_JsonTrace", arguments: []), line: 0),
+                    environment: model.constantValues,
+                    operators: operators,
+                    variables: model.variables.map(\.name)
+                )
+            } else if let predicate = operators[name] {
+                value = try evaluate(
+                    predicate.expression,
+                    environment: model.constantValues,
+                    operators: operators,
+                    variables: model.variables.map(\.name)
+                )
+            } else {
+                return .crashed(Crash(
+                    message: "postcondition '\(name)' is not defined",
+                    trace: trace,
+                    exploredStates: result.exploredStates
+                ))
+            }
+            guard case .bool(let holds) = value else {
+                return .crashed(Crash(
+                    message: "postcondition '\(name)' did not evaluate to Bool",
+                    trace: trace,
+                    exploredStates: result.exploredStates
+                ))
+            }
+            if !holds {
+                switch result {
+                case .noViolationExhausted, .noViolationWithinBound,
+                     .temporalUndecidedWithinBound:
+                    return .postconditionViolated(PostconditionViolation(
+                        name: name,
+                        exploredStates: result.exploredStates
+                    ))
+                default:
+                    return result
+                }
+            }
+        } catch {
+            return .crashed(Crash(
+                message: "postcondition '\(name)' crashed: \(crashMessage(error))",
+                trace: trace,
+                exploredStates: result.exploredStates
+            ))
+        }
+    }
+    return result
+}
+
+private func runCheckSearch(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool
 ) throws(TLAError) -> CheckResult {
     // Computed once: operatorsByName builds a dictionary, and the
@@ -189,6 +279,17 @@ func runCheck(
         )
     }
 
+    /// Point the TLC runtime (level, Trace, statistics) at a state
+    /// before evaluating anything that may read it.
+    func setRuntimeContext(to index: Int) {
+        let runtime = TLCRuntime.shared
+        runtime.level = graph.depths[index] + 1
+        runtime.trace = graph.traceSteps(to: index, model: model).map(\.state)
+        runtime.distinctStates = graph.states.count
+        runtime.diameter = max(runtime.diameter, graph.depths[index] + 1)
+        runtime.queueStates = graph.states.count - index
+    }
+
     // Seed every initial state in Init's domain order, checking
     // invariants as each is generated, so a violation in a later
     // initial state reports that state and the count up to it.
@@ -200,11 +301,15 @@ func runCheck(
         let index = graph.states.count
         indexByState[initialState] = index
         graph.states.append(initialState)
+        graph.depths.append(0)
         graph.parents.append(nil)
         graph.parentCalls.append(nil)
         graph.edges.append([])
         graph.enabledFairInstances.append(nil)
         graph.hasEnabledAction.append(false)
+        TLCRuntime.shared.initialStates = graph.states.count
+        TLCRuntime.shared.generatedStates += 1
+        setRuntimeContext(to: index)
         let initialCheck = violatedInvariant(in: initialState)
         if let crash = initialCheck.crash {
             return .crashed(Crash(
@@ -237,6 +342,7 @@ func runCheck(
     var frontier = 0
     while frontier < graph.states.count {
         let state = graph.states[frontier]
+        setRuntimeContext(to: frontier)
         if expandable[frontier] {
             let baseEnvironment = environment(for: state, model: model)
             for (actionIndex, action) in model.actions.enumerated() {
@@ -262,6 +368,9 @@ func runCheck(
                         ))
                     }
                     guard let successor = step.state else { continue }
+                    TLCRuntime.shared.generatedStates += 1
+                    TLCRuntime.shared.successorSeen =
+                        indexByState[successor] != nil
                     let instance = ActionInstance(
                         actionIndex: actionIndex, arguments: step.arguments
                     )
@@ -361,12 +470,14 @@ func runCheck(
                         successorIndex = graph.states.count
                         indexByState[successor] = successorIndex
                         graph.states.append(successor)
+                        graph.depths.append(graph.depths[frontier] + 1)
                         graph.parents.append(frontier)
                         graph.parentCalls.append(step.call)
                         graph.edges.append([])
                         graph.enabledFairInstances.append(nil)
                         graph.hasEnabledAction.append(false)
                         expandable.append(true)
+                        setRuntimeContext(to: successorIndex)
                         let successorCheck = violatedInvariant(in: successor)
                         if let crash = successorCheck.crash {
                             return .crashed(Crash(

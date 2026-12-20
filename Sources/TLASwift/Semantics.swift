@@ -1,3 +1,5 @@
+import Foundation
+
 /// A single execution path through an action: guard conditions that must
 /// hold for the action to be enabled, and the resulting assignments.
 /// Assignment right-hand sides refer to the pre-state (sequential Swift
@@ -183,6 +185,10 @@ struct AnalyzedModel: Sendable {
     let actionProperties: [String]
     /// Names of `@actionConstraint` predicates, in declaration order.
     let actionConstraints: [String]
+    /// Names of `.cfg` POSTCONDITION predicates, evaluated after the
+    /// search with no state (TLC semantics). Only the TLA+ frontend
+    /// produces these.
+    var postconditions: [String] = []
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -4051,6 +4057,28 @@ func evaluate(
         if let value = environment[name] {
             return value
         }
+        // Standard-module identifiers (TLCExt, Bags, _Possible),
+        // unless the model defines its own.
+        if operators[name] == nil {
+            switch name {
+            case "Trace":
+                let trace = TLCRuntime.shared.trace
+                return .array(
+                    trace.isEmpty
+                        ? [.dictionary([])]
+                        : trace.map(stateRecord)
+                )
+            case "CounterExample":
+                return TLCRuntime.shared.counterExample
+                    ?? emptyCounterExample()
+            case "EmptyBag":
+                return .dictionary([])
+            case "_Counts":
+                return TLCRuntime.shared.counts()
+            default:
+                break
+            }
+        }
         // A computed property (or invariant) referenced by name.
         if let analyzedOperator = operators[name], analyzedOperator.parameters.isEmpty {
             guard depth < 100 else {
@@ -4727,8 +4755,10 @@ func evaluate(
             let pair = try intPair(leftValue, rightValue, ">=")
             return .bool(pair.0 >= pair.1)
         case .equal:
+            try checkModelValueComparison(leftValue, rightValue)
             return .bool(valuesEqual(leftValue, rightValue))
         case .notEqual:
+            try checkModelValueComparison(leftValue, rightValue)
             return .bool(!valuesEqual(leftValue, rightValue))
         case .iff:
             guard case .bool(let leftBool) = leftValue,
@@ -4809,8 +4839,9 @@ func evaluate(
             let symbol = binaryOperator == .tlaDivide ? "\\div" : "%"
             let pair = try intPair(leftValue, rightValue, symbol)
             guard pair.1 != 0 else {
+                // TLC's exact message: AssertError matches on it.
                 throw TLAError.evaluation(
-                    message: "division by zero computing \(pair.0) \(symbol) 0 (undefined in TLA+)"
+                    message: "The second argument of \(symbol) is 0."
                 )
             }
             guard !(pair.0 == Int.min && pair.1 == -1) else {
@@ -5508,6 +5539,31 @@ private func evaluateBuiltin(
             operators: operators, depth: depth, variables: variables
         )
     }
+    /// An argument that must not denote an infinite set (Nat, Seq(S),
+    /// ...): Json conversion and Randomization fail on those in TLC
+    /// rather than enumerating them.
+    func finiteArgument(_ index: Int, name: String) throws(TLAError) -> Value {
+        guard arguments.indices.contains(index) else {
+            throw TLAError.evaluation(
+                message: "'\(name)' takes \(arguments.count) argument(s) here"
+            )
+        }
+        if isInfiniteSetExpression(
+            arguments[index], environment: environment, operators: operators
+        ) {
+            throw TLAError.evaluation(
+                message: "Cannot convert value: unsupported value type "
+                    + "(an infinite set) in \(name)"
+            )
+        }
+        return try argument(index)
+    }
+    func finiteSetArgument(_ index: Int, name: String) throws(TLAError) -> [Value] {
+        try setElements(
+            of: finiteArgument(index, name: name),
+            context: "\(name) set operand"
+        )
+    }
     switch name {
     case "Len":
         guard let elements = sequenceElements(of: try argument(0)) else {
@@ -5665,6 +5721,354 @@ private func evaluateBuiltin(
     case "PrintT":
         _ = try argument(0)
         return .bool(true)
+    case "Print":
+        _ = try argument(0)
+        return try argument(1)
+    case "TLCGet":
+        return try tlcGet(try argument(0))
+    case "TLCSet":
+        return try tlcSet(try argument(0), try argument(1))
+    case "TLCGetOrDefault":
+        let key = try argument(0)
+        if let value = registerValue(for: key) {
+            return value
+        }
+        return try argument(1)
+    case "AssertEq":
+        let left = try argument(0)
+        let right = try argument(1)
+        try checkModelValueComparison(left, right)
+        return .bool(valuesEqual(left, right))
+    case "AssertError":
+        guard case .string(let expected) = try argument(0) else {
+            throw TLAError.evaluation(
+                message: "the first argument of AssertError should be a string"
+            )
+        }
+        guard arguments.count == 2 else {
+            throw TLAError.evaluation(message: "'AssertError' takes 2 arguments")
+        }
+        do throws(TLAError) {
+            _ = try evaluate(
+                arguments[1], environment: environment,
+                operators: operators, depth: depth, variables: variables
+            )
+            return .bool(false)
+        } catch {
+            return .bool(crashMessage(error) == expected)
+        }
+    case "TLCCache":
+        guard arguments.count == 2 else {
+            throw TLAError.evaluation(message: "'TLCCache' takes 2 arguments")
+        }
+        // The closure is evaluated (and can fail) even on a hit, as
+        // in TLC; the cached value is keyed by it.
+        let closure = try argument(1)
+        let key = "\(arguments[0].kind)|\(fingerprintKey(closure))"
+        if let cached = TLCRuntime.shared.cached(key: key) {
+            return cached
+        }
+        let value = try argument(0)
+        TLCRuntime.shared.storeCache(key: key, value: value)
+        return value
+    case "TLCFP":
+        return .int(tlcFingerprint(try argument(0)))
+    case "TLCModelValue":
+        guard case .string(let name) = try argument(0) else {
+            throw TLAError.evaluation(
+                message: "the argument of TLCModelValue should be a string"
+            )
+        }
+        return .modelValue(name)
+    case "TLCEvalDefinition":
+        guard case .string(let name) = try argument(0) else {
+            throw TLAError.evaluation(
+                message: "the argument of TLCEvalDefinition should be a string"
+            )
+        }
+        guard let definition = operators[name] else {
+            throw TLAError.evaluation(
+                message: "the argument of TLCEvalDefinition should be a "
+                    + "name of a definition reachable from the root module, "
+                    + "but instead it is: \"\(name)\""
+            )
+        }
+        guard definition.parameters.isEmpty else {
+            throw TLAError.evaluation(
+                message: "the argument of TLCEvalDefinition should be a "
+                    + "zero-arity definition, but instead it is: \(name)(...)"
+            )
+        }
+        return try evaluate(
+            definition.expression, environment: environment,
+            operators: operators, depth: depth + 1, variables: variables
+        )
+    case "ToTrace":
+        let value = try argument(0)
+        guard TLCRuntime.shared.counterExampleKeys
+            .contains(fingerprintKey(value)),
+              case .dictionary(let entries) = value,
+              let stateEntry = entries.first(where: {
+                  $0.key == .string("state")
+              }),
+              case .set(let pairs) = stateEntry.value else {
+            throw TLAError.evaluation(
+                message: "the argument of ToTrace should be a "
+                    + "CounterExample, but instead it is: \(value)"
+            )
+        }
+        let ordered = pairs.compactMap { pair -> (Int, Value)? in
+            guard case .array(let elements) = pair, elements.count == 2,
+                  case .int(let index) = elements[0] else {
+                return nil
+            }
+            return (index, elements[1])
+        }.sorted { $0.0 < $1.0 }
+        return .array(ordered.map(\.1))
+    case "PickSuccessor":
+        // A successor that was already seen skips the guard, as in
+        // TLC. Otherwise the guard decides: TRUE picks it, FALSE
+        // would prompt on stdin, which a checker run does not have.
+        if TLCRuntime.shared.successorSeen {
+            return .bool(true)
+        }
+        guard case .bool(let picked) = try argument(0) else {
+            throw TLAError.evaluation(
+                message: "PickSuccessor condition is not Bool"
+            )
+        }
+        guard picked else {
+            throw TLAError.evaluation(
+                message: "PickSuccessor asked whether to extend the "
+                    + "behavior, but there is no interactive input"
+            )
+        }
+        return .bool(true)
+    case "TLCNoOp":
+        return try argument(0)
+    case "TLCDefer":
+        return .bool(true)
+    case "ToJson":
+        return .string(try jsonText(of: try finiteArgument(0, name: name)))
+    case "ToJsonArray":
+        return .string(try jsonArrayText(of: try finiteArgument(0, name: name)))
+    case "ToJsonObject":
+        return .string(try jsonObjectText(of: try finiteArgument(0, name: name)))
+    case "JsonSerialize":
+        let path = try jsonPath(of: argument(0), operatorName: name)
+        let value = try argument(1)
+        guard sequenceElements(of: value) != nil || value.isDictionary else {
+            throw TLAError.evaluation(
+                message: "the second argument of JsonSerialize should be "
+                    + "a sequence or record, but instead it is: \(value)"
+            )
+        }
+        try writeJSONFile(path: path, text: jsonText(of: value))
+        return .bool(true)
+    case "ndJsonSerialize":
+        let path = try jsonPath(of: argument(0), operatorName: name)
+        let value = try argument(1)
+        guard let elements = sequenceElements(of: value) else {
+            throw TLAError.evaluation(
+                message: "the second argument of ndJsonSerialize should "
+                    + "be a sequence, but instead it is: \(value)"
+            )
+        }
+        var text = ""
+        for element in elements { text += try jsonText(of: element) + "\n" }
+        try writeJSONFile(path: path, text: text)
+        return .bool(true)
+    case "JsonDeserialize":
+        let path = try jsonPath(of: argument(0), operatorName: name)
+        var reader = JSONReader(try readJSONFile(path: path))
+        return try reader.read()
+    case "ndJsonDeserialize":
+        let path = try jsonPath(of: argument(0), operatorName: name)
+        let text = try readJSONFile(path: path)
+        var elements: [Value] = []
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            var reader = JSONReader(trimmed)
+            elements.append(try reader.read())
+        }
+        return .array(elements)
+    case "IsABag":
+        return .bool(isABag(try argument(0)))
+    case "BagToSet":
+        let entries = try bagEntries(of: argument(0), operatorName: name)
+        return .set(canonicalSetElements(entries.map(\.key)))
+    case "SetToBag":
+        let elements = try setElements(
+            of: argument(0), context: "SetToBag operand"
+        )
+        return .dictionary(canonicalSetElements(elements).map {
+            DictionaryEntry(key: $0, value: .int(1))
+        })
+    case "BagUnion":
+        let bags = try setElements(of: argument(0), context: "BagUnion operand")
+        var totals: [(key: Value, value: Value)] = []
+        for bag in bags {
+            for entry in try bagEntries(of: bag, operatorName: name) {
+                if let index = totals.firstIndex(where: {
+                    valuesEqual($0.key, entry.key)
+                }) {
+                    guard case .int(let left) = totals[index].value,
+                          case .int(let right) = entry.value else {
+                        throw TLAError.evaluation(
+                            message: "BagUnion counts for \(entry.key) "
+                                + "are not both integers"
+                        )
+                    }
+                    totals[index].value = .int(left + right)
+                } else {
+                    totals.append((entry.key, entry.value))
+                }
+            }
+        }
+        return .dictionary(totals.map {
+            DictionaryEntry(key: $0.key, value: $0.value)
+        })
+    case "BagCardinality":
+        let entries = try bagEntries(of: argument(0), operatorName: name)
+        var total = 0
+        for entry in entries {
+            guard case .int(let count) = entry.value, count >= 0 else {
+                throw TLAError.evaluation(
+                    message: "BagCardinality of a bag with a negative "
+                        + "or non-integer count for \(entry.key)"
+                )
+            }
+            total += count
+        }
+        return .int(total)
+    case "CopiesIn":
+        let element = try argument(0)
+        let entries = try bagEntries(of: argument(1), operatorName: name)
+        return entries.first(where: { valuesEqual($0.key, element) })?.value
+            ?? .int(0)
+    case "BagIn":
+        let element = try argument(0)
+        let entries = try bagEntries(of: argument(1), operatorName: name)
+        return .bool(entries.contains { valuesEqual($0.key, element) })
+    case "BagOfAll":
+        guard arguments.count == 2 else {
+            throw TLAError.evaluation(message: "'BagOfAll' takes 2 arguments")
+        }
+        let mapping = try operatorArgument(
+            arguments[0], arity: 1, operators: operators, line: 0
+        )
+        let entries = try bagEntries(of: argument(1), operatorName: name)
+        var totals: [(key: Value, count: Int)] = []
+        var imageKind: String?
+        for entry in entries {
+            var inner = environment
+            inner[mapping.parameters[0].name] = entry.key
+            var innerOperators = operators
+            innerOperators[mapping.name] = mapping
+            let image = try evaluate(
+                mapping.expression, environment: inner,
+                operators: innerOperators, depth: depth + 1,
+                variables: variables
+            )
+            let kind = valueKind(image)
+            if let imageKind, imageKind != kind {
+                throw TLAError.evaluation(
+                    message: "BagOfAll images have different types "
+                        + "(\(imageKind) and \(kind)), which TLC cannot compare"
+                )
+            }
+            imageKind = kind
+            guard case .int(let count) = entry.value else {
+                throw TLAError.evaluation(
+                    message: "BagOfAll count for \(entry.key) is not an integer"
+                )
+            }
+            if let index = totals.firstIndex(where: {
+                valuesEqual($0.key, image)
+            }) {
+                totals[index].count += count
+            } else {
+                totals.append((image, count))
+            }
+        }
+        return .dictionary(totals.map {
+            DictionaryEntry(key: $0.key, value: .int($0.count))
+        })
+    case "RandomSubset":
+        guard case .int(let count) = try argument(0) else {
+            throw TLAError.evaluation(
+                message: "the first argument of RandomSubset should be "
+                    + "a nonnegative integer"
+            )
+        }
+        let elements = try finiteSetArgument(1, name: name)
+        guard count >= 0, count <= elements.count else {
+            throw TLAError.evaluation(
+                message: "RandomSubset(\(count), S) where S has "
+                    + "\(elements.count) element(s)"
+            )
+        }
+        let picked = combinations(
+            canonicalSetElements(elements), choose: count
+        ).first ?? []
+        return .set(canonicalSetElements(picked))
+    case "RandomSetOfSubsets":
+        guard case .int(let number) = try argument(0),
+              case .int(let count) = try argument(1) else {
+            throw TLAError.evaluation(
+                message: "the first two arguments of RandomSetOfSubsets "
+                    + "should be nonnegative integers"
+            )
+        }
+        let elements = try finiteSetArgument(2, name: name)
+        let subsets = combinations(
+            canonicalSetElements(elements), choose: count
+        )
+        guard number >= 0, count >= 0, count <= elements.count,
+              number <= subsets.count else {
+            throw TLAError.evaluation(
+                message: "RandomSetOfSubsets(\(number), \(count), S) "
+                    + "where S has \(elements.count) element(s) and "
+                    + "\(subsets.count) subset(s) of that size"
+            )
+        }
+        return .set(canonicalSetElements(
+            subsets.prefix(number).map { Value.set(canonicalSetElements($0)) }
+        ))
+    case "RandomElement":
+        let elements = try finiteSetArgument(0, name: name)
+        guard let first = canonicalSetElements(elements).first else {
+            throw TLAError.evaluation(
+                message: "RandomElement of the empty set"
+            )
+        }
+        return first
+    case "_Track":
+        let holds = try argument(0) == .bool(true)
+        guard case .string(let trackName) = try argument(1) else {
+            throw TLAError.evaluation(message: "_Track name is not a string")
+        }
+        TLCRuntime.shared.track(name: trackName, holds: holds)
+        return .bool(true)
+    case "_CheckName":
+        guard case .string(let trackName) = try argument(0) else {
+            throw TLAError.evaluation(message: "_CheckName name is not a string")
+        }
+        return .bool(TLCRuntime.shared.checkName(trackName))
+    case "_JsonTrace":
+        // The _JsonTrace POSTCONDITION: write the counterexample
+        // (or the empty one) as JSON to the configured file.
+        let path: String
+        if case .string(let configured) = environment["_JsonTraceFile"] {
+            path = configured
+        } else {
+            path = "trace.json"
+        }
+        let counterExample = TLCRuntime.shared.counterExample
+            ?? emptyCounterExample()
+        try writeJSONFile(path: path, text: jsonText(of: counterExample))
+        return .bool(true)
     case "Assert":
         guard case .bool(let holds) = try argument(0) else {
             throw TLAError.evaluation(message: "Assert condition is not Bool")
@@ -5675,6 +6079,86 @@ private func evaluateBuiltin(
         return .bool(true)
     default:
         throw TLAError.evaluation(message: "unknown function '\(name)'")
+    }
+}
+
+/// The register a TLCGet/TLCGetOrDefault key names, if set: a
+/// nonnegative integer register, a named register ("s:..." ), or one
+/// of TLC's statistic keys.
+func registerValue(for key: Value) -> Value? {
+    let runtime = TLCRuntime.shared
+    switch key {
+    case .int(let index) where index >= 0:
+        return runtime.register(index)
+    case .string(let name) where name.hasPrefix("s:"):
+        return runtime.namedRegister(name)
+    case .string("level"):
+        return .int(runtime.level)
+    case .string("distinct"):
+        return .int(runtime.distinctStates)
+    case .string("generated"):
+        return .int(runtime.generatedStates)
+    case .string("initial"):
+        return .int(runtime.initialStates)
+    case .string("diameter"):
+        return .int(runtime.diameter)
+    case .string("queue"):
+        return .int(runtime.queueStates)
+    case .string("worker"):
+        return .int(1)
+    case .string("stats"):
+        return runtime.stats()
+    case .string("all:named"):
+        return runtime.allNamedRegisters()
+    default:
+        return nil
+    }
+}
+
+func tlcGet(_ key: Value) throws(TLAError) -> Value {
+    if let value = registerValue(for: key) {
+        return value
+    }
+    // The wrapped form: AssertError with the bare message does not
+    // match, as in TLC.
+    throw TLAError.evaluation(
+        message: "Attempted to apply the operator overridden by the "
+            + "Java method TLCGet: TLCGet(\(tlaToString(key))) was undefined."
+    )
+}
+
+func tlcSet(_ key: Value, _ value: Value) throws(TLAError) -> Value {
+    let runtime = TLCRuntime.shared
+    switch key {
+    case .int(let index) where index >= 0:
+        runtime.setRegister(index, value)
+    case .string(let name) where name.hasPrefix("s:"):
+        runtime.setNamedRegister(name, value)
+    case .string("exit"), .string("pause"):
+        // Accepted and ignored: stopping or pausing a run from
+        // inside the model is not reproduced.
+        break
+    default:
+        throw TLAError.evaluation(
+            message: "the first argument of TLCSet should be a "
+                + "nonnegative integer or a named register (\"s:...\"), "
+                + "but instead it is: \(key)"
+        )
+    }
+    return .bool(true)
+}
+
+func valueKind(_ value: Value) -> String {
+    switch value {
+    case .int: return "Int"
+    case .bool: return "Bool"
+    case .string, .enumeration: return "String"
+    case .modelValue: return "ModelValue"
+    case .optional(let wrapped):
+        return wrapped.map(valueKind) ?? "Null"
+    case .array: return "Tuple"
+    case .set: return "Set"
+    case .dictionary: return "Function"
     }
 }
 
@@ -5700,6 +6184,24 @@ private func intOperation(
 }
 
 
+/// TLC's typed model values (`T_a`, `U_a`: the type is the part
+/// before the first `_`) cannot be compared across types; the
+/// comparison itself is an evaluation failure.
+func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
+    guard case .modelValue(let leftName) = left,
+          case .modelValue(let rightName) = right,
+          let leftType = leftName.split(separator: "_").first,
+          let rightType = rightName.split(separator: "_").first,
+          leftName.range(of: "_") != nil, rightName.range(of: "_") != nil,
+          leftType != rightType else {
+        return
+    }
+    throw TLAError.evaluation(
+        message: "Attempted to compare model values \(leftName) and "
+            + "\(rightName) of different types"
+    )
+}
+
 /// Equality with optional promotion: `pending == 3` and `pending == nil`
 /// compare against the wrapped value / nil. Dictionaries compare as
 /// functions, independent of entry order.
@@ -5720,6 +6222,16 @@ func valuesEqual(_ left: Value, _ right: Value) -> Bool {
         }
     }
     if case .array(let leftElements) = left, case .array(let rightElements) = right {
+        guard leftElements.count == rightElements.count else { return false }
+        return zip(leftElements, rightElements).allSatisfy { valuesEqual($0, $1) }
+    }
+    // A tuple is a function on 1..n, so it equals the dictionary
+    // (function) with that domain and the same values: SetToBag's
+    // result equals <<1, 1, 1>>, and a record equals the equal
+    // string-keyed function (handled above).
+    if let leftElements = sequenceElements(of: left),
+       let rightElements = sequenceElements(of: right),
+       (left.isDictionary != right.isDictionary) {
         guard leftElements.count == rightElements.count else { return false }
         return zip(leftElements, rightElements).allSatisfy { valuesEqual($0, $1) }
     }
