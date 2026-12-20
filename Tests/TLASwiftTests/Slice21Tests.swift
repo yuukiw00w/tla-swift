@@ -441,6 +441,51 @@ struct Slice21Tests {
         }
     }
 
+    // MARK: Lazy sets/functions and lenient JSON
+
+    @Test func lazyFilterMembership() throws {
+        try expectHolds(
+            "S == {x \\in Nat : 1 \\div 0 = 0}\nTest == -1 \\notin S",
+            extends: "Integers"
+        )
+        try expectHolds(
+            "H(k) == {y \\in Nat : y > k}\n"
+                + "Test == 1 \\in H(0) /\\ 1 \\notin H(1)",
+            extends: "Integers"
+        )
+    }
+
+    @Test func lazyFunctionApplication() throws {
+        try expectHolds(
+            "Test == [x \\in 1..2 |-> IF x = 1"
+                + " THEN [y \\in 1..2 |-> IF y = 1 THEN 7"
+                + " ELSE 1 \\div 0] ELSE 1 \\div 0][1][1] = 7",
+            extends: "Integers"
+        )
+        try expectHolds(
+            "Test == [k \\in 1..2 |-> [y \\in Nat |-> y + k]][2][1] = 3",
+            extends: "Integers"
+        )
+        try expectHolds(
+            "F[n \\in Nat] == IF n = 0 THEN 0 ELSE F[n - 1]\n"
+                + "Test == DOMAIN F = Nat",
+            extends: "Integers"
+        )
+        try expectHolds(
+            "Test == DOMAIN [x \\in 1..2, y \\in {\"a\"} |-> 0]"
+                + " = {<<1, \"a\">>, <<2, \"a\">>}",
+            extends: "Integers"
+        )
+    }
+
+    @Test func cardinalityOfProduct() throws {
+        try expectHolds(
+            "Test == Cardinality((1..30000) \\X (1..30000))"
+                + " = 900000000",
+            extends: "Integers, FiniteSets"
+        )
+    }
+
     @Test func randomSetOfSubsetsBoundaries() throws {
         // n = 0 or k beyond the subsets available collapse, as in
         // TLC: the picks are all the empty set / the whole set.

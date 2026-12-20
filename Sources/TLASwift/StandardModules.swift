@@ -476,11 +476,51 @@ struct JSONReader {
     }
 
     private mutating func skipWhitespace() {
+        // Gson's lenient parser also skips // and /* */ comments.
+        while index < characters.count {
+            let character = characters[index]
+            if character == " " || character == "\n"
+                || character == "\r" || character == "\t" {
+                index += 1
+            } else if character == "/", index + 1 < characters.count,
+                      characters[index + 1] == "/" {
+                while index < characters.count,
+                      characters[index] != "\n" {
+                    index += 1
+                }
+            } else if character == "/", index + 1 < characters.count,
+                      characters[index + 1] == "*" {
+                index += 2
+                while index + 1 < characters.count,
+                      !(characters[index] == "*"
+                        && characters[index + 1] == "/") {
+                    index += 1
+                }
+                index = min(index + 2, characters.count)
+            } else {
+                break
+            }
+        }
+    }
+
+    /// A lenient name or string value: quoted (either quote) or a
+    /// bare word up to a delimiter.
+    private mutating func readLenientString() throws(TLAError) -> String {
+        let character = try peek()
+        if character == "\"" || character == "'" {
+            return try readString()
+        }
+        var result = ""
         while index < characters.count,
-              characters[index] == " " || characters[index] == "\n"
-                || characters[index] == "\r" || characters[index] == "\t" {
+              !" \n\r\t:,}]".contains(characters[index]) {
+            result.append(characters[index])
             index += 1
         }
+        guard !result.isEmpty else {
+            throw TLAError.evaluation(
+                message: "expected a value in JSON input")
+        }
+        return result
     }
 
     private mutating func peek() throws(TLAError) -> Character {
@@ -510,11 +550,18 @@ struct JSONReader {
                 return .dictionary(entries)
             }
             while true {
-                let key = try readString()
+                let key = try readLenientString()
                 try expect(":")
-                entries.append(DictionaryEntry(
-                    key: .string(key), value: try readValue()
-                ))
+                let value = try readValue()
+                // A duplicate key: the last one wins.
+                if let existing = entries.firstIndex(
+                    where: { $0.key == .string(key) }) {
+                    entries[existing] = DictionaryEntry(
+                        key: .string(key), value: value)
+                } else {
+                    entries.append(DictionaryEntry(
+                        key: .string(key), value: value))
+                }
                 if try peek() == "," {
                     index += 1
                     continue
@@ -538,7 +585,7 @@ struct JSONReader {
                 try expect("]")
                 return .array(elements)
             }
-        case "\"":
+        case "\"", "'":
             return .string(try readString())
         case "t":
             try readLiteral("true")
@@ -551,8 +598,11 @@ struct JSONReader {
             throw TLAError.evaluation(
                 message: "Cannot convert value: unsupported JSON value null"
             )
-        default:
+        case let character
+            where character.isNumber || character == "-":
             return try readNumber()
+        default:
+            return .string(try readLenientString())
         }
     }
 
@@ -566,13 +616,18 @@ struct JSONReader {
     }
 
     private mutating func readString() throws(TLAError) -> String {
-        try expect("\"")
+        let quote = try peek()
+        guard quote == "\"" || quote == "'" else {
+            throw TLAError.evaluation(
+                message: "expected '\"' in JSON input")
+        }
+        index += 1
         var result = ""
         while index < characters.count {
             let character = characters[index]
             index += 1
             switch character {
-            case "\"":
+            case quote:
                 return result
             case "\\":
                 guard index < characters.count else { break }

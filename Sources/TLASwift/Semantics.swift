@@ -4288,6 +4288,13 @@ private func evaluatePrimary(
                 throw TLAError.evaluation(
                     message: String(marker.dropFirst(10)))
             }
+            if value == .modelValue("\u{1}lazyFunction"),
+               let analyzedOperator = operators[name] {
+                return try evaluate(
+                    analyzedOperator.expression, environment: environment,
+                    operators: operators, depth: depth + 1,
+                    variables: variables)
+            }
             return value
         }
         // Standard-module identifiers (TLCExt, Bags, _Possible),
@@ -4533,6 +4540,17 @@ private func evaluateCallAndSet(
                 )
                 continue
             }
+            if case .functionConstructor = argument.value.kind {
+                // A constructor argument stays lazy: f[1] applies
+                // it at a point without enumerating its domain.
+                callOperators[parameter.name] = AnalyzedOperator(
+                    name: parameter.name, kind: .helper, parameters: [],
+                    returnType: .int, expression: argument.value,
+                    line: expression.line)
+                callEnvironment[parameter.name] =
+                    .modelValue("\u{1}lazyFunction")
+                continue
+            }
             do {
                 callEnvironment[parameter.name] = normalized(
                     try evaluate(
@@ -4704,6 +4722,15 @@ private func evaluateCallAndSet(
         return .set(canonicalSetElements(records.map(Value.dictionary)))
     default:
         throw TLAError.evaluation(message: "unreachable")
+    }
+}
+
+extension Expr.Kind {
+    var isFunctionConstructorOrConditional: Bool {
+        switch self {
+        case .functionConstructor, .conditional: return true
+        default: return false
+        }
     }
 }
 
@@ -4884,11 +4911,58 @@ private func evaluateExceptAndControl(
                 ),
                 environment: environment, operators: operators, depth: depth, variables: variables
             )
+        case .tlaIndex(let innerBase, let innerKey):
+            // [k \in S |-> [y \in T |-> e]][a][b]: the outer
+            // application yields the inner constructor with k
+            // bound, still lazy.
+            var outerConstructor: Expr?
+            if case .functionConstructor = innerBase.kind {
+                outerConstructor = innerBase
+            } else if case .identifier(let name) = innerBase.kind,
+                      let analyzedOperator = operators[name],
+                      analyzedOperator.parameters.isEmpty,
+                      case .functionConstructor
+                          = analyzedOperator.expression.kind {
+                outerConstructor = analyzedOperator.expression
+            }
+            if let outerConstructor,
+               case .functionConstructor(let binders, let body)
+                   = outerConstructor.kind,
+               binders.count == 1,
+               body.kind.isFunctionConstructorOrConditional {
+                let substituted = substituting(body, assignments: [
+                    (name: binders[0].name, value: innerKey),
+                ])
+                return try evaluate(
+                    Expr(
+                        .tlaIndex(base: substituted, key: key),
+                        line: expression.line),
+                    environment: environment, operators: operators,
+                    depth: depth, variables: variables)
+            }
+        case .functionCall(let name, let arguments):
+            if let analyzedOperator = operators[name],
+               analyzedOperator.parameters.count == arguments.count,
+               case .functionConstructor
+                   = analyzedOperator.expression.kind {
+                let substituted = substituting(
+                    analyzedOperator.expression,
+                    assignments: zip(
+                        analyzedOperator.parameters, arguments
+                    ).map { (name: $0.name, value: $1.value) })
+                return try evaluate(
+                    Expr(
+                        .tlaIndex(base: substituted, key: key),
+                        line: expression.line),
+                    environment: environment, operators: operators,
+                    depth: depth, variables: variables)
+            }
         case .identifier(let name):
             // LET f == [x \in S |-> ...] IN f[k], or a top-level
             // operator defined as a function constructor: apply
             // at k without enumerating S.
-            if environment[name] == nil,
+            if environment[name] == nil
+                || environment[name] == .modelValue("\u{1}lazyFunction"),
                let analyzedOperator = operators[name],
                analyzedOperator.parameters.isEmpty,
                case .functionConstructor = analyzedOperator.expression.kind {
@@ -5167,22 +5241,40 @@ private func evaluateUnary(
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .unary(.domain, let inner):
-        if case .functionConstructor(let binders, _) = inner.kind {
-            if binders.count == 1 {
+        var constructor = inner
+        if case .identifier(let name) = inner.kind,
+           environment[name] == nil,
+           let analyzedOperator = operators[name],
+           analyzedOperator.parameters.isEmpty {
+            constructor = analyzedOperator.expression
+        }
+        if case .functionConstructor(let binders, _) = constructor.kind {
+            if binders.count == 1, binders[0].tupleNames == nil {
                 return try evaluate(
                     binders[0].domain, environment: environment,
                     operators: operators, depth: depth, variables: variables)
             }
-            var product = try evaluate(
-                binders[0].domain, environment: environment,
-                operators: operators, depth: depth, variables: variables)
-            for binder in binders.dropFirst() {
-                let domain = try evaluate(
+            var domains: [Value] = []
+            for binder in binders {
+                domains.append(try evaluate(
                     binder.domain, environment: environment,
-                    operators: operators, depth: depth, variables: variables)
-                product = .infiniteSet(.product([product, domain]))
+                    operators: operators, depth: depth, variables: variables))
             }
-            return product
+            if domains.contains(where: {
+                if case .infiniteSet = $0 { return true }
+                return false
+            }) {
+                return .infiniteSet(.product(domains))
+            }
+            var tuples: [[Value]] = [[]]
+            for domain in domains {
+                let elements = try setElements(
+                    of: domain, context: "DOMAIN binder")
+                tuples = tuples.flatMap { prefix in
+                    elements.map { prefix + [$0] }
+                }
+            }
+            return .set(canonicalSetElements(tuples.map(Value.array)))
         }
         let value = try evaluate(
             inner, environment: environment, operators: operators, depth: depth, variables: variables
@@ -6107,6 +6199,59 @@ func isMember(
         }
         return false
     }
+    // A set defined by an operator (S == {x \in Nat : P}, or
+    // H(k) == {y \in Nat : y > k}): membership substitutes into
+    // the builder instead of enumerating it.
+    var resolvedSet = setExpression
+    if case .identifier(let name) = setExpression.kind,
+       environment[name] == nil,
+       let analyzedOperator = operators[name],
+       analyzedOperator.parameters.isEmpty {
+        resolvedSet = analyzedOperator.expression
+    } else if case .functionCall(let name, let arguments)
+        = setExpression.kind,
+       let analyzedOperator = operators[name],
+       analyzedOperator.parameters.count == arguments.count {
+        resolvedSet = substituting(
+            analyzedOperator.expression,
+            assignments: zip(analyzedOperator.parameters, arguments)
+                .map { (name: $0.name, value: $1.value) })
+    }
+    if resolvedSet != setExpression {
+        return try isMember(
+            element, ofSetExpression: resolvedSet,
+            environment: environment, operators: operators,
+            depth: depth, variables: variables)
+    }
+    if case .binary(let setOperator, let left, let right)
+        = setExpression.kind,
+       [.intersect, .setMinus].contains(setOperator) {
+        // Membership short-circuits: a miss on the left of /\cap
+        // never consults the right, as in TLC.
+        let inLeft = try isMember(
+            element, ofSetExpression: left, environment: environment,
+            operators: operators, depth: depth, variables: variables)
+        switch setOperator {
+        case .intersect:
+            guard inLeft else { return false }
+            return try isMember(
+                element, ofSetExpression: right,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables)
+        case .setMinus:
+            guard inLeft else { return false }
+            return try !isMember(
+                element, ofSetExpression: right,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables)
+        default:
+            if inLeft { return true }
+            return try isMember(
+                element, ofSetExpression: right,
+                environment: environment, operators: operators,
+                depth: depth, variables: variables)
+        }
+    }
     if case .setBuilder(let builderElement, let binders, let predicate)
         = setExpression.kind, let predicate {
         // {x \in S : P} and {<<a, b>> \in S : P}: membership binds
@@ -6322,6 +6467,25 @@ func cardinalityOfSetExpression(
         ).count
     }
     switch expression.kind {
+    case .binary(.range, let low, let high):
+        guard case .int(let lowValue) = try evaluate(
+                low, environment: environment, operators: operators,
+                depth: depth, variables: variables),
+              case .int(let highValue) = try evaluate(
+                high, environment: environment, operators: operators,
+                depth: depth, variables: variables) else {
+            return nil
+        }
+        return max(0, highValue - lowValue + 1)
+    case .binary(.product, let left, let right):
+        var product = try count(of: left)
+        if product == 0 { return 0 }
+        product *= try count(of: right)
+        guard product <= Int(Int32.max) else {
+            throw TLAError.evaluation(
+                message: "Overflow when computing the number of elements")
+        }
+        return product
     case .recordSet(let fields):
         var product = 1
         for field in fields {
