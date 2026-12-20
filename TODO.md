@@ -154,7 +154,9 @@ Test list, from the tla-ts bank transfer in its original shape
 - [x] Bank transfer in the full tla-ts shape with `balances[from]`:
       unguarded violates `noOverdraft` with a negative amount, guarded
       exhausts. Fixed in ExampleTests; earlier examples stay
-- [ ] README / modeling updates; verify on Linux and macOS
+- [x] README / modeling updates; verify on Linux and macOS
+      (82 tests green on both; dictionary bank-transfer CLI exit 1,
+      guarded exit 0)
 
 ## Future frontends over the same IR (not this slice)
 
