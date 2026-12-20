@@ -1252,3 +1252,99 @@ name, now implemented in `CheckOptions` and the CLI:
   order (4 tests), deterministic Randomization, deadlock off
   by default, and `-continue` reporting the recorded violation.
 
+
+## Refinement: `@refines` (twenty-sixth slice)
+
+The last tla-ts tag. A concrete model declares that it refines an
+abstract contract — a hand-written `.tla` module or another Swift
+model — by giving a *refinement mapping*: an expression for each
+abstract variable in terms of the concrete state. tla-ts writes
+the mapping as a function returning an object; Swift has no
+single-field labelled tuple, so the mapping returns a
+`[String: Any]` dictionary literal keyed by the abstract variable
+names (a computed property works too, and local `let` bindings
+before the return are substituted):
+
+```swift
+/// @refines ./AbstractBank.tla
+func refinesBank() -> [String: Any] {
+    ["balances": ledger]
+}
+```
+
+`/// @refines <path> [Spec]` — the path is relative to the model
+file (the CLI loads sibling `.tla` / `.cfg` / `.swift` files; the
+library API takes them as `files: [String: String]`), and the
+optional second word names the abstract specification operator.
+The DSL spelling is `Refines("refinesBank", "./AbstractBank.tla",
+fields: [MappingField("balances", ledger)])` (with `spec:`), the
+macro spelling `@Refines("./AbstractBank.tla")` on the mapping
+method or computed property inside `@Model`. All three lower to
+the same IR and emit byte-identical TLA+.
+
+Semantics, mirroring tla-ts: every concrete state is projected
+through the mapping; the projected initial states must satisfy
+the abstract `Init`, and every concrete step must project to
+either a stuttering step (the mapping does not move — preparing a
+transfer, say) or an abstract `Next` step. Abstract invariants
+and state constraints must hold on every projected state,
+abstract action properties on every projected step. A violation
+is reported as a temporal violation of kind `refines` named by
+the mapping, with the concrete trace (plus a closing `Stuttering`
+step for a step violation), exactly as tla-ts reports it as a
+liveness violation. The safety half is also checked along
+simulated traces; `-dfid` refuses models whose refinement carries
+abstract temporal obligations, as it does for temporal
+properties.
+
+Abstract `.tla` targets: with a Spec name (from the tag, or from a
+sibling `.cfg` `SPECIFICATION` with no `INIT`/`NEXT`), the Spec's
+fairness and temporal conjuncts transfer to the concrete graph —
+fairness as an assumption on the projected behavior (a concrete
+model that merely can stall still refines a weakly-fair abstract
+Spec; one that cycles fairly without reaching the abstract goal
+does not). Without a Spec name, the `Init`/`Next` pair is used,
+as in tla-ts even when a Spec exists. A sibling `.cfg` contributes
+its `CONSTANTS` (and `SPECIFICATION`); its invariants, properties,
+and constraints do not transfer, and a constant with no cfg value
+is a semantic error. Mapping values are normalized to the TLA+
+representation (enum cases to strings, `nil` to the `Null` model
+value, recursively), so a Swift dictionary of enum keys projects
+onto the abstract function over strings.
+
+Abstract `.swift` targets: the abstract model is checked on its
+own first (a failure, or an unproven bound, is a semantic error —
+refining a broken contract proves nothing), then its reachable
+state graph is the abstract transition relation; its temporal
+properties and fairness are *not* transferred, as in tla-ts. If
+the abstract model has a `@view`, the view record's fields are
+the abstract variables and the explored view-state graph is the
+relation — which is why `@view` now also accepts the
+`[String: Any]` dictionary-literal form (the projected record),
+in the source frontend. The Spec name for a `.swift` target may
+only be omitted or `Spec`. Cyclic refinements are semantic
+errors, as are unknown or missing mapping fields (the error names
+both sides).
+
+Generated TLA+ prints the mapping as a record operator, an
+`INSTANCE ... WITH` substitution (constants included), and the
+refinement property — `RefinementInstance1!Spec`, or
+`RefinementInstance1!Init /\ [][RefinementInstance1!Next]_<<...>>`
+over the mapping fields — followed by a `\* REFINES <name> <path>
+[Spec]` comment. Under TLC the property name goes in the `.cfg`
+`PROPERTIES`; here the comment lets the generated module
+round-trip through the TLA+ frontend (which also accepts the
+general `[][A]_e` subscript form the INSTANCE property uses).
+With this slice every tla-ts tag is supported:
+`@eventually`, `@alwaysEventually`, `@eventuallyAlways`,
+`@leadsTo`, `@fair`, `@strongFair`, `@constraint`, `@always`,
+`@actionConstraint`, `@view`, `@symmetric`, and `@refines`.
+
+Known limits: abstract fairness in a named Spec is evaluated per
+argument instance of the abstract action, as concrete fairness
+is; a `WF_e(A)` whose subscript `e` is not the abstract `vars`
+(or a general expression in a hand-written property) is a clear
+error rather than a silent approximation. The abstract `.swift`
+check runs at the concrete `maxStates` bound. Generated
+refinement modules have not been run through real TLC/SANY (the
+same standing caveat as all generated TLA+).

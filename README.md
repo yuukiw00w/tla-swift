@@ -182,6 +182,21 @@ func finishes() -> Bool { status == .done }
   The generated module prints `<Enum>Symmetry ==
   Permutations({"u1", ...})` with a `\* SYMMETRY <Enum>Symmetry`
   comment; a real `.cfg` would say `SYMMETRY <Enum>Symmetry`.
+- `@refines <path> [Spec]` on a mapping function returning a
+  `[String: Any]` dictionary literal keyed by the abstract
+  variables declares refinement of an abstract contract (a
+  hand-written `.tla`, with sibling `.cfg` constants, or another
+  Swift model): every concrete state is projected through the
+  mapping, projected initial states must satisfy the abstract
+  `Init`, and every concrete step must project to a stuttering
+  step or an abstract `Next` step (a named abstract `Spec` also
+  transfers its fairness and temporal conjuncts). The generated
+  TLA+ prints the mapping record, an `INSTANCE ... WITH`
+  substitution, and the refinement property. See
+  `Examples/refines-bank.swift` with `Examples/AbstractBank.tla`
+  (a two-phase ledger refining an abstract bank; preparing is
+  the stuttering step). With `@refines`, every tla-ts tag is
+  supported.
 
 A violation is a lasso: a prefix trace, then `Back to state N` for a
 loop or a `Stuttering` step for a run that stalls. If the
@@ -312,8 +327,7 @@ Not supported yet (each is a clear parse or semantic error, and a TODO
 item): `while` loops and dynamic-array iteration, enum raw /
 associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
-imports, floating point, string interpolation, the remaining tla-ts
-tag `@refines`,
+imports, floating point, string interpolation,
 checking real app code in place. Type
 checking in the source frontend is lightweight inference over the
 subset, not the Swift type checker; the DSL frontend below is checked

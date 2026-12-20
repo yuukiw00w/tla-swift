@@ -681,7 +681,8 @@ then implement smallest-first:
 - [x] Fairness assumptions (weak / strong) in `Spec`
 - [x] `@always` (action properties) and `@actionConstraint`
       (eighth slice); `@view` and `@symmetric` landed in the
-      seventeenth slice; the remaining tla-ts tag is `@refines`
+      seventeenth slice; `@refines` landed in the twenty-sixth
+      slice — every tla-ts tag is now supported
 
 ## TLA+ parser (SANY equivalent)
 
@@ -982,3 +983,70 @@ then implement smallest-first:
 - [ ] DSL gaps to close or document further: helper functions,
       locals, loops, switch, `@always` / `@actionConstraint`
       step predicates, actions with more than three parameters
+
+## Twenty-fifth slice: Swift Macros frontend
+
+- [x] `@Model` / `@ModelEnum` attached macros (swift-syntax
+      604.0.0) generate DSL construction code (`tlaModel`) from
+      real Swift: stored `var` = state, `let` = constant,
+      computed = derived operator, `mutating` = action,
+      `-> Bool` = invariant; `@Action` / `@Invariant` / `@Fair` /
+      `@StrongFair` / `@Eventually` / `@AlwaysEventually` /
+      `@EventuallyAlways` / `@LeadsTo` / `@Constraint` / `@View` /
+      `@Bounded` / `@Model(symmetric:)` peer attributes
+- [x] Equivalence tests: 8 models byte-identical TLA+ and
+      identical check results against the source frontend;
+      dictionary reads need the `default:` spelling in annotated
+      code (the model dictionary is total; the macro drops it)
+- [x] Verify on Linux (435 tests green); corpus 900 batch
+      unchanged at 893/900 (99.2%); macOS pending (Mac
+      unreachable; slices 20-25 await macOS verification,
+      including the macro plugin build)
+
+## Twenty-sixth slice: `@refines` (refinement checking)
+
+- [x] Source tag `/// @refines <path> [Spec]` on a mapping
+      function/computed property returning a `[String: Any]`
+      dictionary literal keyed by the abstract variables
+      (tla-ts's object-returning mapping; Swift has no
+      single-field labelled tuple); local `let` bindings
+      substitute. DSL `Refines` / `MappingField` and macro
+      `@Refines` spellings lower to the same IR, byte-identical
+      TLA+ (equivalence tests pin both)
+- [x] Checker (`Sources/TLASwift/Refinement.swift`): concrete
+      states project through the mapping; projected initials
+      must satisfy abstract Init, each concrete step must
+      stutter or be an abstract Next step, abstract
+      invariants/constraints/action properties hold on the
+      projection; violations are temporal violations of kind
+      `refines` with the concrete trace. Safety half also runs
+      in simulation; `-dfid` refuses abstract temporal
+      obligations
+- [x] Abstract `.tla`: named Spec (tag or sibling `.cfg`
+      SPECIFICATION) transfers fairness (as an assumption on
+      the projected behavior) and temporal conjuncts; otherwise
+      the Init/Next pair; sibling `.cfg` CONSTANTS load,
+      invariants/properties/constraints do not transfer.
+      Abstract `.swift`: checked on its own first, reachable
+      graph (or `@view` record graph) is the relation, temporal
+      properties do not transfer — all as in tla-ts. Record-form
+      `@view` (`[String: Any]` literal) added for the view case
+- [x] Generated TLA+: mapping record, `INSTANCE ... WITH`
+      (constants substituted), refinement property
+      (`Instance!Spec` or Init/Next form), `\* REFINES` hint;
+      the generated module round-trips through the TLA+
+      frontend (general `[][A]_e` subscripts classify as action
+      properties)
+- [x] Examples: `Examples/refines-bank.swift` +
+      `Examples/AbstractBank.tla` (two-phase ledger, 156 states,
+      exit 0); buggy-commit and wrong-initial counterexamples,
+      cfg-constants/Spec-name, abstract-Swift, abstract-view,
+      fairness/temporal transfer, and semantic-error tests
+      (Slice26Tests, 11 tests + 1 example test)
+- [x] Every tla-ts tag is now supported (`@eventually`,
+      `@alwaysEventually`, `@eventuallyAlways`, `@leadsTo`,
+      `@fair`, `@strongFair`, `@constraint`, `@always`,
+      `@actionConstraint`, `@view`, `@symmetric`, `@refines`)
+- [x] Verify on Linux (447 tests green); corpus 900 batch
+      unchanged at 893/900 (99.2%); macOS pending (Mac
+      unreachable; slices 20-26 await macOS verification)
