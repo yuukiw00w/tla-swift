@@ -142,12 +142,14 @@ enum DeclRef: Equatable, Sendable {
     case variable(VariableDecl)
     case constant(ConstantDecl)
     case enumDecl(EnumDecl)
+    case computed(ComputedDecl)
 
     var name: String {
         switch self {
         case .variable(let decl): return decl.name
         case .constant(let decl): return decl.name
         case .enumDecl(let decl): return decl.name
+        case .computed(let decl): return decl.name
         }
     }
 }
@@ -306,6 +308,49 @@ public struct Constant<T: ModelValue>: TermConvertible {
     }
 }
 
+/// A computed property with a handle, so other components can read
+/// it by name: `let small = Derived("small", count < 3)`, then
+/// `Invariant("staysSmall", small.term)`. The declaration travels
+/// with the terms that read it, as a `Var`'s does; `Declare` pins
+/// it (and its place) explicitly. With `view: true` it is the
+/// model's `@view`: state identity is its value. The `Computed`
+/// and `View` components remain for a derived operator nothing
+/// else references.
+public struct Derived<T: ModelValue>: TermConvertible {
+    public let name: String
+    let value: Term<T>
+    let isView: Bool
+    let line: Int
+
+    public init(
+        _ name: String, _ value: Term<T>, view: Bool = false,
+        line: Int = #line
+    ) {
+        self.name = name
+        self.value = value
+        self.isView = view
+        self.line = line
+    }
+
+    var decl: ComputedDecl {
+        var decl = ComputedDecl(
+            name: name, annotation: T.modelType.annotation,
+            body: [Stmt(.returnValue(value.expr), line: line)], line: line
+        )
+        if isView {
+            decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
+        }
+        return decl
+    }
+
+    public var term: Term<T> {
+        Term(
+            expr: Expr(.identifier(name), line: line),
+            refs: mergedRefs([[.computed(decl)], value.refs])
+        )
+    }
+}
+
 /// An action parameter. Its domain is its type's domain (the
 /// tla-ts bounds: `Int` is -3...3, an enum is its cases), unless
 /// `in:` narrows it to an explicit finite domain -- the bound the
@@ -434,6 +479,14 @@ public func > <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Bool>
 where A.ModelValueType == Int { lhs > Term(rhs) }
 public func >= <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Bool>
 where A.ModelValueType == Int { lhs >= Term(rhs) }
+public func < <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Bool>
+where A.ModelValueType == Int { Term(lhs) < rhs }
+public func <= <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Bool>
+where A.ModelValueType == Int { Term(lhs) <= rhs }
+public func > <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Bool>
+where A.ModelValueType == Int { Term(lhs) > rhs }
+public func >= <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Bool>
+where A.ModelValueType == Int { Term(lhs) >= rhs }
 
 public func == <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
 where A.ModelValueType == B.ModelValueType {
@@ -846,6 +899,40 @@ public func Return(line: Int = #line) -> ActionStatement {
     ActionStatement(stmts: [Stmt(.returnVoid, line: line)], refs: [])
 }
 
+/// A local binding in an action body: `let name = value`, then the
+/// statements that read it. The binding snapshots the value, as a
+/// local does in the source frontend; later assignments to the
+/// variables it read do not change it. A `mutable` local can be
+/// reassigned with `AssignLocal`.
+public func Local<T: ModelValue>(
+    _ name: String, _ value: Term<T>, mutable: Bool = false,
+    line: Int = #line,
+    @ActionBuilder body: (Term<T>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<T>(expr: Expr(.identifier(name), line: line), refs: [])
+    let statements = body(bound)
+    return ActionStatement(
+        stmts: [Stmt(
+            .localDecl(
+                name: name, annotation: nil, value: value.expr,
+                isMutable: mutable
+            ),
+            line: line
+        )] + statements.flatMap(\.stmts),
+        refs: mergedRefs([value.refs] + statements.map(\.refs))
+    )
+}
+
+/// Reassigns a `mutable` local bound by `Local`.
+public func AssignLocal<T: ModelValue>(
+    _ name: String, _ value: Term<T>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.assign(name: name, value: value.expr), line: line)],
+        refs: value.refs
+    )
+}
+
 // MARK: - Model components
 
 /// Fairness on an action: weak (`@fair`) or strong (`@strongFair`),
@@ -964,6 +1051,26 @@ public func Action<A: ModelValue, B: ModelValue, C: ModelValue>(
         ].compactMap { $0 },
         fairness: fairness, statements: body(a.term, b.term, c.term),
         parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs]),
+        line: line
+    )
+}
+
+public func Action<
+    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue
+>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
+    _ d: Param<D>, fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl, c.decl, d.decl],
+        bounds: [
+            a.domain.map { (a.name, $0) }, b.domain.map { (b.name, $0) },
+            c.domain.map { (c.name, $0) }, d.domain.map { (d.name, $0) },
+        ].compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term, c.term, d.term),
+        parameterRefs: mergedRefs(
+            [a.term.refs, b.term.refs, c.term.refs, d.term.refs]),
         line: line
     )
 }
@@ -1097,6 +1204,10 @@ public func Declare<T: ModelValue>(_ constant: Constant<T>) -> ModelComponent {
     ModelComponent(kind: .declare, refs: constant.term.refs)
 }
 
+public func Declare<T: ModelValue>(_ derived: Derived<T>) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: derived.term.refs)
+}
+
 // MARK: - The model value and its entry points
 
 /// A DSL model: a value, built by a result builder, that
@@ -1123,6 +1234,7 @@ public struct TLAModel: Sendable {
             case .variable(let decl): model.variables.append(decl)
             case .constant(let decl): model.constants.append(decl)
             case .enumDecl(let decl): model.enums.append(decl)
+            case .computed(let decl): model.computed.append(decl)
             }
         }
         var bounds: [(action: String, name: String, domain: [Value])] = []

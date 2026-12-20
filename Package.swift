@@ -1,4 +1,5 @@
 // swift-tools-version: 6.4
+import CompilerPluginSupport
 import PackageDescription
 
 let swiftSettings: [SwiftSetting] = [
@@ -12,9 +13,38 @@ let package = Package(
         .library(name: "TLASwift", targets: ["TLASwift"]),
         .executable(name: "tla", targets: ["tla"]),
     ],
+    dependencies: [
+        // The macros frontend's implementation. Pinned to the
+        // toolchain's major version (604 is Swift 6.4's
+        // SwiftSyntax); the library and CLI targets do not link
+        // it, only the macro plugin is built from it.
+        .package(
+            url: "https://github.com/swiftlang/swift-syntax.git",
+            from: "604.0.0"
+        ),
+    ],
     targets: [
-        .target(name: "TLASwift", swiftSettings: swiftSettings),
+        .macro(
+            name: "TLASwiftMacros",
+            dependencies: [
+                .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
+                .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+            ],
+            swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "TLASwift", dependencies: ["TLASwiftMacros"],
+            swiftSettings: swiftSettings
+        ),
         .executableTarget(name: "tla", dependencies: ["TLASwift"], swiftSettings: swiftSettings),
-        .testTarget(name: "TLASwiftTests", dependencies: ["TLASwift"], swiftSettings: swiftSettings),
+        .testTarget(
+            name: "TLASwiftTests",
+            dependencies: [
+                "TLASwift",
+                "TLASwiftMacros",
+                .product(name: "SwiftSyntaxMacrosTestSupport", package: "swift-syntax"),
+            ],
+            swiftSettings: swiftSettings
+        ),
     ]
 )

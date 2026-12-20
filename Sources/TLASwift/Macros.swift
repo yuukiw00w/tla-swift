@@ -1,0 +1,137 @@
+// The Swift Macros frontend: the third frontend over the common
+// IR (docs/modeling.md). `@Model` on a struct reads its stored
+// properties as state, its `mutating` methods as actions, its
+// computed properties as derived operators, and its `-> Bool`
+// methods as invariants -- the struct sugar of the source
+// frontend, on real declarations the Swift compiler has parsed --
+// and generates the result-builder DSL construction code for the
+// same model as a `tlaModel` member. Generating DSL code rather
+// than IR directly is deliberate: the generated code is
+// type-checked by the Swift compiler, so a model that does not
+// type-check as a DSL model does not compile, with the error at
+// the generated line.
+//
+// The constraints differ in kind from the other frontends, and
+// are recorded in docs/modeling.md: a macro sees syntax only, with
+// no type information beyond annotation spellings; the target
+// code must import TLASwift and carry the annotations; and the
+// supported syntax is the model subset, with anything outside it
+// a macro diagnostic rather than a silent misreading.
+
+/// Marks a struct as a model and generates its `tlaModel`:
+///
+/// ```swift
+/// @Model
+/// struct Counter {
+///     var count = 0
+///     mutating func increment() { count += 1 }
+///     func small() -> Bool { count < 3 }
+/// }
+/// let result = try check(Counter.tlaModel, moduleName: "Counter")
+/// ```
+///
+/// Stored `var` properties are state variables (an initial value
+/// is required), stored `let` properties are constants, computed
+/// properties are derived operators, `mutating` methods are
+/// actions, and non-mutating `-> Bool` methods are invariants.
+/// Tag attributes (`@Fair`, `@Eventually`, `@View`, ...) refine
+/// the classification. `symmetric:` names the `ModelEnum` types
+/// whose cases are interchangeable, as `@symmetric` does in the
+/// source frontend.
+@attached(member, names: named(tlaModel))
+public macro Model(symmetric: Any.Type...) =
+    #externalMacro(module: "TLASwiftMacros", type: "ModelMacro")
+
+/// Marks an enum as a finite model domain: generates the
+/// `ModelEnum` conformance (the cases are the domain), so the
+/// enum can appear in a `@Model` struct's properties and action
+/// parameters.
+@attached(extension, conformances: ModelEnum)
+public macro ModelEnum() =
+    #externalMacro(module: "TLASwiftMacros", type: "ModelEnumMacro")
+
+// MARK: - Tag attributes
+//
+// Peer macros that expand to nothing: `@Model` reads them from
+// the member's attribute list and classifies accordingly. They
+// are the type-safe spelling of the source frontend's comment
+// tags (`/// @fair` and friends), checked by the compiler to
+// exist and to take the right arguments.
+
+/// Forces a method to be an action, even when it is not
+/// `mutating` (the model still assigns state; the real method
+/// body is not run by the checker).
+@attached(peer)
+public macro Action() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// Forces a `-> Bool` method or computed property to be an
+/// invariant.
+@attached(peer)
+public macro Invariant() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// Weak fairness on an action (`@fair`): an action that stays
+/// enabled is eventually taken, per argument instance.
+@attached(peer)
+public macro Fair() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// Strong fairness on an action (`@strongFair`): an action that
+/// is enabled infinitely often is eventually taken.
+@attached(peer)
+public macro StrongFair() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// `<>P` on a `-> Bool` method (`@eventually`).
+@attached(peer)
+public macro Eventually() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// `[]<>P` on a `-> Bool` method (`@alwaysEventually`).
+@attached(peer)
+public macro AlwaysEventually() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// `<>[]P` on a `-> Bool` method (`@eventuallyAlways`).
+@attached(peer)
+public macro EventuallyAlways() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// `P ~> Q` on a `-> Bool` method (`@leadsTo`): whenever this
+/// predicate holds, the named predicate eventually holds.
+@attached(peer)
+public macro LeadsTo(_ target: String) =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// A state constraint on a `-> Bool` method (`@constraint`):
+/// states where it is false are cut from the search.
+@attached(peer)
+public macro Constraint() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// Marks a computed property as the model's view (`@view`):
+/// state identity for deduplication is its value.
+@attached(peer)
+public macro View() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// Narrows an action parameter to an explicit finite domain, the
+/// bound the source frontend cannot spell:
+/// `@Bounded("amount", 1...2)` on the action.
+@attached(peer)
+public macro Bounded(_ parameter: String, _ domain: ClosedRange<Int>) =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// `@always` step properties are not in the macros frontend yet
+/// (the DSL has no step predicate); `@Model` diagnoses the tag
+/// rather than ignoring it. Use the source frontend for now.
+@attached(peer)
+public macro Always() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+/// `@actionConstraint` is not in the macros frontend yet;
+/// `@Model` diagnoses the tag rather than ignoring it.
+@attached(peer)
+public macro ActionConstraint() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
