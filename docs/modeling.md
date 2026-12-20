@@ -57,6 +57,19 @@ real one" that the other imitates; the IR is the contract, and a feature
 that only one frontend can express is a gap to close or document, not a
 reason to fork the semantics.
 
+A third candidate frontend is Swift Macros: attached macros such as
+`@Model`, `@Action`, and `@Invariant` on real declarations, generating IR
+from the annotated code, with type-safe tags (`@Bounded`, `@Always`,
+`@Fair`) replacing comment tags. It is recorded in TODO.md, not
+implemented. Its constraints are different in kind from the other two:
+a macro sees syntax only, with no type information beyond annotation
+spellings; it needs a SwiftSyntax dependency and a macro target in the
+user's package; and the target code must import TLASwift and carry the
+annotations, so it is a library-integration story rather than the
+zero-setup `tla file.swift` CLI story. The priority decided on
+2026-12-20 is source-frontend parity first; DSL and macros stay future
+frontends over the same IR.
+
 A `struct` that holds state and actions as stored properties and methods is
 not supported yet. If it is added, it is an extension of the source
 frontend that desugars into the IR — not a third representation. The same

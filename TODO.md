@@ -86,6 +86,61 @@ Test list, from the tla-ts "types and bounds" and "state and actions" docs:
 - [x] README supported-scope update; verify on Linux and macOS
       (52 tests green on both; bank-transfer CLI exit 1 / guarded exit 0)
 
+## Third slice: enums and switch (source frontend)
+
+User decision (2026-12-20): source-frontend parity first; the DSL and
+macros below stay future frontends over the same IR. Test list:
+
+- [ ] Enum declarations: top-level `enum Account { case alice, bob }`
+      (several `case` lines allowed). Raw values and associated values are
+      a clear semantic error, not a silent miscompilation
+  - [ ] State `var owner: Account = .alice`, constants, and assignment
+        `owner = .bob`; `.alice` and `Account.alice` spellings, equality
+  - [ ] Parameter `func transfer(from: Account, amount: Int)`: the domain
+        is every case — the Swift analogue of a tla-ts literal union, and
+        how a domain is narrowed in the source frontend
+  - [ ] TLA+ representation follows tla-ts's literal-union output: cases
+        are strings, the domain is `{"alice", "bob"}` in `Next`, and a
+        case literal prints as `"alice"`. Traces stay Swift-like:
+        `transfer(from: .alice, amount: -3)`
+  - [ ] Errors: unknown case, case of the wrong enum, `.alice` with no
+        expected type, duplicate case, empty enum, name collisions
+- [ ] `switch` in actions, on the existing ActionPath machinery: each case
+      is a path with an enabling condition
+  - [ ] Enum cases, Int / Bool / String literal patterns, several patterns
+        per case, `default`
+  - [ ] Exhaustiveness like the Swift compiler: an enum (or Bool) switch
+        missing cases without `default` is a semantic error; Int / String
+        switches require `default`
+  - [ ] `fallthrough` is a clear error; `where` clauses and value-binding
+        patterns are not supported yet
+- [ ] Bank transfer in the tla-ts shape: `enum Account`, `from` / `to`
+      parameters, `switch` dispatching to the two balances (dictionaries
+      are not supported yet). Unguarded violates `noOverdraft` with a
+      negative amount; guarded exhausts. Fixed in ExampleTests
+- [ ] README / modeling updates (enum narrowing); verify on Linux and
+      macOS, CLI exit codes for the new examples
+
+## Future frontends over the same IR (not this slice)
+
+Result-builder DSL: see the next section. Swift Macros are the other
+candidate frontend, recorded here so the option is not lost:
+
+- [ ] Attached macros `@Model` / `@Action` / `@Invariant` on real Swift
+      declarations, generating IR (or a registration the checker consumes)
+      from the annotated code — the source frontend's "verify existing
+      code" value, with the Swift compiler parsing the code for us
+- [ ] Type-safe tags as macros/attributes instead of comment tags:
+      `@Bounded(...)` for parameter domains, `@Always` / `@Fair` /
+      `@Eventually` for temporal properties, checked by the compiler
+      rather than parsed out of comments
+- [ ] Constraints to design around: macros see syntax only, no type
+      information (a macro cannot know `amount` is an `Int` beyond the
+      annotation spelling); they need a SwiftSyntax dependency and a
+      macro target in the user's package; and the target code must import
+      TLASwift and carry annotations, so this is not the zero-setup
+      `tla file.swift` CLI story — it is a library-integration story
+
 ## Next slice candidate: result-builder DSL frontend
 
 Same IR, second frontend (docs/modeling.md). Design from call sites first,
