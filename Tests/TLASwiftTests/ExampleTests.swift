@@ -77,3 +77,30 @@ private func exampleSource(_ name: String) throws -> String {
     // alice ranges over 0...4: five reachable states.
     #expect(result == .noViolationExhausted(exploredStates: 5))
 }
+
+@Test func dictionaryBankTransferExampleViolatesInOneStep() throws {
+    // The full tla-ts shape: balances[from] with a dictionary state
+    // variable. amount = -3 overdraws bob in one step.
+    let source = try exampleSource("bank-transfer-dict.swift")
+    let tla = try compile(source: source, moduleName: "BankTransferDict")
+    #expect(tla.contains("Init == balances = [alice |-> 2, bob |-> 2]"))
+    #expect(tla.contains("EXCEPT ![from] = balances[from] - amount"))
+    #expect(tla.contains("EXCEPT ![to] ="))
+
+    let result = try check(source: source, moduleName: "BankTransferDict", maxStates: 100)
+    guard case .violated(let violation) = result else {
+        Issue.record("expected violation, got \(result)")
+        return
+    }
+    #expect(violation.invariant == "noOverdraft")
+    #expect(violation.actions == ["transfer(from: .alice, to: .bob, amount: -3)"])
+    #expect(violation.trace.last?.state.first?.value.description == "[.alice: 5, .bob: -1]")
+}
+
+@Test func guardedDictionaryBankTransferExampleExhausts() throws {
+    let source = try exampleSource("bank-transfer-dict-guarded.swift")
+    let result = try check(
+        source: source, moduleName: "BankTransferDictGuarded", maxStates: 100
+    )
+    #expect(result == .noViolationExhausted(exploredStates: 5))
+}
