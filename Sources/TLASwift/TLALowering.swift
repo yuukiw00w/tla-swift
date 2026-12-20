@@ -995,15 +995,24 @@ private struct TLALowering {
         let disjuncts = try nextDisjuncts(nextExpr)
         var actions: [AnalyzedAction] = []
         for (index, disjunct) in disjuncts.enumerated() {
-            actions.append(try extractAction(
+            actions += try extractAction(
                 disjunct, binders: [],
                 inlineName: disjuncts.count == 1 ? "Next" : "Next\(index + 1)"
-            ))
+            )
         }
         return actions
     }
 
-    func binderDomain(_ binder: TLABinder) throws(TLAError) -> [Value] {
+    /// The finite domain a `\E` binder ranges over. A domain may
+    /// depend on earlier binders (`\E seat \in Seats : \E fork \in
+    /// {Left(seat), Right(seat)} : ...`, the philosophers shape):
+    /// the parameter then ranges over the union of its domains and
+    /// a membership guard restores the exact domain for each
+    /// combination of the earlier binders.
+    func binderDomain(
+        _ binder: TLABinder,
+        earlier: [(name: String, domain: [Value], domainGuard: Expr?)]
+    ) throws(TLAError) -> (domain: [Value], domainGuard: Expr?) {
         var calls: Set<String> = []
         var identifiers: Set<String> = []
         collectNames(in: binder.domain, calls: &calls, identifiers: &identifiers)
@@ -1016,25 +1025,70 @@ private struct TLALowering {
                 line: binder.domain.line
             )
         }
-        do {
-            return try setElements(
+        let earlierNames = Set(earlier.map(\.name))
+        guard !identifiers.intersection(earlierNames).isEmpty else {
+            do {
+                return (try setElements(
+                    of: evaluate(
+                        binder.domain, environment: constantValues,
+                        operators: definitionOperators()
+                    ),
+                    context: "domain of '\(binder.name)'"
+                ), nil)
+            } catch {
+                let constantNames = identifiers.intersection(module.constants)
+                guard !constantNames.isEmpty, config == nil else { throw error }
+                throw semanticError(
+                    "the domain of '\(binder.name)' depends on constant(s) "
+                        + constantNames.sorted().joined(separator: ", ")
+                        + ", which need a .cfg assignment "
+                        + "(CONSTANTS \(constantNames.sorted()[0]) = {...})",
+                    line: binder.domain.line
+                )
+            }
+        }
+        var combinations: [[(name: String, value: Value)]] = [[]]
+        for earlierBinder in earlier {
+            combinations = combinations.flatMap { combination in
+                earlierBinder.domain.map {
+                    combination + [(name: earlierBinder.name, value: $0)]
+                }
+            }
+            guard combinations.count <= 1_000_000 else {
+                throw semanticError(
+                    "the domain of '\(binder.name)' depends on earlier "
+                        + "binders with over 1,000,000 combinations",
+                    line: binder.domain.line
+                )
+            }
+        }
+        var domain: [Value] = []
+        var seen: Set<Value> = []
+        for combination in combinations {
+            var environment = constantValues
+            for entry in combination {
+                environment[entry.name] = entry.value
+            }
+            let elements = try setElements(
                 of: evaluate(
-                    binder.domain, environment: constantValues,
+                    binder.domain, environment: environment,
                     operators: definitionOperators()
                 ),
                 context: "domain of '\(binder.name)'"
             )
-        } catch {
-            let constantNames = identifiers.intersection(module.constants)
-            guard !constantNames.isEmpty, config == nil else { throw error }
-            throw semanticError(
-                "the domain of '\(binder.name)' depends on constant(s) "
-                    + constantNames.sorted().joined(separator: ", ")
-                    + ", which need a .cfg assignment "
-                    + "(CONSTANTS \(constantNames.sorted()[0]) = {...})",
-                line: binder.domain.line
-            )
+            for element in elements where seen.insert(element).inserted {
+                domain.append(element)
+            }
         }
+        let domainGuard = Expr(
+            .binary(
+                .membership,
+                Expr(.identifier(binder.name), line: binder.domain.line),
+                binder.domain
+            ),
+            line: binder.domain.line
+        )
+        return (domain, domainGuard)
     }
 
     /// The disjuncts of Next, preserving action references so traces
@@ -1063,25 +1117,25 @@ private struct TLALowering {
 
     func extractAction(
         _ expression: Expr,
-        binders: [(name: String, domain: [Value])],
+        binders: [(name: String, domain: [Value], domainGuard: Expr?)],
         inlineName: String
-    ) throws(TLAError) -> AnalyzedAction {
+    ) throws(TLAError) -> [AnalyzedAction] {
         // A named action keeps its name for traces and fairness;
         // expanding it first would lose it.
         if case .identifier(let name) = expression.kind,
            let definition = definitions[name] {
-            return try makeAction(
+            return [try makeAction(
                 name: name, body: definition.body,
                 binders: binders, line: expression.line
-            )
+            )]
         }
         if case .functionCall(let name, _) = expression.kind,
            definitions[name] != nil {
-            return try makeAction(
+            return [try makeAction(
                 name: name, body: try expanded(expression),
                 binders: binders, line: expression.line,
                 alreadyExpanded: true
-            )
+            )]
         }
         let expanded = try expanded(expression)
         switch expanded.kind {
@@ -1097,34 +1151,50 @@ private struct TLALowering {
                         line: binder.domain.line
                     )
                 }
-                allBinders.append((binder.name, try binderDomain(binder)))
+                let resolved = try binderDomain(binder, earlier: allBinders)
+                allBinders.append((binder.name, resolved.domain, resolved.domainGuard))
             }
             return try extractAction(
                 body, binders: allBinders, inlineName: inlineName
             )
         case .identifier(let name) where definitions[name] != nil:
-            return try makeAction(
+            return [try makeAction(
                 name: name, body: definitions[name]!.body,
                 binders: binders, line: expanded.line
-            )
+            )]
         case .functionCall(let name, _) where definitions[name] != nil:
             // expanded() already substituted the call arguments.
-            return try makeAction(
+            return [try makeAction(
                 name: name, body: expanded, binders: binders,
                 line: expanded.line, alreadyExpanded: true
-            )
+            )]
+        case .binary(.or, _, _):
+            // A disjunction under Next's binders distributes over
+            // them: `\E seat \in Seats : Hunger(seat) \/ Eat(seat)`
+            // is two actions, each quantified over seat. This also
+            // lets a later binder's domain depend on an earlier one
+            // (`\E fork \in {Left(seat), Right(seat)} : Pick(...)`).
+            var actions: [AnalyzedAction] = []
+            for (index, disjunct) in try flatten(expanded, operator: .or)
+                .enumerated() {
+                actions += try extractAction(
+                    disjunct, binders: binders,
+                    inlineName: "\(inlineName)_\(index + 1)"
+                )
+            }
+            return actions
         default:
-            return try makeAction(
+            return [try makeAction(
                 name: inlineName, body: expanded, binders: binders,
                 line: expanded.line, alreadyExpanded: true
-            )
+            )]
         }
     }
 
     func makeAction(
         name: String,
         body: Expr,
-        binders: [(name: String, domain: [Value])],
+        binders: [(name: String, domain: [Value], domainGuard: Expr?)],
         line: Int,
         alreadyExpanded: Bool = false
     ) throws(TLAError) -> AnalyzedAction {
@@ -1136,7 +1206,16 @@ private struct TLALowering {
                 line: line
             )
         }
-        let paths = try extractPaths(body)
+        var paths = try extractPaths(body)
+        // A binder whose domain depends on an earlier binder ranges
+        // over the union of its domains here; the membership guard
+        // restores the exact dependent domain per combination.
+        let domainGuards = binders.compactMap(\.domainGuard)
+        if !domainGuards.isEmpty {
+            for index in paths.indices {
+                paths[index].guards = domainGuards + paths[index].guards
+            }
+        }
         return AnalyzedAction(
             name: name,
             parameters: binders.map { binder in
@@ -1396,10 +1475,16 @@ private struct TLALowering {
                                 + "\(actions[index].parameters.count) argument(s)"
                         )
                     }
+                    var earlier: [(
+                        name: String, domain: [Value], domainGuard: Expr?
+                    )] = []
                     for (binder, parameter) in zip(
                         entry.binders, actions[index].parameters
                     ) {
-                        let domain = try binderDomain(binder)
+                        let domain = try binderDomain(
+                            binder, earlier: earlier
+                        ).domain
+                        earlier.append((binder.name, domain, nil))
                         guard Set(domain) == Set(parameter.domain) else {
                             throw semanticError(
                                 "fairness for '\(entry.actionName)' ranges "

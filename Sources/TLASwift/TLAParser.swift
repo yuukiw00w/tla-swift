@@ -736,16 +736,12 @@ struct TLAParser {
         while true {
             var names = [try expectIdentifier().name]
             while isSymbol(","), case .identifier = peek(1).kind,
-                  !isSymbol("\\in", at: 2) {
+                  isSymbol(",", at: 2) || isSymbol("\\in", at: 2) {
                 // `x, y \in S`: a comma followed by a name that is
-                // not itself starting a binder means shared domain.
-                // Look ahead: name , name \in is shared; name \in is not.
-                if isSymbol(",", at: 2) || isSymbol("\\in", at: 2) {
-                    advance()
-                    names.append(try expectIdentifier().name)
-                } else {
-                    break
-                }
+                // itself followed by `,` or `\in` shares the domain
+                // that comes after the last name.
+                advance()
+                names.append(try expectIdentifier().name)
             }
             guard isSymbol("\\in") else {
                 throw error("expected '\\in' after binder '\(names[0])'")
