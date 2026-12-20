@@ -6869,7 +6869,11 @@ private func evaluateBuiltin(
         // TLC. Otherwise the guard decides: TRUE picks it, FALSE
         // would prompt on stdin, which a checker run does not have.
         if TLCRuntime.shared.successorSeen
-            || TLCRuntime.shared.deferPickSuccessor {
+            || TLCRuntime.shared.deferPickSuccessor
+            || TLCRuntime.shared.trace.isEmpty {
+            // In an ASSUME there is no behavior yet, so the guard
+            // is not consulted and the result is TRUE, as TLCExt
+            // promises for a constant-level formula.
             return .bool(true)
         }
         guard case .bool(let picked) = try argument(0) else {

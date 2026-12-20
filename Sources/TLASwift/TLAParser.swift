@@ -208,6 +208,14 @@ private struct TLALexer {
                     digits.append(inner)
                     advance()
                 }
+                if current == ".", let after = peek(1), after.isNumber {
+                    // A decimal numeral: TLC rejects real numbers at
+                    // startup, wherever the literal appears.
+                    throw TLAError.parse(
+                        line: tokenLine,
+                        message: "TLC can't handle real numbers: "
+                            + "\(digits).\(after)...")
+                }
                 guard let value = Int(digits), value <= Int(Int32.max) else {
                     // TLC's integers are 32-bit; a literal above
                     // 2^31 - 1 is rejected at startup.

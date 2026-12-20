@@ -322,6 +322,125 @@ struct Slice21Tests {
                 "\(clean)")
     }
 
+    // MARK: Action extraction shapes from the 3000 batch
+
+    @Test func caseFirstTrueOnly() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == CASE TRUE -> x' = 1 [] TRUE -> x' = 2
+            """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+                .replacingOccurrences(of: "INVARIANT Inv\n", with: "")
+        )
+        // x goes 0 -> 1 -> 1: two states, never 2.
+        #expect(result == .noViolationExhausted(exploredStates: 2),
+                "\(result)")
+    }
+
+    @Test func existsWithStateDependentBound() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            Next == \\E i \\in {x + 1, x + 2} : x' = i
+            Inv == x <= 2
+            """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+        )
+        if case .violated = result {} else {
+            Issue.record("expected a violation, got \(result)")
+        }
+    }
+
+    @Test func existsBoundReadsPrime() throws {
+        let result = try checkModule(
+            """
+            VARIABLES x, y
+            Init == x = 0 /\\ y = 0
+            Next == x' = 2 /\\ \\E i \\in 1..x' : y' = i
+            """)
+        #expect(result == .noViolationExhausted(exploredStates: 3),
+                "\(result)")
+    }
+
+    @Test func membershipAfterAssignment() throws {
+        let result = try checkModule(
+            """
+            VARIABLES x, y
+            Init == x = 0 /\\ y = 0
+            Next == x' = 1 /\\ x' \\in Nat /\\ y' = 1
+            """)
+        #expect(result == .noViolationExhausted(exploredStates: 2),
+                "\(result)")
+    }
+
+    @Test func definitionChainPrimedAndInit() throws {
+        let primed = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            A == x
+            B == A
+            Next == B' \\in {1, 2}
+            """)
+        #expect(primed == .noViolationExhausted(exploredStates: 3),
+                "\(primed)")
+        let initial = try checkModule(
+            """
+            VARIABLE x
+            Next == UNCHANGED x
+            V == x
+            Init == V = 1
+            """)
+        #expect(initial == .noViolationExhausted(exploredStates: 1),
+                "\(initial)")
+    }
+
+    @Test func functionLambdaBodyGenerates() throws {
+        let result = try checkModule(
+            """
+            VARIABLE x
+            Init == x = 0
+            F == [i \\in 1..2 |-> x' = i]
+            Next == F[2]
+            """)
+        #expect(result == .noViolationExhausted(exploredStates: 2),
+                "\(result)")
+    }
+
+    @Test func assumeOnlyModule() throws {
+        let result = try checkTLA(
+            source: """
+                ---- MODULE CorpusCase ----
+                EXTENDS TLC, Naturals
+                Test == TLCGet("distinct") = 0
+                    /\\ TLCGet("diameter") = 1
+                ASSUME Test
+                ====
+                """,
+            config: nil
+        )
+        // TRUE as Init over no variables is one (empty) state.
+        #expect(result == .noViolationExhausted(exploredStates: 1),
+                "\(result)")
+    }
+
+    @Test func decimalNumeralRejected() throws {
+        #expect(throws: TLAError.self) {
+            try checkTLA(
+                source: """
+                    ---- MODULE CorpusCase ----
+                    EXTENDS Reals
+                    Test == 1.5 = 1.5
+                    ====
+                    """,
+                config: nil
+            )
+        }
+    }
+
     @Test func randomSetOfSubsetsBoundaries() throws {
         // n = 0 or k beyond the subsets available collapse, as in
         // TLC: the picks are all the empty set / the whole set.

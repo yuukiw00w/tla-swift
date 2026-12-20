@@ -87,7 +87,9 @@ final class TLCRuntime: @unchecked Sendable {
         distinctStates = 0
         generatedStates = 0
         initialStates = 0
-        diameter = 0
+        // The initial level: TLCGet("diameter") answers 1 in an
+        // ASSUME, before any state is generated.
+        diameter = 1
         queueStates = 0
         specVariables = []
         specActions = []

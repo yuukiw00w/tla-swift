@@ -168,8 +168,8 @@ private let tlaBundledModules: [String: String] = [
         ---- MODULE RealTime ----
         EXTENDS Reals
         VARIABLE now
-        RTBound(A, v, D, E) == TRUE
-        RTnow(v) == TRUE
+        RTBound(A, v, D, E) == TLCGet("RTBound")
+        RTnow(v) == TLCGet("RTnow")
         ====
         """,
     "Toolbox": """
@@ -546,7 +546,12 @@ private struct TLALowering {
         try resolveViewAndSymmetry()
         let (initExpr, nextExpr) = try resolveSpec()
         let initialStates = try solveInit(initExpr)
-        var actions = try extractActions(nextExpr)
+        var actions: [AnalyzedAction]
+        if case .literal(.bool(false)) = nextExpr.kind {
+            actions = []
+        } else {
+            actions = try extractActions(nextExpr)
+        }
         try applyFairness(to: &actions)
 
         var invariants: [AnalyzedInvariant] = []
@@ -1495,8 +1500,32 @@ private struct TLALowering {
             if specDefinition != nil { specName = "Spec" }
         }
         guard let specDefinition else {
+            // INIT without NEXT (or the reverse) in the .cfg, and
+            // an ASSUME-only module, are complete runs in TLC: the
+            // missing half is TRUE / FALSE.
+            let falseExpr = Expr(.literal(.bool(false)), line: 0)
+            let trueExpr = Expr(.literal(.bool(true)), line: 0)
+            if let config, let name = config.initName {
+                guard let definition = definitions[name] else {
+                    throw semanticError(
+                        ".cfg INIT '\(name)' is not defined")
+                }
+                initName = name
+                return (definition.body, falseExpr)
+            }
+            if let config, let name = config.nextName {
+                guard let definition = definitions[name] else {
+                    throw semanticError(
+                        ".cfg NEXT '\(name)' is not defined")
+                }
+                nextName = name
+                return (trueExpr, definition.body)
+            }
             guard let initDefinition = definitions["Init"],
                   let nextDefinition = definitions["Next"] else {
+                if !module.assumptions.isEmpty {
+                    return (trueExpr, falseExpr)
+                }
                 throw semanticError(
                     "no Spec, Init, or Next definition to check; add a "
                         + "SPECIFICATION to the .cfg or define Spec"
@@ -1555,14 +1584,17 @@ private struct TLALowering {
                 Expr(.binary(.and, $0, $1), line: $1.line)
             }
         }
-        guard let initExpr, let nextExpr else {
+        guard let initExpr else {
             throw semanticError(
                 "Spec must have the shape Init /\\ [][Next]_vars "
                     + "(fairness and temporal conjuncts aside)",
                 line: specDefinition.line
             )
         }
-        return (initExpr, nextExpr)
+        // A Spec with no box is just an initial predicate; the
+        // queue drains and the run succeeds, as in TLC.
+        return (initExpr, nextExpr
+            ?? Expr(.literal(.bool(false)), line: specDefinition.line))
     }
 
     func fairnessActionName(_ action: Expr) throws(TLAError) -> String {
@@ -1631,7 +1663,36 @@ private struct TLALowering {
     /// quantification, CASE, and two-sided bounds enumerate;
     /// an unconstrained or infinitely-ranging variable is a
     /// clear semantic error.
+    /// Definitions that are just a variable under another name
+    /// (`V == x`, chains included): TLC's getVar looks through
+    /// them, so `V = 1` in Init assigns x and `B' \in S` in Next
+    /// constrains x'.
+    func variableAliases() -> [(name: String, value: Expr)] {
+        var aliases: [(name: String, value: Expr)] = []
+        for definition in module.definitions
+        where definition.parameters.isEmpty {
+            var current = definition.body
+            var seen: Set<String> = [definition.name]
+            while case .identifier(let name) = current.kind {
+                if variableNames.contains(name) {
+                    aliases.append((
+                        name: definition.name,
+                        value: Expr(.identifier(name), line: definition.line)
+                    ))
+                    break
+                }
+                guard seen.insert(name).inserted,
+                      let next = definitions[name],
+                      next.parameters.isEmpty else { break }
+                current = next.body
+            }
+        }
+        return aliases
+    }
+
     func solveInit(_ initExpr: Expr) throws(TLAError) -> [[Value]] {
+        let initExpr = substituting(
+            initExpr, assignments: variableAliases())
         if containsPrime(initExpr) {
             throw semanticError(
                 "Init must not mention primed variables",
@@ -1832,6 +1893,24 @@ private struct TLALowering {
         let expanded = try expanded(expression)
         switch expanded.kind {
         case .quantified(false, let quantifiedBinders, let body):
+            let domainNames = quantifiedBinders.reduce(
+                into: Set<String>()
+            ) {
+                var calls: Set<String> = []
+                var identifiers: Set<String> = []
+                collectNames(
+                    in: $1.domain, calls: &calls,
+                    identifiers: &identifiers)
+                $0.formUnion(identifiers)
+            }
+            if !domainNames.intersection(variableNames).isEmpty
+                || quantifiedBinders.contains(
+                    where: { containsPrime($0.domain) }) {
+                return [try makeAction(
+                    name: inlineName, body: expanded, binders: binders,
+                    line: expanded.line, alreadyExpanded: true
+                )]
+            }
             var allBinders = binders
             for binder in quantifiedBinders {
                 guard !variableNames.contains(binder.name),
@@ -1985,7 +2064,9 @@ private struct TLALowering {
                     line: body.line
                 )
             }
-            try checkFiniteDomains(in: builder.primeConstraints)
+            try checkFiniteDomains(
+                in: builder.primeConstraints,
+                assigned: Set(builder.assignments.keys))
             // Assigning and leaving UNCHANGED the same variable is
             // not an error in TLC (it warns): the UNCHANGED filters
             // the successors to those where the assigned value
@@ -2034,7 +2115,20 @@ private struct TLALowering {
     func processConjunct(
         _ conjunct: Expr, into builders: [PathBuilder]
     ) throws(TLAError) -> [PathBuilder] {
-        let expanded = try expanded(conjunct)
+        var expanded = substituting(
+            try expanded(conjunct), assignments: variableAliases())
+        // F[2] where F is a function constructor whose body
+        // assigns primed variables: applying it is the generator.
+        if case .tlaIndex(let base, let key) = expanded.kind,
+           case .identifier(let name) = base.kind,
+           let definition = definitions[name],
+           case .functionConstructor(let binders, let body)
+               = definition.body.kind,
+           binders.count == 1 {
+            expanded = substituting(body, assignments: [
+                (name: binders[0].name, value: key),
+            ])
+        }
         switch expanded.kind {
         case .binary(.and, _, _):
             return try processConjuncts(
@@ -2049,6 +2143,22 @@ private struct TLALowering {
             }
             return result
         case .quantified(false, let binders, let body):
+            // A bound that reads state (or a primed variable an
+            // earlier conjunct assigned) cannot be enumerated at
+            // lowering time: the whole \E is one relational
+            // constraint, as in TLC.
+            let domainNames = binders.reduce(into: Set<String>()) {
+                var calls: Set<String> = []
+                var identifiers: Set<String> = []
+                collectNames(
+                    in: $1.domain, calls: &calls,
+                    identifiers: &identifiers)
+                $0.formUnion(identifiers)
+            }
+            if !domainNames.intersection(variableNames).isEmpty
+                || binders.contains(where: { containsPrime($0.domain) }) {
+                return addingPrimeConstraint(expanded, to: builders)
+            }
             var result: [PathBuilder] = []
             for combination in try binderCombinations(
                 binders, environment: constantValues,
@@ -2069,6 +2179,22 @@ private struct TLALowering {
         case .conditional(let condition, let thenExpr, let elseExpr):
             if containsPrime(condition) {
                 return addingPrimeConstraint(expanded, to: builders)
+            }
+            // CASE without OTHER desugars to a trap else-arm: no
+            // matching arm means no successor, not an unconstrained
+            // one.
+            if case .trap = elseExpr.kind {
+                return try processConjuncts(
+                    [condition] + flatten(thenExpr, operator: .and),
+                    into: builders
+                )
+            }
+            if case .trap = thenExpr.kind {
+                return try processConjuncts(
+                    [negated(condition)]
+                        + flatten(elseExpr, operator: .and),
+                    into: builders
+                )
             }
             let thenBuilders = try processConjuncts(
                 [condition] + flatten(thenExpr, operator: .and),
@@ -2286,7 +2412,9 @@ private struct TLALowering {
 
     /// A membership domain that is visibly infinite (`Nat`, `Int`,
     /// `STRING`, `Seq(S)`) is rejected at lowering time.
-    func checkFiniteDomains(in constraints: [Expr]) throws(TLAError) {
+    func checkFiniteDomains(
+        in constraints: [Expr], assigned: Set<String> = []
+    ) throws(TLAError) {
         func walk(_ expr: Expr, depth: Int) throws(TLAError) {
             guard depth < 100 else { return }
             if case .enabled = expr.kind { return }
@@ -2295,7 +2423,8 @@ private struct TLALowering {
                 = expanded.kind,
                case .prime(let inner) = left.kind,
                case .identifier(let name) = inner.kind,
-               variableNames.contains(name) {
+               variableNames.contains(name),
+               !assigned.contains(name) {
                 if case .identifier(let setName) = right.kind,
                    ["Nat", "Int", "STRING"].contains(setName),
                    definitions[setName] == nil,

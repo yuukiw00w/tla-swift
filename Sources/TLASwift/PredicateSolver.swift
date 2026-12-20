@@ -483,10 +483,16 @@ struct PredicateSolver {
             return .values(left.filter { value in
                 right.contains { valuesEqual($0, value) }
             })
-        case (.failure, _):
-            return existing
-        case (_, .failure):
+        case (.failure, .values):
+            // A finite domain from another conjunct (an equality)
+            // wins: the failed domain's conjunct is still checked
+            // as a leaf predicate for each candidate, so
+            // `x' = 1 /\ x' \in Nat` holds without enumerating Nat.
             return new
+        case (.values, .failure):
+            return existing
+        case (.failure, .failure):
+            return existing
         }
     }
 
