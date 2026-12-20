@@ -136,7 +136,7 @@ func isValidModuleName(_ name: String) -> Bool {
 /// Derives a TLA+ module name from a model file name:
 /// `counter.swift` and `counter.tla.swift` both become `Counter`,
 /// `bounded-counter.swift` becomes `BoundedCounter`.
-func moduleName(fromFileName fileName: String) -> String {
+public func moduleName(fromFileName fileName: String) -> String {
     var base = fileName
     if base.hasSuffix(".swift") {
         base = String(base.dropLast(".swift".count))
