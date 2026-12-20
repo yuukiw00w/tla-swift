@@ -1,0 +1,1192 @@
+// The result-builder DSL frontend: the second frontend over the
+// common IR (docs/modeling.md). A model is declared with typed
+// symbolic expressions (`Term<T>`, `Var<T>`, `Param<T>`) inside
+// result builders, lowered to the same `Model` AST the source
+// frontend produces, and analysed by the same `analyze`, so the
+// checker and TLA+ generator are shared unchanged. The equivalence
+// tests (DSLTests) pin that: the same model written both ways
+// generates identical TLA+ and identical check results.
+//
+// What the Swift type checker buys here: a `Term<Bool>` cannot be
+// assigned to a `Var<Int>`, an action parameter's domain comes from
+// its type (an enum's `allCases`, as a tla-ts literal union), and
+// models are values, so a function can return a parameterised model
+// or a fragment to compose. What it does not buy: names are strings
+// (a duplicate or reserved name is a semantic error from `analyze`,
+// as in the source frontend), and the expression surface is the
+// supported subset, spelled with operators and components instead
+// of parsed syntax.
+
+/// The model type of a Swift type: its annotation in the IR, plus
+/// the enum declarations it mentions. Produced by `ModelValue`
+/// conformances; not constructed by hand.
+public struct ModelType: Sendable {
+    let annotation: TypeAnnotation
+    let enumDecls: [EnumDecl]
+}
+
+/// A Swift type that can appear in a DSL model: `Int`, `Bool`,
+/// `String`, a `ModelEnum`, and arrays, sets, optionals, and
+/// dictionaries of those.
+public protocol ModelValue: Sendable {
+    static var modelType: ModelType { get }
+    var modelValue: Value { get }
+}
+
+/// A plain Swift enum as a finite model domain: its cases are the
+/// domain, exactly as an `enum` declaration in the source frontend
+/// (and a literal union in tla-ts). The enum's type name and case
+/// names are the names in the model, so two enums with the same
+/// type name cannot appear in one model.
+public protocol ModelEnum: ModelValue, CaseIterable, Hashable {}
+
+extension ModelEnum {
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .named(String(describing: Self.self)),
+            enumDecls: [EnumDecl(
+                name: String(describing: Self.self),
+                cases: allCases.map { String(describing: $0) },
+                unsupported: nil, line: 1
+            )]
+        )
+    }
+
+    public var modelValue: Value {
+        .enumeration(
+            typeName: String(describing: Self.self),
+            caseName: String(describing: self)
+        )
+    }
+}
+
+extension Int: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(annotation: .named("Int"), enumDecls: [])
+    }
+    public var modelValue: Value { .int(self) }
+}
+
+extension Bool: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(annotation: .named("Bool"), enumDecls: [])
+    }
+    public var modelValue: Value { .bool(self) }
+}
+
+extension String: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(annotation: .named("String"), enumDecls: [])
+    }
+    public var modelValue: Value { .string(self) }
+}
+
+extension Array: ModelValue where Element: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .array(element: Element.modelType.annotation),
+            enumDecls: Element.modelType.enumDecls
+        )
+    }
+    public var modelValue: Value { .array(map(\.modelValue)) }
+}
+
+extension Set: ModelValue where Element: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .set(element: Element.modelType.annotation),
+            enumDecls: Element.modelType.enumDecls
+        )
+    }
+    public var modelValue: Value {
+        .set(canonicalSetElements(map(\.modelValue)))
+    }
+}
+
+extension Optional: ModelValue where Wrapped: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .optional(Wrapped.modelType.annotation),
+            enumDecls: Wrapped.modelType.enumDecls
+        )
+    }
+    public var modelValue: Value { .optional(map(\.modelValue)) }
+}
+
+extension Dictionary: ModelValue where Key: ModelValue, Value: ModelValue {
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .dictionary(
+                key: Key.modelType.annotation,
+                value: Value.modelType.annotation
+            ),
+            enumDecls: Key.modelType.enumDecls + Value.modelType.enumDecls
+        )
+    }
+    public var modelValue: TLASwift.Value {
+        // A Swift dictionary literal has no order to preserve, so
+        // entries are held in canonical key order.
+        .dictionary(
+            map { DictionaryEntry(key: $0.key.modelValue, value: $0.value.modelValue) }
+                .sorted { setElementSortKey($0.key) < setElementSortKey($1.key) }
+        )
+    }
+}
+
+/// A declaration a term mentions: the variable, constant, or enum
+/// it reads. Terms carry their declarations, so a model collects
+/// exactly the declarations its components reference, in first-
+/// reference order; `Declare` pins a declaration (and its place)
+/// explicitly.
+enum DeclRef: Equatable, Sendable {
+    case variable(VariableDecl)
+    case constant(ConstantDecl)
+    case enumDecl(EnumDecl)
+
+    var name: String {
+        switch self {
+        case .variable(let decl): return decl.name
+        case .constant(let decl): return decl.name
+        case .enumDecl(let decl): return decl.name
+        }
+    }
+}
+
+func mergedRefs(_ groups: [[DeclRef]]) -> [DeclRef] {
+    var result: [DeclRef] = []
+    for ref in groups.flatMap({ $0 }) {
+        if result.contains(ref) { continue }
+        // The same enum with and without `@symmetric` is one
+        // declaration; the tag wins.
+        if case .enumDecl(let decl) = ref,
+           let index = result.firstIndex(where: {
+               if case .enumDecl(let existing) = $0 {
+                   return existing.name == decl.name
+                       && existing.cases == decl.cases
+               }
+               return false
+           }) {
+            if case .enumDecl(var existing) = result[index],
+               existing.tags.isEmpty, !decl.tags.isEmpty {
+                existing.tags = decl.tags
+                result[index] = .enumDecl(existing)
+            }
+            continue
+        }
+        result.append(ref)
+    }
+    return result
+}
+
+/// Encodes a value as the expression the source parser would have
+/// produced for the same literal, so analysis and code generation
+/// see one shape whichever frontend wrote it.
+func literalExpr(_ value: Value) -> Expr {
+    switch value {
+    case .int, .bool, .string:
+        return Expr(.literal(value), line: 1)
+    case .enumeration(let typeName, let caseName):
+        return Expr(
+            .memberAccess(typeName: typeName, caseName: caseName), line: 1)
+    case .dictionary(let entries):
+        return Expr(.dictionaryLiteral(entries.map {
+            DictionaryLiteralEntry(
+                key: literalExpr($0.key), value: literalExpr($0.value))
+        }), line: 1)
+    case .optional(let wrapped):
+        guard let wrapped else { return Expr(.nilLiteral, line: 1) }
+        return literalExpr(wrapped)
+    case .array(let elements):
+        return Expr(.arrayLiteral(elements.map(literalExpr)), line: 1)
+    case .set(let elements):
+        // A set literal is spelled like an array literal in Swift;
+        // the annotation says which it is.
+        return Expr(.arrayLiteral(elements.map(literalExpr)), line: 1)
+    case .modelValue, .infiniteSet:
+        return Expr(.literal(value), line: 1)
+    }
+}
+
+/// A typed symbolic expression in a DSL model. Operators build the
+/// expression tree; nothing is evaluated until the checker runs.
+public struct Term<T: ModelValue>: Sendable {
+    let expr: Expr
+    let refs: [DeclRef]
+
+    init(expr: Expr, refs: [DeclRef]) {
+        self.expr = expr
+        self.refs = refs
+    }
+
+    /// A literal term: `Term(Status.done)`, `Term(3)`.
+    public init(_ value: T) {
+        self.init(
+            expr: literalExpr(value.modelValue),
+            refs: T.modelType.enumDecls.map(DeclRef.enumDecl)
+        )
+    }
+
+    func map<U: ModelValue>(_ kind: Expr.Kind, extraRefs: [DeclRef] = []) -> Term<U> {
+        Term<U>(expr: Expr(kind, line: 1), refs: mergedRefs([refs, extraRefs]))
+    }
+}
+
+/// Anything that reads as a term: a `Var`, a `Constant`, an action
+/// parameter (inside its action), or a `Term` itself.
+public protocol TermConvertible: Sendable {
+    associatedtype ModelValueType: ModelValue
+    var term: Term<ModelValueType> { get }
+}
+
+extension Term: TermConvertible {
+    public typealias ModelValueType = T
+    public var term: Term<T> { self }
+}
+
+/// A state variable. Creating one does not register it anywhere;
+/// the declaration travels with every term that reads it, and the
+/// model collects it from its components.
+public struct Var<T: ModelValue>: TermConvertible {
+    public let name: String
+    let initial: T
+    let line: Int
+
+    public init(_ name: String, initial: T, line: Int = #line) {
+        self.name = name
+        self.initial = initial
+        self.line = line
+    }
+
+    var decl: VariableDecl {
+        VariableDecl(
+            name: name, annotation: T.modelType.annotation,
+            initial: literalExpr(initial.modelValue), line: line
+        )
+    }
+
+    public var term: Term<T> {
+        Term(
+            expr: Expr(.identifier(name), line: line),
+            refs: mergedRefs([
+                [.variable(decl)],
+                T.modelType.enumDecls.map(DeclRef.enumDecl),
+            ])
+        )
+    }
+}
+
+/// A model constant, fixed for the whole check. A parameterised
+/// model family passes different values here.
+public struct Constant<T: ModelValue>: TermConvertible {
+    public let name: String
+    let value: T
+    let line: Int
+
+    public init(_ name: String, _ value: T, line: Int = #line) {
+        self.name = name
+        self.value = value
+        self.line = line
+    }
+
+    var decl: ConstantDecl {
+        ConstantDecl(
+            name: name, annotation: T.modelType.annotation,
+            value: literalExpr(value.modelValue), line: line
+        )
+    }
+
+    public var term: Term<T> {
+        Term(
+            expr: Expr(.identifier(name), line: line),
+            refs: mergedRefs([
+                [.constant(decl)],
+                T.modelType.enumDecls.map(DeclRef.enumDecl),
+            ])
+        )
+    }
+}
+
+/// An action parameter. Its domain is its type's domain (the
+/// tla-ts bounds: `Int` is -3...3, an enum is its cases), unless
+/// `in:` narrows it to an explicit finite domain -- the bound the
+/// source frontend cannot spell, printed in `Next` as the set it
+/// ranges over.
+public struct Param<T: ModelValue>: Sendable {
+    public let name: String
+    let label: String?
+    let domain: [Value]?
+    let line: Int
+
+    public init(
+        _ name: String, label: String? = nil, unlabeled: Bool = false,
+        in domain: [T]? = nil, line: Int = #line
+    ) {
+        self.name = name
+        self.label = unlabeled ? nil : (label ?? name)
+        self.domain = domain?.map(\.modelValue)
+        self.line = line
+    }
+
+    var decl: ParameterDecl {
+        ParameterDecl(
+            label: label, name: name,
+            annotation: T.modelType.annotation, line: line
+        )
+    }
+
+    var term: Term<T> {
+        Term(
+            expr: Expr(.identifier(name), line: line),
+            refs: T.modelType.enumDecls.map(DeclRef.enumDecl)
+        )
+    }
+}
+
+extension Param where T == Int {
+    /// An integer parameter over an explicit range: `Param<Int>("amount", in: 1...2)`.
+    public init(
+        _ name: String, label: String? = nil, unlabeled: Bool = false,
+        in range: ClosedRange<Int>, line: Int = #line
+    ) {
+        self.init(
+            name, label: label, unlabeled: unlabeled,
+            in: Array(range), line: line
+        )
+    }
+}
+
+// MARK: - Operators
+
+private func binary<A: TermConvertible, B: TermConvertible, U: ModelValue>(
+    _ op: BinaryOperator, _ lhs: A, _ rhs: B
+) -> Term<U> {
+    Term<U>(
+        expr: Expr(.binary(op, lhs.term.expr, rhs.term.expr), line: 1),
+        refs: mergedRefs([lhs.term.refs, rhs.term.refs])
+    )
+}
+
+public func + <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Int>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.add, lhs, rhs)
+}
+public func - <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Int>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.subtract, lhs, rhs)
+}
+public func * <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Int>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.multiply, lhs, rhs)
+}
+public func / <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Int>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.divide, lhs, rhs)
+}
+public func % <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Int>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.remainder, lhs, rhs)
+}
+public func + <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Int>
+where A.ModelValueType == Int { lhs + Term(rhs) }
+public func + <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Int>
+where A.ModelValueType == Int { Term(lhs) + rhs }
+public func - <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Int>
+where A.ModelValueType == Int { lhs - Term(rhs) }
+public func - <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Int>
+where A.ModelValueType == Int { Term(lhs) - rhs }
+public func * <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Int>
+where A.ModelValueType == Int { lhs * Term(rhs) }
+public func * <A: TermConvertible>(lhs: Int, rhs: A) -> Term<Int>
+where A.ModelValueType == Int { Term(lhs) * rhs }
+public func / <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Int>
+where A.ModelValueType == Int { lhs / Term(rhs) }
+public func % <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Int>
+where A.ModelValueType == Int { lhs % Term(rhs) }
+public prefix func - <A: TermConvertible>(value: A) -> Term<Int>
+where A.ModelValueType == Int {
+    Term<Int>(
+        expr: Expr(.unary(.negate, value.term.expr), line: 1),
+        refs: value.term.refs
+    )
+}
+
+public func < <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.less, lhs, rhs)
+}
+public func <= <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.lessOrEqual, lhs, rhs)
+}
+public func > <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.greater, lhs, rhs)
+}
+public func >= <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == Int, B.ModelValueType == Int {
+    binary(.greaterOrEqual, lhs, rhs)
+}
+public func < <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Bool>
+where A.ModelValueType == Int { lhs < Term(rhs) }
+public func <= <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Bool>
+where A.ModelValueType == Int { lhs <= Term(rhs) }
+public func > <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Bool>
+where A.ModelValueType == Int { lhs > Term(rhs) }
+public func >= <A: TermConvertible>(lhs: A, rhs: Int) -> Term<Bool>
+where A.ModelValueType == Int { lhs >= Term(rhs) }
+
+public func == <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == B.ModelValueType {
+    binary(.equal, lhs, rhs)
+}
+public func != <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == B.ModelValueType {
+    binary(.notEqual, lhs, rhs)
+}
+public func == <A: TermConvertible>(lhs: A, rhs: A.ModelValueType) -> Term<Bool> {
+    lhs.term == Term(rhs)
+}
+public func == <A: TermConvertible>(lhs: A.ModelValueType, rhs: A) -> Term<Bool> {
+    Term(lhs) == rhs.term
+}
+public func != <A: TermConvertible>(lhs: A, rhs: A.ModelValueType) -> Term<Bool> {
+    lhs.term != Term(rhs)
+}
+public func != <A: TermConvertible>(lhs: A.ModelValueType, rhs: A) -> Term<Bool> {
+    Term(lhs) != rhs.term
+}
+
+public func && <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == Bool, B.ModelValueType == Bool {
+    binary(.and, lhs, rhs)
+}
+public func || <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Bool>
+where A.ModelValueType == Bool, B.ModelValueType == Bool {
+    binary(.or, lhs, rhs)
+}
+public prefix func ! <A: TermConvertible>(value: A) -> Term<Bool>
+where A.ModelValueType == Bool {
+    Term<Bool>(
+        expr: Expr(.unary(.not, value.term.expr), line: 1),
+        refs: value.term.refs
+    )
+}
+
+public func + <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<String>
+where A.ModelValueType == String, B.ModelValueType == String {
+    binary(.add, lhs, rhs)
+}
+
+/// `condition ? then : else`, as a term: the ternary operator
+/// itself cannot be overloaded.
+public func Conditional<T: ModelValue>(
+    _ condition: Term<Bool>, then: Term<T>, else otherwise: Term<T>
+) -> Term<T> {
+    Term<T>(
+        expr: Expr(
+            .conditional(
+                condition: condition.expr, then: then.expr, else: otherwise.expr),
+            line: 1
+        ),
+        refs: mergedRefs([condition.refs, then.refs, otherwise.refs])
+    )
+}
+
+// MARK: - Collection and optional terms
+
+/// Marker for array-typed terms, so `count` / `first` / subscript
+/// are available exactly where the type allows them.
+public protocol ArrayModelValue: ModelValue {
+    associatedtype Element: ModelValue
+}
+extension Array: ArrayModelValue where Element: ModelValue {}
+
+public protocol SetModelValue: ModelValue {
+    associatedtype Element: ModelValue
+}
+extension Set: SetModelValue where Element: ModelValue {}
+
+public protocol DictionaryModelValue: ModelValue {
+    associatedtype Key: ModelValue
+    associatedtype Value: ModelValue
+}
+extension Dictionary: DictionaryModelValue where Key: ModelValue, Value: ModelValue {}
+
+public protocol OptionalModelValue: ModelValue {
+    associatedtype Wrapped: ModelValue
+}
+extension Optional: OptionalModelValue where Wrapped: ModelValue {}
+
+extension Term where T: ArrayModelValue {
+    public var count: Term<Int> { map(.member(base: expr, name: "count")) }
+    public var isEmpty: Term<Bool> { map(.member(base: expr, name: "isEmpty")) }
+    public var first: Term<T.Element?> { map(.member(base: expr, name: "first")) }
+
+    public subscript(index: Term<Int>) -> Term<T.Element> {
+        Term<T.Element>(
+            expr: Expr(.index(base: expr, key: index.expr), line: 1),
+            refs: mergedRefs([refs, index.refs])
+        )
+    }
+
+    public func contains(_ element: Term<T.Element>) -> Term<Bool> {
+        Term<Bool>(
+            expr: Expr(
+                .call(base: expr, method: "contains", arguments: [element.expr]),
+                line: 1
+            ),
+            refs: mergedRefs([refs, element.refs])
+        )
+    }
+}
+
+extension Term where T: SetModelValue {
+    public var count: Term<Int> { map(.member(base: expr, name: "count")) }
+    public var isEmpty: Term<Bool> { map(.member(base: expr, name: "isEmpty")) }
+
+    public func contains(_ element: Term<T.Element>) -> Term<Bool> {
+        Term<Bool>(
+            expr: Expr(
+                .call(base: expr, method: "contains", arguments: [element.expr]),
+                line: 1
+            ),
+            refs: mergedRefs([refs, element.refs])
+        )
+    }
+}
+
+extension Term where T: DictionaryModelValue {
+    /// A dictionary is total over its key domain, so the subscript
+    /// reads the value type, not an optional (the documented
+    /// deviation from Swift, as in the source frontend).
+    public subscript(key: Term<T.Key>) -> Term<T.Value> {
+        Term<T.Value>(
+            expr: Expr(.index(base: expr, key: key.expr), line: 1),
+            refs: mergedRefs([refs, key.refs])
+        )
+    }
+
+    public subscript(key: T.Key) -> Term<T.Value> { self[Term<T.Key>(key)] }
+}
+
+extension Term where T: OptionalModelValue {
+    public var isNil: Term<Bool> {
+        Term<Bool>(
+            expr: Expr(.binary(.equal, expr, Expr(.nilLiteral, line: 1)), line: 1),
+            refs: refs
+        )
+    }
+
+    public static func ?? (lhs: Term<T>, rhs: Term<T.Wrapped>) -> Term<T.Wrapped> {
+        Term<T.Wrapped>(
+            expr: Expr(.coalesce(lhs.expr, rhs.expr), line: 1),
+            refs: mergedRefs([lhs.refs, rhs.refs])
+        )
+    }
+
+    public static func ?? (lhs: Term<T>, rhs: T.Wrapped) -> Term<T.Wrapped> {
+        lhs ?? Term<T.Wrapped>(rhs)
+    }
+}
+
+extension Var where T: ArrayModelValue {
+    public var count: Term<Int> { term.count }
+    public var isEmpty: Term<Bool> { term.isEmpty }
+    public var first: Term<T.Element?> { term.first }
+    public subscript(index: Term<Int>) -> Term<T.Element> { term[index] }
+    public func contains(_ element: Term<T.Element>) -> Term<Bool> {
+        term.contains(element)
+    }
+}
+
+extension Var where T: SetModelValue {
+    public var count: Term<Int> { term.count }
+    public var isEmpty: Term<Bool> { term.isEmpty }
+    public func contains(_ element: Term<T.Element>) -> Term<Bool> {
+        term.contains(element)
+    }
+}
+
+extension Var where T: DictionaryModelValue {
+    public subscript(key: Term<T.Key>) -> Term<T.Value> { term[key] }
+    public subscript(key: T.Key) -> Term<T.Value> { term[key] }
+}
+
+extension Var where T: OptionalModelValue {
+    public var isNil: Term<Bool> { term.isNil }
+}
+
+// MARK: - Action statements
+
+/// One statement in an action body, built by the statement
+/// constructors (`Guard`, `Assign`, `If`, ...) and collected by
+/// the action's result builder. Statements run in order, with
+/// sequential semantics, as in the source frontend.
+public struct ActionStatement: Sendable {
+    let stmts: [Stmt]
+    let refs: [DeclRef]
+
+    init(stmts: [Stmt], refs: [DeclRef]) {
+        self.stmts = stmts
+        self.refs = refs
+    }
+}
+
+@resultBuilder
+public enum ActionBuilder {
+    public static func buildExpression(_ statement: ActionStatement) -> [ActionStatement] {
+        [statement]
+    }
+    public static func buildExpression(_ statements: [ActionStatement]) -> [ActionStatement] {
+        statements
+    }
+    public static func buildBlock(_ parts: [ActionStatement]...) -> [ActionStatement] {
+        parts.flatMap { $0 }
+    }
+    public static func buildOptional(_ part: [ActionStatement]?) -> [ActionStatement] {
+        part ?? []
+    }
+    public static func buildEither(first part: [ActionStatement]) -> [ActionStatement] { part }
+    public static func buildEither(second part: [ActionStatement]) -> [ActionStatement] { part }
+    public static func buildArray(_ parts: [[ActionStatement]]) -> [ActionStatement] {
+        parts.flatMap { $0 }
+    }
+}
+
+/// The action is enabled only where the condition holds: a failed
+/// guard disables the action, it does not stutter.
+public func Guard(_ condition: Term<Bool>, line: Int = #line) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .guardElse(
+                conditions: [condition.expr],
+                elseBody: [Stmt(.returnVoid, line: line)]
+            ),
+            line: line
+        )],
+        refs: condition.refs
+    )
+}
+
+/// `variable = value`, with sequential semantics: later statements
+/// read the new value.
+public func Assign<T: ModelValue>(
+    _ variable: Var<T>, _ value: Term<T>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.assign(name: variable.name, value: value.expr), line: line)],
+        refs: mergedRefs([variable.term.refs, value.refs])
+    )
+}
+
+public func Assign<T: ModelValue>(
+    _ variable: Var<T>, _ value: T, line: Int = #line
+) -> ActionStatement {
+    Assign(variable, Term(value), line: line)
+}
+
+/// `dictionary[key] = value`.
+public func Assign<D: DictionaryModelValue>(
+    _ variable: Var<D>, _ key: Term<D.Key>, _ value: Term<D.Value>,
+    line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .assignIndex(name: variable.name, key: key.expr, value: value.expr),
+            line: line
+        )],
+        refs: mergedRefs([variable.term.refs, key.refs, value.refs])
+    )
+}
+
+/// `array[index] = value`.
+public func Assign<A: ArrayModelValue>(
+    _ variable: Var<A>, _ index: Term<Int>, _ value: Term<A.Element>,
+    line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .assignIndex(name: variable.name, key: index.expr, value: value.expr),
+            line: line
+        )],
+        refs: mergedRefs([variable.term.refs, index.refs, value.refs])
+    )
+}
+
+public func Append<A: ArrayModelValue>(
+    _ variable: Var<A>, _ element: Term<A.Element>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(variable.name), line: line),
+                method: "append", arguments: [element.expr]
+            ),
+            line: line
+        )), line: line)],
+        refs: mergedRefs([variable.term.refs, element.refs])
+    )
+}
+
+public func RemoveFirst<A: ArrayModelValue>(
+    _ variable: Var<A>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(variable.name), line: line),
+                method: "removeFirst", arguments: []
+            ),
+            line: line
+        )), line: line)],
+        refs: variable.term.refs
+    )
+}
+
+public func Insert<S: SetModelValue>(
+    _ variable: Var<S>, _ element: Term<S.Element>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(variable.name), line: line),
+                method: "insert", arguments: [element.expr]
+            ),
+            line: line
+        )), line: line)],
+        refs: mergedRefs([variable.term.refs, element.refs])
+    )
+}
+
+public func Remove<S: SetModelValue>(
+    _ variable: Var<S>, _ element: Term<S.Element>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(variable.name), line: line),
+                method: "remove", arguments: [element.expr]
+            ),
+            line: line
+        )), line: line)],
+        refs: mergedRefs([variable.term.refs, element.refs])
+    )
+}
+
+/// A conditional in an action body. Each branch is a path; a
+/// branch that returns disables the action on that path.
+public func If(
+    _ condition: Term<Bool>, line: Int = #line,
+    @ActionBuilder then thenBody: () -> [ActionStatement],
+    @ActionBuilder else elseBody: () -> [ActionStatement] = { [] }
+) -> ActionStatement {
+    let thenStatements = thenBody()
+    let elseStatements = elseBody()
+    return ActionStatement(
+        stmts: [Stmt(
+            .ifElse(
+                condition: condition.expr,
+                thenBody: thenStatements.flatMap(\.stmts),
+                elseBody: elseStatements.flatMap(\.stmts)
+            ),
+            line: line
+        )],
+        refs: mergedRefs(
+            [condition.refs]
+                + thenStatements.map(\.refs) + elseStatements.map(\.refs)
+        )
+    )
+}
+
+/// `if let name = optional { ... }`. Without an `else`, a nil
+/// value disables the action on this path, as `guard let` does in
+/// the source frontend.
+public func IfLet<T: ModelValue>(
+    _ name: String, _ optional: Term<T?>, line: Int = #line,
+    @ActionBuilder then thenBody: (Term<T>) -> [ActionStatement],
+    @ActionBuilder else elseBody: () -> [ActionStatement] = { [] }
+) -> ActionStatement {
+    let bound = Term<T>(expr: Expr(.identifier(name), line: line), refs: [])
+    let thenStatements = thenBody(bound)
+    let elseStatements = elseBody()
+    let stmt: Stmt
+    if elseStatements.isEmpty {
+        stmt = Stmt(
+            .guardLet(
+                name: name, value: optional.expr,
+                elseBody: [Stmt(.returnVoid, line: line)]
+            ),
+            line: line
+        )
+        return ActionStatement(
+            stmts: [stmt] + thenStatements.flatMap(\.stmts),
+            refs: mergedRefs([optional.refs] + thenStatements.map(\.refs))
+        )
+    }
+    stmt = Stmt(
+        .ifLet(
+            name: name, value: optional.expr,
+            thenBody: thenStatements.flatMap(\.stmts),
+            elseBody: elseStatements.flatMap(\.stmts)
+        ),
+        line: line
+    )
+    return ActionStatement(
+        stmts: [stmt],
+        refs: mergedRefs(
+            [optional.refs]
+                + thenStatements.map(\.refs) + elseStatements.map(\.refs)
+        )
+    )
+}
+
+/// Ends the action on this path; combined with `If`, an early
+/// return is an enabling condition, as in the source frontend.
+public func Return(line: Int = #line) -> ActionStatement {
+    ActionStatement(stmts: [Stmt(.returnVoid, line: line)], refs: [])
+}
+
+// MARK: - Model components
+
+/// Fairness on an action: weak (`@fair`) or strong (`@strongFair`),
+/// per argument instance, as in the source frontend.
+public enum ActionFairness: Sendable {
+    case weak
+    case strong
+}
+
+/// One declaration in a DSL model: an action, an invariant, a
+/// temporal property, a view, a symmetric enum, or an explicit
+/// `Declare`. A fragment is an array of components.
+public struct ModelComponent: Sendable {
+    enum Kind: Sendable {
+        case action(FunctionDecl, bounds: [(name: String, domain: [Value])])
+        case predicate(FunctionDecl)
+        case computed(ComputedDecl)
+        case declare
+    }
+
+    let kind: Kind
+    let refs: [DeclRef]
+}
+
+@resultBuilder
+public enum ModelBuilder {
+    public static func buildExpression(_ component: ModelComponent) -> [ModelComponent] {
+        [component]
+    }
+    public static func buildExpression(_ components: [ModelComponent]) -> [ModelComponent] {
+        components
+    }
+    public static func buildBlock(_ parts: [ModelComponent]...) -> [ModelComponent] {
+        parts.flatMap { $0 }
+    }
+    public static func buildOptional(_ part: [ModelComponent]?) -> [ModelComponent] {
+        part ?? []
+    }
+    public static func buildEither(first part: [ModelComponent]) -> [ModelComponent] { part }
+    public static func buildEither(second part: [ModelComponent]) -> [ModelComponent] { part }
+    public static func buildArray(_ parts: [[ModelComponent]]) -> [ModelComponent] {
+        parts.flatMap { $0 }
+    }
+}
+
+private func actionComponent(
+    name: String, parameters: [ParameterDecl], bounds: [(String, [Value])],
+    fairness: ActionFairness?, statements: [ActionStatement],
+    parameterRefs: [DeclRef], line: Int
+) -> ModelComponent {
+    var tags: [DeclTag] = []
+    if let fairness {
+        tags.append(DeclTag(
+            name: fairness == .strong ? "strongFair" : "fair",
+            argument: nil, line: line
+        ))
+    }
+    let decl = FunctionDecl(
+        name: name, parameters: parameters, returnAnnotation: nil,
+        isMutating: false, inStruct: false,
+        body: statements.flatMap(\.stmts), line: line, tags: tags
+    )
+    return ModelComponent(
+        kind: .action(decl, bounds: bounds.map { (name: $0.0, domain: $0.1) }),
+        refs: mergedRefs([parameterRefs] + statements.map(\.refs))
+    )
+}
+
+public func Action(
+    _ name: String, fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [], bounds: [], fairness: fairness,
+        statements: body(), parameterRefs: [], line: line
+    )
+}
+
+public func Action<A: ModelValue>(
+    _ name: String, _ a: Param<A>, fairness: ActionFairness? = nil,
+    line: Int = #line,
+    @ActionBuilder body: (Term<A>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl],
+        bounds: a.domain.map { [(a.name, $0)] } ?? [],
+        fairness: fairness, statements: body(a.term),
+        parameterRefs: a.term.refs, line: line
+    )
+}
+
+public func Action<A: ModelValue, B: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>,
+    fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl],
+        bounds: [a.domain.map { (a.name, $0) }, b.domain.map { (b.name, $0) }]
+            .compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term),
+        parameterRefs: mergedRefs([a.term.refs, b.term.refs]), line: line
+    )
+}
+
+public func Action<A: ModelValue, B: ModelValue, C: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
+    fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>, Term<C>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl, c.decl],
+        bounds: [
+            a.domain.map { (a.name, $0) }, b.domain.map { (b.name, $0) },
+            c.domain.map { (c.name, $0) },
+        ].compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term, c.term),
+        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs]),
+        line: line
+    )
+}
+
+private func predicateComponent(
+    name: String, predicate: Term<Bool>, tags: [DeclTag], line: Int
+) -> ModelComponent {
+    let decl = FunctionDecl(
+        name: name, parameters: [], returnAnnotation: .named("Bool"),
+        isMutating: false, inStruct: false,
+        body: [Stmt(.returnValue(predicate.expr), line: line)],
+        line: line, tags: tags
+    )
+    return ModelComponent(kind: .predicate(decl), refs: predicate.refs)
+}
+
+/// An invariant: checked in every reachable state.
+public func Invariant(
+    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+) -> ModelComponent {
+    predicateComponent(name: name, predicate: predicate, tags: [], line: line)
+}
+
+/// A state constraint (`@constraint`): states where it is false
+/// are cut from the search instead of checked.
+public func Constraint(
+    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+) -> ModelComponent {
+    predicateComponent(
+        name: name, predicate: predicate,
+        tags: [DeclTag(name: "constraint", argument: nil, line: line)],
+        line: line
+    )
+}
+
+/// `<>P`: the predicate eventually holds on every fair execution.
+public func Eventually(
+    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+) -> ModelComponent {
+    predicateComponent(
+        name: name, predicate: predicate,
+        tags: [DeclTag(name: "eventually", argument: nil, line: line)],
+        line: line
+    )
+}
+
+/// `[]<>P`: the predicate holds infinitely often.
+public func AlwaysEventually(
+    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+) -> ModelComponent {
+    predicateComponent(
+        name: name, predicate: predicate,
+        tags: [DeclTag(name: "alwaysEventually", argument: nil, line: line)],
+        line: line
+    )
+}
+
+/// `<>[]P`: the predicate eventually holds forever.
+public func EventuallyAlways(
+    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+) -> ModelComponent {
+    predicateComponent(
+        name: name, predicate: predicate,
+        tags: [DeclTag(name: "eventuallyAlways", argument: nil, line: line)],
+        line: line
+    )
+}
+
+/// `P ~> Q`: whenever the predicate holds, the named predicate
+/// eventually holds. The target is another predicate's name, as
+/// `@leadsTo` spells it in the source frontend.
+public func LeadsTo(
+    _ name: String, _ predicate: Term<Bool>, to target: String,
+    line: Int = #line
+) -> ModelComponent {
+    predicateComponent(
+        name: name, predicate: predicate,
+        tags: [DeclTag(name: "leadsTo", argument: target, line: line)],
+        line: line
+    )
+}
+
+/// A computed property: a derived operator reading state. It is
+/// not an invariant, even when it returns Bool.
+public func Computed<A: TermConvertible>(
+    _ name: String, _ value: A, line: Int = #line
+) -> ModelComponent {
+    let decl = ComputedDecl(
+        name: name, annotation: A.ModelValueType.modelType.annotation,
+        body: [Stmt(.returnValue(value.term.expr), line: line)], line: line
+    )
+    return ModelComponent(kind: .computed(decl), refs: value.term.refs)
+}
+
+/// A view (`@view`): state identity for deduplication is this
+/// term's value, not the concrete state.
+public func View<A: TermConvertible>(
+    _ name: String, _ value: A, line: Int = #line
+) -> ModelComponent {
+    var decl = ComputedDecl(
+        name: name, annotation: A.ModelValueType.modelType.annotation,
+        body: [Stmt(.returnValue(value.term.expr), line: line)], line: line
+    )
+    decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
+    return ModelComponent(kind: .computed(decl), refs: value.term.refs)
+}
+
+/// Marks an enum's cases interchangeable (`@symmetric`): the
+/// checker keeps one representative per permutation orbit.
+public func Symmetric<E: ModelEnum>(
+    _ type: E.Type, line: Int = #line
+) -> ModelComponent {
+    var decl = EnumDecl(
+        name: String(describing: E.self),
+        cases: E.allCases.map { String(describing: $0) },
+        unsupported: nil, line: line
+    )
+    decl.tags = [DeclTag(name: "symmetric", argument: nil, line: line)]
+    return ModelComponent(kind: .declare, refs: [.enumDecl(decl)])
+}
+
+/// Pins a variable's declaration (and its place in declaration
+/// order) explicitly, instead of collecting it from first
+/// reference. Also how an otherwise unreferenced variable enters
+/// the model.
+public func Declare<T: ModelValue>(_ variable: Var<T>) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: variable.term.refs)
+}
+
+public func Declare<T: ModelValue>(_ constant: Constant<T>) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: constant.term.refs)
+}
+
+// MARK: - The model value and its entry points
+
+/// A DSL model: a value, built by a result builder, that
+/// `compile` and `check` accept wherever the source frontend's
+/// source string goes.
+public struct TLAModel: Sendable {
+    let components: [ModelComponent]
+
+    public init(@ModelBuilder _ build: () -> [ModelComponent]) {
+        components = build()
+    }
+
+    public init(components: [ModelComponent]) {
+        self.components = components
+    }
+
+    func analyzed(moduleName: String) throws(TLAError) -> AnalyzedModel {
+        guard isValidModuleName(moduleName) else {
+            throw TLAError.invalidModuleName(moduleName)
+        }
+        var model = Model()
+        for ref in mergedRefs(components.map(\.refs)) {
+            switch ref {
+            case .variable(let decl): model.variables.append(decl)
+            case .constant(let decl): model.constants.append(decl)
+            case .enumDecl(let decl): model.enums.append(decl)
+            }
+        }
+        var bounds: [(action: String, name: String, domain: [Value])] = []
+        for component in components {
+            switch component.kind {
+            case .action(let decl, let actionBounds):
+                model.functions.append(decl)
+                bounds += actionBounds.map {
+                    (action: decl.name, name: $0.name, domain: $0.domain)
+                }
+            case .predicate(let decl):
+                model.functions.append(decl)
+            case .computed(let decl):
+                model.computed.append(decl)
+            case .declare:
+                break
+            }
+        }
+        var analyzed = try analyze(model)
+        // Explicit parameter bounds ride on the analysed action,
+        // where the checker and the `Next` quantification read
+        // them; the type's domain is the default.
+        for bound in bounds {
+            guard let actionIndex = analyzed.actions.firstIndex(
+                where: { $0.name == bound.action }
+            ), let parameterIndex = analyzed.actions[actionIndex]
+                .parameters.firstIndex(where: { $0.name == bound.name })
+            else { continue }
+            analyzed.actions[actionIndex].parameters[parameterIndex]
+                .domainOverride = bound.domain
+        }
+        return analyzed
+    }
+}
+
+/// Transpiles a DSL model to a TLA+ module with the given name:
+/// the same output the source frontend produces for the same
+/// model.
+public func compile(_ model: TLAModel, moduleName: String) throws(TLAError) -> String {
+    try runWithLargeStack { () throws(TLAError) -> String in
+        generateTLA(model: try model.analyzed(moduleName: moduleName), moduleName: moduleName)
+    }
+}
+
+/// Model checks a DSL model, with the same search, bounds, and
+/// result shape as the source frontend's `check`.
+public func check(
+    _ model: TLAModel,
+    moduleName: String,
+    maxStates: Int = 10_000,
+    checkDeadlock: Bool = false,
+    options: CheckOptions = CheckOptions()
+) throws(TLAError) -> CheckResult {
+    guard maxStates > 0 else {
+        throw TLAError.invalidBound(maxStates)
+    }
+    return try runWithLargeStack { () throws(TLAError) -> CheckResult in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        return try runCheck(
+            model: try model.analyzed(moduleName: moduleName),
+            maxStates: maxStates, checkDeadlock: checkDeadlock,
+            options: options
+        )
+    }
+}

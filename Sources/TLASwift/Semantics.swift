@@ -66,7 +66,9 @@ enum Fairness: Equatable, Sendable {
 
 struct AnalyzedAction: Equatable, Sendable {
     let name: String
-    let parameters: [AnalyzedParameter]
+    /// Mutable so the DSL frontend can attach an explicit
+    /// parameter bound (`domainOverride`) after analysis.
+    var parameters: [AnalyzedParameter]
     let paths: [ActionPath]
     let line: Int
     var fairness: Fairness?
@@ -184,7 +186,7 @@ struct AnalyzedModel: Sendable {
     let constants: [ConstantDecl]
     let constantValues: [String: Value]
     let constantTypes: [String: ValueType]
-    let actions: [AnalyzedAction]
+    var actions: [AnalyzedAction]
     var invariants: [AnalyzedInvariant]
     let temporalProperties: [AnalyzedTemporalProperty]
     /// Names of `@constraint` predicates, in declaration order.

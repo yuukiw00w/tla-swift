@@ -37,14 +37,14 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     if model.actions.isEmpty {
         lines.append("Next == FALSE")
     } else if model.actions.count == 1 {
-        lines.append("Next == \(nextDisjunct(model.actions[0]))")
+        lines.append("Next == \(nextDisjunct(model.actions[0], model: model))")
     } else if model.actions.allSatisfy({ $0.parameters.isEmpty }) {
         lines.append("Next == \(model.actions.map(\.name).joined(separator: " \\/ "))")
     } else {
         // A bullet list, so each \E binds only its own action call; in
         // `\E amount \in -3..3 : deposit(amount) \/ reset` the existential
         // would scope over the whole disjunction.
-        let body = model.actions.map { "    \\/ \(nextDisjunct($0))" }.joined(separator: "\n")
+        let body = model.actions.map { "    \\/ \(nextDisjunct($0, model: model))" }.joined(separator: "\n")
         lines.append("Next ==\n\(body)")
     }
     // Fairness is per argument instance, as tla-ts prints it:
@@ -57,7 +57,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
             specLines.append("        /\\ \(operatorName)(\(action.name))")
         } else {
             let binders = action.parameters
-                .map { "\($0.name) \\in \($0.type.tlaDomain(binder: $0.name))" }
+                .map { "\($0.name) \\in \(parameterDomain($0, model: model))" }
                 .joined(separator: ", ")
             let arguments = action.parameters.map(\.name).joined(separator: ", ")
             specLines.append(
@@ -174,10 +174,25 @@ private func definition(name: String, conjuncts: [String], empty: String) -> Str
 
 /// One disjunct of `Next`: the action name, or an existential over each
 /// parameter's bounded domain, as in tla-ts's printed frame.
-private func nextDisjunct(_ action: AnalyzedAction) -> String {
+/// A parameter's domain as a TLA+ set: the type's tla-ts bound,
+/// or the explicit finite domain the DSL frontend attached,
+/// printed as the set it ranges over.
+private func parameterDomain(
+    _ parameter: AnalyzedParameter, model: AnalyzedModel
+) -> String {
+    guard let domain = parameter.domainOverride else {
+        return parameter.type.tlaDomain(binder: parameter.name)
+    }
+    let values = domain.map {
+        tlaExpression(Expr(.literal($0), line: 1), types: model.types)
+    }
+    return "{" + values.joined(separator: ", ") + "}"
+}
+
+private func nextDisjunct(_ action: AnalyzedAction, model: AnalyzedModel) -> String {
     guard !action.parameters.isEmpty else { return action.name }
     let binders = action.parameters
-        .map { "\($0.name) \\in \($0.type.tlaDomain(binder: $0.name))" }
+        .map { "\($0.name) \\in \(parameterDomain($0, model: model))" }
         .joined(separator: ", ")
     let arguments = action.parameters.map(\.name).joined(separator: ", ")
     return "\\E \(binders) : \(action.name)(\(arguments))"
