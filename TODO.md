@@ -809,4 +809,34 @@ then implement smallest-first:
       not reproduce), 6 parser/semantic gaps (Reals/RealTime/
       Toolbox), 1 bound-exceeded (-dfid 1, a TLC bug), 4
       harness-context skips
-- [ ] Verify on Linux and macOS
+- [ ] Verify on Linux and macOS (Mac unreachable during slices
+      20-21; VM-only, macOS verification pending)
+
+## Twenty-first slice: 3000-test corpus batch
+
+- [x] Stride sample widened to 3000 (expressions 900, standard
+      1156, checker 944; overlaps the 900 batch only partly):
+      2745/3000 (91.5%) before, skips 15
+- [x] Non-invariant expression contexts (assume/init/next/
+      property) in the harness; skips 15 -> 0
+- [x] Reals / RealTime / Toolbox / _TLCTrace bundled modules,
+      `.cfg` definition overrides, decimal literals rejected
+- [x] TLCGet("config"/"revision") records, TLCGetAndSet,
+      TestRandomSetOfSubsets, _PrintCounts, Randomization bounds
+- [x] Numeral/operator spellings (\h \o \b, =<, \circ, \f),
+      `-.`/`/\` as operator arguments, user infix/postfix
+      definitions, LET recursive functions, `-inv`
+- [x] Action extraction: CASE traps crash at the state, state-
+      dependent existential bounds and variable alias chains go
+      to the predicate solver, function-constructor action
+      bodies, ASSUME-only / INIT-only / NEXT-only / no-box Spec
+      ordering, lazy filter/function membership and application,
+      DOMAIN and Cardinality without enumerating, lenient JSON
+- [x] Corpus remeasured: 3000 batch 2745->2841 (91.5%->94.7%),
+      96 gained and 0 regressed per-test; 900 batch 881->889
+      (97.9%->98.8%); remaining 3000 failures are 150 verdict
+      differences (tlc_ext 18, simulate 10, sets 10, operators 9,
+      tlc_get_set 9), 3 parser/semantic gaps, 2 timeouts,
+      2 bound-exceeded, 1 harness-files, 1 unsupported
+- [x] Verify on Linux (368 tests green); macOS pending (Mac
+      unreachable; slices 20-21 both await macOS verification)

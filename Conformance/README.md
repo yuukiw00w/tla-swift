@@ -395,3 +395,34 @@ bound-exceeded (`-dfid 1`, a TLC bug), 4 harness-context skips.
 Semantics are recorded in docs/modeling.md ("Twentieth slice").
 Largest remaining gaps: the Reals/Toolbox modules and the
 non-invariant expression contexts in the harness.
+
+Twenty-first slice (3000-test batch). The stride sample widened
+to 3000 (expressions 900, standard 1156, checker 944; the batch
+overlaps the 900 batch only partly, since the stride differs).
+The non-invariant expression contexts (assume/init/next/property)
+are implemented in the harness, so skips are 0. Reals / RealTime /
+Toolbox / _TLCTrace are bundled modules, `.cfg` definition
+overrides work, TLCGet("config"/"revision") records match TLC's
+shape, numeral/operator spellings and user infix/postfix
+definitions parse, `-inv` is honored, action extraction covers
+CASE traps, state-dependent existential bounds, variable alias
+chains and function-constructor bodies, ASSUME-only and no-box
+specs follow TLC's ordering, decimal literals are rejected, and
+lazy filter/function membership and application plus Gson-lenient
+JSON match TLC.
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 3000 (expressions) | 837/900 (93.0%) | 858/900 (95.3%) |
+| 3000 (standard) | 1037/1156 (89.7%) | 1085/1156 (93.9%) |
+| 3000 (checker) | 871/944 (92.3%) | 898/944 (95.1%) |
+| 3000 total | 2745/3000 (91.5%) | 2841/3000 (94.7%) |
+| 900 total | 881/900 (97.9%) | 889/900 (98.8%) |
+
+Per-test comparison on the 3000 batch: 96 gained, 0 regressed.
+Remaining failures, 3000 batch: 150 verdict differences (largest
+clusters standard/tlc_ext 18, checker/simulate 10,
+expressions/sets 10, expressions/operators 9,
+standard/tlc_get_set 9), 3 parser/semantic gaps, 2 timeouts,
+2 bound-exceeded, 1 harness-files, 1 unsupported. Semantics are
+recorded in docs/modeling.md ("Twenty-first slice").

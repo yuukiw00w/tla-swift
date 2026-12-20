@@ -1035,3 +1035,52 @@ name, now implemented in `CheckOptions` and the CLI:
   is known: a seen successor skips the guard, a new one
   evaluates it. A tuple binder destructures a function over
   `1..n`, which equals the tuple (TLC rejects it; flagged bug).
+
+
+## Twenty-first slice (3000-test corpus batch)
+
+- The harness runs non-invariant expression contexts
+  (assume/init/next/property) with the original wrappers; a test
+  that also declares the invariant context still runs there, so
+  the 900 batch stays comparable. Skips are 0.
+- Reals / RealTime / Toolbox / _TLCTrace are bundled module
+  sources merged on EXTENDS. Real is the model-value-like string
+  TLC uses; decimal literals are a parse error anywhere (TLC
+  rejects reals at startup, even short-circuited). RTBound/RTnow
+  fail when evaluated as properties. Toolbox's _TETrace family
+  follows the TLC definitions, and `.cfg` `name <- expr`
+  overrides replace a definition body (a declared constant's
+  override is a constant assignment).
+- TLCGet("config") mirrors TLC's mode-specific record (seed and
+  fingerprint as strings; simulation adds traces/depth/aril/
+  sched); install/fingerprint values are our own. "revision" is a
+  five-field record; simulation "diameter" is the trace number;
+  stats.retries is -1. TLCGetAndSet, TestRandomSetOfSubsets and
+  _PrintCounts are implemented. RandomSubset(k > |S|) is S;
+  RandomSetOfSubsets checks k <= 2^|S| before n <= |S|, and
+  n = 0 / n = |S| collapse every draw.
+- Lexer spellings: \h/\H/\o/\b numerals (\o only before a
+  digit), =<, \circ, \f. `-.`, `/\`, `\/` pass as operator
+  arguments; user infix definitions may reuse builtin symbols
+  (inheriting precedence) and postfix definitions exist. LET
+  recursive functions work. `-inv EXPR` adds a runtime invariant.
+- Action extraction: a CASE with no true guard crashes at that
+  state (trace included) instead of disabling; existential bounds
+  that read state or primed variables become relational prime
+  constraints for the predicate solver; variable alias chains
+  (V == x) resolve in Init and Next; a function-constructor body
+  can be the action (F[2]), with out-of-domain keys rejected.
+  ASSUME-only modules, INIT-only/NEXT-only configs, and no-box
+  Specs follow TLC's order: initial states first (none is
+  success), then the missing next relation is a config error;
+  [](primed) in a Spec is rejected.
+- Lazy evaluation: membership in an operator-defined set builder
+  substitutes instead of enumerating; intersect/difference
+  membership short-circuits (union keeps TLC's enumerated-side
+  order); nested and parameter function constructors apply at a
+  point; DOMAIN of a constructor is its binder domain (multi-
+  binder finite domains are tuple sets and still evaluate the
+  body eagerly, as TLC does); Cardinality of ranges and products
+  does not enumerate, with Int32 overflow checked. JSON parsing
+  is Gson-lenient (comments, single quotes, unquoted names,
+  duplicate keys last-wins).
