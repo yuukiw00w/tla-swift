@@ -20,39 +20,39 @@ we walk it in small, test-first steps.
 
 ## First vertical slice (this round)
 
-- [ ] Package skeleton: swift-tools 6.4, library `TLASwift`, executable
+- [x] Package skeleton: swift-tools 6.4, library `TLASwift`, executable
       `tla`, Swift Testing tests, no external dependencies
-- [ ] Test list for the counter example from the tla-ts README
-- [ ] `compile(source:moduleName:)` for the Swift subset below, emitting a
+- [x] Test list for the counter example from the tla-ts README
+- [x] `compile(source:moduleName:)` for the Swift subset below, emitting a
       TLA+ module in the same shape as the tla-ts README example
       (MODULE / EXTENDS / VARIABLES / vars / Init / actions with UNCHANGED /
       Next / Spec / invariants)
-  - [ ] State: top-level `var count = 0` with Int / Bool / String literal
+  - [x] State: top-level `var count = 0` with Int / Bool / String literal
         initial values, optional type annotation
-  - [ ] Constants: top-level `let limit = 3`
-  - [ ] Actions: `func increment() { count += 1 }`, `-=`, `=`, several
+  - [x] Constants: top-level `let limit = 3`
+  - [x] Actions: `func increment() { count += 1 }`, `-=`, `=`, several
         statements (sequential semantics via substitution)
-  - [ ] `if` / `else` in actions as enabling conditions (guards), including
+  - [x] `if` / `else` in actions as enabling conditions (guards), including
         the guard-only form `if count < 3 { count += 1 }`
-  - [ ] Invariants: `func small() -> Bool { count < 3 }`, also with `return`
-  - [ ] Expressions: identifiers, Int / Bool / String literals, `+ - *`,
+  - [x] Invariants: `func small() -> Bool { count < 3 }`, also with `return`
+  - [x] Expressions: identifiers, Int / Bool / String literals, `+ - *`,
         `< <= > >= == !=`, `&& || !`, parentheses, unary minus
-  - [ ] Comments (`//` and nested `/* */`) and optional semicolons
-- [ ] `check(source:moduleName:maxStates:)` BFS model checker
-  - [ ] Violation result: invariant name, counterexample trace (action names
+  - [x] Comments (`//` and nested `/* */`) and optional semicolons
+- [x] `check(source:moduleName:maxStates:)` BFS model checker
+  - [x] Violation result: invariant name, counterexample trace (action names
         and states), explored state count
-  - [ ] Honest bounded result: reaching `maxStates` is reported as
+  - [x] Honest bounded result: reaching `maxStates` is reported as
         "no violation within the bound", distinct from an exhausted
         (fully explored) state space
-  - [ ] Typed errors (`TLAError`) with line numbers for parse errors
-- [ ] CLI `tla counter.swift`: prints the TLA+ module and the check result
-  - [ ] Exit codes: 0 = no violation (within bound or exhausted),
+  - [x] Typed errors (`TLAError`) with line numbers for parse errors
+- [x] CLI `tla counter.swift`: prints the TLA+ module and the check result
+  - [x] Exit codes: 0 = no violation (within bound or exhausted),
         1 = violation, 2 = usage / parse / IO error
-  - [ ] `--help`, `--max-states N`
-  - [ ] Module name from file name (`counter.swift` -> `Counter`,
+  - [x] `--help`, `--max-states N`
+  - [x] Module name from file name (`counter.swift` -> `Counter`,
         `counter.tla.swift` -> `Counter`)
-- [ ] `Examples/counter.swift` plus a guarded, non-violating example
-- [ ] README (honest supported / unsupported scope, credit to tla-ts) and
+- [x] `Examples/counter.swift` plus a guarded, non-violating example
+- [x] README (honest supported / unsupported scope, credit to tla-ts) and
       MIT LICENSE
 - [ ] Verify on Linux (VM) and macOS (Mac mini): `swift test` green on both,
       CLI run shows the `increment` x3 counterexample with exit code 1

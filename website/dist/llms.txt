@@ -1,0 +1,555 @@
+# tla-swift
+
+Formally verify Swift code with [TLA+](https://github.com/tlaplus/tlaplus).
+
+tla-swift transpiles a Swift model to TLA+ and model checks it, in the
+same spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for
+TypeScript. The CLI is called `tla`, like the original. You write the
+state, the actions that change it, and the invariants that must always
+hold; the checker explores every reachable state within a bound and
+either proves the invariants for the whole model or prints a
+counterexample trace in Swift terms.
+
+- [Quickstart](quickstart.html) — install and check the counter.
+- [Frontends](frontends.html) — write models as plain Swift source, a
+  result-builder DSL, or with Swift Macros.
+- [Tags](tags.html) — temporal properties, fairness, views, symmetry,
+  refinement.
+- [CLI](cli.html) — `check`, `compile`, `lint`, `prove`, and checking
+  `.tla` modules directly.
+- [Conformance](conformance.html) — how closely the checker matches
+  TLC, measured against the tla-ts corpus and real TLC.
+- [Design](design.html) — one common IR under three frontends.
+
+## Status
+
+tla-swift is a working port built slice by slice, test-first. The
+checker covers safety invariants, temporal properties with fairness,
+deadlock detection, refinement, and induction proving over the linear
+integer fragment. Against the tla-ts conformance corpus it matches the
+declared outcome on 893/900 tests in the regular batch and 3244 of the
+full eligible 3280 tests; see [Conformance](conformance.html) for the
+numbers and the recorded deviations. Everything outside the supported
+subset fails with an explicit error instead of being silently
+miscompiled.
+
+On macOS the floor is macOS 27; Linux is supported as the development
+and CI platform. The only external dependency is swift-syntax, used by
+the macro plugin alone.
+
+# Quickstart
+
+## Install
+
+tla-swift is a Swift Package. Clone the repository and build the
+`tla` executable, or add the package as a dependency and use the
+`TLASwift` library (see [Frontends](frontends.html)).
+
+```shell
+git clone https://github.com/yuukiw00w/tla-swift
+cd tla-swift
+swift build -c release
+.build/release/tla --help
+```
+
+Swift 6.4 is required (swift-tools-version 6.4, Swift 6 language
+mode). On macOS the floor is macOS 27; Linux works as the development
+and CI platform.
+
+## The counter
+
+A model is plain Swift: top-level `var` state, functions that mutate
+it (actions), and `Bool` functions that must always hold
+(invariants). This is `Examples/counter.swift` from the repository:
+
+```swift
+// The counter from the tla-ts README, in Swift.
+// `small` is violated after three calls to `increment`:
+//   swift run tla Examples/counter.swift   (exit code 1)
+var count = 0
+
+func increment() {
+    count += 1
+}
+
+func small() -> Bool {
+    count < 3
+}
+```
+
+```shell
+$ swift run tla Examples/counter.swift
+---- MODULE Counter ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES count
+vars == <<count>>
+Init == count = 0
+increment == count' = count + 1
+Next == increment
+Spec == /\ Init
+        /\ [][Next]_vars
+small == count < 3
+====
+Check: invariant "small" violated (explored 4 states)
+Counterexample trace:
+  Init: count = 0
+  increment: count = 1
+  increment: count = 2
+  increment: count = 3
+```
+
+The exit code is 1. tla-swift transpiles the model to a TLA+ module,
+prints it, and model checks it by breadth-first search.
+`Examples/bounded-counter.swift` adds a `guard` so the invariant
+holds in every reachable state; it exhausts the state space and exits
+0.
+
+## Parameters are explored exhaustively
+
+Actions may take parameters, and the checker tries every value of
+each parameter's type over the tla-ts bounds: `Int` from -3 to 3,
+`Bool` both values, `String` one of `""`, `"a"`, `"b"`, and an enum
+exactly its cases. That is how the bank transfer fails in one step —
+a transfer of -3 overdraws the other account:
+
+```shell
+$ swift run tla Examples/bank-transfer.swift
+Check: invariant "noOverdraft" violated (explored 2 states)
+Counterexample trace:
+  Init: alice = 2, bob = 2
+  transfer(amount: -3): alice = 5, bob = -1
+```
+
+Adding `guard amount > 0` (and a balance check) makes the guarded
+twin exhaust with no violation. The dictionary form,
+`Examples/bank-transfer-dict-guarded.swift`, is the full tla-ts shape
+with `balances[from] -= amount`.
+
+## Bounded, and honest about it
+
+The checker explores at most `--max-states` distinct states (default
+10000). If the bound cuts the search off, the output says so
+explicitly — "no violation within bound ... this is not a proof".
+Only "state space exhausted" means the invariants hold for the whole
+model. For an unbounded proof of a safety invariant, see
+`tla prove` in the [CLI](cli.html) page.
+
+Name a model that is separate from your app code `[name].tla.swift`,
+such as `counter.tla.swift`; the module name is derived from the file
+name either way.
+
+# Frontends
+
+One common IR (the analysed model plus its action paths) sits under
+three frontends. The same model written three ways generates
+byte-identical TLA+ and identical check results — that equivalence is
+pinned by tests, not hoped for. See [Design](design.html) for why.
+
+## Source frontend
+
+The zero-setup path: a `.swift` file of top-level declarations, or a
+struct whose stored properties are the state and whose `mutating`
+methods are the actions. This is what the `tla` CLI reads, and what
+the [Quickstart](quickstart.html) shows. It needs no imports and no
+annotations beyond the doc-comment [tags](tags.html).
+
+The supported subset covers enums as finite domains, dictionaries as
+total functions over their key domain, arrays as TLA+ sequences,
+sets, optionals (`nil` is the TLC model value `Null`), guards and
+early returns as enabling conditions, `switch`, local bindings, pure
+helper functions, computed properties, and bounded `for`-in. Anything
+outside the subset is an explicit error with a line number.
+
+## Result-builder DSL
+
+Models as values, with the Swift compiler type-checking assignments,
+comparisons, and subscripts. Bounds can be narrowed in the type,
+which the source frontend cannot express. This is
+`Examples/dsl-bank.swift`:
+
+```swift
+// The guarded dictionary bank transfer in the result-builder DSL
+// frontend: the same model as Examples/bank-transfer-dict-guarded.swift,
+// declared as a value instead of parsed from source. This file is
+// library code (it imports TLASwift), not a `tla` CLI input; the
+// equivalence tests in Tests/TLASwiftTests/DSLTests.swift pin that
+// both spellings generate identical TLA+ and check results.
+import TLASwift
+
+enum Account: ModelEnum { case alice, bob }
+
+func bankModel() -> TLAModel {
+    TLAModel {
+        let balances = Var("balances", initial: [Account.alice: 2, .bob: 2])
+        Action(
+            "transfer",
+            Param<Account>("from"), Param<Account>("to"),
+            Param<Int>("amount")
+        ) { from, to, amount in
+            Guard(amount > 0)
+            Guard(balances[from] >= amount)
+            Assign(balances, from, balances[from] - amount)
+            Assign(balances, to, balances[to] + amount)
+        }
+        Invariant("noOverdraft", balances[.alice] >= 0 && balances[.bob] >= 0)
+    }
+}
+
+// let result = try check(bankModel(), moduleName: "Bank")
+// // .noViolationExhausted(exploredStates: 5)
+// let tla = try compile(bankModel(), moduleName: "Bank")
+```
+
+`check(bankModel(), moduleName: "Bank")` and
+`compile(bankModel(), moduleName: "Bank")` run the same checker and
+code generator as the source frontend. Because a model is a value,
+model families parameterise over constants and fragments compose.
+
+## Swift Macros
+
+Real declarations, annotated. `@Model` on a struct generates the DSL
+construction code as `Bank.tlaModel`, and the generated code is
+type-checked by the Swift compiler. This is
+`Examples/macro-bank.swift`:
+
+```swift
+// The guarded dictionary bank transfer in the Swift Macros
+// frontend: the same model as
+// Examples/bank-transfer-dict-guarded.swift, written as real
+// declarations the Swift compiler parses and type-checks.
+// `@Model` generates the DSL construction code as `Bank.tlaModel`;
+// this file is library code (it imports TLASwift), not a `tla` CLI
+// input. The equivalence tests in
+// Tests/TLASwiftTests/MacroTests.swift pin that all three
+// spellings generate identical TLA+ and check results.
+import TLASwift
+
+@ModelEnum
+enum Account { case alice, bob }
+
+@Model
+struct Bank {
+    var balances: [Account: Int] = [.alice: 2, .bob: 2]
+
+    mutating func transfer(from: Account, to: Account, amount: Int) {
+        guard amount > 0 else { return }
+        guard balances[from, default: 0] >= amount else { return }
+        balances[from, default: 0] -= amount
+        balances[to, default: 0] += amount
+    }
+
+    func noOverdraft() -> Bool {
+        balances[.alice, default: 0] >= 0 && balances[.bob, default: 0] >= 0
+    }
+}
+
+// let result = try check(Bank.tlaModel, moduleName: "Bank")
+// // .noViolationExhausted(exploredStates: 5)
+// let tla = try compile(Bank.tlaModel, moduleName: "Bank")
+```
+
+Classification matches the source struct sugar: stored `var` is
+state, `let` a constant, computed properties derived operators,
+`mutating` methods actions, `Bool` methods invariants. Type-safe tag
+attributes (`@Fair`, `@Eventually`, `@LeadsTo`, `@Bounded`,
+`@Refines`, ...) replace the doc-comment tags. One spelling differs:
+annotated code is real Swift, so dictionary reads need the
+`default:` form, which the macro drops because model dictionaries are
+total.
+
+The macro frontend is the only part that depends on swift-syntax
+(pinned to the toolchain's major version); the library and CLI do not
+link it beyond the plugin.
+
+# Tags
+
+Doc-comment tags, mirroring tla-ts's JSDoc tags, state rules about the
+future. A tag sits immediately above the declaration it annotates; an
+unknown or misplaced tag is a semantic error, so a typo cannot
+silently become prose. The DSL and Macros frontends have equivalents
+for each tag. With `@refines`, every tla-ts tag is supported.
+
+```swift
+/// @fair
+func finish() { ... }
+
+/// @eventually
+func finishes() -> Bool { status == .done }
+```
+
+## Temporal properties
+
+- `@eventually` (`<>P`), `@alwaysEventually` (`[]<>P`),
+  `@eventuallyAlways` (`<>[]P`), and `@leadsTo other` (`P ~> other`)
+  on a parameterless `Bool` predicate. The predicate is not also an
+  invariant.
+- `@fair` (weak) and `@strongFair` (strong) on an action: runs that
+  could call the action forever but never do are ignored. Fairness is
+  per argument instance, and only steps that change a variable count,
+  as in `WF_vars` / `SF_vars`.
+- A violation is a lasso: a prefix trace, then `Back to state N` for
+  a loop or a `Stuttering` step for a run that stalls. If the
+  `--max-states` bound cuts the search off, liveness is reported
+  undecided rather than proved.
+
+`Examples/job.swift` stalls without fairness,
+`Examples/job-fair.swift` finishes, `Examples/flap.swift` needs the
+strong fairness of `Examples/flap-strong-fair.swift`, and
+`Examples/signal.swift` repeats but never settles.
+
+## Step rules and pruning
+
+- `@always` is a rule about each step. It takes the state before the
+  step as a labelled tuple; plain names read the state after it:
+  `func neverDecreases(before: (count: Int)) -> Bool { count >= before.count }`.
+  In TLA+ it is the action property `[][count' >= count]_vars`, so a
+  step that changes no variable is exempt.
+- `@actionConstraint` prunes transitions, with the same `before`
+  parameter. A pruned transition is not enabled: it does not count
+  against deadlock, and fairness does not force it.
+- `@constraint` on a `Bool` predicate cuts the search: states where
+  it is false are not explored.
+
+## State-space reduction
+
+- `@view` on a parameterless function or computed property projects
+  the state for deduplication (TLC's `VIEW`): states with the same
+  view value count as one distinct state, and only the first
+  representative is explored. `Examples/view-nonce.swift` explores 3
+  states instead of 5.
+- `@symmetric` on an enum declares its cases interchangeable (TLC's
+  `SYMMETRY`): states equal up to a permutation of the cases merge,
+  so `Examples/symmetric-users.swift` explores 4 states instead of 8
+  subsets.
+
+## Refinement
+
+- `@refines <path> [Spec]` on a mapping function returning a
+  `[String: Any]` dictionary keyed by the abstract variables declares
+  refinement of an abstract contract — a hand-written `.tla` or
+  another Swift model. Every concrete step must project to a
+  stuttering step or an abstract `Next` step; a named abstract `Spec`
+  also transfers its fairness and temporal conjuncts.
+  `Examples/refines-bank.swift` is a two-phase ledger refining
+  `Examples/AbstractBank.tla`; preparing is the stuttering step.
+
+# CLI
+
+```shell
+swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
+swift run tla lint [-config FILE] <file.swift|file.tla>
+swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+                    <file.swift|file.tla>
+swift run tla --help
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound |
+| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes; a counterexample trace is printed. For `lint`, at least one warning. For `prove`, an obligation was refuted |
+| 2 | Usage, file, parse, or semantic error |
+| 3 | `prove` could not decide (outside the linear fragment) |
+
+## Check and compile
+
+`tla <file.swift>` transpiles the model to TLA+, prints the module,
+and model checks it. The generated module round-trips: parsing it
+back and checking it gives the same verdict and explored-state count
+as checking the Swift directly, for every shipped example — that is a
+test.
+
+Deadlock is not reported by default, as in tla-ts for a source file: a
+job that reaches `done` terminates intentionally. Pass
+`-checkDeadlock` to make it fail. `-workers N` (default 1) expands
+each BFS level on up to N threads; results commit in exactly the
+serial BFS order, so the verdict, distinct-state count, and
+counterexample trace are identical for any N. Models that can observe
+the run-global TLC runtime, `@refines` models, and simulation runs
+stay serial.
+
+## Checking `.tla` modules
+
+A `.tla` file is parsed and checked directly, reading the `.cfg`
+beside it when one exists, as TLC does:
+
+```shell
+$ swift run tla Examples/TwoPhaseCommit.tla
+Checking TwoPhaseCommit.tla with TwoPhaseCommit.cfg
+Check: no violation; state space exhausted (explored 9 states)
+```
+
+The parser covers the module shape tla-swift generates plus typical
+hand-written specs, and the `.cfg` supports `SPECIFICATION` or
+`INIT` / `NEXT`, `INVARIANT`, `PROPERTY`, `CONSTRAINT`,
+`ACTION_CONSTRAINT`, `CONSTANTS`, `CHECK_DEADLOCK`, `VIEW`,
+`SYMMETRY`, `POSTCONDITION`, and `ALIAS`. TLC's CLI flags are
+accepted: `-config`, `-continue`, `-dfid N`, `-simulate` /
+`-generate`, `-deadlock`, `-Dkey=value`, `-coverage`, `-workers N`,
+and display-only flags that do not change the verdict. Without a
+`.cfg`, tla-swift infers the specification so a generated module
+round-trips, where TLC would check nothing.
+
+## Lint
+
+`tla lint <file>` statically reports model smells decidable without
+exploring the state space: `no-invariant`,
+`liveness-without-fairness`, `no-actions`, unused declarations,
+`never-assigned-variable`, `stuttering-action`,
+`never-enabled-action`, `wide-parameter-bounds`,
+`duplicate-action-path`, and `trivial-invariant`. Rules are
+deliberately conservative, so there are no suppressions to configure.
+Output is one `file:line: warning: [rule] message` per finding; exit
+0 when clean, 1 with warnings, 2 on error.
+
+## Prove
+
+`tla prove <file>` proves invariants by induction instead of exploring
+reachable states: it discharges `Init => Inv` and
+`Inv /\ Next => Inv'` over every state satisfying the invariant,
+reachable or not, so a proof needs no state bound. A refutation may
+only show the invariant is not inductive and needs strengthening:
+
+```swift
+// Induction proving vs model checking. The checker passes this
+// model: x and y move together, so x <= 3 in every reachable
+// state. But `small` alone is not inductive -- x = 3, y = 0
+// satisfies it and steps to x = 4 -- so the prover refutes it:
+//   swift run tla prove Examples/prove-strengthening.swift   (exit 1)
+// Strengthening the induction hypothesis with the lemma x == y
+// (a Bool computed property, conjoined only for the proof)
+// makes it provable, with no state bound:
+//   swift run tla prove --lemma inSync Examples/prove-strengthening.swift
+//   (exit 0)
+var x = 0
+var y = 0
+
+func step() {
+    guard y < 3 else { return }
+    x += 1
+    y += 1
+}
+
+var inSync: Bool { x == y }
+
+func small() -> Bool { x <= 3 }
+```
+
+The checker passes this model, `prove` refutes `small` alone, and
+`prove --lemma inSync` proves it with the lemma conjoined to the
+induction hypothesis. The step search is exact for the linear integer
+fragment (Fourier–Motzkin elimination, witnesses verified by exact
+evaluation); outside the fragment the answer is `undecided` (exit 3)
+with a reason, never a guessed proof. There is no proof syntax, no
+temporal reasoning, and no SMT/Isabelle backend: this is the minimal
+TLAPM analogue, not a TLAPM reimplementation.
+
+# Conformance
+
+The checker is measured against tla-ts's conformance corpus (not
+vendored; the harness takes an external checkout) and against real
+TLC.
+
+## Corpus
+
+| Batch | Match |
+|---|---|
+| 900 tests (expressions / standard / checker) | 893/900 (99.2%) |
+| Full eligible corpus, 3280 tests | 3244/3280 (98.9%) |
+
+The remaining differences are mostly recorded, intentional
+deviations: the predicate solver uses logical semantics where TLC's
+left-to-right evaluation order fails, and flagged TLC bugs are not
+reproduced. The ranked gaps and every deviation are recorded in
+`Conformance/README.md` in the repository, and the numbers on this
+page are pinned against that record by a test.
+
+## Benchmarks
+
+The three models tla-ts benchmarks are imported under `Conformance/`
+and reproduce the recorded distinct-state counts exactly, with no
+violations:
+
+| Model | Distinct states |
+|---|---|
+| Two-phase commit | 282,251 |
+| Dining philosophers | 128,889 |
+| Bounded queue | 44,044 |
+
+Small variants pin their counts in the regular test run; the full
+models are opt-in.
+
+## Real TLC and SANY
+
+Every generated module from the shipped Swift examples is parsed by
+SANY and checked by TLC (official tla2tools): 24/24 models agree on
+the verdict, and on the distinct-state count wherever both exhaust
+the state space. The three benchmark specs run under real TLC also
+reproduce 282,251 / 128,889 / 44,044 exactly. The verification script
+and the tool-acquisition steps are in `Conformance/`; the jar is not
+vendored.
+
+This process found real defects — for example, `@symmetric` cases
+must be emitted as model-value `CONSTANTS`, because a TLC `SYMMETRY`
+set must permute model values, not strings — which is why it stays in
+the loop.
+
+# Design
+
+## One IR, three frontends
+
+The source of truth is a common IR: the analysed model plus its
+action paths (guarded assignment sequences). Three
+[frontends](frontends.html) lower into it:
+
+1. **Source** — existing Swift code, parsed. This carries the
+   original tla-ts value: verify the code you have, with zero setup.
+2. **Result-builder DSL** — models as typed values. The Swift
+   compiler type-checks assignments and comparisons, bounds narrow in
+   the type, and model families parameterise and compose.
+3. **Swift Macros** — annotated real declarations. `@Model`
+   generates DSL construction code, so the generated code is
+   type-checked; the macro itself sees syntax only, which is its
+   recorded constraint.
+
+The same model in multiple frontends must generate byte-identical
+TLA+ and identical check results. That equivalence is the contract
+that keeps the frontends honest, and it is tested per model.
+
+## Checker
+
+Breadth-first search over distinct states, with 128-bit fingerprints
+for deduplication and explored state bodies dropped (traces are
+reconstructed by replaying the parent chain). Temporal properties
+are decided over the explored graph with stuttering self-loops and
+SCC pruning; fairness is per argument instance. Parallel checking
+(`-workers N`) commits results in exactly the serial BFS order, so
+verdicts, counts, and counterexample traces are deterministic for any
+worker count; order-dependent models stay serial.
+
+The checker is bounded and says so: only an exhausted state space is
+a proof. `tla prove` covers the complementary ground for safety
+invariants — induction over the linear integer fragment, with no
+state bound and no guessed proofs.
+
+## Semantics decisions
+
+Where Swift and TLA+ disagree, the decision is recorded in
+`docs/modeling.md` in the repository: parameter bounds, guard
+semantics, total dictionary functions, `nil` as the `Null` model
+value, deterministic `RandomElement`, fingerprint collision risk,
+and every intentional deviation from TLC (logical predicate solving
+instead of TLC's evaluation order, flagged TLC bugs not reproduced).
+Unsupported shapes are explicit errors, never silent miscompilation.
+
+## Development
+
+Work is TODO-driven and test-first, in the style of t_wada: keep
+`TODO.md` current, turn the next item into a test list, write a
+failing test, make it pass with the simplest implementation, then
+refactor and check the item off. Undecided specifications stay in
+`TODO.md` instead of being guessed.
+
+Inspired by and modelled on
+[tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai and
+contributors, which is MIT-licensed. tla-swift is an independent
+Swift implementation, not a line-by-line port of its source. MIT.

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frontends · tla-swift</title>
+<meta name="description" content="Formally verify Swift code with TLA+.">
+<style>
+:root { color-scheme: light dark; }
+body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+       line-height: 1.6; margin: 0 auto; max-width: 46rem;
+       padding: 1rem 1.25rem 4rem; }
+nav { display: flex; flex-wrap: wrap; gap: 0.9rem; padding: 0.8rem 0;
+      border-bottom: 1px solid #8884; margin-bottom: 1.5rem; }
+nav a { text-decoration: none; }
+nav a[aria-current] { font-weight: 700; text-decoration: underline; }
+pre { overflow-x: auto; padding: 0.9rem 1rem; border-radius: 0.5rem;
+      background: #8882; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+       font-size: 0.92em; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #8886; padding: 0.35rem 0.7rem;
+         text-align: left; }
+footer { margin-top: 3rem; border-top: 1px solid #8884;
+         padding-top: 0.8rem; font-size: 0.9em; opacity: 0.8; }
+</style>
+</head>
+<body>
+<nav>
+<a href="index.html">Overview</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="frontends.html" aria-current="page">Frontends</a>
+<a href="tags.html">Tags</a>
+<a href="cli.html">CLI</a>
+<a href="conformance.html">Conformance</a>
+<a href="design.html">Design</a>
+</nav>
+<main>
+<h1 id="frontends">Frontends</h1>
+<p>One common IR (the analysed model plus its action paths) sits under three frontends. The same model written three ways generates byte-identical TLA+ and identical check results — that equivalence is pinned by tests, not hoped for. See <a href="design.html">Design</a> for why.</p>
+<h2 id="source-frontend">Source frontend</h2>
+<p>The zero-setup path: a <code>.swift</code> file of top-level declarations, or a struct whose stored properties are the state and whose <code>mutating</code> methods are the actions. This is what the <code>tla</code> CLI reads, and what the <a href="quickstart.html">Quickstart</a> shows. It needs no imports and no annotations beyond the doc-comment <a href="tags.html">tags</a>.</p>
+<p>The supported subset covers enums as finite domains, dictionaries as total functions over their key domain, arrays as TLA+ sequences, sets, optionals (<code>nil</code> is the TLC model value <code>Null</code>), guards and early returns as enabling conditions, <code>switch</code>, local bindings, pure helper functions, computed properties, and bounded <code>for</code>-in. Anything outside the subset is an explicit error with a line number.</p>
+<h2 id="result-builder-dsl">Result-builder DSL</h2>
+<p>Models as values, with the Swift compiler type-checking assignments, comparisons, and subscripts. Bounds can be narrowed in the type, which the source frontend cannot express. This is <code>Examples/dsl-bank.swift</code>:</p>
+<pre><code>// The guarded dictionary bank transfer in the result-builder DSL
+// frontend: the same model as Examples/bank-transfer-dict-guarded.swift,
+// declared as a value instead of parsed from source. This file is
+// library code (it imports TLASwift), not a `tla` CLI input; the
+// equivalence tests in Tests/TLASwiftTests/DSLTests.swift pin that
+// both spellings generate identical TLA+ and check results.
+import TLASwift
+
+enum Account: ModelEnum { case alice, bob }
+
+func bankModel() -&gt; TLAModel {
+    TLAModel {
+        let balances = Var(&quot;balances&quot;, initial: [Account.alice: 2, .bob: 2])
+        Action(
+            &quot;transfer&quot;,
+            Param&lt;Account&gt;(&quot;from&quot;), Param&lt;Account&gt;(&quot;to&quot;),
+            Param&lt;Int&gt;(&quot;amount&quot;)
+        ) { from, to, amount in
+            Guard(amount &gt; 0)
+            Guard(balances[from] &gt;= amount)
+            Assign(balances, from, balances[from] - amount)
+            Assign(balances, to, balances[to] + amount)
+        }
+        Invariant(&quot;noOverdraft&quot;, balances[.alice] &gt;= 0 &amp;&amp; balances[.bob] &gt;= 0)
+    }
+}
+
+// let result = try check(bankModel(), moduleName: &quot;Bank&quot;)
+// // .noViolationExhausted(exploredStates: 5)
+// let tla = try compile(bankModel(), moduleName: &quot;Bank&quot;)
+</code></pre>
+<p><code>check(bankModel(), moduleName: &quot;Bank&quot;)</code> and <code>compile(bankModel(), moduleName: &quot;Bank&quot;)</code> run the same checker and code generator as the source frontend. Because a model is a value, model families parameterise over constants and fragments compose.</p>
+<h2 id="swift-macros">Swift Macros</h2>
+<p>Real declarations, annotated. <code>@Model</code> on a struct generates the DSL construction code as <code>Bank.tlaModel</code>, and the generated code is type-checked by the Swift compiler. This is <code>Examples/macro-bank.swift</code>:</p>
+<pre><code>// The guarded dictionary bank transfer in the Swift Macros
+// frontend: the same model as
+// Examples/bank-transfer-dict-guarded.swift, written as real
+// declarations the Swift compiler parses and type-checks.
+// `@Model` generates the DSL construction code as `Bank.tlaModel`;
+// this file is library code (it imports TLASwift), not a `tla` CLI
+// input. The equivalence tests in
+// Tests/TLASwiftTests/MacroTests.swift pin that all three
+// spellings generate identical TLA+ and check results.
+import TLASwift
+
+@ModelEnum
+enum Account { case alice, bob }
+
+@Model
+struct Bank {
+    var balances: [Account: Int] = [.alice: 2, .bob: 2]
+
+    mutating func transfer(from: Account, to: Account, amount: Int) {
+        guard amount &gt; 0 else { return }
+        guard balances[from, default: 0] &gt;= amount else { return }
+        balances[from, default: 0] -= amount
+        balances[to, default: 0] += amount
+    }
+
+    func noOverdraft() -&gt; Bool {
+        balances[.alice, default: 0] &gt;= 0 &amp;&amp; balances[.bob, default: 0] &gt;= 0
+    }
+}
+
+// let result = try check(Bank.tlaModel, moduleName: &quot;Bank&quot;)
+// // .noViolationExhausted(exploredStates: 5)
+// let tla = try compile(Bank.tlaModel, moduleName: &quot;Bank&quot;)
+</code></pre>
+<p>Classification matches the source struct sugar: stored <code>var</code> is state, <code>let</code> a constant, computed properties derived operators, <code>mutating</code> methods actions, <code>Bool</code> methods invariants. Type-safe tag attributes (<code>@Fair</code>, <code>@Eventually</code>, <code>@LeadsTo</code>, <code>@Bounded</code>, <code>@Refines</code>, ...) replace the doc-comment tags. One spelling differs: annotated code is real Swift, so dictionary reads need the <code>default:</code> form, which the macro drops because model dictionaries are total.</p>
+<p>The macro frontend is the only part that depends on swift-syntax (pinned to the toolchain&#x27;s major version); the library and CLI do not link it beyond the plugin.</p>
+</main>
+<footer>tla-swift — formally verify Swift code with TLA+.
+Modelled on <a href="https://github.com/aidenybai/tla-ts">tla-ts</a>. MIT.</footer>
+</body>
+</html>

@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLI · tla-swift</title>
+<meta name="description" content="Formally verify Swift code with TLA+.">
+<style>
+:root { color-scheme: light dark; }
+body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+       line-height: 1.6; margin: 0 auto; max-width: 46rem;
+       padding: 1rem 1.25rem 4rem; }
+nav { display: flex; flex-wrap: wrap; gap: 0.9rem; padding: 0.8rem 0;
+      border-bottom: 1px solid #8884; margin-bottom: 1.5rem; }
+nav a { text-decoration: none; }
+nav a[aria-current] { font-weight: 700; text-decoration: underline; }
+pre { overflow-x: auto; padding: 0.9rem 1rem; border-radius: 0.5rem;
+      background: #8882; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+       font-size: 0.92em; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #8886; padding: 0.35rem 0.7rem;
+         text-align: left; }
+footer { margin-top: 3rem; border-top: 1px solid #8884;
+         padding-top: 0.8rem; font-size: 0.9em; opacity: 0.8; }
+</style>
+</head>
+<body>
+<nav>
+<a href="index.html">Overview</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="frontends.html">Frontends</a>
+<a href="tags.html">Tags</a>
+<a href="cli.html" aria-current="page">CLI</a>
+<a href="conformance.html">Conformance</a>
+<a href="design.html">Design</a>
+</nav>
+<main>
+<h1 id="cli">CLI</h1>
+<pre><code>swift run tla [--max-states N] [-checkDeadlock] [TLC flags] &lt;file.swift|file.tla&gt;
+swift run tla lint [-config FILE] &lt;file.swift|file.tla&gt;
+swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+                    &lt;file.swift|file.tla&gt;
+swift run tla --help
+</code></pre>
+<table><thead><tr><th>Exit code</th><th>Meaning</th></tr></thead><tbody><tr><td>0</td><td>No violation: the state space was exhausted, or none was found within the <code>--max-states</code> bound</td></tr><tr><td>1</td><td>An invariant or temporal property is violated, a deadlock is reached (only with <code>-checkDeadlock</code>), or the model crashes; a counterexample trace is printed. For <code>lint</code>, at least one warning. For <code>prove</code>, an obligation was refuted</td></tr><tr><td>2</td><td>Usage, file, parse, or semantic error</td></tr><tr><td>3</td><td><code>prove</code> could not decide (outside the linear fragment)</td></tr></tbody></table>
+<h2 id="check-and-compile">Check and compile</h2>
+<p><code>tla &lt;file.swift&gt;</code> transpiles the model to TLA+, prints the module, and model checks it. The generated module round-trips: parsing it back and checking it gives the same verdict and explored-state count as checking the Swift directly, for every shipped example — that is a test.</p>
+<p>Deadlock is not reported by default, as in tla-ts for a source file: a job that reaches <code>done</code> terminates intentionally. Pass <code>-checkDeadlock</code> to make it fail. <code>-workers N</code> (default 1) expands each BFS level on up to N threads; results commit in exactly the serial BFS order, so the verdict, distinct-state count, and counterexample trace are identical for any N. Models that can observe the run-global TLC runtime, <code>@refines</code> models, and simulation runs stay serial.</p>
+<h2 id="checking-tla-modules">Checking <code>.tla</code> modules</h2>
+<p>A <code>.tla</code> file is parsed and checked directly, reading the <code>.cfg</code> beside it when one exists, as TLC does:</p>
+<pre><code>$ swift run tla Examples/TwoPhaseCommit.tla
+Checking TwoPhaseCommit.tla with TwoPhaseCommit.cfg
+Check: no violation; state space exhausted (explored 9 states)
+</code></pre>
+<p>The parser covers the module shape tla-swift generates plus typical hand-written specs, and the <code>.cfg</code> supports <code>SPECIFICATION</code> or <code>INIT</code> / <code>NEXT</code>, <code>INVARIANT</code>, <code>PROPERTY</code>, <code>CONSTRAINT</code>, <code>ACTION_CONSTRAINT</code>, <code>CONSTANTS</code>, <code>CHECK_DEADLOCK</code>, <code>VIEW</code>, <code>SYMMETRY</code>, <code>POSTCONDITION</code>, and <code>ALIAS</code>. TLC&#x27;s CLI flags are accepted: <code>-config</code>, <code>-continue</code>, <code>-dfid N</code>, <code>-simulate</code> / <code>-generate</code>, <code>-deadlock</code>, <code>-Dkey=value</code>, <code>-coverage</code>, <code>-workers N</code>, and display-only flags that do not change the verdict. Without a <code>.cfg</code>, tla-swift infers the specification so a generated module round-trips, where TLC would check nothing.</p>
+<h2 id="lint">Lint</h2>
+<p><code>tla lint &lt;file&gt;</code> statically reports model smells decidable without exploring the state space: <code>no-invariant</code>, <code>liveness-without-fairness</code>, <code>no-actions</code>, unused declarations, <code>never-assigned-variable</code>, <code>stuttering-action</code>, <code>never-enabled-action</code>, <code>wide-parameter-bounds</code>, <code>duplicate-action-path</code>, and <code>trivial-invariant</code>. Rules are deliberately conservative, so there are no suppressions to configure. Output is one <code>file:line: warning: [rule] message</code> per finding; exit 0 when clean, 1 with warnings, 2 on error.</p>
+<h2 id="prove">Prove</h2>
+<p><code>tla prove &lt;file&gt;</code> proves invariants by induction instead of exploring reachable states: it discharges <code>Init =&gt; Inv</code> and <code>Inv /\ Next =&gt; Inv&#x27;</code> over every state satisfying the invariant, reachable or not, so a proof needs no state bound. A refutation may only show the invariant is not inductive and needs strengthening:</p>
+<pre><code>// Induction proving vs model checking. The checker passes this
+// model: x and y move together, so x &lt;= 3 in every reachable
+// state. But `small` alone is not inductive -- x = 3, y = 0
+// satisfies it and steps to x = 4 -- so the prover refutes it:
+//   swift run tla prove Examples/prove-strengthening.swift   (exit 1)
+// Strengthening the induction hypothesis with the lemma x == y
+// (a Bool computed property, conjoined only for the proof)
+// makes it provable, with no state bound:
+//   swift run tla prove --lemma inSync Examples/prove-strengthening.swift
+//   (exit 0)
+var x = 0
+var y = 0
+
+func step() {
+    guard y &lt; 3 else { return }
+    x += 1
+    y += 1
+}
+
+var inSync: Bool { x == y }
+
+func small() -&gt; Bool { x &lt;= 3 }
+</code></pre>
+<p>The checker passes this model, <code>prove</code> refutes <code>small</code> alone, and <code>prove --lemma inSync</code> proves it with the lemma conjoined to the induction hypothesis. The step search is exact for the linear integer fragment (Fourier–Motzkin elimination, witnesses verified by exact evaluation); outside the fragment the answer is <code>undecided</code> (exit 3) with a reason, never a guessed proof. There is no proof syntax, no temporal reasoning, and no SMT/Isabelle backend: this is the minimal TLAPM analogue, not a TLAPM reimplementation.</p>
+</main>
+<footer>tla-swift — formally verify Swift code with TLA+.
+Modelled on <a href="https://github.com/aidenybai/tla-ts">tla-ts</a>. MIT.</footer>
+</body>
+</html>
