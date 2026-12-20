@@ -1368,3 +1368,62 @@ colliding with a declaration is a semantic error), and
 `Examples/TwoPhaseCommit.cfg` gained `CHECK_DEADLOCK FALSE` (the
 committed/aborted states have no successor; TLC's default deadlock
 check flagged what this checker's default-off setting did not).
+
+## Parallel checking (twenty-eighth slice)
+
+`-workers N` / `CheckOptions.workers` (default 1, clamped to 64
+threads) expands each BFS level in parallel while keeping the
+result bit-for-bit the serial result. The design splits each
+level into evaluation and commit:
+
+- Phase A (workers): successor generation for every state in
+  the level, plus each successor's identity (VIEW value and/or
+  SYMMETRY canonical form) and its hash.
+- A serial candidate scan marks the successors the serial
+  search would evaluate invariants and constraints for: the
+  first occurrence of an identity in commit order that is not
+  already in the graph. (A later occurrence that becomes new
+  because the first was pruned or constraint-excluded is
+  evaluated serially at commit, exactly as the serial search
+  evaluates it when reached.)
+- Phase B (workers): the pure per-successor evaluations —
+  invariant, state constraint, and state `_POSSIBLE` witnesses
+  for candidate-new successors; action constraints, action
+  properties, and transition `_POSSIBLE` witnesses for every
+  successor, matching what the serial search evaluates.
+- Commit (serial): successors are reported, deduplicated,
+  inserted, and edged in exactly the serial order (state index,
+  action, argument combination), replicating the serial loop's
+  outcome precedence, `exploredStates` counts, bound behavior,
+  deadlock recording, and search statistics. The first
+  violation or crash in serial order is therefore the reported
+  one, with the serial trace and parents, for any worker count.
+
+Parallel evaluation is only sound for pure models, so eligibility
+is a conservative syntactic scan: a model mentioning a name that
+can observe or mutate the run-global TLC runtime, print, or
+touch the file system — `TLCGet`, `TLCSet`, `TLCGetOrDefault`,
+`TLCGetAndSet`, `TLCCache`, `Trace`, `PickSuccessor`,
+`CounterExample`, `ToTrace`, `_Counts`, `_PrintCounts`, `_Track`,
+`_CheckName`, `_JsonTrace`, `Print`, `PrintT`, `JsonSerialize`,
+`ndJsonSerialize`, `JsonDeserialize`, `ndJsonDeserialize`,
+`Serialize`, `Deserialize` — in any operator, invariant, action,
+or alias expression (reachable or not; a user operator shadowing
+one of these names also falls back) runs the serial search
+unchanged. So do models with an `@refines` mapping (the abstract
+check is order-dependent through the same runtime) and
+simulation runs (a random trace is inherently sequential).
+`-continue`, `-dfid`, deadlock checking, temporal properties,
+VIEW/SYMMETRY, constraints, `_POSSIBLE`, and POSTCONDITIONs
+(evaluated serially after the search, over statistics the commit
+maintains in serial order) all compose with workers.
+
+Worker threads are pooled for the whole search, carry the same
+512 MiB stack as the public entry points (evaluation recursion
+depth is a property of the model), and grab level states in
+chunks for load balance; results are stored by index, so
+completion order cannot leak into the result. The run-global
+runtime lock still serialises whole checks against each other;
+parallelism is within one check only. `TLCGet("worker")` and the
+`config` record's worker field stay 1: a model that could read
+them is impure and runs serially anyway.

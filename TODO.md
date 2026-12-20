@@ -715,7 +715,8 @@ then implement smallest-first:
       constraints landed as `@constraint` in the seventh slice,
       action constraints as `@actionConstraint` in the eighth
 - [ ] Fingerprinting and memory-efficient state storage; disk-backed queue
-- [ ] Parallel checking across workers with deterministic results
+- [x] Parallel checking across workers with deterministic results
+      (twenty-eighth slice)
 - [ ] Counterexample traces in TLC format; trace exploration / replay
 - [ ] Coverage and profiling output
 
@@ -729,8 +730,9 @@ then implement smallest-first:
 ## CLI, API, errors
 
 - [ ] `prove` API alongside `compile` / `check`
-- [ ] CLI options parity: output formats (human / JSON), `--workers`,
-      config file discovery, watch mode
+- [ ] CLI options parity: output formats (human / JSON),
+      config file discovery, watch mode (`-workers` landed in
+      the twenty-eighth slice)
 - [ ] Error taxonomy parity with tla-ts `errors.ts`, documented per class
 - [ ] Exit code table documented and tested end to end
 
@@ -949,7 +951,8 @@ then implement smallest-first:
 - [x] Verify on Linux (414 tests green); macOS pending (Mac
       unreachable; slices 20-23 await macOS verification)
 - [ ] Next performance steps: name interning / compiled
-      guards, parallel checking with deterministic results
+      guards (parallel checking landed in the twenty-eighth
+      slice)
 
 ## Twenty-fourth slice: result-builder DSL frontend
 
@@ -1078,3 +1081,41 @@ then implement smallest-first:
 - [x] Verify on Linux (452 tests green); corpus 900 batch
       unchanged at 893/900 (99.2%); macOS pending (Mac
       unreachable; slices 20-27 await macOS verification)
+
+## Twenty-eighth slice: parallel checking
+
+- [x] `-workers N` / `CheckOptions.workers` (default 1, clamped
+      to 64): level-synchronous BFS — successor generation,
+      identity/hash, and pure per-successor evaluations (invariant
+      and constraint for candidate-new successors; action
+      constraints/properties and `_POSSIBLE` witnesses for all)
+      run on a pooled set of large-stack worker threads, in
+      2048-state level slices to bound bundle memory
+- [x] Deterministic commit: results are reported, deduplicated,
+      inserted, and edged in exactly the serial order, so verdict,
+      distinct-state count, counterexample trace, parents,
+      `exploredStates`, bound behavior, deadlock recording, and
+      search statistics are identical for any worker count
+      (Slice28Tests, 13 tests: grid/bank/queue violations and
+      exhaustion, crash, bound, deadlock, `-continue`, VIEW,
+      SYMMETRY, fair temporal, TLA+ constraint, register/Trace
+      fallback, workers validation; repeated 4-worker runs)
+- [x] Serial fallback, by conservative syntactic purity scan:
+      models mentioning runtime-observing names (`TLCGet`,
+      `TLCSet`, `Trace`, `PickSuccessor`, `PrintT`, file IO,
+      `_Track`, ...) anywhere, `@refines` models, and simulation
+      runs keep the exact serial semantics
+- [x] ThreadSanitizer clean on Slice28Tests (one results-array
+      access race found and fixed during the slice)
+- [x] Benchmarks (release, same session, VM shared-CPU cap
+      ~1.5 cores; interleaved repeats for queue/philosophers,
+      one run each for commit): queue 1.27 s / 1.22 s / ~1.7 s,
+      philosophers 23.7 s / 20.5 s / 25.0 s, commit 123.0 s /
+      105.1 s / 137.6 s at 1 / 2 / 4 workers; state counts
+      unchanged (44,044 / 128,889 / 282,251). Two workers help
+      modestly under the cap; four oversubscribe it. Peak memory
+      up modestly (commit ~125 MB serial, ~153 MB at 2 workers)
+- [x] Verify on Linux (465 tests green); corpus 900 batch
+      unchanged at 893/900 (99.2%), and identical at
+      `-workers 4` through the harness; macOS pending (Mac
+      unreachable; slices 20-28 await macOS verification)

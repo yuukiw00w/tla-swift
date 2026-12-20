@@ -94,7 +94,32 @@ arrays, duplicate identity hash lookups, repeated successor
 environments, call-description strings for already-seen
 successors). The evaluator is still a tree-walking interpreter
 over string-keyed environments; name interning / compiled
-guards and parallel checking remain the next steps.
+guards remain a next step.
+
+The twenty-eighth slice (2026-12-21) added deterministic
+parallel checking (`-workers N`, docs/modeling.md): each BFS
+level's successor generation and pure per-successor evaluations
+run on worker threads, and results commit in exactly the serial
+order, so verdicts, state counts, and traces are identical for
+any worker count (pinned by Slice28Tests). Measured in one
+session on the same VM class (release, wall time including
+startup; queue/philosophers interleaved repeated runs, commit
+one run each). This VM's shared-CPU cap is about
+1.5 cores, so it cannot show what more workers do on real
+hardware: two workers help modestly, four oversubscribe the cap
+and lose to overhead. State counts unchanged (282,251 /
+128,889 / 44,044, no violation):
+
+| Model | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: |
+| Two-phase commit | 123.0 s | 105.1 s | 137.6 s |
+| Dining philosophers | 23.7 s | 20.5 s | 25.0 s |
+| Bounded queue | 1.27 s | 1.22 s | ~1.7 s |
+
+Peak memory rises with the successor bundles held between
+evaluation and commit (levels are processed in 2048-state
+slices to bound it): commit ~125 MB serial, ~153 MB at two
+workers; philosophers ~71 MB / ~83 MB; queue ~34 MB / ~44 MB.
 
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:

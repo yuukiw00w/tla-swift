@@ -495,9 +495,16 @@ there is no level checking (proofs) yet. `EXTENDS` and `INSTANCE`
 load sibling `.tla` modules beside the checked file, and TLC's CLI
 flags are accepted: `-config`, `-continue`, `-dfid N`, `-simulate` /
 `-generate` with `-depth` and `-seed`, `-deadlock`, `-Dkey=value`,
-`-coverage`, and the display-only flags (`-view`, `-difftrace`,
-`-terse`, `-nowarning`, `-workers`, `-invlevel`), which do not
-change the verdict.
+`-coverage`, `-workers N`, and the display-only flags (`-view`,
+`-difftrace`, `-terse`, `-nowarning`, `-invlevel`), which do not
+change the verdict. `-workers N` (default 1) expands each BFS level
+on up to N threads: successor generation and the pure per-successor
+evaluations run in parallel, but results commit in exactly the
+serial BFS order, so the verdict, distinct-state count, and
+counterexample trace are identical for any N. A model that can
+observe the run-global TLC runtime (registers, `Trace`,
+`PickSuccessor`, `PrintT`, file IO) or carries `@refines`, and a
+simulation run, stay serial — their semantics are order-dependent.
 
 Every Swift example round-trips: compiling it, parsing the generated
 module back, and checking it gives the same verdict and explored-state
