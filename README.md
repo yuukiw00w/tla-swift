@@ -6,7 +6,7 @@ tla-swift transpiles a Swift model to TLA+ and model checks it, in the same
 spirit as [tla-ts](https://github.com/aidenybai/tla-ts) does for TypeScript.
 The CLI is called `tla`, like the original.
 
-> **Status: fifth vertical slice.** This is the beginning of a port, not a
+> **Status: sixth vertical slice.** This is the beginning of a port, not a
 > finished tool. tla-ts is a transpiler plus a full reimplementation of TLC
 > and TLAPM (roughly 474k LOC of core code); tla-swift currently covers a
 > small Swift subset with a bounded checker. [TODO.md](TODO.md) is the map
@@ -185,17 +185,42 @@ temporal properties, liveness, and proofs are not supported.
   the Swift compiler (a missing enum case without `default` is a semantic
   error; `Int` / `String` switches require `default`). `fallthrough`,
   `where` clauses, and value-binding patterns are clear errors.
-- Invariants: `func small() -> Bool { count < 3 }` (a single expression,
-  with or without `return`).
+- Invariants: `func small() -> Bool { count < 3 }` (local bindings plus
+  one returned expression, with or without `return`).
+- Locals: `let fee = amount + 1` and `var running = amount` inside
+  actions, invariants, helpers, and computed properties, with normal
+  sequential semantics. A local must not shadow a top-level name, a
+  parameter, or an earlier local; assigning to a `let` is an error.
+- Helpers and computed properties: a pure `func fee(for amount: Int)
+  -> Int { ... }` (arguments and constants only; recursion is an
+  error) and a state-reading `var total: Int { ... }` are emitted as
+  TLA+ operators and may be used in any expression. A `-> Bool`
+  function with parameters is a helper; without parameters it is an
+  invariant. A computed `Bool` is a derived value, not an invariant
+  by itself -- an invariant function references it to assert it.
+- `for` loops: `for account in Account.allCases`, array/set literals,
+  and static ranges (`1...3`, `0..<3`) unroll sequentially. Iterating
+  a dynamic set branches over every iteration order (Swift leaves the
+  order unspecified, so checking one order could miss a violation);
+  iterating a dynamic array or a dictionary is a clear error for now.
+  `while`, `break`, and `continue` are clear errors.
+- Struct models: one top-level `struct` (plus enum declarations)
+  desugars to the same IR as the top-level spelling -- stored
+  properties are state, `mutating` methods are actions, computed
+  properties and `-> Bool` methods are as above, and `self.` is
+  accepted. Several structs, nested structs, and mixing a struct with
+  top-level state/actions are clear errors. See
+  `Examples/struct-counter.swift`.
 - Expressions: identifiers, `Int` / `Bool` / `String` literals, `+ - *`
   (`+` also concatenates strings), `< <= > >= == !=`, `&& || !`,
-  parentheses, and unary minus.
+  parentheses, unary minus, and the ternary `condition ? a : b`
+  (printed as TLA+ `IF ... THEN ... ELSE ...`).
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): loops, enum raw / associated values, nested collections,
-dictionary parameters and iteration, helper functions and closures,
-multiple files and
+item): `while` loops and dynamic-array iteration, enum raw /
+associated values, nested collections, dictionary parameters and
+iteration, closures and recursion, multiple files and
 imports, `/` and `%`, string interpolation, temporal property tags,
 checking real app code in place, and the result-builder DSL / Swift
 Macros frontends. Type checking is lightweight inference over the subset,

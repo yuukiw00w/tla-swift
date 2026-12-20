@@ -194,6 +194,60 @@ error model (an engine-raised error fails the run with a trace):
       and duplicate-delivery CLI exit 1, guarded twins exit 0, and a
       crashing model exits 1 with its trace)
 
+## Sixth slice: locals, helpers, computed properties, for-in, struct sugar
+
+Test list, from ordinary Swift model code (a fee computed from an
+argument, a total derived from state, "for every account", and the
+struct spelling of the counter). Decisions recorded up front:
+
+- A local name must not shadow a top-level declaration, a parameter, or
+  an earlier local (the same rule as `if let` bindings and parameters):
+  the IR substitutes locals away, so there is no scope for a shadow to
+  live in, and silently picking one would miscompile.
+- Helpers and computed properties are emitted as TLA+ operators, not
+  inlined (tla-ts runs a non-exported helper only when called; the
+  meaning is the same, the module stays readable). A helper is pure:
+  arguments and constants only, no state. Recursion (direct or mutual)
+  is a semantic error. A `-> Bool` function with parameters is a
+  helper; without parameters it stays an invariant, as before.
+- A computed property is a derived operator, not an invariant, even
+  when it returns Bool; an invariant function references it to assert
+  it. That keeps `var small: Bool { ... }` from silently becoming a
+  proof obligation the Swift code never stated.
+- `for` unrolls over a statically enumerable sequence. A dynamic set
+  iterates over its element domain in every order (Swift leaves set
+  iteration order unspecified, so checking one order could miss a
+  violation; permutations are paths, capped). A dynamic array's
+  length is state-dependent and unbounded, so iterating one is a
+  clear error until quantification/recursive operators land.
+- One top-level `struct` (plus enum declarations) desugars to the IR:
+  stored properties are state, `mutating` methods are actions,
+  computed properties and `-> Bool` methods are as above. Several
+  structs, a nested struct, and mixing a struct with top-level
+  state/actions are clear errors.
+
+- [x] Local `let` / `var` bindings in actions, invariants, helpers, and
+      computed properties, substituted so sequential semantics hold;
+      assigning to a `let`, a loop variable, or an `if let` binding is
+      an error; a binding declared in a branch is out of scope after it
+- [x] Pure helper functions called from expressions, with argument
+      labels checked; mutual (non-recursive) calls; emitted as TLA+
+      operators in dependency order
+- [x] Computed properties `var total: Int { ... }` reading state,
+      referenced from actions and invariants; cycles are an error
+- [x] Ternary `condition ? a : b` (the pure branching spelling helpers
+      need), printed as TLA+ `IF ... THEN ... ELSE ...`
+- [x] `for x in Account.allCases`, array/set literals, and static
+      ranges unroll sequentially; a dynamic set branches over element
+      orders; a dynamic array / dictionary is a clear error
+- [x] Struct sugar: one struct desugars to the IR, `self.` accepted,
+      `mutating` required for actions; identical TLA+ to the
+      top-level spelling of the same model (equivalence test)
+- [x] Example: struct counter with a computed property and invariant,
+      fixed in ExampleTests; README / modeling updates; verify on
+      Linux and macOS (121 tests green on both; struct-counter CLI
+      exit 1)
+
 ## Future frontends over the same IR (not this slice)
 
 Result-builder DSL: see the next section. Swift Macros are the other
@@ -241,13 +295,14 @@ then implement smallest-first:
 
 - [x] Decide the modelling surface: the common IR is canonical; source and
       DSL frontends both lower to it (docs/modeling.md)
-- [ ] Struct sugar for state + actions in the source frontend, desugaring
-      to the IR
+- [x] Struct sugar for state + actions in the source frontend, desugaring
+      to the IR (sixth slice; one struct, plus enums)
 - [x] Action parameters and nondeterministic inputs (finite domains) for
       Int / Bool / String; other types arrive with their own slices
-- [ ] `for` / `while` loops (bounded unrolling vs. TLA+ quantification);
-      `guard` / early `return` landed in the second slice, `switch` in the
-      third
+- [ ] `while` loops and dynamic-array iteration (TLA+ quantification /
+      recursive operators); `for` over allCases, literals, static ranges,
+      and dynamic sets landed in the sixth slice, `guard` / early
+      `return` in the second, `switch` in the third
 - [ ] Enums with associated values and raw values (plain enums landed in
       the third slice), tuples. Optionals landed in the fourth slice
 - [x] Arrays and sets: literals, indexing, mutation; sequences / sets
@@ -257,8 +312,8 @@ then implement smallest-first:
       iteration remain
 - [ ] String operations beyond equality and concatenation; interpolation
 - [ ] `/`, `%`, floating point (decide: reject, or map to Reals)
-- [ ] Helper functions (pure, inlined or emitted as TLA+ operators),
-      closures, methods, computed properties
+- [x] Helper functions (pure, emitted as TLA+ operators) and computed
+      properties (sixth slice); closures remain
 - [ ] Multiple files, imports, and a story for real app code vs. separate
       `[name].tla.swift` model files
 - [ ] Access control, attributes, and other Swift surface syntax: accept and

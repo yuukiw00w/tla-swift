@@ -70,11 +70,11 @@ zero-setup `tla file.swift` CLI story. The priority decided on
 2026-12-20 is source-frontend parity first; DSL and macros stay future
 frontends over the same IR.
 
-A `struct` that holds state and actions as stored properties and methods is
-not supported yet. If it is added, it is an extension of the source
-frontend that desugars into the IR — not a third representation. The same
-goes for any other surface syntax: new spellings lower to the IR, they do
-not grow parallel semantics.
+A `struct` that holds state and actions as stored properties and methods
+is an extension of the source frontend that desugars into the IR — not a
+third representation (see "Locals, helpers, computed properties, for-in,
+and struct sugar" below). The same goes for any other surface syntax:
+new spellings lower to the IR, they do not grow parallel semantics.
 
 ## Action parameters and bounds
 
@@ -353,6 +353,72 @@ set parameter over every subset when that is at most 1024 subsets.
 An action whose argument combinations exceed 1,000,000 is a semantic
 error; tla-ts skips such a function and reports the skip, and matching
 that report (instead of refusing) is a TODO item.
+
+## Locals, helpers, computed properties, for-in, and struct sugar
+
+Ordinary Swift model code factors values out, and the source frontend
+follows it without growing the IR:
+
+- **Local bindings** (`let fee = amount + 1`, `var running = amount`)
+  are substituted into the path's guards and assignments, so sequential
+  semantics hold and no local ever reaches the IR. A local must not
+  shadow a top-level declaration, a parameter, or an earlier local —
+  the same rule as parameters and `if let` bindings, for the same
+  reason: after substitution there is no scope for a shadow to live
+  in. A binding declared in a branch is out of scope after it.
+- **Pure helpers** (`func fee(for amount: Int) -> Int`) read only their
+  arguments and constants. In tla-ts a non-exported function is a
+  helper that runs only when an exported function calls it; here the
+  helper is emitted as a TLA+ operator (`fee(amount) == ...`) rather
+  than inlined, which keeps the module readable and the meaning the
+  same. Helpers may call helpers (mutual calls included); recursion,
+  direct or mutual, is a semantic error, because a TLA+ operator
+  cannot call itself and an unbounded recursion has no finite model
+  meaning. A `-> Bool` function *with* parameters is a helper; without
+  parameters it remains an invariant, as before. Argument labels are
+  checked against the declaration.
+- **Computed properties** (`var total: Int { balances[.alice] +
+  balances[.bob] }`) are derived operators that read state, referenced
+  from actions, invariants, and other computed properties; cycles are
+  an error. A computed `Bool` is not an invariant by itself: declaring
+  `var small: Bool { count < 3 }` states a derived value, and an
+  invariant function referencing it is what asserts it. Silently
+  promoting it to a proof obligation would check something the Swift
+  code never stated. (An invariant that something else references is
+  emitted before `Init` so every use follows its definition; an
+  unreferenced invariant keeps its place after `Spec`, as in the
+  tla-ts README shape.)
+- **Branching in a pure body** is the ternary operator
+  (`amount > 0 ? 1 : 0`, printed `IF amount > 0 THEN 1 ELSE 0`).
+  `if` / `switch` / `for` statements in a helper, computed property,
+  or invariant are not supported yet; local bindings plus one
+  returned expression is the shape.
+- **`for` loops** unroll over a finite sequence evaluated once, before
+  the body runs, as in Swift: `Account.allCases`, an array or set
+  literal, or a static range. Iterating a *dynamic set* branches over
+  every iteration order, with the set snapshotted at loop entry:
+  Swift leaves set iteration order unspecified, so checking one order
+  could miss a violation another order reaches, and a model checker
+  must not silently pick the convenient order. That branching is only
+  feasible for a small element domain (at most 4 values), so larger
+  domains are a clear error. Iterating a *dynamic array* is a clear
+  error: its length is state-dependent and unbounded, and unrolling
+  to an arbitrary cap would silently stop checking past it. That
+  waits for TLA+ quantification or recursive operators. Dictionary
+  iteration likewise waits (iterate the key enum's `allCases` and
+  subscript instead).
+- **Struct sugar**: one top-level `struct`, plus enum declarations,
+  desugars to exactly the declarations the top-level spelling would
+  produce — stored properties are state (initial values are `Init`),
+  `mutating` methods are actions, computed properties and `-> Bool`
+  methods are as above, `self.` is accepted, and access control is
+  accepted and ignored. A method that assigns to a stored property
+  without `mutating` is an error, as the Swift compiler would insist.
+  Several structs, a nested struct, and mixing a struct with top-level
+  state or functions are clear errors: several model objects are a
+  composition story the IR does not have yet. The equivalence test is
+  literal: the struct counter and the top-level counter generate
+  byte-identical TLA+.
 
 ## Crashes
 
