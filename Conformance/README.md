@@ -121,6 +121,53 @@ evaluation and commit (levels are processed in 2048-state
 slices to bound it): commit ~125 MB serial, ~153 MB at two
 workers; philosophers ~71 MB / ~83 MB; queue ~34 MB / ~44 MB.
 
+The thirtieth slice (2026-12-21) sped up the evaluator itself.
+A `gprofng` profile of philosophers at the pre-slice HEAD
+(`326501f`) was dominated by `swift_retain`/`swift_release`
+(~38% combined), dictionary find/copy, `Hasher` finalisation,
+and sort-key string building in set canonicalisation — not by
+any one semantic routine. Measured in one session on the same
+VM class (release, single worker, wall time including startup;
+queue three runs and philosophers/commit two runs each side,
+medians shown). State counts unchanged (282,251 / 128,889 /
+44,044, no violation), the 900-test corpus batch stayed at
+893/900 (99.2%), and `-workers 2` on philosophers agrees with
+the serial result (9.9 s on this ~1.5-core VM):
+
+| Model | Before (326501f) | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Two-phase commit | 120.4 s | 79.8 s | 1.5x |
+| Dining philosophers | 24.0 s | 11.0 s | 2.2x |
+| Bounded queue | 1.29 s | 1.24 s | 1.0x |
+
+Peak memory rose with the wider unboxed `Value` (below):
+commit ~126 MB -> ~285 MB, philosophers ~72 MB -> ~150 MB,
+queue ~34 MB -> ~47 MB. That is the slice's deliberate
+trade-off; a state-fingerprint store that does not retain every
+state would be the way to buy it back.
+
+What changed, all semantics-preserving and pinned by
+Slice30Tests: the model is prepared once before checking —
+constant operators and closed subexpressions fold to literals
+(`Messages` is built once, not per membership test), and small
+scalar operators inline at identifier/literal arguments
+(`Right(seat)`), with shadowing, capture, side-effecting or
+failing constants, and shape-sensitive builtins (`AssertError`,
+`ToJsonArray`, product membership) conservatively excluded;
+`Value` and `Expr.Kind` are unboxed except for their recursive
+cases, so scalars no longer allocate; state identity uses a
+structural fast hash with bucketed equality instead of
+`[[Value]: Int]` dictionary hashing; scalar sets canonicalise
+without sort-key strings; binder/CHOOSE/set-builder/function
+constructor evaluation and successor generation reuse one
+environment instead of copying the dictionary per binding or
+argument combination; interval-domain functions index directly
+in application and `EXCEPT` where TLC's linear-search failure
+semantics allow. Full name interning (integer-keyed
+environments) was not done: the profile said retain/release
+and repeated constant work dominated, and interning remains
+the next step if the gap to TLC matters more than the memory.
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

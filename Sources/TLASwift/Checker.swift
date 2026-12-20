@@ -165,16 +165,20 @@ func runCheck(
     let effectiveDeadlock = options.deadlockChecking ?? checkDeadlock
     runtime.configRecord = configRecord(
         options: options, deadlock: effectiveDeadlock)
+    // The search evaluates the prepared model (constant folding
+    // and small-operator inlining, PreparedModel.swift);
+    // postconditions still see the model as written.
+    let prepared = preparedForChecking(model)
     let result: CheckResult
     if let simulation = options.simulation {
         result = runSimulation(
-            model: model, maxStates: maxStates,
+            model: prepared, maxStates: maxStates,
             checkDeadlock: effectiveDeadlock, options: options,
             simulation: simulation
         )
     } else {
         result = try runCheckSearch(
-            model: model, maxStates: maxStates,
+            model: prepared, maxStates: maxStates,
             checkDeadlock: effectiveDeadlock, options: options
         )
     }
@@ -497,7 +501,7 @@ private struct ParallelSuccessor {
     var state: [Value]?
     var crash: String?
     var identityKey: [Value]?
-    var identityHash = 0
+    var identityHash: UInt64 = 0
     var identityCrash: String?
     /// First occurrence of its identity in commit order and not
     /// already in the graph: the serial search evaluates the
@@ -806,7 +810,17 @@ private func runCheckSearch(
     }
 
     var graph = StateGraph()
-    var indexByIdentity: [[Value]: Int] = [:]
+    // State identity dedup by fast structural hash buckets
+    // (FastHash.swift), not a [Value]-keyed dictionary: every
+    // generated successor is hashed once for this lookup, and
+    // Hasher's SipHash dominated it. identityKeys[i] is graph
+    // state i's identity key; buckets map a hash to the state
+    // indices with that hash, resolved by equality.
+    var identityKeys: [[Value]] = []
+    var identityBuckets: [UInt64: [Int]] = [:]
+    func existingIdentityIndex(key: [Value], hash: UInt64) -> Int? {
+        identityBuckets[hash]?.first { identityKeys[$0] == key }
+    }
     var expandable: [Bool] = []
     var firstDeadlock: Int?
     // `-continue`: the first violation or crash is recorded and
@@ -946,7 +960,10 @@ private func runCheckSearch(
         // A merged initial state counts as seen: like a merged
         // successor, its invariant is not checked.
         if let key = initialIdentity.key,
-           indexByIdentity[key] != nil { continue }
+           existingIdentityIndex(
+               key: key, hash: fastStateHash(key)) != nil {
+            continue
+        }
         let runtime = TLCRuntime.shared
         runtime.level = 1
         if trackTrace {
@@ -1021,7 +1038,9 @@ private func runCheckSearch(
         }
         let index = graph.states.count
         if let key = initialIdentity.key {
-            indexByIdentity[key] = index
+            identityBuckets[fastStateHash(key), default: []]
+                .append(index)
+            identityKeys.append(key)
         }
         graph.states.append(initialState)
         graph.depths.append(0)
@@ -1051,17 +1070,8 @@ private func runCheckSearch(
         defer { pool.shutdown() }
         // Identity lookup by hash precomputed on the workers, so
         // the serial commit does not rehash every successor key.
-        var identityKeys: [[Value]] = Array(
-            repeating: [], count: graph.states.count)
-        var buckets: [Int: [Int]] = [:]
-        for (key, index) in indexByIdentity {
-            identityKeys[index] = key
-            var hasher = Hasher()
-            key.hash(into: &hasher)
-            buckets[hasher.finalize(), default: []].append(index)
-        }
-        func existingIndex(key: [Value], hash: Int) -> Int? {
-            buckets[hash]?.first { identityKeys[$0] == key }
+        func existingIndex(key: [Value], hash: UInt64) -> Int? {
+            existingIdentityIndex(key: key, hash: hash)
         }
         var levelStart = 0
         while levelStart < graph.states.count,
@@ -1076,7 +1086,7 @@ private func runCheckSearch(
             // bundles held between evaluation and commit stay
             // bounded on wide levels; slices commit in order,
             // and the candidate scan's seen-set spans the level.
-            var levelSeen: [Int: [[Value]]] = [:]
+            var levelSeen: [UInt64: [[Value]]] = [:]
             for sliceStart in stride(
                 from: levelStart, to: levelEnd, by: 2048
             ) {
@@ -1108,9 +1118,8 @@ private func runCheckSearch(
                                 bundle.identityCrash = successorIdentity.crash
                                 bundle.identityKey =
                                     successorIdentity.key ?? successor
-                                var hasher = Hasher()
-                                bundle.identityKey!.hash(into: &hasher)
-                                bundle.identityHash = hasher.finalize()
+                                bundle.identityHash = fastStateHash(
+                                    bundle.identityKey!)
                             }
                             return bundle
                         }
@@ -1449,7 +1458,8 @@ private func runCheckSearch(
                                     return boundReached()
                                 }
                                 successorIndex = graph.states.count
-                                buckets[bundle.identityHash, default: []]
+                                identityBuckets[
+                                    bundle.identityHash, default: []]
                                     .append(successorIndex)
                                 identityKeys.append(successorKey)
                                 graph.states.append(successor)
@@ -1596,7 +1606,9 @@ private func runCheckSearch(
                     let successorKey = successorIdentity.key ?? successor
                     // One hash lookup per successor, reused at
                     // insertion below.
-                    let existingIndex = indexByIdentity[successorKey]
+                    let successorHash = fastStateHash(successorKey)
+                    let existingIndex = existingIdentityIndex(
+                        key: successorKey, hash: successorHash)
                     let isNewIdentity = existingIndex == nil
                     // One environment shared by the invariant,
                     // constraint, and _POSSIBLE evaluations of a
@@ -1844,7 +1856,9 @@ private func runCheckSearch(
                             return boundReached()
                         }
                         successorIndex = graph.states.count
-                        indexByIdentity[successorKey] = successorIndex
+                        identityBuckets[successorHash, default: []]
+                            .append(successorIndex)
+                        identityKeys.append(successorKey)
                         graph.states.append(successor)
                         graph.depths.append(graph.depths[frontier] + 1)
                         graph.parents.append(frontier)
@@ -2617,7 +2631,10 @@ func successors(
     // parent link, or an edge actually needs it.
     var results: [(arguments: [Value], state: [Value]?,
                    crash: String?, pickGuards: [Expr])] = []
-    func pickGuards(of path: ActionPath) -> [Expr] {
+    results.reserveCapacity(combinations.count)
+    // PickSuccessor guards per path, once: recomputing them per
+    // generated successor allocated an array for every step.
+    let pickGuardsByPath: [[Expr]] = action.paths.map { path in
         path.guards.compactMap { guardExpression in
             if case .functionCall(let name, let arguments)
                 = guardExpression.kind, name == "PickSuccessor" {
@@ -2626,12 +2643,15 @@ func successors(
             return nil
         }
     }
+    // One environment overwritten per argument combination, not
+    // a dictionary copy per combination: the parameter names are
+    // the same every iteration and evaluation does not retain it.
+    var environment = baseEnvironment
     for arguments in combinations {
-        var environment = baseEnvironment
         for (parameter, value) in zip(action.parameters, arguments) {
             environment[parameter.name] = value
         }
-        for path in action.paths {
+        for (pathIndex, path) in action.paths.enumerated() {
             do throws(TLAError) {
                 var enabled = true
                 for guardExpression in path.guards {
@@ -2707,7 +2727,7 @@ func successors(
                             }
                         }
                         if seen.insert(next).inserted {
-                            results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuards(of: path)))
+                            results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuardsByPath[pathIndex]))
                         }
                     }
                     continue
@@ -2730,7 +2750,7 @@ func successors(
                         next[index] = assigned
                     }
                 }
-                results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuards(of: path)))
+                results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuardsByPath[pathIndex]))
             } catch {
                 results.append((arguments: arguments, state: nil, crash: crashMessage(error), pickGuards: []))
             }

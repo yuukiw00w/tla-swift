@@ -17,19 +17,19 @@ public struct DictionaryEntry: Equatable, Hashable, Sendable {
 /// to themselves, print by name, and decide membership without
 /// enumeration); what TLC cannot do is fingerprint one, so a state
 /// variable holding an infinite set is an evaluation failure.
-public indirect enum InfiniteSet: Equatable, Hashable, Sendable {
+public enum InfiniteSet: Equatable, Hashable, Sendable {
     case nat
     case int
     case string
-    case seq(Value)
-    case subset(Value)
-    case functionSet(domain: Value, codomain: Value)
+    indirect case seq(Value)
+    indirect case subset(Value)
+    indirect case functionSet(domain: Value, codomain: Value)
     /// Fields as dictionary entries (string key, domain value).
-    case recordSet([DictionaryEntry])
-    case product([Value])
-    case union([Value])
-    case intersection([Value])
-    case difference(Value, Value)
+    indirect case recordSet([DictionaryEntry])
+    indirect case product([Value])
+    indirect case union([Value])
+    indirect case intersection([Value])
+    indirect case difference(Value, Value)
     /// An integer interval too large to enumerate, held by its
     /// bounds: `1..2147483647` compares and intersects without
     /// materialising its elements, as in TLC.
@@ -38,7 +38,7 @@ public indirect enum InfiniteSet: Equatable, Hashable, Sendable {
     case any
 }
 
-public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
+public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     case int(Int)
     case bool(Bool)
     case string(String)
@@ -50,7 +50,7 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
     /// declaration order. Printed Swift-like: `[.alice: 5, .bob: -1]`.
     case dictionary([DictionaryEntry])
     /// An optional value: `nil`, or the wrapped value.
-    case optional(Value?)
+    indirect case optional(Value?)
     /// An array, in order. Printed Swift-like: `[1, 2]`; in TLA+ it is a
     /// sequence, `<<1, 2>>`.
     case array([Value])
@@ -62,7 +62,7 @@ public indirect enum Value: Equatable, Hashable, Sendable, CustomStringConvertib
     /// string of the same spelling, as in TLC.
     case modelValue(String)
     /// An infinite set held symbolically (see `InfiniteSet`).
-    case infiniteSet(InfiniteSet)
+    indirect case infiniteSet(InfiniteSet)
 
     public var description: String {
         switch self {

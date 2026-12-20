@@ -244,28 +244,28 @@ enum UnaryOperator: Equatable, Sendable {
 }
 
 struct Expr: Equatable, Sendable {
-    indirect enum Kind: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
         case literal(Value)
         case identifier(String)
         /// `.alice` (typeName nil) or `Account.alice`. Resolved to an enum
         /// literal during analysis, where the expected type is known.
         case memberAccess(typeName: String?, caseName: String)
-        case unary(UnaryOperator, Expr)
-        case binary(BinaryOperator, Expr, Expr)
+        indirect case unary(UnaryOperator, Expr)
+        indirect case binary(BinaryOperator, Expr, Expr)
         case dictionaryLiteral([DictionaryLiteralEntry])
         /// `balances[from]`. The dictionary is total over its key domain,
         /// so this reads the value type, not an Optional (a documented
         /// deviation from Swift).
-        case index(base: Expr, key: Expr)
+        indirect case index(base: Expr, key: Expr)
         /// `[balances EXCEPT ![from] = value]`, built by analysis from a
         /// subscript assignment; not written in source.
-        case dictionaryUpdate(base: Expr, key: Expr, value: Expr)
+        indirect case dictionaryUpdate(base: Expr, key: Expr, value: Expr)
         case nilLiteral
         /// `pending ?? 0`.
-        case coalesce(Expr, Expr)
+        indirect case coalesce(Expr, Expr)
         /// The unwrapped value bound by `if let` / `guard let`; built by
         /// analysis, not written in source.
-        case unwrap(Expr)
+        indirect case unwrap(Expr)
         /// `[1, 2]`; an empty literal's element type comes from context.
         case arrayLiteral([Expr])
         /// `[.a, .b]` where a set is expected; built by analysis from an
@@ -273,24 +273,24 @@ struct Expr: Equatable, Sendable {
         case setLiteral([Expr])
         /// `queue.count`, `queue.isEmpty`, `queue.first`,
         /// `seen.count`, `seen.isEmpty`.
-        case member(base: Expr, name: String)
+        indirect case member(base: Expr, name: String)
         /// `seen.contains(x)` / `queue.contains(x)` in an expression, and
         /// the mutating `append` / `insert` / `remove` / `removeFirst`
         /// as a statement (lowered by analysis, never evaluated).
-        case call(base: Expr, method: String, arguments: [Expr])
+        indirect case call(base: Expr, method: String, arguments: [Expr])
         /// `Append(queue, item)`, built by analysis from `append`.
-        case append(base: Expr, element: Expr)
+        indirect case append(base: Expr, element: Expr)
         /// `Tail(queue)`, built by analysis from `removeFirst()`.
-        case tail(base: Expr)
+        indirect case tail(base: Expr)
         /// `[queue EXCEPT ![index + 1] = value]`, built by analysis from
         /// a subscript assignment; not written in source.
-        case arrayUpdate(base: Expr, index: Expr, value: Expr)
+        indirect case arrayUpdate(base: Expr, index: Expr, value: Expr)
         /// `seen \cup {x}`, built by analysis from `insert`.
-        case setInsert(base: Expr, element: Expr)
+        indirect case setInsert(base: Expr, element: Expr)
         /// `seen \ {x}`, built by analysis from `remove`.
-        case setRemove(base: Expr, element: Expr)
+        indirect case setRemove(base: Expr, element: Expr)
         /// `condition ? a : b`, printed as TLA+ `IF ... THEN ... ELSE ...`.
-        case conditional(condition: Expr, then: Expr, else: Expr)
+        indirect case conditional(condition: Expr, then: Expr, else: Expr)
         /// A call to a pure helper function, emitted as a TLA+ operator
         /// application `fee(amount)`. Labels are checked during analysis
         /// and do not appear in TLA+.
@@ -299,47 +299,47 @@ struct Expr: Equatable, Sendable {
         // never builds these; code generation prints them only if a
         // future frontend asks.
         /// `\E x \in S, y \in T : P` / `\A x \in S : P`.
-        case quantified(isUniversal: Bool, binders: [TLABinder], body: Expr)
+        indirect case quantified(isUniversal: Bool, binders: [TLABinder], body: Expr)
         /// `{x \in S : P}` (element is the bound identifier) and
         /// `{e : x \in S}` (predicate nil).
-        case setBuilder(element: Expr, binders: [TLABinder], predicate: Expr?)
+        indirect case setBuilder(element: Expr, binders: [TLABinder], predicate: Expr?)
         /// `[x \in S |-> e]`: a function over the binders' domains.
-        case functionConstructor(binders: [TLABinder], body: Expr)
+        indirect case functionConstructor(binders: [TLABinder], body: Expr)
         /// `[S -> T]`: the set of functions from S to T.
-        case functionSet(domain: Expr, codomain: Expr)
+        indirect case functionSet(domain: Expr, codomain: Expr)
         /// `[a : S, b : T]`: the set of records with those fields.
         case recordSet(fields: [TLARecordField])
         /// `[f EXCEPT ![k] = v, !.a = @ + 1]`; `@` in a value reads
         /// the old value at that path.
-        case except(base: Expr, updates: [TLAExceptUpdate])
+        indirect case except(base: Expr, updates: [TLAExceptUpdate])
         /// `f[x]` in TLA+: a function/record lookup by key, or a
         /// sequence index (1-based, unlike the Swift frontend's
         /// 0-based `index`).
-        case tlaIndex(base: Expr, key: Expr)
+        indirect case tlaIndex(base: Expr, key: Expr)
         /// `CHOOSE x \in S : P`.
-        case choose(binder: TLABinder, body: Expr)
+        indirect case choose(binder: TLABinder, body: Expr)
         /// `LET Op(x) == e  y == e IN body`.
-        case letIn(bindings: [TLALetBinding], body: Expr)
+        indirect case letIn(bindings: [TLALetBinding], body: Expr)
         /// `x'`; only meaningful in an action or a step predicate,
         /// where lowering rewrites it.
-        case prime(Expr)
+        indirect case prime(Expr)
         /// `UNCHANGED x` / `UNCHANGED <<x, y>>` / `UNCHANGED vars`.
-        case unchanged(Expr)
+        indirect case unchanged(Expr)
         /// `[]P` / `<>P` temporal operators.
-        case always(Expr)
-        case eventually(Expr)
+        indirect case always(Expr)
+        indirect case eventually(Expr)
         /// `P ~> Q`.
-        case leadsTo(Expr, Expr)
+        indirect case leadsTo(Expr, Expr)
         /// `[A]_vars`, and with `isAlways` the `[][A]_vars` form.
-        case actionBox(body: Expr, subscript: Expr, isAlways: Bool)
+        indirect case actionBox(body: Expr, subscript: Expr, isAlways: Bool)
         /// `<<A>>_vars`.
-        case actionDiamond(body: Expr, subscript: Expr)
+        indirect case actionDiamond(body: Expr, subscript: Expr)
         /// `WF_vars(A)` / `SF_vars(A)`.
-        case fairness(isStrong: Bool, subscript: Expr, action: Expr)
+        indirect case fairness(isStrong: Bool, subscript: Expr, action: Expr)
         /// `ENABLED A`: some next state satisfies the action `A`.
         /// The primes inside are bound by the existential, so this
         /// is a state predicate wherever it appears.
-        case enabled(Expr)
+        indirect case enabled(Expr)
         /// An evaluation trap with a message: a CASE with no matching
         /// arm, a CHOOSE with no witness.
         case trap(String)
@@ -347,13 +347,13 @@ struct Expr: Equatable, Sendable {
         /// (`Apply(f(_), a) == f(a)`) or a higher-order builtin
         /// (`SelectSeq(s, LAMBDA e : ...)`). It is not a value: it
         /// only appears as an argument, where the callee binds it.
-        case lambda(parameters: [String], body: Expr)
+        indirect case lambda(parameters: [String], body: Expr)
         /// `lab:: expr`: a label, transparent to evaluation.
-        case label(name: String, body: Expr)
+        indirect case label(name: String, body: Expr)
         /// `A!1` / `A!lab`: a subexpression reference into a
         /// definition's body (1-based conjunct/disjunct index, or
         /// a label name).
-        case subexpression(base: Expr, selector: String)
+        indirect case subexpression(base: Expr, selector: String)
     }
 
     let kind: Kind
@@ -563,6 +563,89 @@ struct Model: Equatable, Sendable {
 /// A set's elements deduplicated and in canonical order, so two states
 /// that differ only in insertion order are the same state.
 func canonicalSetElements(_ elements: [Value]) -> [Value] {
+    // Scalar fast path: a set of one scalar kind sorts by the
+    // scalar itself, which is exactly the sort-key order, so no
+    // key strings are built. This is the common state-value
+    // shape (a set of model values, seats, or phase names), and
+    // building padded sort keys for it dominated set union.
+    if elements.count > 1, let first = elements.first {
+        switch first {
+        case .int:
+            var ints: [Int] = []
+            ints.reserveCapacity(elements.count)
+            var allInt = true
+            for element in elements {
+                guard case .int(let int) = element else {
+                    allInt = false
+                    break
+                }
+                ints.append(int)
+            }
+            if allInt {
+                ints.sort()
+                var unique: [Value] = []
+                for int in ints where unique.last != .int(int) {
+                    unique.append(.int(int))
+                }
+                return unique
+            }
+        case .string:
+            var strings: [String] = []
+            strings.reserveCapacity(elements.count)
+            var allString = true
+            for element in elements {
+                guard case .string(let string) = element else {
+                    allString = false
+                    break
+                }
+                strings.append(string)
+            }
+            if allString {
+                strings.sort()
+                var unique: [Value] = []
+                for string in strings where unique.last != .string(string) {
+                    unique.append(.string(string))
+                }
+                return unique
+            }
+        case .modelValue:
+            var names: [String] = []
+            names.reserveCapacity(elements.count)
+            var allModel = true
+            for element in elements {
+                guard case .modelValue(let name) = element else {
+                    allModel = false
+                    break
+                }
+                names.append(name)
+            }
+            if allModel {
+                names.sort()
+                var unique: [Value] = []
+                for name in names where unique.last != .modelValue(name) {
+                    unique.append(.modelValue(name))
+                }
+                return unique
+            }
+        case .bool:
+            var sawFalse = false
+            var sawTrue = false
+            var allBool = true
+            for element in elements {
+                guard case .bool(let bool) = element else {
+                    allBool = false
+                    break
+                }
+                if bool { sawTrue = true } else { sawFalse = true }
+            }
+            if allBool {
+                return (sawFalse ? [.bool(false)] : [])
+                    + (sawTrue ? [.bool(true)] : [])
+            }
+        default:
+            break
+        }
+    }
     // Structural dedup first (hashable, linear); the valuesEqual
     // pass then only merges cross-representation duplicates
     // (a tuple and the equal function), which are rare and few.

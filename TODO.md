@@ -1158,3 +1158,48 @@ then implement smallest-first:
 - [x] Verify on Linux (481 tests green); corpus 900 batch
       unchanged at 893/900 (99.2%); macOS pending (Mac
       unreachable; slices 20-29 await macOS verification)
+
+## Thirtieth slice: evaluator speed
+
+- [x] Profiled philosophers at HEAD `326501f` with `gprofng`:
+      retain/release ~38%, dictionary find/copy ~10%, Hasher
+      ~9%, sort-key string building ~6% — repeated constant
+      work and boxing, not one semantic routine. Baseline
+      release timings in the same session (single worker,
+      wall incl. startup): commit 120.4 s, philosophers
+      24.0 s, queue 1.29 s (medians)
+- [x] Prepared model (`PreparedModel.swift`): constant
+      operators and closed subexpressions fold to literals
+      once before checking; small scalar operators inline at
+      identifier/literal arguments. Conservative exclusions,
+      each pinned by a test: binder/parameter shadowing,
+      binder capture, side-effecting names (PrintT, TLCGet,
+      Assert, ...), constants that fail or are infinite/
+      lazy, product/intersect/set-minus membership shapes,
+      shape-sensitive builtins (AssertError literal string,
+      ToJsonArray record literal, operator arguments), and
+      the predicate solver's prime constraints (unrewritten).
+      Codegen never sees the prepared model, so generated
+      TLA+ is unchanged
+- [x] Unboxed `Value` / `Expr.Kind` (only recursive cases
+      stay `indirect`), structural fast hash + bucketed
+      state identity instead of `[[Value]: Int]`, scalar-set
+      canonicalisation without sort-key strings, environment
+      reuse across binder/CHOOSE/set-builder/function-
+      constructor bindings and successor argument
+      combinations, per-path PickSuccessor guards computed
+      once, direct indexing for interval-domain functions in
+      application/EXCEPT preserving TLC's linear-search
+      failure semantics. Parallel BFS and its serial
+      fallback conditions untouched
+- [x] Verify on Linux (491 tests green, 10 new in
+      Slice30Tests); corpus 900 batch unchanged at 893/900
+      (99.2%); benchmark state counts unchanged
+      (282,251 / 128,889 / 44,044); workers=1/2 agree.
+      After: commit 79.8 s (1.5x), philosophers 11.0 s
+      (2.2x), queue 1.24 s (1.0x); peak memory up
+      (~285/~150/~47 MB from ~126/~72/~34 MB) from the wider
+      unboxed Value — recorded in Conformance/README.
+      Full name interning not done (profile did not call
+      for it first); macOS pending (Mac unreachable; slices
+      20-30 await macOS verification)

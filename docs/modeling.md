@@ -1427,3 +1427,42 @@ runtime lock still serialises whole checks against each other;
 parallelism is within one check only. `TLCGet("worker")` and the
 `config` record's worker field stay 1: a model that could read
 them is impure and runs serially anyway.
+
+## Thirtieth slice: prepared model and evaluator speed
+
+Checking now runs over a prepared copy of the analysed model
+(`PreparedModel.swift`); code generation and lint still see the
+model as written, so generated TLA+ is unchanged. Preparation
+folds constant operators and closed subexpressions to literals
+once — `Messages` is built a single time instead of at every
+membership test — and inlines small scalar operators at
+identifier/literal arguments (`Right(seat)` becomes its body).
+Every exclusion is a place where the written shape is part of
+the semantics: a binder or parameter shadowing a constant, a
+binder that would capture a name in an inlined body,
+side-effecting names (`PrintT`, `TLCGet`, `Assert`, ...),
+constants that fail, are infinite, or are lazy (an unused
+`Boom == 1 \div 0` must not fail the check), product /
+intersection / set-minus expressions whose membership is
+structured rather than value-based, set literals of mixed
+kinds whose membership search order is observable, and
+shape-sensitive builtins (`AssertError` requires a literal
+string node, `ToJsonArray` rejects a record literal, operator
+arguments must stay names or LAMBDA). The predicate solver's
+prime constraints are not rewritten; it pattern-matches their
+shape. Postconditions evaluate over the original model, as
+before.
+
+The rest is representation: `Value` and `Expr.Kind` are
+unboxed except for their recursive cases, state identity is a
+structural fast hash with bucketed equality rather than a
+`[[Value]: Int]` dictionary, scalar sets canonicalise without
+building sort-key strings, binder and successor evaluation
+reuse one environment instead of copying the dictionary per
+binding, and interval-domain functions index directly where
+TLC's linear-search failure semantics allow. The profile that
+motivated this, the before/after timings, and the memory
+trade-off of the wider unboxed `Value` are recorded in
+Conformance/README ("Timings"). Full name interning —
+integer-keyed environments — was deliberately not done: the
+profile put retain/release and repeated constant work first.

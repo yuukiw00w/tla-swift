@@ -69,7 +69,7 @@ struct AnalyzedAction: Equatable, Sendable {
     /// Mutable so the DSL frontend can attach an explicit
     /// parameter bound (`domainOverride`) after analysis.
     var parameters: [AnalyzedParameter]
-    let paths: [ActionPath]
+    var paths: [ActionPath]
     let line: Int
     var fairness: Fairness?
 
@@ -86,7 +86,7 @@ struct AnalyzedAction: Equatable, Sendable {
 
 struct AnalyzedInvariant: Equatable, Sendable {
     let name: String
-    let expression: Expr
+    var expression: Expr
     let line: Int
     /// A `.cfg PROPERTY` state predicate: TLC checks it only in
     /// the initial state and reports a temporal violation, unlike
@@ -126,7 +126,7 @@ struct AnalyzedOperator: Equatable, Sendable {
     let kind: Kind
     let parameters: [AnalyzedParameter]
     let returnType: ValueType
-    let expression: Expr
+    var expression: Expr
     let line: Int
     /// For a step predicate, the before parameter's name: its
     /// expression reads `before.<variable>` identifiers.
@@ -183,7 +183,7 @@ struct AnalyzedRefinement: Sendable {
     let name: String
     let target: String
     let specName: String?
-    let fields: [(name: String, expression: Expr, type: ValueType?)]
+    var fields: [(name: String, expression: Expr, type: ValueType?)]
     let line: Int
     var abstract: ResolvedRefinement?
 }
@@ -208,7 +208,7 @@ struct ResolvedRefinement: Sendable {
     let initName: String
     let nextName: String
     let specName: String?
-    let model: AnalyzedModel
+    var model: AnalyzedModel
     /// Whether mapped values are normalised to TLA+ representation
     /// (enum cases become strings, `nil` becomes the `Null` model
     /// value), for a `.tla` target.
@@ -285,10 +285,10 @@ struct AnalyzedModel: Sendable {
     /// else references (it must be defined before its use). An
     /// unreferenced invariant keeps its place after `Spec`, as in the
     /// tla-ts README shape.
-    let operators: [AnalyzedOperator]
+    var operators: [AnalyzedOperator]
     /// Every operator, for evaluation (a referenced invariant is here
     /// whether or not it was promoted into `operators`).
-    let allOperators: [AnalyzedOperator]
+    var allOperators: [AnalyzedOperator]
 
     var operatorsByName: [String: AnalyzedOperator] {
         Dictionary(uniqueKeysWithValues: allOperators.map { ($0.name, $0) })
@@ -4953,6 +4953,11 @@ private func evaluateCallAndSet(
                     variables: variables),
                 context: "domain of binder '\(binders[0].name)'")
             try validateComparableElements(domain)
+            // One inner environment overwritten per element, not a
+            // dictionary copy per element: the binder names are
+            // the same every iteration, and evaluation does not
+            // retain the environment.
+            var inner = environment
             for element in canonicalSetElements(domain) {
                 guard let components = sequenceElements(of: element),
                       components.count == tupleNames.count else {
@@ -4960,7 +4965,6 @@ private func evaluateCallAndSet(
                         message: "tuple binder '\(binders[0].name)' "
                             + "cannot destructure \(element)")
                 }
-                var inner = environment
                 for (name, component) in zip(tupleNames, components) {
                     inner[name] = component
                 }
@@ -5010,9 +5014,12 @@ private func evaluateCallAndSet(
                     message: "binder domains are too large to enumerate")
             }
         }
-        func search(
-            _ index: Int, _ inner: [String: Value]
-        ) throws(TLAError) -> Bool? {
+        // One environment mutated in place with save/restore per
+        // binder, not a dictionary copy per element: a quantifier
+        // over five seats in an invariant copied the environment
+        // five times per state before.
+        var inner = environment
+        func search(_ index: Int) throws(TLAError) -> Bool? {
             if index == binders.count {
                 guard case .bool(let holds) = try evaluate(
                     body, environment: inner, operators: operators,
@@ -5026,8 +5033,12 @@ private func evaluateCallAndSet(
                 return nil
             }
             let binder = binders[index]
+            let names = binder.boundNames
+            let saved = names.map { (name: $0, value: inner[$0]) }
+            defer {
+                for entry in saved { inner[entry.name] = entry.value }
+            }
             for element in domains[index] {
-                var next = inner
                 if let tupleNames = binder.tupleNames {
                     guard let components = sequenceElements(of: element),
                           components.count == tupleNames.count else {
@@ -5036,27 +5047,27 @@ private func evaluateCallAndSet(
                                 + "cannot destructure \(element)")
                     }
                     for (name, component) in zip(tupleNames, components) {
-                        next[name] = component
+                        inner[name] = component
                     }
                 } else {
-                    next[binder.name] = element
+                    inner[binder.name] = element
                 }
-                if let decided = try search(index + 1, next) {
+                if let decided = try search(index + 1) {
                     return decided
                 }
             }
             return nil
         }
-        if let decided = try search(0, environment) {
+        if let decided = try search(0) {
             return .bool(decided)
         }
         return .bool(isUniversal)
     case .setBuilder(let element, let binders, let predicate):
         var elements: [Value] = []
+        var inner = environment
         for binding in try binderCombinations(
             binders, environment: environment, operators: operators, depth: depth, variables: variables
         ) {
-            var inner = environment
             for (name, value) in binding { inner[name] = value }
             if let predicate {
                 let value = try evaluate(
@@ -5079,10 +5090,11 @@ private func evaluateCallAndSet(
         return .set(canonicalSetElements(elements))
     case .functionConstructor(let binders, let body):
         var entries: [DictionaryEntry] = []
+        entries.reserveCapacity(16)
+        var inner = environment
         for binding in try binderCombinations(
             binders, environment: environment, operators: operators, depth: depth, variables: variables
         ) {
-            var inner = environment
             for (name, value) in binding { inner[name] = value }
             let key = binders.count == 1 && binders[0].tupleNames == nil
                 ? binding[0].value
@@ -5448,8 +5460,8 @@ private func evaluateExceptAndControl(
                 context: "SUBSET operand")
             try validateComparableElements(base)
             let elements = canonicalSetElements(base)
+            var inner = environment
             func test(_ subset: [Value]) throws(TLAError) -> Bool {
-                var inner = environment
                 inner[binder.name] = .set(canonicalSetElements(subset))
                 guard case .bool(let holds) = try evaluate(
                     body, environment: inner, operators: operators,
@@ -5496,6 +5508,7 @@ private func evaluateExceptAndControl(
                 ),
                 context: "domain of binder '\(binder.name)'"
             )
+            var inner = environment
             for element in canonicalSetElements(domain) {
                 // A function over 1..n equals the tuple, so it
                 // destructures too (TLC rejects it; that is a
@@ -5506,7 +5519,6 @@ private func evaluateExceptAndControl(
                         message: "tuple binder '\(binder.name)' cannot "
                             + "destructure \(element)")
                 }
-                var inner = environment
                 for (name, component) in zip(tupleNames, components) {
                     inner[name] = component
                 }
@@ -5523,10 +5535,10 @@ private func evaluateExceptAndControl(
                 message: "CHOOSE has no witness in its domain "
                     + "(undefined in TLA+)")
         }
+        var inner = environment
         for binding in try binderCombinations(
             [binder], environment: environment, operators: operators, depth: depth, variables: variables
         ) {
-            var inner = environment
             for (name, value) in binding { inner[name] = value }
             let value = try evaluate(
                 body, environment: inner, operators: operators, depth: depth, variables: variables
@@ -6516,6 +6528,29 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
         }
         return elements[position - 1]
     case .dictionary(let entries):
+        // Direct index for the common function-over-an-interval
+        // shape (entries in domain order): the candidate entry
+        // is checked, and every earlier key must be an integer
+        // (comparable with the probe) for the jump to preserve
+        // TLC's linear-search failure semantics below.
+        if case .int(let probe) = key,
+           let first = entries.first,
+           case .int(let firstKey) = first.key {
+            let offset = probe - firstKey
+            if entries.indices.contains(offset),
+               entries[offset].key == key,
+               entries[..<offset].allSatisfy({
+                   // Earlier keys are comparable integers below
+                   // the probe, so none of them is the match
+                   // TLC's linear search would have stopped at.
+                   if case .int(let earlier) = $0.key {
+                       return earlier < probe
+                   }
+                   return false
+               }) {
+                return entries[offset].value
+            }
+        }
         // TLC searches a function's domain linearly, comparing
         // each key: an incomparable key reached before the match
         // is an evaluation failure.
@@ -6579,7 +6614,26 @@ private func applyingExcept(
         )
         return .array(elements)
     case .dictionary(var entries):
-        guard let index = entries.firstIndex(where: { valuesEqual($0.key, key) }) else {
+        // Direct index for interval-domain functions, as in
+        // tlaApply; the linear search is the fallback.
+        var directIndex: Int?
+        if case .int(let probe) = key,
+           let first = entries.first,
+           case .int(let firstKey) = first.key {
+            let offset = probe - firstKey
+            if entries.indices.contains(offset),
+               entries[offset].key == key,
+               entries[..<offset].allSatisfy({
+                   if case .int(let earlier) = $0.key {
+                       return earlier < probe
+                   }
+                   return false
+               }) {
+                directIndex = offset
+            }
+        }
+        guard let index = directIndex
+            ?? entries.firstIndex(where: { valuesEqual($0.key, key) }) else {
             // TLC warns and leaves the value unchanged.
             return base
         }
