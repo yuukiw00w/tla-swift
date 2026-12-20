@@ -11,6 +11,9 @@ struct TLAModule {
         let parameters: [String]
         let body: Expr
         let line: Int
+        /// Operator parameters by name, with their arities:
+        /// `Apply(f(_), a) == f(a)`.
+        var operatorParameters: [String: Int] = [:]
     }
 
     var name: String = ""
@@ -195,7 +198,11 @@ private struct TLALexer {
                     name.append(inner)
                     advance()
                 }
-                tokens.append(token(.identifier(name)))
+                // A lone _ is the operator-parameter placeholder,
+                // not a name; _vars stays an identifier.
+                tokens.append(token(
+                    name == "_" ? .symbol("_") : .identifier(name)
+                ))
                 continue
             }
             // Backslash operators: \in, \cup, \X, \div, \o, ...
@@ -258,7 +265,7 @@ private struct TLALexer {
                 continue
             }
             if ["=>", "~>", "..", "->", "<<", ">>", "[]", "<>", "/\\", "\\/",
-                "<=", ">=", "/="].contains(two) {
+                "<=", ">=", "/=", ":>", "@@"].contains(two) {
                 advance()
                 advance()
                 tokens.append(token(.symbol(two)))
@@ -295,7 +302,7 @@ private let tlaKeywords: Set<String> = [
     "ASSUME", "AXIOM", "THEOREM", "LEMMA", "COROLLARY", "PROPOSITION",
     "PROOF", "INSTANCE", "LOCAL", "RECURSIVE", "LET", "IN", "IF", "THEN",
     "ELSE", "CASE", "OTHER", "CHOOSE", "EXCEPT", "UNCHANGED", "ENABLED",
-    "DOMAIN", "SUBSET", "UNION", "TRUE", "FALSE",
+    "DOMAIN", "SUBSET", "UNION", "TRUE", "FALSE", "LAMBDA",
 ]
 
 struct TLAParser {
@@ -459,15 +466,24 @@ struct TLAParser {
     mutating func parseDefinition() throws(TLAError) -> TLAModule.Definition {
         let (name, line) = try expectIdentifier()
         var parameters: [String] = []
+        var operatorParameters: [String: Int] = [:]
         if isSymbol("(") {
             advance()
             while !isSymbol(")") {
-                if isSymbol("_") {
-                    throw error(
-                        "operator parameters ('\(name)(_)') are not supported yet"
-                    )
+                let parameter = try expectIdentifier().name
+                parameters.append(parameter)
+                if isSymbol("(") {
+                    // An operator parameter f(_) / f(_, _).
+                    advance()
+                    var arity = 0
+                    while !isSymbol(")") {
+                        try expectSymbol("_")
+                        arity += 1
+                        if isSymbol(",") { advance() }
+                    }
+                    advance()
+                    operatorParameters[parameter] = arity
                 }
-                parameters.append(try expectIdentifier().name)
                 if isSymbol(",") { advance() }
             }
             advance()
@@ -481,7 +497,8 @@ struct TLAParser {
         advance()
         let body = try parseExpr(minPrecedence: 0, bullet: nil)
         return TLAModule.Definition(
-            name: name, parameters: parameters, body: body, line: line
+            name: name, parameters: parameters, body: body, line: line,
+            operatorParameters: operatorParameters
         )
     }
 
@@ -491,32 +508,36 @@ struct TLAParser {
     /// Precedence follows TLA+: <=> lowest, then =>, then /\ and \/
     /// at one level, comparisons, set operators, + -, * \div %.
     static let binaryOperators: [String: (BinaryOperator, Int, Bool)] = [
-        "<=>": (.iff, 1, false),
-        "=>": (.implies, 2, true),
+        "=>": (.implies, 1, true),
+        "<=>": (.iff, 2, false),
         "~>": (.implies, 2, false),
         "/\\": (.and, 3, false),
         "\\/": (.or, 3, false),
-        "=": (.equal, 4, false),
-        "/=": (.notEqual, 4, false),
-        "#": (.notEqual, 4, false),
-        "<": (.less, 4, false),
-        "<=": (.lessOrEqual, 4, false),
-        ">": (.greater, 4, false),
-        ">=": (.greaterOrEqual, 4, false),
-        "\\in": (.membership, 4, false),
-        "\\notin": (.notMembership, 4, false),
-        "\\subseteq": (.subsetEq, 4, false),
-        "..": (.range, 5, false),
-        "\\cup": (.union, 6, false),
-        "\\cap": (.intersect, 6, false),
-        "\\": (.setMinus, 6, false),
-        "\\X": (.product, 6, false),
-        "\\o": (.concat, 6, false),
-        "+": (.add, 7, false),
-        "-": (.subtract, 7, false),
-        "*": (.multiply, 8, false),
-        "\\div": (.tlaDivide, 8, false),
-        "%": (.tlaRemainder, 8, false),
+        "=": (.equal, 5, false),
+        "/=": (.notEqual, 5, false),
+        "#": (.notEqual, 5, false),
+        "<": (.less, 5, false),
+        "<=": (.lessOrEqual, 5, false),
+        ">": (.greater, 5, false),
+        ">=": (.greaterOrEqual, 5, false),
+        "\\in": (.membership, 5, false),
+        "\\notin": (.notMembership, 5, false),
+        "\\subseteq": (.subsetEq, 5, false),
+        "\\leq": (.lessOrEqual, 5, false),
+        "\\geq": (.greaterOrEqual, 5, false),
+        "@@": (.functionMerge, 6, true),
+        ":>": (.singletonFunction, 7, false),
+        "\\cup": (.union, 8, false),
+        "\\cap": (.intersect, 8, false),
+        "\\": (.setMinus, 8, false),
+        "\\X": (.product, 9, false),
+        "..": (.range, 10, false),
+        "+": (.add, 11, false),
+        "-": (.subtract, 11, false),
+        "%": (.tlaRemainder, 11, false),
+        "*": (.multiply, 12, false),
+        "\\div": (.tlaDivide, 12, false),
+        "\\o": (.concat, 12, false),
     ]
 
     mutating func parseExpr(
@@ -560,7 +581,9 @@ struct TLAParser {
         }
         if isSymbol("-") {
             advance()
-            let operand = try parseExpr(minPrecedence: 9, bullet: bullet)
+            // Negation binds tighter than every infix operator here,
+            // so -7 \div 2 is (-7) \div 2 and -3..3 is (-3)..3.
+            let operand = try parseExpr(minPrecedence: 13, bullet: bullet)
             return Expr(.unary(.negate, operand), line: token.line)
         }
         if isSymbol("[]") {
@@ -592,7 +615,7 @@ struct TLAParser {
         if isKeyword("DOMAIN") || isKeyword("SUBSET") || isKeyword("UNION") {
             let keyword = token.text
             advance()
-            let operand = try parseExpr(minPrecedence: 9, bullet: bullet)
+            let operand = try parseExpr(minPrecedence: 13, bullet: bullet)
             let unary: UnaryOperator = keyword == "DOMAIN"
                 ? .domain : keyword == "SUBSET" ? .subset : .unionSet
             return Expr(.unary(unary, operand), line: token.line)
@@ -619,8 +642,29 @@ struct TLAParser {
                 line: token.line
             )
         }
+        if isKeyword("LAMBDA") {
+            advance()
+            var parameters = [try expectIdentifier().name]
+            while isSymbol(",") {
+                advance()
+                parameters.append(try expectIdentifier().name)
+            }
+            try expectSymbol(":")
+            let body = try parseExpr(minPrecedence: 0, bullet: bullet)
+            return Expr(
+                .lambda(parameters: parameters, body: body), line: token.line
+            )
+        }
         if isKeyword("CHOOSE") {
             advance()
+            if isSymbol("<<") {
+                let binders = try parseBinders()
+                try expectSymbol(":")
+                let body = try parseExpr(minPrecedence: 0, bullet: bullet)
+                return Expr(
+                    .choose(binder: binders[0], body: body), line: token.line
+                )
+            }
             let name = try expectIdentifier().name
             guard isSymbol("\\in") else {
                 throw error(
@@ -643,10 +687,23 @@ struct TLAParser {
             while !isKeyword("IN") {
                 let name = try expectIdentifier().name
                 var parameters: [String] = []
+                var operatorParameters: [String: Int] = [:]
                 if isSymbol("(") {
                     advance()
                     while !isSymbol(")") {
-                        parameters.append(try expectIdentifier().name)
+                        let parameter = try expectIdentifier().name
+                        parameters.append(parameter)
+                        if isSymbol("(") {
+                            advance()
+                            var arity = 0
+                            while !isSymbol(")") {
+                                try expectSymbol("_")
+                                arity += 1
+                                if isSymbol(",") { advance() }
+                            }
+                            advance()
+                            operatorParameters[parameter] = arity
+                        }
                         if isSymbol(",") { advance() }
                     }
                     advance()
@@ -654,7 +711,8 @@ struct TLAParser {
                 try expectSymbol("==")
                 let value = try parseExpr(minPrecedence: 0, bullet: bullet)
                 bindings.append(TLALetBinding(
-                    name: name, parameters: parameters, value: value
+                    name: name, parameters: parameters, value: value,
+                    operatorParameters: operatorParameters
                 ))
             }
             advance()
@@ -730,10 +788,32 @@ struct TLAParser {
         }
     }
 
-    /// `x \in S, y \in T` and the shared-domain form `x, y \in S`.
+    /// `x \in S, y \in T`, the shared-domain form `x, y \in S`,
+    /// and the tuple form `<<a, b>> \in S`.
     mutating func parseBinders() throws(TLAError) -> [TLABinder] {
         var binders: [TLABinder] = []
         while true {
+            if isSymbol("<<") {
+                advance()
+                var tupleNames = [try expectIdentifier().name]
+                while isSymbol(",") {
+                    advance()
+                    tupleNames.append(try expectIdentifier().name)
+                }
+                try expectSymbol(">>")
+                guard isSymbol("\\in") else {
+                    throw error("expected '\\in' after tuple binder")
+                }
+                advance()
+                let domain = try parseExpr(minPrecedence: 5, bullet: nil)
+                binders.append(TLABinder(
+                    name: "<<" + tupleNames.joined(separator: ", ") + ">>",
+                    domain: domain, tupleNames: tupleNames
+                ))
+                guard isSymbol(",") else { break }
+                advance()
+                continue
+            }
             var names = [try expectIdentifier().name]
             while isSymbol(","), case .identifier = peek(1).kind,
                   isSymbol(",", at: 2) || isSymbol("\\in", at: 2) {
@@ -954,15 +1034,45 @@ struct TLAParser {
             advance()
             return Expr(.setLiteral([]), line: line)
         }
-        // {x \in S : P}
-        if case .identifier = current.kind, isSymbol("\\in", at: 1) {
+        // {x \in S : P} and {<<a, b>> \in S : P}
+        let startsBinder: Bool
+        if case .identifier = current.kind {
+            startsBinder = isSymbol("\\in", at: 1)
+        } else {
+            startsBinder = isSymbol("<<")
+        }
+        if startsBinder {
+            if isSymbol("<<") {
+                // Only a tuple binder makes this a set builder; a
+                // tuple element {<<1, 2>>} must fall through. Look
+                // ahead for `<<name, ...>> \in`.
+                var offset = 1
+                var isTupleBinder = false
+                if case .identifier = peek(offset).kind {
+                    offset += 1
+                    while isSymbol(",", at: offset),
+                          case .identifier = peek(offset + 1).kind {
+                        offset += 2
+                    }
+                    isTupleBinder = isSymbol(">>", at: offset)
+                        && isSymbol("\\in", at: offset + 1)
+                }
+                if !isTupleBinder {
+                    return try parseSetLiteralElements(line: line)
+                }
+            }
             let binders = try parseBinders()
             if isSymbol(":") {
                 advance()
                 let predicate = try parseExpr(minPrecedence: 0, bullet: nil)
                 try expectSymbol("}")
+                let element = binders[0].tupleNames.map { names in
+                    Expr(.arrayLiteral(names.map {
+                        Expr(.identifier($0), line: line)
+                    }), line: line)
+                } ?? Expr(.identifier(binders[0].name), line: line)
                 return Expr(.setBuilder(
-                    element: Expr(.identifier(binders[0].name), line: line),
+                    element: element,
                     binders: binders, predicate: predicate
                 ), line: line)
             }
@@ -972,6 +1082,10 @@ struct TLAParser {
                 "expected ':' in set builder '{x \\in S : P}'"
             )
         }
+        return try parseSetLiteralElements(line: line)
+    }
+
+    mutating func parseSetLiteralElements(line: Int) throws(TLAError) -> Expr {
         var elements = [try parseExpr(minPrecedence: 0, bullet: nil)]
         if isSymbol(":") {
             // {e : x \in S, y \in T}
@@ -995,8 +1109,30 @@ struct TLAParser {
     mutating func parseBracket() throws(TLAError) -> Expr {
         let line = current.line
         try expectSymbol("[")
-        // [x \in S |-> e]
-        if case .identifier = current.kind, isSymbol("\\in", at: 1) {
+        // [x \in S |-> e] and [<<a, b>> \in S |-> e]
+        let startsBinder: Bool
+        if case .identifier = current.kind {
+            startsBinder = isSymbol("\\in", at: 1)
+        } else {
+            startsBinder = isSymbol("<<")
+        }
+        if startsBinder {
+            if isSymbol("<<") {
+                var offset = 1
+                var isTupleBinder = false
+                if case .identifier = peek(offset).kind {
+                    offset += 1
+                    while isSymbol(",", at: offset),
+                          case .identifier = peek(offset + 1).kind {
+                        offset += 2
+                    }
+                    isTupleBinder = isSymbol(">>", at: offset)
+                        && isSymbol("\\in", at: offset + 1)
+                }
+                if !isTupleBinder {
+                    return try parseBracketRest(line: line)
+                }
+            }
             let binders = try parseBinders()
             try expectSymbol("|->")
             let body = try parseExpr(minPrecedence: 0, bullet: nil)
@@ -1005,6 +1141,10 @@ struct TLAParser {
                 .functionConstructor(binders: binders, body: body), line: line
             )
         }
+        return try parseBracketRest(line: line)
+    }
+
+    mutating func parseBracketRest(line: Int) throws(TLAError) -> Expr {
         // [a |-> 1, b |-> 2]
         if case .identifier = current.kind, isSymbol("|->", at: 1) {
             var entries: [DictionaryLiteralEntry] = []

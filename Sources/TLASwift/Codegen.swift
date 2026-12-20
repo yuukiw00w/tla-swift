@@ -469,6 +469,9 @@ private func print(
             + "(" + print(action, types: types, parentPrecedence: 0, isRightChild: false) + ")"
     case .trap:
         return "FALSE"
+    case .lambda(let parameters, let body):
+        return "LAMBDA " + parameters.joined(separator: ", ") + " : "
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false)
     case .unary(.domain, let inner):
         return "DOMAIN "
             + print(inner, types: types, parentPrecedence: 7, isRightChild: true)
@@ -542,11 +545,12 @@ private func print(
 
 private func isAssociative(_ binaryOperator: BinaryOperator) -> Bool {
     switch binaryOperator {
-    case .add, .multiply, .and, .or, .union, .intersect, .concat: return true
+    case .add, .multiply, .and, .or, .union, .intersect, .concat,
+        .functionMerge: return true
     case .subtract, .divide, .remainder, .less, .lessOrEqual, .greater,
         .greaterOrEqual, .equal, .notEqual, .implies, .iff, .membership,
         .notMembership, .subsetEq, .setMinus, .range, .product,
-        .tlaDivide, .tlaRemainder: return false
+        .tlaDivide, .tlaRemainder, .singletonFunction: return false
     }
 }
 
@@ -711,6 +715,8 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
             return expressionUsesNull(action)
         case .trap:
             return false
+        case .lambda(_, let body):
+            return expressionUsesNull(body)
         }
     }
     if model.variables.contains(where: { expressionUsesNull($0.initial) }) { return true }
@@ -829,7 +835,7 @@ private func primed(
         case .quantified, .setBuilder, .functionConstructor, .functionSet,
              .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
              .unchanged, .always, .eventually, .leadsTo, .actionBox,
-             .actionDiamond, .fairness, .trap:
+             .actionDiamond, .fairness, .trap, .lambda:
             // TLA+ frontend constructs never reach a Swift step
             // predicate; leave them as written.
             return inner

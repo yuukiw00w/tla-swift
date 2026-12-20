@@ -110,6 +110,11 @@ struct AnalyzedOperator: Equatable, Sendable {
     /// For a step predicate, the before parameter's name: its
     /// expression reads `before.<variable>` identifiers.
     var beforeParameterName: String?
+    /// Operator parameters by name, with their arities, for a TLA+
+    /// definition like `Apply(f(_), a) == f(a)`. The argument is a
+    /// LAMBDA or an operator name, bound in the operator table for
+    /// the duration of the call, not evaluated to a value.
+    var operatorParameters: [String: Int] = [:]
 
     var signature: OperatorSignature {
         OperatorSignature(parameters: parameters, returnType: returnType)
@@ -1005,7 +1010,7 @@ private func rewritingBeforeAccesses(
             }), line: expression.line)
         case .identifier:
             return expression
-        case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+        case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda:
             return expression
         }
     }
@@ -1245,6 +1250,8 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
         collectNames(in: action, calls: &calls, identifiers: &identifiers)
     case .trap:
         break
+    case .lambda(_, let body):
+        collectNames(in: body, calls: &calls, identifiers: &identifiers)
     }
 }
 
@@ -2670,7 +2677,7 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
          .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap,
          .arrayLiteral, .setLiteral, .member, .call, .append, .tail,
          .arrayUpdate, .setInsert, .setRemove, .conditional, .functionCall,
-         .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+         .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda:
         throw TLAError.semantic(
             line: pattern.line,
             message: "switch patterns must be literals, enum cases, or constants"
@@ -2969,6 +2976,16 @@ func substituting(_ expression: Expr, assignments: [(name: String, value: Expr)]
         ), line: expression.line)
     case .trap:
         return expression
+    case .lambda(let parameters, let body):
+        return Expr(.lambda(
+            parameters: parameters,
+            body: substituting(
+                body,
+                assignments: assignments.filter {
+                    !parameters.contains($0.name)
+                }
+            )
+        ), line: expression.line)
     }
 }
 
@@ -3546,13 +3563,13 @@ func resolveEnumLiterals(
             )
         case .implies, .iff, .membership, .notMembership, .subsetEq,
              .union, .intersect, .setMinus, .range, .product, .concat,
-             .tlaDivide, .tlaRemainder:
+             .tlaDivide, .tlaRemainder, .singletonFunction, .functionMerge:
             return Expr(
                 .binary(binaryOperator, try resolve(left, nil), try resolve(right, nil)),
                 line: expression.line
             )
         }
-    case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+    case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda:
         return expression
     }
 }
@@ -3989,12 +4006,13 @@ func inferType(
         case .tlaDivide, .tlaRemainder:
             try require(.int, "\\div")
             return .int
-        case .union, .intersect, .setMinus, .range, .product, .concat:
+        case .union, .intersect, .setMinus, .range, .product, .concat,
+             .singletonFunction, .functionMerge:
             return leftType
         }
     case .unary(.domain, _), .unary(.subset, _), .unary(.unionSet, _):
         return nil
-    case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap:
+    case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda:
         return nil
     }
 }
@@ -4188,7 +4206,22 @@ func evaluate(
             throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
         }
         var callEnvironment = environment
+        var callOperators = operators
         for (parameter, argument) in zip(analyzedOperator.parameters, arguments) {
+            if let arity = analyzedOperator.operatorParameters[parameter.name] {
+                // An operator argument is bound, not evaluated: a
+                // LAMBDA becomes an operator over its parameters, an
+                // operator name aliases that operator. Captured names
+                // resolve in the call environment, which threads the
+                // enclosing locals through (a shadowing parameter of
+                // the callee with the captured name would win; SANY
+                // forbids most such rebinding).
+                callOperators[parameter.name] = try operatorArgument(
+                    argument.value, arity: arity, operators: operators,
+                    line: expression.line
+                )
+                continue
+            }
             callEnvironment[parameter.name] = normalized(
                 try evaluate(
                     argument.value, environment: environment,
@@ -4200,7 +4233,7 @@ func evaluate(
         return normalized(
             try evaluate(
                 analyzedOperator.expression, environment: callEnvironment,
-                operators: operators, depth: depth + 1
+                operators: callOperators, depth: depth + 1
             ),
             as: analyzedOperator.returnType
         )
@@ -4255,7 +4288,7 @@ func evaluate(
         ) {
             var inner = environment
             for (name, value) in binding { inner[name] = value }
-            let key = binding.count == 1
+            let key = binders.count == 1 && binders[0].tupleNames == nil
                 ? binding[0].value
                 : .array(binding.map(\.value))
             entries.append(DictionaryEntry(
@@ -4322,6 +4355,105 @@ func evaluate(
         }
         return result
     case .tlaIndex(let base, let key):
+        // Applying a function constructor at a point must not
+        // enumerate its domain: [x \in Nat |-> x + 1][41] is 42 in
+        // TLC, and the unapplied branches stay unevaluated.
+        switch base.kind {
+        case .functionConstructor(let binders, let body):
+            let keyValue = try evaluate(
+                key, environment: environment, operators: operators,
+                depth: depth
+            )
+            var inner = environment
+            if binders.count == 1, let tupleNames = binders[0].tupleNames {
+                guard case .array(let components) = keyValue,
+                      components.count == tupleNames.count else {
+                    throw TLAError.evaluation(
+                        message: "function applied to \(keyValue), "
+                            + "outside its tuple domain"
+                    )
+                }
+                for (name, component) in zip(tupleNames, components) {
+                    inner[name] = component
+                }
+                guard try isMember(
+                    keyValue, ofSetExpression: binders[0].domain,
+                    environment: environment, operators: operators,
+                    depth: depth
+                ) else {
+                    throw TLAError.evaluation(
+                        message: "function applied outside its domain "
+                            + "at \(keyValue)"
+                    )
+                }
+            } else if binders.count == 1 {
+                guard try isMember(
+                    keyValue, ofSetExpression: binders[0].domain,
+                    environment: environment, operators: operators,
+                    depth: depth
+                ) else {
+                    throw TLAError.evaluation(
+                        message: "function applied outside its domain "
+                            + "at \(keyValue)"
+                    )
+                }
+                inner[binders[0].name] = keyValue
+            } else {
+                guard case .array(let components) = keyValue,
+                      components.count == binders.count else {
+                    throw TLAError.evaluation(
+                        message: "function applied to \(keyValue), "
+                            + "outside its domain"
+                    )
+                }
+                for (binder, component) in zip(binders, components) {
+                    guard try isMember(
+                        component, ofSetExpression: binder.domain,
+                        environment: environment, operators: operators,
+                        depth: depth
+                    ) else {
+                        throw TLAError.evaluation(
+                            message: "function applied outside its "
+                                + "domain at \(keyValue)"
+                        )
+                    }
+                    inner[binder.name] = component
+                }
+            }
+            return try evaluate(
+                body, environment: inner, operators: operators, depth: depth
+            )
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            guard case .bool(let holds) = try evaluate(
+                condition, environment: environment, operators: operators,
+                depth: depth
+            ) else {
+                throw TLAError.evaluation(message: "IF condition is not Bool")
+            }
+            return try evaluate(
+                Expr(
+                    .tlaIndex(base: holds ? thenExpr : elseExpr, key: key),
+                    line: expression.line
+                ),
+                environment: environment, operators: operators, depth: depth
+            )
+        case .letIn(let bindings, let body):
+            return try evaluate(
+                Expr(
+                    .letIn(
+                        bindings: bindings,
+                        body: Expr(
+                            .tlaIndex(base: body, key: key),
+                            line: expression.line
+                        )
+                    ),
+                    line: expression.line
+                ),
+                environment: environment, operators: operators, depth: depth
+            )
+        default:
+            break
+        }
         let baseValue = try evaluate(
             base, environment: environment, operators: operators, depth: depth
         )
@@ -4334,14 +4466,18 @@ func evaluate(
             [binder], environment: environment, operators: operators, depth: depth
         ) {
             var inner = environment
-            inner[binder.name] = binding[0].value
+            for (name, value) in binding { inner[name] = value }
             let value = try evaluate(
                 body, environment: inner, operators: operators, depth: depth
             )
             guard case .bool(let holds) = value else {
                 throw TLAError.evaluation(message: "CHOOSE body did not evaluate to Bool")
             }
-            if holds { return binding[0].value }
+            if holds {
+                return binder.tupleNames == nil
+                    ? binding[0].value
+                    : .array(binding.map(\.value))
+            }
         }
         throw TLAError.evaluation(
             message: "CHOOSE has no witness in its domain (undefined in TLA+)"
@@ -4357,7 +4493,8 @@ func evaluate(
                 },
                 returnType: .int,
                 expression: binding.value,
-                line: expression.line
+                line: expression.line,
+                operatorParameters: binding.operatorParameters
             )
         }
         return try evaluate(
@@ -4375,6 +4512,11 @@ func evaluate(
         )
     case .trap(let message):
         throw TLAError.evaluation(message: message)
+    case .lambda:
+        throw TLAError.evaluation(
+            message: "a LAMBDA is not a value; pass it to an operator "
+                + "parameter or a higher-order builtin"
+        )
     case .unary(.domain, let inner):
         let value = try evaluate(
             inner, environment: environment, operators: operators, depth: depth
@@ -4455,58 +4597,45 @@ func evaluate(
     case .binary(.membership, let left, let right),
          .binary(.notMembership, let left, let right):
         let element = try evaluate(left, environment: environment, operators: operators, depth: depth)
-        // Nat / Int / STRING are infinite: membership is decided
-        // without enumerating them. Enumerating one (a quantifier
-        // domain, SUBSET, ...) is a clear error in setElements.
-        if case .identifier(let name) = right.kind,
-           ["Nat", "Int", "STRING"].contains(name),
-           environment[name] == nil, operators[name] == nil {
-            let member: Bool
-            switch (name, element) {
-            case ("Nat", .int(let value)): member = value >= 0
-            case ("Int", .int): member = true
-            case ("STRING", .string): member = true
-            default: member = false
-            }
-            return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
-        }
-        // Seq(S) is infinite: membership is decided elementwise.
-        if case .functionCall(let name, let arguments) = right.kind,
-           name == "Seq", arguments.count == 1,
-           operators[name] == nil {
-            let member: Bool
-            if case .array(let sequence) = element {
-                let elementDomain = try setElements(
-                    of: evaluate(
-                        arguments[0].value, environment: environment,
-                        operators: operators, depth: depth
-                    ),
-                    context: "Seq element set"
-                )
-                member = sequence.allSatisfy { item in
-                    elementDomain.contains { valuesEqual($0, item) }
-                }
-            } else {
-                member = false
-            }
-            return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
-        }
-        // Function sets, record sets, and SUBSET are decided
-        // elementwise too: enumerating [S -> T] to test one function
-        // is the TypeOK shape in every benchmark model, and the set
-        // is exponential in |S| while the check is linear.
-        if let member = try structuredSetMembership(
-            element: element, setExpression: right,
+        // Membership is decided without enumerating infinite or
+        // structured sets (Nat, Seq(S), [S -> T], {x \in Nat : P}).
+        let member = try isMember(
+            element, ofSetExpression: right,
             environment: environment, operators: operators, depth: depth
-        ) {
-            return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
-        }
-        let elements = try setElements(
-            of: evaluate(right, environment: environment, operators: operators, depth: depth),
-            context: "'\\in' right operand"
         )
-        let member = elements.contains { valuesEqual($0, element) }
         return .bool(expression.kind == .binary(.membership, left, right) ? member : !member)
+    case .binary(.subsetEq, let left, let right):
+        // A finite set can be tested against an infinite one
+        // ({-1, 1} \subseteq Int) without enumerating the right side.
+        if isInfiniteSetExpression(right, environment: environment, operators: operators) {
+            if isInfiniteSetExpression(left, environment: environment, operators: operators) {
+                return .bool(infiniteSubset(left, right))
+            }
+            let leftElements = try setElements(
+                of: evaluate(left, environment: environment, operators: operators, depth: depth),
+                context: "'\\subseteq' left operand"
+            )
+            for element in leftElements {
+                if try !isMember(
+                    element, ofSetExpression: right,
+                    environment: environment, operators: operators, depth: depth
+                ) {
+                    return .bool(false)
+                }
+            }
+            return .bool(true)
+        }
+        let leftElements = try setElements(
+            of: evaluate(left, environment: environment, operators: operators, depth: depth),
+            context: "'\\subseteq' left operand"
+        )
+        let rightElements = try setElements(
+            of: evaluate(right, environment: environment, operators: operators, depth: depth),
+            context: "'\\subseteq' right operand"
+        )
+        return .bool(leftElements.allSatisfy { element in
+            rightElements.contains { valuesEqual($0, element) }
+        })
     case .binary(let binaryOperator, let left, let right):
         let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth)
         let rightValue = try evaluate(right, environment: environment, operators: operators, depth: depth)
@@ -4574,12 +4703,30 @@ func evaluate(
                 throw TLAError.evaluation(message: "'<=>' requires Bool operands")
             }
             return .bool(leftBool == rightBool)
+        case .singletonFunction:
+            return .dictionary([
+                DictionaryEntry(key: leftValue, value: rightValue)
+            ])
+        case .functionMerge:
+            guard case .dictionary(let leftEntries) = leftValue,
+                  case .dictionary(let rightEntries) = rightValue else {
+                throw TLAError.evaluation(
+                    message: "'@@' requires two functions"
+                )
+            }
+            var merged = rightEntries
+            for entry in leftEntries {
+                if let index = merged.firstIndex(where: {
+                    valuesEqual($0.key, entry.key)
+                }) {
+                    merged[index] = entry
+                } else {
+                    merged.append(entry)
+                }
+            }
+            return .dictionary(merged)
         case .subsetEq:
-            let leftElements = try setElements(of: leftValue, context: "'\\subseteq' left operand")
-            let rightElements = try setElements(of: rightValue, context: "'\\subseteq' right operand")
-            return .bool(leftElements.allSatisfy { element in
-                rightElements.contains { valuesEqual($0, element) }
-            })
+            throw TLAError.evaluation(message: "unreachable")
         case .union:
             let leftElements = try setElements(of: leftValue, context: "'\\cup' left operand")
             let rightElements = try setElements(of: rightValue, context: "'\\cup' right operand")
@@ -4747,8 +4894,29 @@ func binderCombinations(
             ),
             context: "domain of binder '\(binder.name)'"
         )
-        combinations = combinations.flatMap { combination in
-            domain.map { combination + [(name: binder.name, value: $0)] }
+        if let tupleNames = binder.tupleNames {
+            var expanded: [[(name: String, value: Value)]] = []
+            for combination in combinations {
+                for element in domain {
+                    guard case .array(let components) = element,
+                          components.count == tupleNames.count else {
+                        throw TLAError.evaluation(
+                            message: "tuple binder '\(binder.name)' cannot "
+                                + "destructure \(element)"
+                        )
+                    }
+                    expanded.append(
+                        combination + zip(tupleNames, components).map {
+                            (name: $0.0, value: $0.1)
+                        }
+                    )
+                }
+            }
+            combinations = expanded
+        } else {
+            combinations = combinations.flatMap { combination in
+                domain.map { combination + [(name: binder.name, value: $0)] }
+            }
         }
         guard combinations.count <= 1_000_000 else {
             throw TLAError.evaluation(message: "binder domains are too large to enumerate")
@@ -4840,6 +5008,444 @@ private func applyingExcept(
     }
 }
 
+
+/// The operator an operator argument denotes: a LAMBDA over its
+/// parameters, or an existing operator named bare (`SelectSeq(s,
+/// IsEven)`). Anything else is an evaluation error, as in TLC, where
+/// an operator argument must be an operator.
+func operatorArgument(
+    _ argument: Expr,
+    arity: Int,
+    operators: [String: AnalyzedOperator],
+    line: Int
+) throws(TLAError) -> AnalyzedOperator {
+    switch argument.kind {
+    case .lambda(let parameters, let body):
+        guard parameters.count == arity else {
+            throw TLAError.evaluation(
+                message: "LAMBDA takes \(parameters.count) parameter(s), "
+                    + "the operator parameter takes \(arity)"
+            )
+        }
+        return AnalyzedOperator(
+            name: "LAMBDA", kind: .helper,
+            parameters: parameters.map {
+                AnalyzedParameter(label: nil, name: $0, type: .int, line: line)
+            },
+            returnType: .int, expression: body, line: line
+        )
+    case .identifier(let name):
+        guard let referenced = operators[name] else {
+            throw TLAError.evaluation(
+                message: "'\(name)' is not an operator that can be passed"
+            )
+        }
+        guard referenced.parameters.count == arity else {
+            throw TLAError.evaluation(
+                message: "'\(name)' takes \(referenced.parameters.count) "
+                    + "argument(s), the operator parameter takes \(arity)"
+            )
+        }
+        return referenced
+    default:
+        throw TLAError.evaluation(
+            message: "an operator argument must be a LAMBDA or an operator name"
+        )
+    }
+}
+
+/// The elements of a sequence value: an array, or a function whose
+/// domain is exactly 1..n (a sequence is such a function in TLA+).
+func sequenceElements(of value: Value) -> [Value]? {
+    switch value {
+    case .array(let elements):
+        return elements
+    case .dictionary(let entries):
+        var elements: [Value] = []
+        for position in 1...max(entries.count, 1) {
+            guard let entry = entries.first(where: {
+                valuesEqual($0.key, .int(position))
+            }) else {
+                return entries.isEmpty ? [] : nil
+            }
+            elements.append(entry.value)
+        }
+        return elements.count == entries.count ? elements : nil
+    default:
+        return nil
+    }
+}
+
+/// Whether a set expression denotes a set too large to enumerate:
+/// Nat / Int / STRING, Seq(S) for non-empty S, SUBSET S and function
+/// or record sets over such. Decided syntactically, as TLC decides
+/// membership in them without enumeration.
+func isInfiniteSetExpression(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator]
+) -> Bool {
+    switch expression.kind {
+    case .identifier(let name):
+        return ["Nat", "Int", "STRING"].contains(name)
+            && environment[name] == nil && operators[name] == nil
+    case .functionCall(let name, let arguments) where name == "Seq":
+        guard arguments.count == 1, operators[name] == nil else { return false }
+        if isInfiniteSetExpression(
+            arguments[0].value, environment: environment, operators: operators
+        ) {
+            return true
+        }
+        // Seq({}) is {<<>>}; Seq of anything non-empty is infinite.
+        if case .setLiteral(let elements) = arguments[0].value.kind {
+            return !elements.isEmpty
+        }
+        return true
+    case .unary(.subset, let inner):
+        return isInfiniteSetExpression(
+            inner, environment: environment, operators: operators
+        )
+    case .functionSet(let domain, let codomain):
+        return isInfiniteSetExpression(
+            domain, environment: environment, operators: operators
+        ) || isInfiniteSetExpression(
+            codomain, environment: environment, operators: operators
+        )
+    case .recordSet(let fields):
+        return fields.contains {
+            isInfiniteSetExpression(
+                $0.domain, environment: environment, operators: operators
+            )
+        }
+    default:
+        return false
+    }
+}
+
+/// Inclusion between two infinite set expressions, for the simple
+/// named cases (Nat \subseteq Int and friends). Anything else is
+/// reported as not included rather than guessed; the corpus cases
+/// that need more will say so.
+func infiniteSubset(_ left: Expr, _ right: Expr) -> Bool {
+    guard case .identifier(let leftName) = left.kind,
+          case .identifier(let rightName) = right.kind else {
+        return false
+    }
+    if leftName == rightName { return true }
+    return leftName == "Nat" && rightName == "Int"
+}
+
+/// Membership of a value in a set expression, deciding infinite and
+/// structured sets without enumerating them.
+func isMember(
+    _ element: Value,
+    ofSetExpression setExpression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int
+) throws(TLAError) -> Bool {
+    if case .identifier(let name) = setExpression.kind,
+       ["Nat", "Int", "STRING"].contains(name),
+       environment[name] == nil, operators[name] == nil {
+        switch (name, element) {
+        case ("Nat", .int(let value)): return value >= 0
+        case ("Int", .int): return true
+        case ("STRING", .string): return true
+        default: return false
+        }
+    }
+    if case .functionCall(let name, let arguments) = setExpression.kind,
+       name == "Seq", arguments.count == 1, operators[name] == nil {
+        if case .string = element {
+            throw TLAError.evaluation(
+                message: "a string is not a member of Seq(S) in TLC"
+            )
+        }
+        guard let sequence = sequenceElements(of: element) else {
+            return false
+        }
+        for item in sequence {
+            if try !isMember(
+                item, ofSetExpression: arguments[0].value,
+                environment: environment, operators: operators, depth: depth
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+    if case .binary(.product, let left, let right) = setExpression.kind {
+        guard case .array(let components) = element,
+              components.count == 2 else {
+            return false
+        }
+        guard try isMember(
+            components[0], ofSetExpression: left,
+            environment: environment, operators: operators, depth: depth
+        ) else {
+            return false
+        }
+        return try isMember(
+            components[1], ofSetExpression: right,
+            environment: environment, operators: operators, depth: depth
+        )
+    }
+    if case .setBuilder(let builderElement, let binders, let predicate)
+        = setExpression.kind, let predicate {
+        // {x \in S : P} and {<<a, b>> \in S : P}: membership binds
+        // the element and checks the domain and predicate, without
+        // enumerating S (which may be Nat \X Nat).
+        var inner = environment
+        let names = binders.flatMap(\.boundNames)
+        let components: [Value]
+        if binders.count == 1, binders[0].tupleNames == nil {
+            components = [element]
+        } else if case .array(let tuple) = element {
+            components = tuple
+        } else {
+            return false
+        }
+        guard components.count == names.count else { return false }
+        for (name, component) in zip(names, components) {
+            inner[name] = component
+        }
+        if binders.count == 1 {
+            guard try isMember(
+                element, ofSetExpression: binders[0].domain,
+                environment: environment, operators: operators, depth: depth
+            ) else {
+                return false
+            }
+        } else {
+            for (binder, component) in zip(binders, components) {
+                guard try isMember(
+                    component, ofSetExpression: binder.domain,
+                    environment: environment, operators: operators,
+                    depth: depth
+                ) else {
+                    return false
+                }
+            }
+        }
+        _ = builderElement
+        guard case .bool(let holds) = try evaluate(
+            predicate, environment: inner, operators: operators, depth: depth
+        ) else {
+            throw TLAError.evaluation(
+                message: "set-builder predicate did not evaluate to Bool"
+            )
+        }
+        return holds
+    }
+    if let member = try structuredSetMembership(
+        element: element, setExpression: setExpression,
+        environment: environment, operators: operators, depth: depth
+    ) {
+        return member
+    }
+    let elements = try setElements(
+        of: evaluate(
+            setExpression, environment: environment,
+            operators: operators, depth: depth
+        ),
+        context: "'\\in' right operand"
+    )
+    return elements.contains { valuesEqual($0, element) }
+}
+
+/// TLC's ToString for the values this checker produces: integers and
+/// booleans plainly, strings quoted, sequences as tuples, a function
+/// on 1..n as a tuple, a singleton function as `(a :> b)`, a record
+/// as `[a |-> 1]`, a set in canonical order. A set whose elements
+/// TLC cannot order (mixed types) prints as the empty string, as in
+/// TLC. Other functions print in constructor form over their domain.
+func tlaToString(_ value: Value) -> String {
+    switch value {
+    case .int(let int):
+        return String(int)
+    case .bool(let bool):
+        return bool ? "TRUE" : "FALSE"
+    case .string(let string):
+        var escaped = ""
+        for character in string {
+            if character == "\\" || character == "\"" {
+                escaped.append("\\")
+            }
+            escaped.append(character)
+        }
+        return "\"\(escaped)\""
+    case .enumeration(_, let caseName):
+        return caseName
+    case .modelValue(let name):
+        return name
+    case .optional(let wrapped):
+        return wrapped.map(tlaToString) ?? "Null"
+    case .array(let elements):
+        return "<<" + elements.map(tlaToString).joined(separator: ", ") + ">>"
+    case .set(let elements):
+        let kinds = Set(elements.map { element -> String in
+            switch element {
+            case .int: return "int"
+            case .bool: return "bool"
+            case .string: return "string"
+            case .array: return "tuple"
+            case .dictionary: return "function"
+            case .set: return "set"
+            case .enumeration: return "enum"
+            case .modelValue: return "model"
+            case .optional: return "optional"
+            }
+        })
+        guard kinds.count <= 1 else { return "" }
+        return "{" + elements.map(tlaToString).joined(separator: ", ") + "}"
+    case .dictionary(let entries):
+        if let sequence = sequenceElements(of: value), !entries.isEmpty {
+            return tlaToString(.array(sequence))
+        }
+        if entries.count == 1, let entry = entries.first,
+           !isRecordKey(entry.key) {
+            return "(\(tlaToString(entry.key)) :> \(tlaToString(entry.value)))"
+        }
+        if entries.allSatisfy({ isRecordKey($0.key) }) {
+            let body = entries.map { entry in
+                if case .string(let field) = entry.key {
+                    return "\(field) |-> \(tlaToString(entry.value))"
+                }
+                return ""
+            }.joined(separator: ", ")
+            return "[\(body)]"
+        }
+        let domain = entries.map { tlaToString($0.key) }
+            .joined(separator: ", ")
+        let body = entries.map { entry in
+            "[\(tlaToString(entry.key)) |-> \(tlaToString(entry.value))]"
+        }.joined(separator: " @@ ")
+        _ = domain
+        return body
+    }
+}
+
+private func isRecordKey(_ value: Value) -> Bool {
+    if case .string = value { return true }
+    return false
+}
+
+
+/// The cardinality of a structured set expression, computed from
+/// its parts: a record set with an empty field is empty even when
+/// another field is Nat, and [{1, 2} -> {3, 4, 5}] has 9 elements
+/// without enumerating the functions. Nil when the caller should
+/// enumerate the set value instead; throws for a set TLC would call
+/// infinite or not a set.
+func cardinalityOfSetExpression(
+    _ expression: Expr,
+    environment: [String: Value],
+    operators: [String: AnalyzedOperator],
+    depth: Int
+) throws(TLAError) -> Int? {
+    func count(of inner: Expr) throws(TLAError) -> Int {
+        if let structured = try cardinalityOfSetExpression(
+            inner, environment: environment, operators: operators,
+            depth: depth
+        ) {
+            return structured
+        }
+        return try setElements(
+            of: evaluate(
+                inner, environment: environment, operators: operators,
+                depth: depth
+            ),
+            context: "Cardinality operand"
+        ).count
+    }
+    switch expression.kind {
+    case .recordSet(let fields):
+        var product = 1
+        for field in fields {
+            if isInfiniteSetExpression(
+                field.domain, environment: environment, operators: operators
+            ) {
+                // An empty field elsewhere still makes the product
+                // zero; check the finite fields first.
+                continue
+            }
+            product *= try count(of: field.domain)
+            if product == 0 { return 0 }
+        }
+        for field in fields where isInfiniteSetExpression(
+            field.domain, environment: environment, operators: operators
+        ) {
+            throw TLAError.evaluation(
+                message: "Cardinality of an infinite record set"
+            )
+        }
+        return product
+    case .functionSet(let domain, let codomain):
+        let domainCount = isInfiniteSetExpression(
+            domain, environment: environment, operators: operators
+        ) ? nil : try count(of: domain)
+        if domainCount == 0 { return 1 }
+        guard let domainCount else {
+            throw TLAError.evaluation(
+                message: "Cardinality of an infinite function set"
+            )
+        }
+        if isInfiniteSetExpression(
+            codomain, environment: environment, operators: operators
+        ) {
+            throw TLAError.evaluation(
+                message: "Cardinality of an infinite function set"
+            )
+        }
+        let codomainCount = try count(of: codomain)
+        var result = 1
+        for _ in 0..<domainCount {
+            let multiplied = result.multipliedReportingOverflow(
+                by: codomainCount
+            )
+            guard !multiplied.overflow else {
+                throw TLAError.evaluation(
+                    message: "Cardinality is too large to represent"
+                )
+            }
+            result = multiplied.partialValue
+        }
+        return result
+    case .unary(.subset, let inner):
+        if isInfiniteSetExpression(
+            inner, environment: environment, operators: operators
+        ) {
+            throw TLAError.evaluation(
+                message: "Cardinality of SUBSET of an infinite set"
+            )
+        }
+        let innerCount = try count(of: inner)
+        guard innerCount < 63 else {
+            throw TLAError.evaluation(
+                message: "Cardinality is too large to represent"
+            )
+        }
+        return 1 << innerCount
+    case .identifier(let name)
+        where ["Nat", "Int", "STRING"].contains(name)
+            && environment[name] == nil && operators[name] == nil:
+        throw TLAError.evaluation(
+            message: "Cardinality of the infinite set \(name)"
+        )
+    case .functionCall(let name, _) where name == "Seq":
+        if isInfiniteSetExpression(
+            expression, environment: environment, operators: operators
+        ) {
+            throw TLAError.evaluation(
+                message: "Cardinality of an infinite Seq set"
+            )
+        }
+        return 1
+    default:
+        return nil
+    }
+}
+
 /// Standard-module operators the TLA+ frontend recognises:
 /// Sequences (`Len`, `Head`, `Tail`, `Append`, `SubSeq`, `SelectSeq`
 /// is higher-order and unsupported), FiniteSets (`Cardinality`,
@@ -4865,27 +5471,29 @@ private func evaluateBuiltin(
     }
     switch name {
     case "Len":
-        guard case .array(let elements) = try argument(0) else {
+        guard let elements = sequenceElements(of: try argument(0)) else {
             throw TLAError.evaluation(message: "Len of a non-sequence value")
         }
         return .int(elements.count)
     case "Head":
-        guard case .array(let elements) = try argument(0), let first = elements.first else {
+        guard let elements = sequenceElements(of: try argument(0)),
+              let first = elements.first else {
             throw TLAError.evaluation(message: "Head of an empty or non-sequence value")
         }
         return first
     case "Tail":
-        guard case .array(let elements) = try argument(0), !elements.isEmpty else {
+        guard let elements = sequenceElements(of: try argument(0)),
+              !elements.isEmpty else {
             throw TLAError.evaluation(message: "Tail of an empty or non-sequence value")
         }
         return .array(Array(elements.dropFirst()))
     case "Append":
-        guard case .array(let elements) = try argument(0) else {
+        guard let elements = sequenceElements(of: try argument(0)) else {
             throw TLAError.evaluation(message: "Append to a non-sequence value")
         }
         return .array(elements + [try argument(1)])
     case "SubSeq":
-        guard case .array(let elements) = try argument(0),
+        guard let elements = sequenceElements(of: try argument(0)),
               case .int(let from) = try argument(1),
               case .int(let to) = try argument(2) else {
             throw TLAError.evaluation(message: "SubSeq requires a sequence and two integers")
@@ -4895,10 +5503,126 @@ private func evaluateBuiltin(
         guard lower <= upper else { return .array([]) }
         return .array(Array(elements[(lower - 1)..<upper]))
     case "Cardinality":
+        guard arguments.count == 1 else {
+            throw TLAError.evaluation(message: "'Cardinality' takes 1 argument")
+        }
+        if let count = try cardinalityOfSetExpression(
+            arguments[0], environment: environment,
+            operators: operators, depth: depth
+        ) {
+            return .int(count)
+        }
         return .int(try setElements(of: argument(0), context: "Cardinality operand").count)
     case "IsFiniteSet":
+        guard arguments.count == 1 else {
+            throw TLAError.evaluation(message: "'IsFiniteSet' takes 1 argument")
+        }
+        if isInfiniteSetExpression(
+            arguments[0], environment: environment, operators: operators
+        ) {
+            return .bool(false)
+        }
+        // Finite by the syntactic check above (Seq({}) is {<<>>});
+        // evaluating Seq itself is not a value.
+        switch arguments[0].kind {
+        case .unary(.subset, _), .functionSet, .recordSet:
+            return .bool(true)
+        case .functionCall(let name, _) where name == "Seq":
+            return .bool(true)
+        default:
+            break
+        }
         _ = try setElements(of: argument(0), context: "IsFiniteSet operand")
         return .bool(true)
+    case "SelectSeq":
+        guard arguments.count == 2,
+              let sequence = sequenceElements(of: try argument(0)) else {
+            throw TLAError.evaluation(
+                message: "SelectSeq requires a sequence and a predicate"
+            )
+        }
+        let predicate = try operatorArgument(
+            arguments[1], arity: 1, operators: operators, line: 0
+        )
+        var selected: [Value] = []
+        for element in sequence {
+            var inner = environment
+            inner[predicate.parameters[0].name] = element
+            var innerOperators = operators
+            innerOperators[predicate.name] = predicate
+            guard case .bool(let holds) = try evaluate(
+                predicate.expression, environment: inner,
+                operators: innerOperators, depth: depth + 1
+            ) else {
+                throw TLAError.evaluation(
+                    message: "SelectSeq predicate did not evaluate to Bool"
+                )
+            }
+            if holds { selected.append(element) }
+        }
+        return .array(selected)
+    case "SortSeq":
+        guard arguments.count == 2,
+              let sequence = sequenceElements(of: try argument(0)) else {
+            throw TLAError.evaluation(
+                message: "SortSeq requires a sequence and a comparison"
+            )
+        }
+        let comparison = try operatorArgument(
+            arguments[1], arity: 2, operators: operators, line: 0
+        )
+        func precedes(_ left: Value, _ right: Value) throws(TLAError) -> Bool {
+            var inner = environment
+            inner[comparison.parameters[0].name] = left
+            inner[comparison.parameters[1].name] = right
+            var innerOperators = operators
+            innerOperators[comparison.name] = comparison
+            guard case .bool(let holds) = try evaluate(
+                comparison.expression, environment: inner,
+                operators: innerOperators, depth: depth + 1
+            ) else {
+                throw TLAError.evaluation(
+                    message: "SortSeq comparison did not evaluate to Bool"
+                )
+            }
+            return holds
+        }
+        // Insertion sort: the comparison may throw, which Swift's
+        // sorted(by:) cannot propagate.
+        var sorted: [Value] = []
+        for element in sequence {
+            var index = sorted.count
+            while index > 0, try precedes(element, sorted[index - 1]) {
+                index -= 1
+            }
+            sorted.insert(element, at: index)
+        }
+        return .array(sorted)
+    case "ToString":
+        return .string(tlaToString(try argument(0)))
+    case "Permutations":
+        let elements = try setElements(
+            of: argument(0), context: "Permutations operand"
+        )
+        guard elements.count <= 8 else {
+            throw TLAError.evaluation(
+                message: "Permutations of \(elements.count) elements "
+                    + "is too large to enumerate"
+            )
+        }
+        func permutations(_ rest: [Value]) -> [[Value]] {
+            guard let first = rest.first else { return [[]] }
+            return permutations(Array(rest.dropFirst())).flatMap { tail in
+                (0...tail.count).map { index in
+                    var result = tail
+                    result.insert(first, at: index)
+                    return result
+                }
+            }
+        }
+        return .set(canonicalSetElements(
+            permutations(elements).map(Value.array)
+        ))
     case "PrintT":
         _ = try argument(0)
         return .bool(true)

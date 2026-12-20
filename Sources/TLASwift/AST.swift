@@ -158,6 +158,9 @@ enum BinaryOperator: Equatable, Sendable {
     case union, intersect, setMinus
     case range, product, concat
     case tlaDivide, tlaRemainder
+    /// TLC.tla function operators: `a :> b` is the singleton
+    /// function, `f @@ g` is f overriding g.
+    case singletonFunction, functionMerge
 
     var precedence: Int {
         switch self {
@@ -172,6 +175,8 @@ enum BinaryOperator: Equatable, Sendable {
             return 5
         case .multiply, .divide, .remainder, .tlaDivide, .tlaRemainder:
             return 6
+        case .singletonFunction, .functionMerge:
+            return 5
         }
     }
 
@@ -205,6 +210,8 @@ enum BinaryOperator: Equatable, Sendable {
         case .concat: return "\\o"
         case .tlaDivide: return "\\div"
         case .tlaRemainder: return "%"
+        case .singletonFunction: return ":>"
+        case .functionMerge: return "@@"
         }
     }
 }
@@ -314,6 +321,11 @@ struct Expr: Equatable, Sendable {
         /// An evaluation trap with a message: a CASE with no matching
         /// arm, a CHOOSE with no witness.
         case trap(String)
+        /// `LAMBDA x, y : body`, passed to an operator parameter
+        /// (`Apply(f(_), a) == f(a)`) or a higher-order builtin
+        /// (`SelectSeq(s, LAMBDA e : ...)`). It is not a value: it
+        /// only appears as an argument, where the callee binds it.
+        case lambda(parameters: [String], body: Expr)
     }
 
     let kind: Kind
@@ -335,6 +347,11 @@ struct CallArgument: Equatable, Sendable {
 struct TLABinder: Equatable, Sendable {
     let name: String
     let domain: Expr
+    /// `<<a, b>> \in S`: the component names, when the binder
+    /// destructures a tuple. `name` is then a display spelling.
+    var tupleNames: [String]? = nil
+
+    var boundNames: [String] { tupleNames ?? [name] }
 }
 
 struct TLARecordField: Equatable, Sendable {
@@ -356,6 +373,9 @@ struct TLALetBinding: Equatable, Sendable {
     let name: String
     let parameters: [String]
     let value: Expr
+    /// Operator parameters by name, with their arities:
+    /// `LET Apply(f(_)) == ... IN ...`.
+    var operatorParameters: [String: Int] = [:]
 }
 
 struct DictionaryLiteralEntry: Equatable, Sendable {

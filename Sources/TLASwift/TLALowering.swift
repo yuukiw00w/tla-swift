@@ -111,6 +111,8 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "Len": 1...1, "Head": 1...1, "Tail": 1...1, "Append": 2...2,
     "SubSeq": 3...3, "Cardinality": 1...1, "IsFiniteSet": 1...1,
     "PrintT": 1...1, "Assert": 2...2, "Seq": 1...1,
+    "SelectSeq": 2...2, "SortSeq": 2...2, "ToString": 1...1,
+    "Permutations": 1...1,
 ]
 
 private let tlaBuiltinIdentifiers: Set<String> = ["Nat", "Int", "STRING"]
@@ -201,7 +203,10 @@ private struct TLALowering {
         for definition in module.definitions {
             try validate(
                 definition.body,
-                bound: Set(definition.parameters)
+                bound: Set(definition.parameters).subtracting(
+                    definition.operatorParameters.keys
+                ),
+                boundOperators: definition.operatorParameters
             )
         }
         for assumption in module.assumptions {
@@ -334,7 +339,8 @@ private struct TLALowering {
                         )
                     },
                     returnType: .int, expression: definition.body,
-                    line: definition.line
+                    line: definition.line,
+                    operatorParameters: definition.operatorParameters
                 ))
             }
         }
@@ -390,7 +396,8 @@ private struct TLALowering {
                     )
                 },
                 returnType: .int, expression: definition.body,
-                line: definition.line
+                line: definition.line,
+                operatorParameters: definition.operatorParameters
             ))
         })
     }
@@ -470,10 +477,32 @@ private struct TLALowering {
 
     // MARK: Scope validation
 
-    func validate(_ expression: Expr, bound: Set<String>) throws(TLAError) {
+    func validate(
+        _ expression: Expr, bound: Set<String>,
+        boundOperators: [String: Int] = [:]
+    ) throws(TLAError) {
+        func checkRebinding(
+            _ names: [String], line: Int
+        ) throws(TLAError) {
+            // SANY rejects rebinding an enclosing name; silently
+            // shadowing it would miscompile the inner body.
+            var seen: Set<String> = []
+            for name in names {
+                guard seen.insert(name).inserted,
+                      !bound.contains(name),
+                      boundOperators[name] == nil else {
+                    throw semanticError(
+                        "'\(name)' is already bound in an enclosing "
+                            + "scope; TLA+ does not allow rebinding it",
+                        line: line
+                    )
+                }
+            }
+        }
         switch expression.kind {
         case .identifier(let name):
-            guard bound.contains(name) || variableNames.contains(name)
+            guard bound.contains(name) || boundOperators[name] != nil
+                || variableNames.contains(name)
                 || module.constants.contains(name)
                 || definitions[name] != nil
                 || tlaBuiltinIdentifiers.contains(name)
@@ -483,7 +512,15 @@ private struct TLALowering {
                 )
             }
         case .functionCall(let name, let arguments):
-            if let definition = definitions[name] {
+            if let arity = boundOperators[name] {
+                guard arity == arguments.count else {
+                    throw semanticError(
+                        "'\(name)' takes \(arity) argument(s), "
+                            + "found \(arguments.count)",
+                        line: expression.line
+                    )
+                }
+            } else if let definition = definitions[name] {
                 guard definition.parameters.count == arguments.count else {
                     throw semanticError(
                         "'\(name)' takes \(definition.parameters.count) "
@@ -511,45 +548,97 @@ private struct TLALowering {
                 )
             }
             for argument in arguments {
-                try validate(argument.value, bound: bound)
+                try validate(
+                    argument.value, bound: bound,
+                    boundOperators: boundOperators
+                )
             }
         case .quantified(_, let binders, let body),
              .functionConstructor(let binders, let body):
+            try checkRebinding(
+                binders.flatMap(\.boundNames), line: expression.line
+            )
+            var inner = bound
             for binder in binders {
-                try validate(binder.domain, bound: bound)
+                try validate(
+                    binder.domain, bound: inner,
+                    boundOperators: boundOperators
+                )
+                inner.formUnion(binder.boundNames)
             }
-            try validate(body, bound: bound.union(binders.map(\.name)))
+            try validate(
+                body, bound: inner, boundOperators: boundOperators
+            )
         case .setBuilder(let element, let binders, let predicate):
+            try checkRebinding(
+                binders.flatMap(\.boundNames), line: expression.line
+            )
+            var inner = bound
             for binder in binders {
-                try validate(binder.domain, bound: bound)
+                try validate(
+                    binder.domain, bound: inner,
+                    boundOperators: boundOperators
+                )
+                inner.formUnion(binder.boundNames)
             }
-            let inner = bound.union(binders.map(\.name))
-            try validate(element, bound: inner)
-            if let predicate { try validate(predicate, bound: inner) }
+            try validate(
+                element, bound: inner, boundOperators: boundOperators
+            )
+            if let predicate {
+                try validate(
+                    predicate, bound: inner,
+                    boundOperators: boundOperators
+                )
+            }
         case .choose(let binder, let body):
-            try validate(binder.domain, bound: bound)
-            try validate(body, bound: bound.union([binder.name]))
+            try checkRebinding(binder.boundNames, line: expression.line)
+            try validate(
+                binder.domain, bound: bound,
+                boundOperators: boundOperators
+            )
+            try validate(
+                body, bound: bound.union(binder.boundNames),
+                boundOperators: boundOperators
+            )
+        case .lambda(let parameters, let body):
+            try checkRebinding(parameters, line: expression.line)
+            try validate(
+                body, bound: bound.union(parameters),
+                boundOperators: boundOperators
+            )
         case .letIn(let bindings, let body):
+            try checkRebinding(bindings.map(\.name), line: expression.line)
             let names = bound.union(bindings.map(\.name))
             for binding in bindings {
                 try validate(
-                    binding.value, bound: names.union(binding.parameters)
+                    binding.value,
+                    bound: names.union(binding.parameters).subtracting(
+                        binding.operatorParameters.keys
+                    ),
+                    boundOperators: boundOperators.merging(
+                        binding.operatorParameters
+                    ) { _, new in new }
                 )
             }
-            try validate(body, bound: names)
+            try validate(body, bound: names, boundOperators: boundOperators)
         case .except(let base, let updates):
-            try validate(base, bound: bound)
+            try validate(base, bound: bound, boundOperators: boundOperators)
             for update in updates {
                 for component in update.path {
                     if case .key(let key) = component {
                         try validate(key, bound: bound)
                     }
                 }
-                try validate(update.value, bound: bound.union(["@"]))
+                try validate(
+                    update.value, bound: bound.union(["@"]),
+                    boundOperators: boundOperators
+                )
             }
         default:
             for child in children(of: expression) {
-                try validate(child, bound: bound)
+                try validate(
+                    child, bound: bound, boundOperators: boundOperators
+                )
             }
         }
     }
@@ -610,6 +699,8 @@ private struct TLALowering {
             return [body, subscriptExpression]
         case .fairness(_, let subscriptExpression, let action):
             return [subscriptExpression, action]
+        case .lambda(_, let body):
+            return [body]
         }
     }
 
