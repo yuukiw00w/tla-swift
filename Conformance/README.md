@@ -497,3 +497,38 @@ left-to-right evaluation order; deliberately not reproduced),
 expressions/choose 4 (string/model-value intern order),
 expressions/functions 4 (lazy function edges).
 
+
+## Real TLC / SANY verification
+
+`verify_with_tlc.py` checks the generated TLA+ against the official
+tools. The jar is not committed; fetch it and a JRE, then run:
+
+```shell
+curl -LO https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+# any Java 11+ runtime works, e.g. a Temurin JRE tarball from adoptium.net
+swift build
+JAVA=/path/to/java TLA2TOOLS_JAR=$PWD/tla2tools.jar \
+    python3 Conformance/verify_with_tlc.py
+```
+
+For each Swift model in `Examples/` (the DSL/macro examples are
+library code whose output is byte-identical to a source example),
+the script captures the generated module, derives a `.cfg` from it
+(`SPECIFICATION Spec`, invariant/property/view/symmetry/constraint
+entries from the definitions and codegen's `\* KIND name` comments,
+model-value constants assigned to themselves, `CHECK_DEADLOCK
+FALSE` matching this checker's default), parses it with SANY, and
+model-checks it with TLC. Verdicts must agree; distinct-state
+counts must agree whenever both checkers exhaust the space. The
+hand-written `Examples/TwoPhaseCommit.tla` is checked the same way
+under its own `.cfg`; `VERIFY_BENCHMARKS=1` adds the three
+benchmark specs above (point `TLA_BIN` at a release build — the
+two large specs take minutes in a debug build).
+
+Result (tla2tools v1.8.0, Temurin JRE 21): 24/24 models agree.
+TLC on the benchmark specs reports 44,044 / 282,251 / 128,889
+distinct states, exactly this checker's counts. The run found two
+defects, both fixed: `@symmetric` cases printed as strings, which
+TLC rejects in a `SYMMETRY` set (they are model-value constants
+now), and `Examples/TwoPhaseCommit.cfg` missing
+`CHECK_DEADLOCK FALSE`.

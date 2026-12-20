@@ -1050,3 +1050,31 @@ then implement smallest-first:
 - [x] Verify on Linux (447 tests green); corpus 900 batch
       unchanged at 893/900 (99.2%); macOS pending (Mac
       unreachable; slices 20-26 await macOS verification)
+
+## Twenty-seventh slice: real TLC / SANY verification
+
+- [x] Fetched official tla2tools v1.8.0 + Temurin JRE 21 (not
+      committed; fetch steps in Conformance/README.md)
+- [x] `Conformance/verify_with_tlc.py`: every Examples Swift model
+      (23; DSL/macro examples are byte-identical library code)
+      compiled, SANY-parsed, TLC-checked under a derived `.cfg`;
+      verdicts compared always, distinct-state counts when both
+      exhaust; hand-written TwoPhaseCommit under its own `.cfg`;
+      benchmark specs opt-in via `VERIFY_BENCHMARKS=1`
+- [x] Finding 1: TLC rejects a `SYMMETRY` set over strings
+      ("Symmetry function must have model values as domain and
+      range"). `@symmetric` cases now print as model-value
+      `CONSTANTS` (domains, literals, `Permutations({...})`);
+      dictionaries over a symmetric enum print in CASE-function
+      form (a record field is a string); a case name colliding
+      with a declaration is a semantic error (Slice27Tests, 5)
+- [x] Finding 2: `Examples/TwoPhaseCommit.cfg` lacked
+      `CHECK_DEADLOCK FALSE`; TLC's default deadlock check flagged
+      the terminal committed/aborted states this checker's
+      default-off setting did not
+- [x] Result: 24/24 models agree with SANY/TLC; TLC benchmark
+      distinct counts 44,044 / 282,251 / 128,889 match this
+      checker exactly
+- [x] Verify on Linux (452 tests green); corpus 900 batch
+      unchanged at 893/900 (99.2%); macOS pending (Mac
+      unreachable; slices 20-27 await macOS verification)

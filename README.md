@@ -179,9 +179,12 @@ func finishes() -> Bool { status == .done }
   interchangeable (TLC's `SYMMETRY`): states equal up to a
   permutation of the cases merge, so `Examples/symmetric-users.swift`
   explores 4 states (one per cardinality) instead of 8 subsets.
-  The generated module prints `<Enum>Symmetry ==
-  Permutations({"u1", ...})` with a `\* SYMMETRY <Enum>Symmetry`
-  comment; a real `.cfg` would say `SYMMETRY <Enum>Symmetry`.
+  The generated module declares the cases as model-value
+  `CONSTANTS` (a TLC `SYMMETRY` set must permute model values,
+  not strings) and prints `<Enum>Symmetry ==
+  Permutations({u1, ...})` with a `\* SYMMETRY <Enum>Symmetry`
+  comment; a real `.cfg` assigns each constant to itself and
+  says `SYMMETRY <Enum>Symmetry`.
 - `@refines <path> [Spec]` on a mapping function returning a
   `[String: Any]` dictionary literal keyed by the abstract
   variables declares refinement of an abstract contract (a

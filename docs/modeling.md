@@ -920,7 +920,9 @@ exactly as in TLC:
   so the product group is the symmetry group). Misplaced or
   duplicate tags are semantic errors. Generated TLA+ prints the
   view definition with a `\* VIEW name` comment and, per symmetric
-  enum, `<Enum>Symmetry == Permutations({"u1", ...})` with a
+  enum, `<Enum>Symmetry == Permutations({u1, ...})` over
+  model-value `CONSTANTS` (slice 27: real TLC rejects a
+  `SYMMETRY` set over strings) with a
   `\* SYMMETRY <Enum>Symmetry` comment; the TLA+ frontend honours
   those comments only when no `.cfg` is present (with a `.cfg`,
   the cfg is authoritative, as in TLC).
@@ -1348,3 +1350,21 @@ error rather than a silent approximation. The abstract `.swift`
 check runs at the concrete `maxStates` bound. Generated
 refinement modules have not been run through real TLC/SANY (the
 same standing caveat as all generated TLA+).
+
+## Real TLC / SANY verification (twenty-seventh slice)
+
+Generated TLA+ is verified against the official tools
+(`Conformance/verify_with_tlc.py`): every source-frontend example
+module is parsed by SANY and model-checked by TLC under a `.cfg`
+derived from the generated module, and TLC's verdict (and distinct
+state count, when both exhaust) is compared with this checker.
+24/24 models agree, including the hand-written two-phase commit;
+the three benchmark specs' TLC distinct counts (44,044 / 282,251 /
+128,889) match this checker's exactly. Two findings were fixed:
+a `@symmetric` enum's cases now print as model-value `CONSTANTS`
+(TLC rejects a `SYMMETRY` set over strings; dictionaries over a
+symmetric enum print in CASE-function form, and a case name
+colliding with a declaration is a semantic error), and
+`Examples/TwoPhaseCommit.cfg` gained `CHECK_DEADLOCK FALSE` (the
+committed/aborted states have no successor; TLC's default deadlock
+check flagged what this checker's default-off setting did not).
