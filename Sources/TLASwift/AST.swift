@@ -145,7 +145,7 @@ indirect enum ValueType: Equatable, Sendable {
 }
 
 enum BinaryOperator: Equatable, Sendable {
-    case add, subtract, multiply
+    case add, subtract, multiply, divide, remainder
     case less, lessOrEqual, greater, greaterOrEqual
     case equal, notEqual
     case and, or
@@ -157,7 +157,7 @@ enum BinaryOperator: Equatable, Sendable {
         case .equal, .notEqual: return 3
         case .less, .lessOrEqual, .greater, .greaterOrEqual: return 4
         case .add, .subtract: return 5
-        case .multiply: return 6
+        case .multiply, .divide, .remainder: return 6
         }
     }
 
@@ -166,6 +166,10 @@ enum BinaryOperator: Equatable, Sendable {
         case .add: return "+"
         case .subtract: return "-"
         case .multiply: return "*"
+        // Printed with a floor correction in Codegen, never bare:
+        // Swift truncates toward zero, TLA+ `\div` and `%` floor.
+        case .divide: return "\\div"
+        case .remainder: return "%"
         case .less: return "<"
         case .lessOrEqual: return "<="
         case .greater: return ">"
@@ -308,6 +312,18 @@ indirect enum TypeAnnotation: Equatable, Sendable {
     case optional(TypeAnnotation)
     case array(element: TypeAnnotation)
     case set(element: TypeAnnotation)
+    /// `(count: Int, balance: Int)`: only the `before` parameter of an
+    /// `@always` / `@actionConstraint` predicate, naming the state
+    /// variables read from before the step, as tla-ts's
+    /// `(before: { count: number })`. Anywhere else it is a semantic
+    /// error.
+    case tuple([TupleField])
+}
+
+struct TupleField: Equatable, Sendable {
+    let label: String
+    let annotation: TypeAnnotation
+    let line: Int
 }
 
 /// A tag in a doc comment above a declaration, mirroring a tla-ts

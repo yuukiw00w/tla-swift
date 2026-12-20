@@ -90,13 +90,13 @@ struct Parser {
 
     private static let supportedTags: Set<String> = [
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
-        "fair", "strongFair", "constraint",
+        "fair", "strongFair", "constraint", "always", "actionConstraint",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
     /// gives a precise error instead of "unknown".
     private static let unsupportedTags: Set<String> = [
-        "always", "actionConstraint", "view", "symmetric", "refines",
+        "view", "symmetric", "refines",
     ]
 
     private static func tags(
@@ -143,7 +143,8 @@ struct Parser {
                         line: tagLine,
                         message: "unknown tag '@\(name)'; supported tags are "
                             + "@eventually, @alwaysEventually, @eventuallyAlways, "
-                            + "@leadsTo, @fair, @strongFair, and @constraint"
+                            + "@leadsTo, @fair, @strongFair, @constraint, "
+                            + "@always, and @actionConstraint"
                     )
                 }
                 if name == "leadsTo" {
@@ -449,10 +450,39 @@ struct Parser {
     }
 
     /// `Int`, `Account`, `Int?`, `[Account: Int]`, `[Int]`,
-    /// `Set<Account>`, `Optional<Int>`.
+    /// `Set<Account>`, `Optional<Int>`, and the labelled tuple
+    /// `(count: Int, balance: Int)` of a step predicate's `before`
+    /// parameter (analysis restricts it to that position).
     private mutating func parseType() throws(TLAError) -> TypeAnnotation {
         let base: TypeAnnotation
-        if isSymbol("[") {
+        if isSymbol("(") {
+            index += 1
+            var fields: [TupleField] = []
+            while !isSymbol(")"), current.kind != .endOfFile {
+                let (label, fieldLine) = try expectIdentifier(
+                    what: "a tuple field label, e.g. '(count: Int)'"
+                )
+                try expectSymbol(":")
+                let annotation = try parseType()
+                fields.append(TupleField(
+                    label: label, annotation: annotation, line: fieldLine
+                ))
+                if isSymbol(",") {
+                    index += 1
+                } else {
+                    break
+                }
+            }
+            try expectSymbol(")")
+            guard !fields.isEmpty else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "an empty tuple type names no state variables; "
+                        + "write the variables read, e.g. '(count: Int)'"
+                )
+            }
+            base = .tuple(fields)
+        } else if isSymbol("[") {
             index += 1
             let first = try parseType()
             if isSymbol(":") {
@@ -870,7 +900,7 @@ struct Parser {
         }
         if isKeyword("self"), isSymbol(".", at: 1),
            case .identifier = peek(2).kind,
-           isSymbol("=", at: 3) || isSymbol("+=", at: 3) || isSymbol("-=", at: 3)
+           isAssignmentOperator(at: 3)
                || isSymbol("[", at: 3) {
             index += 2 // self.
         }
@@ -888,23 +918,22 @@ struct Parser {
             index += 1 // assignment operator
             let value = try parseExpression()
             let assigned: Expr
-            switch operatorSymbol {
-            case "+=", "-=":
+            if let compound = Self.compoundOperator(operatorSymbol) {
                 assigned = Expr(
                     .binary(
-                        operatorSymbol == "+=" ? .add : .subtract,
+                        compound,
                         Expr(.index(base: Expr(.identifier(name), line: line), key: key), line: line),
                         value
                     ),
                     line: line
                 )
-            default:
+            } else {
                 assigned = value
             }
             return Stmt(.assignIndex(name: name, key: key, value: assigned), line: line)
         }
         if case .identifier(let name) = current.kind,
-           isSymbol("=", at: 1) || isSymbol("+=", at: 1) || isSymbol("-=", at: 1) {
+           isAssignmentOperator(at: 1) {
             let operatorSymbol: String
             if case .symbol(let symbol) = peek(1).kind {
                 operatorSymbol = symbol
@@ -914,18 +943,12 @@ struct Parser {
             index += 2
             let value = try parseExpression()
             let assigned: Expr
-            switch operatorSymbol {
-            case "+=":
+            if let compound = Self.compoundOperator(operatorSymbol) {
                 assigned = Expr(
-                    .binary(.add, Expr(.identifier(name), line: line), value),
+                    .binary(compound, Expr(.identifier(name), line: line), value),
                     line: line
                 )
-            case "-=":
-                assigned = Expr(
-                    .binary(.subtract, Expr(.identifier(name), line: line), value),
-                    line: line
-                )
-            default:
+            } else {
                 assigned = value
             }
             return Stmt(.assign(name: name, value: assigned), line: line)
@@ -934,7 +957,24 @@ struct Parser {
         return Stmt(.expression(expression), line: line)
     }
 
-    /// If the statement is `name[key] = ...` (or `+=` / `-=`), the offset
+    private func isAssignmentOperator(at offset: Int) -> Bool {
+        guard case .symbol(let symbol) = peek(offset).kind else { return false }
+        return symbol == "=" || Self.compoundOperator(symbol) != nil
+    }
+
+    /// `+=` -> `.add`, and so on; nil for plain `=`.
+    private static func compoundOperator(_ symbol: String) -> BinaryOperator? {
+        switch symbol {
+        case "+=": return .add
+        case "-=": return .subtract
+        case "*=": return .multiply
+        case "/=": return .divide
+        case "%=": return .remainder
+        default: return nil
+        }
+    }
+
+    /// If the statement is `name[key] = ...` (or a compound `+=` etc.), the offset
     /// of the assignment operator token; nil otherwise. Scans to the
     /// matching `]` so a subscript read is not mistaken for a write.
     private func subscriptAssignmentOperatorOffset() -> Int? {
@@ -948,8 +988,8 @@ struct Parser {
                 depth -= 1
                 if depth == 0 {
                     let next = peek(offset + 1)
-                    if next.kind == .symbol("=") || next.kind == .symbol("+=")
-                        || next.kind == .symbol("-=") {
+                    if case .symbol(let symbol) = next.kind,
+                       Self.compoundOperator(symbol) != nil || symbol == "=" {
                         return offset + 1
                     }
                     return nil
@@ -1057,6 +1097,8 @@ struct Parser {
         case "+": return .add
         case "-": return .subtract
         case "*": return .multiply
+        case "/": return .divide
+        case "%": return .remainder
         case "<": return .less
         case "<=": return .lessOrEqual
         case ">": return .greater

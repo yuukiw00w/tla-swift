@@ -218,3 +218,25 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(violation.property == "staysGreen")
     #expect(violation.loopAction == "toggle")
 }
+
+@Test func neverDecreasesExampleViolatesAtReset() throws {
+    let source = try exampleSource("never-decreases.swift")
+    let tla = try compile(source: source, moduleName: "NeverDecreases")
+    #expect(tla.contains("neverDecreases == [][count' >= count]_vars"))
+    let result = try check(source: source, moduleName: "NeverDecreases", maxStates: 100)
+    guard case .actionViolated(let violation) = result else {
+        Issue.record("expected action violation, got \(result)")
+        return
+    }
+    #expect(violation.property == "neverDecreases")
+    #expect(violation.actions.last == "reset")
+}
+
+@Test func smallStepExampleExhaustsInSixStates() throws {
+    let source = try exampleSource("small-step.swift")
+    let tla = try compile(source: source, moduleName: "SmallStep")
+    #expect(tla.contains("smallStep == count' - count <= 1"))
+    #expect(tla.contains("\\* ACTION_CONSTRAINT smallStep"))
+    let result = try check(source: source, moduleName: "SmallStep", maxStates: 100)
+    #expect(result == .noViolationExhausted(exploredStates: 6))
+}

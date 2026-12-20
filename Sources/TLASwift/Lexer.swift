@@ -161,6 +161,26 @@ struct Lexer {
                 digits.append(inner)
                 index += 1
             }
+            // `1.5` / `1e3`: floating point is not supported yet
+            // (tla-ts's number is bounded integers; Reals are a later
+            // decision), and lexing it as `1` `.` `5` would give a
+            // misleading parse error.
+            if current == ".", peek(1)?.isNumber == true {
+                throw TLAError.parse(
+                    line: tokenLine,
+                    message: "floating-point literals are not supported yet; "
+                        + "model numbers are Int"
+                )
+            }
+            if let marker = current, marker == "e" || marker == "E",
+               peek(1)?.isNumber == true
+                || ((peek(1) == "+" || peek(1) == "-") && peek(2)?.isNumber == true) {
+                throw TLAError.parse(
+                    line: tokenLine,
+                    message: "floating-point literals are not supported yet; "
+                        + "model numbers are Int"
+                )
+            }
             guard let value = Int(digits) else {
                 throw TLAError.parse(line: tokenLine, message: "integer literal is too large: \(digits)")
             }
@@ -175,12 +195,14 @@ struct Lexer {
             return Token(kind: .symbol(threeCharacters), line: tokenLine)
         }
         let twoCharacters = String([character, peek(1) ?? " "])
-        let twoCharacterSymbols = ["+=", "-=", "==", "!=", "<=", ">=", "&&", "||", "->", "??"]
+        let twoCharacterSymbols = [
+            "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "->", "??",
+        ]
         if twoCharacterSymbols.contains(twoCharacters) {
             index += 2
             return Token(kind: .symbol(twoCharacters), line: tokenLine)
         }
-        if "(){}[]?=<>!+-*:;,.".contains(character) {
+        if "(){}[]?=<>!+-*/%:;,.".contains(character) {
             index += 1
             return Token(kind: .symbol(String(character)), line: tokenLine)
         }

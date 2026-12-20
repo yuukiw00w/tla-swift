@@ -118,6 +118,35 @@ func runCheck(
         return (true, nil)
     }
 
+    /// Whether a step predicate (`@always` / `@actionConstraint`)
+    /// holds on a transition. Plain names read the after state;
+    /// `before.<variable>` reads the before state.
+    func stepPredicateHolds(
+        named name: String, kind: String, before: [Value], after: [Value]
+    ) -> (holds: Bool, crash: String?) {
+        guard let predicate = model.operatorsByName[name] else {
+            return (false, "unknown predicate '\(name)'")
+        }
+        var environment = environment(for: after, model: model)
+        if let parameter = predicate.beforeParameterName {
+            for (variable, value) in zip(model.variables, before) {
+                environment["\(parameter).\(variable.name)"] = value
+            }
+        }
+        do throws(TLAError) {
+            let value = try evaluate(
+                predicate.expression, environment: environment,
+                operators: model.operatorsByName
+            )
+            guard case .bool(let holds) = value else {
+                return (false, "\(kind) '\(name)' did not evaluate to Bool")
+            }
+            return (holds, nil)
+        } catch {
+            return (false, "\(kind) '\(name)' crashed: \(crashMessage(error))")
+        }
+    }
+
     var graph = StateGraph()
     graph.states = [model.initialValues]
     graph.parents = [nil]
@@ -196,10 +225,43 @@ func runCheck(
                         ))
                     }
                     guard let successor = step.state else { continue }
-                    graph.hasEnabledAction[frontier] = true
                     let instance = ActionInstance(
                         actionIndex: actionIndex, arguments: step.arguments
                     )
+                    func traceToSuccessor() -> [TraceStep] {
+                        var trace = graph.traceSteps(to: frontier, model: model)
+                        trace.append(TraceStep(
+                            action: step.call,
+                            state: zip(model.variables, successor).map {
+                                VariableValue(name: $0.name, value: $1)
+                            }
+                        ))
+                        return trace
+                    }
+                    // `@actionConstraint` prunes the transition: it is
+                    // not a step of the searched model, so it is not
+                    // enabled (deadlock, fairness) and `@always` does
+                    // not check it.
+                    var isPruned = false
+                    for name in model.actionConstraints {
+                        let result = stepPredicateHolds(
+                            named: name, kind: "action constraint",
+                            before: state, after: successor
+                        )
+                        if let crash = result.crash {
+                            return .crashed(Crash(
+                                message: crash,
+                                trace: traceToSuccessor(),
+                                exploredStates: graph.states.count
+                            ))
+                        }
+                        if !result.holds {
+                            isPruned = true
+                            break
+                        }
+                    }
+                    if isPruned { continue }
+                    graph.hasEnabledAction[frontier] = true
                     if successor != state, let fairness = action.fairness {
                         // Fairness is WF_vars / SF_vars: only a step
                         // that changes a variable counts as enabled
@@ -223,6 +285,31 @@ func runCheck(
                         ))
                     }
                     guard successorConstraint.holds else { continue }
+                    // `@always` is `[][P]_vars`: a step that changes
+                    // no variable is exempt, stuttering included.
+                    if successor != state {
+                        for name in model.actionProperties {
+                            let result = stepPredicateHolds(
+                                named: name, kind: "action property",
+                                before: state, after: successor
+                            )
+                            if let crash = result.crash {
+                                return .crashed(Crash(
+                                    message: crash,
+                                    trace: traceToSuccessor(),
+                                    exploredStates: graph.states.count
+                                ))
+                            }
+                            if !result.holds {
+                                return .actionViolated(ActionViolation(
+                                    property: name,
+                                    trace: traceToSuccessor(),
+                                    exploredStates: graph.states.count
+                                        + (indexByState[successor] == nil ? 1 : 0)
+                                ))
+                            }
+                        }
+                    }
                     let successorIndex: Int
                     if let existing = indexByState[successor] {
                         successorIndex = existing

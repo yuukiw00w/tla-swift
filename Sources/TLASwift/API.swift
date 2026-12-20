@@ -158,6 +158,28 @@ public struct TemporalViolation: Equatable, Sendable {
     }
 }
 
+/// A violated `@always` action property: a step that broke the rule
+/// about steps (tla-ts: "Action property X is violated"). The trace
+/// ends with the offending step, in the state it reached. A step
+/// that changes no variable is exempt, as in `[][P]_vars`.
+public struct ActionViolation: Equatable, Sendable {
+    public let property: String
+    public let trace: [TraceStep]
+    public let exploredStates: Int
+
+    public init(property: String, trace: [TraceStep], exploredStates: Int) {
+        self.property = property
+        self.trace = trace
+        self.exploredStates = exploredStates
+    }
+
+    /// The action names that lead from the initial state to the
+    /// violating step, that step last.
+    public var actions: [String] {
+        trace.compactMap(\.action)
+    }
+}
+
 /// A deadlock: a reachable state where no action can run. Only
 /// reported when deadlock checking is asked for (`checkDeadlock`),
 /// as in tla-ts, where a source-file check does not report one by
@@ -187,6 +209,7 @@ public struct Deadlock: Equatable, Sendable {
 /// reachable state was explored, so the invariants hold for this model.
 public enum CheckResult: Equatable, Sendable {
     case violated(Violation)
+    case actionViolated(ActionViolation)
     case temporalViolated(TemporalViolation)
     case deadlocked(Deadlock)
     case crashed(Crash)
@@ -201,7 +224,7 @@ public enum CheckResult: Equatable, Sendable {
 
     public var isViolation: Bool {
         switch self {
-        case .violated, .temporalViolated, .deadlocked: return true
+        case .violated, .actionViolated, .temporalViolated, .deadlocked: return true
         case .crashed, .noViolationWithinBound,
              .temporalUndecidedWithinBound, .noViolationExhausted:
             return false
@@ -216,6 +239,7 @@ public enum CheckResult: Equatable, Sendable {
     public var exploredStates: Int {
         switch self {
         case .violated(let violation): return violation.exploredStates
+        case .actionViolated(let violation): return violation.exploredStates
         case .temporalViolated(let violation): return violation.exploredStates
         case .deadlocked(let deadlock): return deadlock.exploredStates
         case .crashed(let crash): return crash.exploredStates

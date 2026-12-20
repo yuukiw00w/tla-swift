@@ -86,6 +86,13 @@ struct AnalyzedOperator: Equatable, Sendable {
         /// A Bool predicate carrying `@constraint`; it cuts the search
         /// instead of being checked.
         case constraint
+        /// A Bool predicate carrying `@always`: a rule about steps,
+        /// reading the after state plainly and the before state
+        /// through `before.<variable>` identifiers in its expression.
+        case actionProperty
+        /// A Bool predicate carrying `@actionConstraint`: transitions
+        /// where it is false are pruned from the search.
+        case actionConstraint
     }
 
     let name: String
@@ -94,6 +101,9 @@ struct AnalyzedOperator: Equatable, Sendable {
     let returnType: ValueType
     let expression: Expr
     let line: Int
+    /// For a step predicate, the before parameter's name: its
+    /// expression reads `before.<variable>` identifiers.
+    var beforeParameterName: String?
 
     var signature: OperatorSignature {
         OperatorSignature(parameters: parameters, returnType: returnType)
@@ -145,6 +155,10 @@ struct AnalyzedModel: Sendable {
     let temporalProperties: [AnalyzedTemporalProperty]
     /// Names of `@constraint` predicates, in declaration order.
     let constraints: [String]
+    /// Names of `@always` action properties, in declaration order.
+    let actionProperties: [String]
+    /// Names of `@actionConstraint` predicates, in declaration order.
+    let actionConstraints: [String]
     /// Operators to emit before `Init`, in dependency order: every
     /// helper and computed property, plus an invariant that something
     /// else references (it must be defined before its use). An
@@ -286,7 +300,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 message: "tag '@\(tag.name)' cannot annotate \(what); tags go "
                     + "above an action (@fair, @strongFair) or a Bool "
                     + "predicate (@eventually, @alwaysEventually, "
-                    + "@eventuallyAlways, @leadsTo, @constraint)"
+                    + "@eventuallyAlways, @leadsTo, @constraint, "
+                    + "@always, @actionConstraint)"
             )
         }
     }
@@ -318,6 +333,16 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 )
             }
         }
+        if let stepTag = tags.first(where: {
+            $0.name == "always" || $0.name == "actionConstraint"
+        }), tags.count > 1 {
+            throw TLAError.semantic(
+                line: stepTag.line,
+                message: "'\(name)' cannot combine @\(stepTag.name) with "
+                    + "another tag; a step predicate is checked or "
+                    + "pruned on transitions, not over states or runs"
+            )
+        }
         if tags.contains(where: { $0.name == "constraint" }),
            tags.contains(where: { temporalTagNames.contains($0.name) }) {
             throw TLAError.semantic(
@@ -335,6 +360,14 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 throw TLAError.semantic(
                     line: tag.line,
                     message: "duplicate tag '@\(tag.name)' on '\(function.name)'"
+                )
+            }
+            if tag.name == "always" || tag.name == "actionConstraint" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@\(tag.name) can only annotate a Bool predicate "
+                        + "taking the state before the step; "
+                        + "'\(function.name)' is an action"
                 )
             }
             if temporalTagNames.contains(tag.name) || tag.name == "constraint" {
@@ -367,6 +400,15 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     }
     func isTaggedPredicate(_ function: FunctionDecl) -> Bool {
         function.returnsBool && function.parameters.isEmpty && !function.tags.isEmpty
+            && stepTag(of: function) == nil
+    }
+    /// The `@always` / `@actionConstraint` tag on a function, if any:
+    /// a predicate about steps, taking the before state.
+    func stepTag(of function: FunctionDecl) -> DeclTag? {
+        function.tags.first { $0.name == "always" || $0.name == "actionConstraint" }
+    }
+    func isStepPredicate(_ function: FunctionDecl) -> Bool {
+        function.returnsBool && stepTag(of: function) != nil
     }
     func isAction(_ function: FunctionDecl) -> Bool {
         function.returnAnnotation == nil || function.returnAnnotation == .named("Void")
@@ -374,10 +416,13 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     for function in model.functions {
         if isAction(function) {
             _ = try fairness(of: function)
+        } else if isStepPredicate(function) {
+            try validatePredicateTags(function.tags, name: function.name)
         } else if isTaggedPredicate(function) {
             try validatePredicateTags(function.tags, name: function.name)
         } else if let tag = function.tags.first {
-            if function.returnsBool, !function.parameters.isEmpty {
+            if function.returnsBool, !function.parameters.isEmpty,
+               tag.name != "always", tag.name != "actionConstraint" {
                 throw TLAError.semantic(
                     line: tag.line,
                     message: "@\(tag.name) predicate '\(function.name)' cannot "
@@ -415,12 +460,34 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     var definitions: [String: OperatorDefinition] = [:]
     var signatures: [String: OperatorSignature] = [:]
     for function in model.functions where !isAction(function) {
+        let returnType = try resolveAnnotation(
+            function.returnAnnotation!, line: function.line, enums: enums
+        )
+        if let tag = stepTag(of: function), isStepPredicate(function) {
+            // A step predicate: the before parameter is not a domain
+            // parameter, so it does not go through analyzeParameters.
+            let step = try analyzeStepSignature(
+                function, tag: tag, variableTypes: variableTypes,
+                variableNames: variableNames, constantNames: constantNames,
+                computedNames: computedNames, functionNames: functionNames,
+                enums: enums
+            )
+            definitions[function.name] = OperatorDefinition(
+                name: function.name,
+                kind: tag.name == "always" ? .actionProperty : .actionConstraint,
+                parameters: [], returnType: returnType,
+                body: step.body, line: function.line,
+                beforeTypes: step.beforeTypes,
+                beforeParameterName: step.parameterName
+            )
+            signatures[function.name] = OperatorSignature(
+                parameters: [], returnType: returnType
+            )
+            continue
+        }
         let parameters = try analyzeParameters(
             function, variableNames: variableNames, constantNames: constantNames,
             computedNames: computedNames, functionNames: functionNames, enums: enums
-        )
-        let returnType = try resolveAnnotation(
-            function.returnAnnotation!, line: function.line, enums: enums
         )
         let kind: AnalyzedOperator.Kind
         if isInvariant(function) {
@@ -448,8 +515,21 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             kind = .computed
         } else if type == .bool {
             try validatePredicateTags(computed.tags, name: computed.name)
-            kind = computed.tags.contains { $0.name == "constraint" }
-                ? .constraint : .temporal
+            if let alwaysTag = computed.tags.first(where: { $0.name == "always" }) {
+                throw TLAError.semantic(
+                    line: alwaysTag.line,
+                    message: "@always on '\(computed.name)' needs the state "
+                        + "before the step, which a computed property cannot "
+                        + "take; write a function, e.g. "
+                        + "'func \(computed.name)(before: (count: Int)) -> Bool'"
+                )
+            }
+            if computed.tags.contains(where: { $0.name == "actionConstraint" }) {
+                kind = .actionConstraint
+            } else {
+                kind = computed.tags.contains { $0.name == "constraint" }
+                    ? .constraint : .temporal
+            }
         } else if let tag = computed.tags.first {
             throw TLAError.semantic(
                 line: tag.line,
@@ -467,7 +547,11 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     }
     let invariantTypes = Dictionary(uniqueKeysWithValues:
         definitions.values
-            .filter { $0.kind == .invariant || $0.kind == .temporal || $0.kind == .constraint }
+            .filter {
+                $0.kind == .invariant || $0.kind == .temporal
+                    || $0.kind == .constraint || $0.kind == .actionProperty
+                    || $0.kind == .actionConstraint
+            }
             .map { ($0.name, ValueType.bool) }
     )
     let stateTypes = allTypes
@@ -486,6 +570,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
 
     var temporalProperties: [AnalyzedTemporalProperty] = []
     var constraintNames: [String] = []
+    var actionPropertyNames: [(name: String, line: Int)] = []
+    var actionConstraintNames: [(name: String, line: Int)] = []
     let taggedDeclarations: [(name: String, tags: [DeclTag])] =
         model.functions.map { ($0.name, $0.tags) }
         + model.computed.map { ($0.name, $0.tags) }
@@ -535,6 +621,10 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 ))
             case "constraint":
                 constraintNames.append(declaration.name)
+            case "always":
+                actionPropertyNames.append((declaration.name, tag.line))
+            case "actionConstraint":
+                actionConstraintNames.append((declaration.name, tag.line))
             default:
                 break
             }
@@ -569,6 +659,30 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         actions.append(action)
     }
 
+    // A step predicate is not a state predicate: an action reading
+    // one by name has no meaning (its before state is the step's).
+    let stepPredicateNames = Set(
+        actionPropertyNames.map(\.name) + actionConstraintNames.map(\.name)
+    )
+    for action in actions {
+        for path in action.paths {
+            for expression in path.guards + path.assignments.map(\.value) {
+                var calls: Set<String> = []
+                var identifiers: Set<String> = []
+                collectNames(in: expression, calls: &calls, identifiers: &identifiers)
+                if let name = calls.union(identifiers)
+                    .intersection(stepPredicateNames).sorted().first {
+                    throw TLAError.semantic(
+                        line: action.line,
+                        message: "action '\(action.name)' references '\(name)', "
+                            + "which is a step predicate (@always / "
+                            + "@actionConstraint), not a state predicate"
+                    )
+                }
+            }
+        }
+    }
+
     // An invariant something else references must be defined before
     // that use, so it is promoted into the operator block before Init
     // (and not repeated after Spec).
@@ -590,8 +704,10 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         }
     }
     let emittedOperators = allOperators.filter {
-        ($0.kind != .invariant && $0.kind != .temporal && $0.kind != .constraint)
-            || referenced.contains($0.name)
+        ($0.kind != .invariant && $0.kind != .temporal && $0.kind != .constraint
+            && $0.kind != .actionProperty && $0.kind != .actionConstraint)
+            || (referenced.contains($0.name)
+                && $0.kind != .actionProperty && $0.kind != .actionConstraint)
     }
 
     return AnalyzedModel(
@@ -606,6 +722,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         invariants: invariants,
         temporalProperties: temporalProperties,
         constraints: constraintNames,
+        actionProperties: actionPropertyNames.sorted { $0.line < $1.line }.map(\.name),
+        actionConstraints: actionConstraintNames.sorted { $0.line < $1.line }.map(\.name),
         operators: emittedOperators,
         allOperators: allOperators
     )
@@ -618,6 +736,367 @@ private struct OperatorDefinition {
     let returnType: ValueType
     let body: [Stmt]
     let line: Int
+    /// For a step predicate: `before.<variable>` types, keyed by the
+    /// rewritten identifier the body reads.
+    var beforeTypes: [String: ValueType] = [:]
+    /// The before parameter's name, so a local cannot shadow it.
+    var beforeParameterName: String?
+}
+
+/// Validates an `@always` / `@actionConstraint` signature and rewrites
+/// `before.<variable>` reads in the body to `before.<variable>`
+/// identifiers, so the rest of analysis and evaluation treat the
+/// before state as extra environment entries. The plain variable
+/// names keep reading the after state, as in tla-ts.
+private func analyzeStepSignature(
+    _ function: FunctionDecl,
+    tag: DeclTag,
+    variableTypes: [String: ValueType],
+    variableNames: Set<String>,
+    constantNames: Set<String>,
+    computedNames: Set<String>,
+    functionNames: Set<String>,
+    enums: [String: EnumDecl]
+) throws(TLAError) -> (
+    body: [Stmt], beforeTypes: [String: ValueType], parameterName: String?
+) {
+    let example = variableNames.sorted().first.map {
+        "func \(function.name)(before: (\($0): \(variableTypes[$0]?.swiftName ?? "Int"))) -> Bool"
+    } ?? "func \(function.name)(before: (count: Int)) -> Bool"
+    if function.parameters.isEmpty {
+        if tag.name == "always" {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "remove @always from '\(function.name)': a Bool "
+                    + "predicate without parameters is already checked in "
+                    + "every state. @always is a rule about steps and "
+                    + "takes the state before the step, e.g. '\(example)'"
+            )
+        }
+        // `@actionConstraint` without `before` reads the after state.
+        return (function.body, [:], nil)
+    }
+    guard function.parameters.count == 1 else {
+        throw TLAError.semantic(
+            line: function.parameters[1].line,
+            message: "@\(tag.name) predicate '\(function.name)' takes the "
+                + "state before the step as one parameter, e.g. '\(example)'"
+        )
+    }
+    let parameter = function.parameters[0]
+    if reservedNames.contains(parameter.name)
+        || variableNames.contains(parameter.name)
+        || constantNames.contains(parameter.name)
+        || computedNames.contains(parameter.name)
+        || functionNames.contains(parameter.name)
+        || enums[parameter.name] != nil {
+        throw TLAError.semantic(
+            line: parameter.line,
+            message: "the before parameter '\(parameter.name)' collides "
+                + "with a top-level declaration of the same name; "
+                + "rename the parameter (conventionally 'before')"
+        )
+    }
+    guard case .tuple(let fields) = parameter.annotation else {
+        throw TLAError.semantic(
+            line: parameter.line,
+            message: "@\(tag.name) predicate '\(function.name)' takes the "
+                + "state before the step as a labelled tuple of state "
+                + "variables, e.g. '\(example)'"
+        )
+    }
+    var beforeTypes: [String: ValueType] = [:]
+    var fieldNames: Set<String> = []
+    for field in fields {
+        guard fieldNames.insert(field.label).inserted else {
+            throw TLAError.semantic(
+                line: field.line,
+                message: "the before tuple of '\(function.name)' lists "
+                    + "'\(field.label)' twice"
+            )
+        }
+        guard let variableType = variableTypes[field.label] else {
+            if computedNames.contains(field.label) {
+                throw TLAError.semantic(
+                    line: field.line,
+                    message: "'\(field.label)' is a computed property, not "
+                        + "a state variable; the before tuple lists state "
+                        + "variables (read the computed property plainly "
+                        + "for the after state)"
+                )
+            }
+            throw TLAError.semantic(
+                line: field.line,
+                message: "'\(field.label)' is not a state variable; the "
+                    + "before tuple lists the state variables read from "
+                    + "before the step"
+            )
+        }
+        let fieldType = try resolveAnnotation(
+            field.annotation, line: field.line, enums: enums
+        )
+        guard sameTypeIgnoringDictionaryKeys(fieldType, variableType) else {
+            throw TLAError.semantic(
+                line: field.line,
+                message: "before.\(field.label) is \(fieldType.swiftName) "
+                    + "but '\(field.label)' is \(variableType.swiftName); "
+                    + "the before tuple must spell each state variable "
+                    + "with its type"
+            )
+        }
+        beforeTypes["\(parameter.name).\(field.label)"] = variableType
+    }
+    let body = try rewritingBeforeAccesses(
+        in: function.body, parameter: parameter.name, fields: fieldNames,
+        variableNames: variableNames, functionName: function.name
+    )
+    return (body, beforeTypes, parameter.name)
+}
+
+/// Dictionary types compare by key and value type only: a written
+/// `[String: Int]` annotation does not carry the key domain the
+/// initial value fixed.
+private func sameTypeIgnoringDictionaryKeys(
+    _ left: ValueType, _ right: ValueType
+) -> Bool {
+    switch (left, right) {
+    case (.dictionary(let leftKey, let leftValue, _),
+          .dictionary(let rightKey, let rightValue, _)):
+        return sameTypeIgnoringDictionaryKeys(leftKey, rightKey)
+            && sameTypeIgnoringDictionaryKeys(leftValue, rightValue)
+    case (.optional(let leftWrapped), .optional(let rightWrapped)):
+        return sameTypeIgnoringDictionaryKeys(leftWrapped, rightWrapped)
+    case (.array(let leftElement), .array(let rightElement)),
+         (.set(let leftElement), .set(let rightElement)):
+        return sameTypeIgnoringDictionaryKeys(leftElement, rightElement)
+    default:
+        return left == right
+    }
+}
+
+/// Rewrites `before.<variable>` to the identifier `before.<variable>`
+/// throughout a step predicate body. Any other use of the parameter
+/// (the whole tuple at once, assigning to it) is a semantic error:
+/// the before state is read field by field, like tla-ts's `prev`.
+private func rewritingBeforeAccesses(
+    in body: [Stmt],
+    parameter: String,
+    fields: Set<String>,
+    variableNames: Set<String>,
+    functionName: String
+) throws(TLAError) -> [Stmt] {
+    func fieldIdentifier(_ field: String, line: Int) throws(TLAError) -> Expr {
+        if fields.contains(field) {
+            return Expr(.identifier("\(parameter).\(field)"), line: line)
+        }
+        if variableNames.contains(field) {
+            throw TLAError.semantic(
+                line: line,
+                message: "'\(parameter).\(field)' is read but '\(field)' "
+                    + "is not listed in the before tuple of "
+                    + "'\(functionName)'; add it to the tuple type"
+            )
+        }
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(parameter).\(field)' does not name a state "
+                + "variable; the before tuple lists the variables read "
+                + "from before the step"
+        )
+    }
+    func rewrite(_ expression: Expr) throws(TLAError) -> Expr {
+        switch expression.kind {
+        case .memberAccess(let typeName, let caseName) where typeName == parameter:
+            return try fieldIdentifier(caseName, line: expression.line)
+        case .member(let base, let name):
+            if case .identifier(let baseName) = base.kind, baseName == parameter {
+                return try fieldIdentifier(name, line: expression.line)
+            }
+            return Expr(
+                .member(base: try rewrite(base), name: name), line: expression.line
+            )
+        case .identifier(let name) where name == parameter:
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "the before state '\(parameter)' can only be "
+                    + "read field by field, e.g. '\(parameter).\(fields.sorted().first ?? "count")'"
+            )
+        case .literal, .memberAccess, .nilLiteral:
+            return expression
+        case .unary(let unaryOperator, let inner):
+            return Expr(.unary(unaryOperator, try rewrite(inner)), line: expression.line)
+        case .binary(let binaryOperator, let left, let right):
+            return Expr(
+                .binary(binaryOperator, try rewrite(left), try rewrite(right)),
+                line: expression.line
+            )
+        case .dictionaryLiteral(let entries):
+            return Expr(.dictionaryLiteral(try entries.map { (entry) throws(TLAError) in
+                DictionaryLiteralEntry(key: try rewrite(entry.key), value: try rewrite(entry.value))
+            }), line: expression.line)
+        case .index(let base, let key):
+            return Expr(
+                .index(base: try rewrite(base), key: try rewrite(key)),
+                line: expression.line
+            )
+        case .dictionaryUpdate(let base, let key, let value):
+            return Expr(.dictionaryUpdate(
+                base: try rewrite(base), key: try rewrite(key), value: try rewrite(value)
+            ), line: expression.line)
+        case .coalesce(let left, let right):
+            return Expr(
+                .coalesce(try rewrite(left), try rewrite(right)), line: expression.line
+            )
+        case .unwrap(let inner):
+            return Expr(.unwrap(try rewrite(inner)), line: expression.line)
+        case .arrayLiteral(let elements):
+            return Expr(.arrayLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
+        case .setLiteral(let elements):
+            return Expr(.setLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
+        case .call(let base, let method, let arguments):
+            if case .identifier(let baseName) = base.kind, baseName == parameter {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "the before state '\(parameter)' can only be "
+                        + "read field by field, e.g. "
+                        + "'\(parameter).\(fields.sorted().first ?? "count")'"
+                )
+            }
+            return Expr(.call(
+                base: try rewrite(base), method: method,
+                arguments: try arguments.map { (argument) throws(TLAError) in try rewrite(argument) }
+            ), line: expression.line)
+        case .append(let base, let element):
+            return Expr(
+                .append(base: try rewrite(base), element: try rewrite(element)),
+                line: expression.line
+            )
+        case .tail(let base):
+            return Expr(.tail(base: try rewrite(base)), line: expression.line)
+        case .arrayUpdate(let base, let index, let value):
+            return Expr(.arrayUpdate(
+                base: try rewrite(base), index: try rewrite(index),
+                value: try rewrite(value)
+            ), line: expression.line)
+        case .setInsert(let base, let element):
+            return Expr(
+                .setInsert(base: try rewrite(base), element: try rewrite(element)),
+                line: expression.line
+            )
+        case .setRemove(let base, let element):
+            return Expr(
+                .setRemove(base: try rewrite(base), element: try rewrite(element)),
+                line: expression.line
+            )
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return Expr(.conditional(
+                condition: try rewrite(condition),
+                then: try rewrite(thenExpr), else: try rewrite(elseExpr)
+            ), line: expression.line)
+        case .functionCall(let name, let arguments):
+            return Expr(.functionCall(name: name, arguments: try arguments.map { (argument) throws(TLAError) in
+                CallArgument(label: argument.label, value: try rewrite(argument.value))
+            }), line: expression.line)
+        case .identifier:
+            return expression
+        }
+    }
+    func rewriteBody(_ statements: [Stmt]) throws(TLAError) -> [Stmt] {
+        try statements.map { (statement) throws(TLAError) in
+            switch statement.kind {
+            case .assign(let name, let value):
+                if name == parameter {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "cannot assign to the before state "
+                            + "'\(parameter)'; a step predicate only reads it"
+                    )
+                }
+                return Stmt(
+                    .assign(name: name, value: try rewrite(value)), line: statement.line
+                )
+            case .assignIndex(let name, let key, let value):
+                if name == parameter {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "cannot assign to the before state "
+                            + "'\(parameter)'; a step predicate only reads it"
+                    )
+                }
+                return Stmt(.assignIndex(
+                    name: name, key: try rewrite(key), value: try rewrite(value)
+                ), line: statement.line)
+            case .ifElse(let condition, let thenBody, let elseBody):
+                return Stmt(.ifElse(
+                    condition: try rewrite(condition),
+                    thenBody: try rewriteBody(thenBody),
+                    elseBody: try rewriteBody(elseBody)
+                ), line: statement.line)
+            case .guardElse(let conditions, let elseBody):
+                return Stmt(.guardElse(
+                    conditions: try conditions.map { (condition) throws(TLAError) in try rewrite(condition) },
+                    elseBody: try rewriteBody(elseBody)
+                ), line: statement.line)
+            case .ifLet(let name, let value, let thenBody, let elseBody):
+                return Stmt(.ifLet(
+                    name: name, value: try rewrite(value),
+                    thenBody: try rewriteBody(thenBody),
+                    elseBody: try rewriteBody(elseBody)
+                ), line: statement.line)
+            case .guardLet(let name, let value, let elseBody):
+                return Stmt(.guardLet(
+                    name: name, value: try rewrite(value),
+                    elseBody: try rewriteBody(elseBody)
+                ), line: statement.line)
+            case .switchStmt(let subject, let cases):
+                return Stmt(.switchStmt(
+                    subject: try rewrite(subject),
+                    cases: try cases.map { (switchCase) throws(TLAError) in
+                        SwitchCase(
+                            patterns: try switchCase.patterns?.map {
+                                (pattern) throws(TLAError) in try rewrite(pattern)
+                            },
+                            body: try rewriteBody(switchCase.body), line: switchCase.line
+                        )
+                    }
+                ), line: statement.line)
+            case .localDecl(let name, let annotation, let value, let isMutable):
+                if name == parameter {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "local binding '\(name)' collides with the "
+                            + "before parameter; rename the binding"
+                    )
+                }
+                return Stmt(.localDecl(
+                    name: name, annotation: annotation,
+                    value: try rewrite(value), isMutable: isMutable
+                ), line: statement.line)
+            case .forIn(let name, let iterable, let loopBody):
+                let rewrittenIterable: ForIterable
+                switch iterable {
+                case .expression(let expression):
+                    rewrittenIterable = .expression(try rewrite(expression))
+                case .range(let lower, let upper, let inclusive):
+                    rewrittenIterable = .range(
+                        lower: try rewrite(lower), upper: try rewrite(upper),
+                        inclusive: inclusive
+                    )
+                }
+                return Stmt(.forIn(
+                    name: name, iterable: rewrittenIterable,
+                    body: try rewriteBody(loopBody)
+                ), line: statement.line)
+            case .returnVoid:
+                return statement
+            case .returnValue(let value):
+                return Stmt(.returnValue(try rewrite(value)), line: statement.line)
+            case .expression(let value):
+                return Stmt(.expression(try rewrite(value)), line: statement.line)
+            }
+        }
+    }
+    return try rewriteBody(body)
 }
 
 /// Whether a method body assigns to (or mutates) a stored property,
@@ -824,6 +1303,18 @@ private func analyzeOperators(
                 }
             }
         }
+        for dependency in calls.union(identifiers).sorted() {
+            if let dependencyDefinition = definitions[dependency],
+               dependencyDefinition.kind == .actionProperty
+                || dependencyDefinition.kind == .actionConstraint {
+                throw TLAError.semantic(
+                    line: definition.line,
+                    message: "'\(name)' references '\(dependency)', which "
+                        + "is a step predicate (@always / "
+                        + "@actionConstraint), not a state predicate"
+                )
+            }
+        }
         let dependencies = calls.union(identifiers)
             .subtracting(parameterNames).subtracting(localNames)
             .filter { definitions[$0] != nil }
@@ -840,7 +1331,7 @@ private func analyzeOperators(
                 Dictionary(uniqueKeysWithValues: definition.parameters.map { ($0.name, $0.type) })
             ) { _, parameter in parameter }
         } else {
-            baseTypes = stateTypes
+            baseTypes = stateTypes.merging(definition.beforeTypes) { _, before in before }
         }
         let expression = try analyzePureBody(
             definition, baseTypes: baseTypes, signatures: signatures,
@@ -849,7 +1340,8 @@ private func analyzeOperators(
         )
         let analyzedOperator = AnalyzedOperator(
             name: name, kind: definition.kind, parameters: definition.parameters,
-            returnType: definition.returnType, expression: expression, line: definition.line
+            returnType: definition.returnType, expression: expression, line: definition.line,
+            beforeParameterName: definition.beforeParameterName
         )
         analyzed[name] = analyzedOperator
         order.append(analyzedOperator)
@@ -882,11 +1374,16 @@ private func analyzePureBody(
     case .invariant: kindName = "invariant"
     case .temporal: kindName = "temporal predicate"
     case .constraint: kindName = "constraint predicate"
+    case .actionProperty: kindName = "action property"
+    case .actionConstraint: kindName = "action constraint"
     }
     var bindings: [(name: String, value: Expr)] = []
     var localTypes: [String: ValueType] = [:]
     var mutableLocals: Set<String> = []
-    let parameterNames = Set(definition.parameters.map(\.name))
+    var parameterNames = Set(definition.parameters.map(\.name))
+    if let beforeParameterName = definition.beforeParameterName {
+        parameterNames.insert(beforeParameterName)
+    }
 
     func currentTypes() -> [String: ValueType] {
         baseTypes.merging(localTypes) { _, local in local }
@@ -2471,6 +2968,13 @@ func resolveAnnotation(
     enums: [String: EnumDecl]
 ) throws(TLAError) -> ValueType {
     switch annotation {
+    case .tuple:
+        throw TLAError.semantic(
+            line: line,
+            message: "a tuple type is only supported for the before "
+                + "parameter of an @always / @actionConstraint predicate, "
+                + "e.g. 'func p(before: (count: Int)) -> Bool'"
+        )
     case .named(let name):
         return try resolveType(named: name, line: line, enums: enums)
     case .optional(let wrapped):
@@ -2541,6 +3045,14 @@ func resolveType(
     line: Int,
     enums: [String: EnumDecl]
 ) throws(TLAError) -> ValueType {
+    if name == "Double" || name == "Float" {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(name)' is not supported yet; model numbers are "
+                + "Int (tla-ts's number is bounded integers, and mapping "
+                + "to TLA+ Reals is a later decision)"
+        )
+    }
     if let builtIn = ValueType(swiftName: name) { return builtIn }
     if let enumDecl = enums[name] {
         return .enumeration(name: enumDecl.name, cases: enumDecl.cases)
@@ -2813,7 +3325,8 @@ func resolveEnumLiterals(
                 .binary(binaryOperator, try resolve(left, expected), try resolve(right, expected)),
                 line: expression.line
             )
-        case .subtract, .multiply, .less, .lessOrEqual, .greater, .greaterOrEqual:
+        case .subtract, .multiply, .divide, .remainder, .less, .lessOrEqual,
+             .greater, .greaterOrEqual:
             return Expr(
                 .binary(binaryOperator, try resolve(left, .int), try resolve(right, .int)),
                 line: expression.line
@@ -3232,6 +3745,12 @@ func inferType(
         case .multiply:
             try require(.int, "*")
             return .int
+        case .divide:
+            try require(.int, "/")
+            return .int
+        case .remainder:
+            try require(.int, "%")
+            return .int
         case .less, .lessOrEqual, .greater, .greaterOrEqual:
             try require(.int, "comparison")
             return .bool
@@ -3491,6 +4010,34 @@ func evaluate(
             return .int(try intOperation(leftValue, rightValue, "-") { $0.subtractingReportingOverflow($1) })
         case .multiply:
             return .int(try intOperation(leftValue, rightValue, "*") { $0.multipliedReportingOverflow(by: $1) })
+        case .divide:
+            let pair = try intPair(leftValue, rightValue, "/")
+            guard pair.1 != 0 else {
+                throw TLAError.evaluation(
+                    message: "division by zero computing \(pair.0) / 0 (Swift traps here)"
+                )
+            }
+            guard !(pair.0 == Int.min && pair.1 == -1) else {
+                throw TLAError.evaluation(
+                    message: "integer overflow computing \(pair.0) / -1"
+                )
+            }
+            // Swift truncates toward zero.
+            return .int(pair.0 / pair.1)
+        case .remainder:
+            let pair = try intPair(leftValue, rightValue, "%")
+            guard pair.1 != 0 else {
+                throw TLAError.evaluation(
+                    message: "remainder by zero computing \(pair.0) % 0 (Swift traps here)"
+                )
+            }
+            guard !(pair.0 == Int.min && pair.1 == -1) else {
+                throw TLAError.evaluation(
+                    message: "integer overflow computing \(pair.0) % -1"
+                )
+            }
+            // Swift's remainder takes the dividend's sign.
+            return .int(pair.0 % pair.1)
         case .less:
             let pair = try intPair(leftValue, rightValue, "<")
             return .bool(pair.0 < pair.1)

@@ -87,6 +87,32 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
             )
         }
     }
+    // Step predicates: `@always` is the action property
+    // `[][P]_vars` (tla-ts's frame shape), `@actionConstraint` is a
+    // transition predicate. In P the after state is primed and the
+    // before state is not. Both are .cfg entries in TLC (PROPERTY /
+    // ACTION_CONSTRAINT), recorded as comments until .cfg support.
+    for analyzedOperator in model.allOperators
+    where analyzedOperator.kind == .actionProperty
+        || analyzedOperator.kind == .actionConstraint {
+        let body = tlaExpression(
+            primed(analyzedOperator.expression, operator: analyzedOperator, model: model),
+            types: primedTypes(model)
+        )
+        if analyzedOperator.kind == .actionProperty {
+            lines.append("\(analyzedOperator.name) == [][\(body)]_vars")
+            lines.append(
+                "\\* PROPERTY \(analyzedOperator.name)"
+                    + " (a .cfg entry, once .cfg support lands)"
+            )
+        } else {
+            lines.append("\(analyzedOperator.name) == \(body)")
+            lines.append(
+                "\\* ACTION_CONSTRAINT \(analyzedOperator.name)"
+                    + " (a .cfg entry, once .cfg support lands)"
+            )
+        }
+    }
     let propertyCounts = Dictionary(
         grouping: model.temporalProperties, by: \.name
     ).mapValues(\.count)
@@ -348,6 +374,38 @@ private func print(
         }
         let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true)
         return "-\(innerText)"
+    case .binary(let binaryOperator, let left, let right)
+    where binaryOperator == .divide || binaryOperator == .remainder:
+        // Swift truncates toward zero; TLA+ `\div` and `%` floor.
+        // The correction: when the remainder is nonzero and the signs
+        // disagree, the truncating quotient is one more than the
+        // flooring one, and the truncating remainder is the flooring
+        // remainder minus the divisor.
+        func operand(_ operand: Expr) -> String {
+            let text = print(
+                operand, types: types,
+                parentPrecedence: BinaryOperator.multiply.precedence,
+                isRightChild: false
+            )
+            // A negated operand would rebind under `%` / `\div`.
+            if case .unary(.negate, _) = operand.kind {
+                return "(\(text))"
+            }
+            return text
+        }
+        let dividend = operand(left)
+        let divisor = operand(right)
+        let condition = "(\(dividend) % \(divisor) = 0)"
+            + " \\/ ((\(dividend) >= 0) = (\(divisor) > 0))"
+        let text: String
+        if binaryOperator == .divide {
+            text = "IF \(condition) THEN \(dividend) \\div \(divisor)"
+                + " ELSE \(dividend) \\div \(divisor) + 1"
+        } else {
+            text = "IF \(condition) THEN \(dividend) % \(divisor)"
+                + " ELSE \(dividend) % \(divisor) - (\(divisor))"
+        }
+        return parentPrecedence > 0 ? "(\(text))" : text
     case .binary(let binaryOperator, let left, let right):
         // String concatenation is sequence concatenation in TLA+.
         let isStringConcat = binaryOperator == .add
@@ -372,7 +430,8 @@ private func print(
 private func isAssociative(_ binaryOperator: BinaryOperator) -> Bool {
     switch binaryOperator {
     case .add, .multiply, .and, .or: return true
-    case .subtract, .less, .lessOrEqual, .greater, .greaterOrEqual, .equal, .notEqual: return false
+    case .subtract, .divide, .remainder, .less, .lessOrEqual, .greater,
+        .greaterOrEqual, .equal, .notEqual: return false
     }
 }
 
@@ -519,4 +578,104 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
                 || path.assignments.contains { expressionUsesNull($0.value) }
         }
     }
+}
+
+/// Types with primed state variables added, so printing a step
+/// predicate still knows `count'` is an Int (or a String, for `\o`).
+private func primedTypes(_ model: AnalyzedModel) -> [String: ValueType] {
+    modelTypes(model).merging(
+        Dictionary(uniqueKeysWithValues: model.variableTypes.map { ("\($0.key)'", $0.value) })
+    ) { _, primed in primed }
+}
+
+/// A step predicate's expression as a TLA+ action predicate: plain
+/// state variables are primed (the after state), `before.<variable>`
+/// loses its prefix (the before state), and a parameterless operator
+/// that reads state (computed property, invariant) is expanded with
+/// its variables primed, since `total'` is not a TLA+ operator.
+/// Helper calls stay calls; their arguments are primed.
+private func primed(
+    _ expression: Expr, operator analyzedOperator: AnalyzedOperator, model: AnalyzedModel
+) -> Expr {
+    let variableNames = Set(model.variables.map(\.name))
+    func rewrite(_ inner: Expr) -> Expr {
+        switch inner.kind {
+        case .identifier(let name):
+            if let parameter = analyzedOperator.beforeParameterName,
+               name.hasPrefix(parameter + ".") {
+                return Expr(
+                    .identifier(String(name.dropFirst(parameter.count + 1))),
+                    line: inner.line
+                )
+            }
+            if variableNames.contains(name) {
+                return Expr(.identifier(name + "'"), line: inner.line)
+            }
+            if let referenced = model.operatorsByName[name],
+               referenced.parameters.isEmpty,
+               referenced.kind != .actionProperty,
+               referenced.kind != .actionConstraint {
+                return rewrite(referenced.expression)
+            }
+            return inner
+        case .literal, .memberAccess, .nilLiteral:
+            return inner
+        case .unary(let unaryOperator, let operand):
+            return Expr(.unary(unaryOperator, rewrite(operand)), line: inner.line)
+        case .binary(let binaryOperator, let left, let right):
+            return Expr(
+                .binary(binaryOperator, rewrite(left), rewrite(right)), line: inner.line
+            )
+        case .dictionaryLiteral(let entries):
+            return Expr(.dictionaryLiteral(entries.map {
+                DictionaryLiteralEntry(key: rewrite($0.key), value: rewrite($0.value))
+            }), line: inner.line)
+        case .index(let base, let key):
+            return Expr(.index(base: rewrite(base), key: rewrite(key)), line: inner.line)
+        case .dictionaryUpdate(let base, let key, let value):
+            return Expr(.dictionaryUpdate(
+                base: rewrite(base), key: rewrite(key), value: rewrite(value)
+            ), line: inner.line)
+        case .coalesce(let left, let right):
+            return Expr(.coalesce(rewrite(left), rewrite(right)), line: inner.line)
+        case .unwrap(let operand):
+            return Expr(.unwrap(rewrite(operand)), line: inner.line)
+        case .arrayLiteral(let elements):
+            return Expr(.arrayLiteral(elements.map(rewrite)), line: inner.line)
+        case .setLiteral(let elements):
+            return Expr(.setLiteral(elements.map(rewrite)), line: inner.line)
+        case .member(let base, let name):
+            return Expr(.member(base: rewrite(base), name: name), line: inner.line)
+        case .call(let base, let method, let arguments):
+            return Expr(.call(
+                base: rewrite(base), method: method, arguments: arguments.map(rewrite)
+            ), line: inner.line)
+        case .append(let base, let element):
+            return Expr(.append(base: rewrite(base), element: rewrite(element)), line: inner.line)
+        case .tail(let base):
+            return Expr(.tail(base: rewrite(base)), line: inner.line)
+        case .arrayUpdate(let base, let index, let value):
+            return Expr(.arrayUpdate(
+                base: rewrite(base), index: rewrite(index), value: rewrite(value)
+            ), line: inner.line)
+        case .setInsert(let base, let element):
+            return Expr(
+                .setInsert(base: rewrite(base), element: rewrite(element)), line: inner.line
+            )
+        case .setRemove(let base, let element):
+            return Expr(
+                .setRemove(base: rewrite(base), element: rewrite(element)), line: inner.line
+            )
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return Expr(.conditional(
+                condition: rewrite(condition),
+                then: rewrite(thenExpr), else: rewrite(elseExpr)
+            ), line: inner.line)
+        case .functionCall(let name, let arguments):
+            return Expr(.functionCall(name: name, arguments: arguments.map {
+                CallArgument(label: $0.label, value: rewrite($0.value))
+            }), line: inner.line)
+        }
+    }
+    return rewrite(expression)
 }

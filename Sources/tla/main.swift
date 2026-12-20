@@ -117,6 +117,12 @@ case .violated(let violation):
     print("Counterexample trace:")
     printTrace(violation.trace)
     exit(1)
+case .actionViolated(let violation):
+    print("Check: action property \"\(violation.property)\" violated "
+        + "(explored \(violation.exploredStates) states)")
+    print("Counterexample trace:")
+    printTrace(violation.trace)
+    exit(1)
 case .crashed(let crash):
     print("Check: model crashed: \(crash.message) "
         + "(explored \(crash.exploredStates) states)")
