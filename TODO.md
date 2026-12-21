@@ -1526,3 +1526,28 @@ then implement smallest-first:
       square lower bound proved / upper bound undecided,
       suggestion hit / pair / clean miss, quantified
       dictionary invariant and TLA+ Len/Cardinality proved
+
+## Fortieth slice: queue sequence-operation speed
+
+- [x] Profiled the bounded queue (gprofng, release):
+      retain/release ~25%, builtin dispatch (name split +
+      argument map per Len/Head/Tail/Append) ~9% inclusive,
+      Seq(S) membership re-deciding per element,
+      checkComparable per model-value candidate
+- [x] Optimisations, semantics unchanged (Slice40Tests, 6
+      tests): sequence builtins dispatch by interned id
+      (general path as fallback, Tail fast path only for
+      side-effect-free arguments), Seq(S) range bound in the
+      environment decided once per sequence, model-value
+      pairs trivially comparable unless typed values of
+      different types, byte-test isTypedModelValue and
+      identifier marker check, one-pass per-state
+      environment from cached variable ids, PickSuccessor
+      guard arrays only when mentioned
+- [x] Same-session interleaved release A/B, single worker:
+      queue 1.07 s -> 0.58 s (median of seven), philosophers
+      8.53 s -> 8.08 s (median of three), commit 70.5 s ->
+      61.9 s (two runs each); state counts unchanged
+      (44,044 / 128,889 / 282,251), peak RSS unchanged
+      (~36 / ~44 / ~92 MB), corpus 900 batch 895/900
+      (99.4%) unchanged, workers=1/2 agree on the queue

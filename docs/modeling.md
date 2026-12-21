@@ -1750,3 +1750,55 @@ prints the candidate as a rerunnable `--lemma` line. An
 initial-state refutation is never suggested around (no lemma
 repairs a false invariant), and a candidate that merely
 restates the invariant proves nothing new.
+
+## Fortieth slice: queue sequence-operation speed
+
+The bounded queue benchmark had barely moved under the
+earlier optimisation rounds. A `gprofng` profile (release)
+put retain/release at ~25%, the sequence-builtin dispatch
+(`String.split` on the operator name plus an arguments-array
+map per `Len`/`Head`/`Tail`/`Append` call) at ~9% inclusive,
+`Seq(S)` membership re-deciding each element against the
+range expression, and `checkComparable` paid per
+model-value candidate when searching `Items = {a, b, c}`.
+
+The cuts are dispatch and allocation only, semantics
+unchanged (pinned by Slice40Tests):
+
+- `Len`/`Head`/`Tail`/`Append` dispatch by interned id at
+  the right arity, with the general builtin path — qualified
+  `M!Append`, wrong argument counts, and its error messages
+  — as fallback. `Tail` in the general path evaluates its
+  argument twice (the string check, then the sequence), so
+  the fast path takes it only for a side-effect-free
+  argument (identifier or literal).
+- A `Seq(S)` range bound in the environment (a constant
+  such as `Items`) is decided once per sequence; other range
+  shapes keep the per-element path, whose source-order
+  search decides failure shapes (a set literal of typed
+  model values, a builder range). The empty sequence is a
+  member without evaluating the range, as before.
+- Model-value pairs are trivially comparable unless both
+  are typed values of different types — the one case
+  `checkComparable` rejects — so set membership and
+  function application no longer pay the full comparison
+  walk per candidate. `isTypedModelValue` is a byte test
+  with the grapheme reading as fallback.
+- The identifier marker test (deferred error / lazy
+  function) is a single byte test instead of a prefix check
+  plus a constructed-value comparison per identifier read.
+- The per-state environment is built in one entry-array
+  pass from the constant environment and the model's cached
+  variable ids, instead of rescanning and copy-on-writing
+  per variable.
+- Successor generation builds the PickSuccessor guard
+  arrays only when a guard mentions PickSuccessor.
+
+Same-session interleaved release A/B, single worker: queue
+1.07 s -> 0.58 s, philosophers 8.53 s -> 8.08 s, commit
+70.5 s -> 61.9 s; state counts and peak RSS unchanged, the
+900-test corpus batch stayed at 895/900 (99.4%), and
+workers=1/2 agree on the queue. What remains is
+retain/release traffic around `Value` copies in evaluation
+proper; the next step would be a smaller `Value` or
+borrowing state bodies through successor generation.

@@ -134,6 +134,29 @@ struct Environment: Equatable, Sendable {
         }
     }
 
+    /// This environment with a state's variables bound, built
+    /// in one entry-array pass: the checker builds one per
+    /// successor evaluation, and going through `set` per
+    /// variable rescanned the entries and copy-on-wrote the
+    /// shared constant buffer on the first append. A variable
+    /// shadowing a constant replaces its entry, as `set` did.
+    func withState(
+        _ state: [Value], variableIDs: [Int]
+    ) -> Environment {
+        var entries = entries
+        entries.reserveCapacity(entries.count + state.count)
+        for (id, value) in zip(variableIDs, state) {
+            if let index = entries.firstIndex(where: { $0.id == id }) {
+                entries[index].value = value
+            } else {
+                entries.append(Entry(id: id, value: value))
+            }
+        }
+        var environment = Environment()
+        environment.entries = entries
+        return environment
+    }
+
     subscript(name: String) -> Value? {
         get { value(forID: NameInterner.id(for: name)) }
         set { set(newValue, forID: NameInterner.id(for: name)) }

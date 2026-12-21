@@ -2823,11 +2823,11 @@ func crashMessage(_ error: TLAError) -> String {
 }
 
 func environment(for state: [Value], model: AnalyzedModel) -> Environment {
-    var environment = model.constantEnvironment
-    for (variable, value) in zip(model.variables, state) {
-        environment.set(value, forID: variable.nameID)
-    }
-    return environment
+    model.constantEnvironment.withState(
+        state,
+        variableIDs: model.variableIDs.count == state.count
+            ? model.variableIDs
+            : model.variables.map(\.nameID))
 }
 
 /// Successor states of one action, over every combination of parameter
@@ -2874,15 +2874,28 @@ func successors(
     results.reserveCapacity(combinations.count)
     // PickSuccessor guards per path, once: recomputing them per
     // generated successor allocated an array for every step.
-    let pickGuardsByPath: [[Expr]] = action.paths.map { path in
-        path.guards.compactMap { guardExpression in
-            if case .functionCall(let name, let arguments)
-                = guardExpression.kind, name == "PickSuccessor" {
-                return arguments.first?.value
+    // Most actions have none; the scan for one is cheaper than
+    // building the per-path arrays on every expansion (the
+    // queue benchmark expands 44k states through here).
+    let hasPickSuccessor = action.paths.contains { path in
+        path.guards.contains { guardExpression in
+            if case .functionCall(let name, _) = guardExpression.kind {
+                return name == "PickSuccessor"
             }
-            return nil
+            return false
         }
     }
+    let pickGuardsByPath: [[Expr]] = hasPickSuccessor
+        ? action.paths.map { path in
+            path.guards.compactMap { guardExpression in
+                if case .functionCall(let name, let arguments)
+                    = guardExpression.kind, name == "PickSuccessor" {
+                    return arguments.first?.value
+                }
+                return nil
+            }
+        }
+        : []
     // One environment overwritten per argument combination, not
     // a dictionary copy per combination: the parameter names are
     // the same every iteration and evaluation does not retain it.
@@ -2967,7 +2980,7 @@ func successors(
                             }
                         }
                         if seen.insert(next).inserted {
-                            results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuardsByPath[pathIndex]))
+                            results.append((arguments: arguments, state: next, crash: nil, pickGuards: hasPickSuccessor ? pickGuardsByPath[pathIndex] : []))
                         }
                     }
                     continue
@@ -2990,7 +3003,7 @@ func successors(
                         next[index] = assigned
                     }
                 }
-                results.append((arguments: arguments, state: next, crash: nil, pickGuards: pickGuardsByPath[pathIndex]))
+                results.append((arguments: arguments, state: next, crash: nil, pickGuards: hasPickSuccessor ? pickGuardsByPath[pathIndex] : []))
             } catch {
                 results.append((arguments: arguments, state: nil, crash: crashMessage(error), pickGuards: []))
             }

@@ -274,6 +274,12 @@ struct AnalyzedModel: Sendable {
     /// benchmarks. Set at each construction site; copies of
     /// the model (the prepared model) carry it along.
     var constantEnvironment = Environment()
+    /// `variables`' interned ids, in order, built with
+    /// `constantEnvironment` at each construction site so
+    /// `environment(for:model:)` does not rebuild the list per
+    /// state. Empty where a construction site did not set it;
+    /// the caller falls back to mapping `variables`.
+    var variableIDs: [Int] = []
     let constantTypes: [String: ValueType]
     var actions: [AnalyzedAction]
     var invariants: [AnalyzedInvariant]
@@ -1277,6 +1283,7 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         allOperators: allOperators
     )
     analyzed.constantEnvironment = Environment(constantValues)
+    analyzed.variableIDs = resolvedVariables.map(\.nameID)
     analyzed.viewName = viewNames.first?.name
     analyzed.symmetryPermutations = symmetryPermutations
     analyzed.refinements = refinements
@@ -4684,18 +4691,22 @@ private func evaluatePrimary(
         if let value = environment.value(forID: expression.nameID) {
             // A deferred operator-argument error (see the
             // function-call case): TLC evaluates arguments only
-            // when the parameter is used.
+            // when the parameter is used. The marker check is a
+            // single byte test: every identifier read pays it,
+            // and a model value is the common queue element.
             if case .modelValue(let marker) = value,
-               marker.hasPrefix("\u{1}deferred:") {
-                throw TLAError.evaluation(
-                    message: String(marker.dropFirst(10)))
-            }
-            if value == .modelValue("\u{1}lazyFunction"),
-               let box = operators.box(id: expression.nameID) {
-                return try evaluate(
-                    box.value.expression, environment: &environment,
-                    operators: &operators, depth: depth + 1,
-                    variables: variables)
+               marker.utf8.first == 1 {
+                if marker.hasPrefix("\u{1}deferred:") {
+                    throw TLAError.evaluation(
+                        message: String(marker.dropFirst(10)))
+                }
+                if marker == "\u{1}lazyFunction",
+                   let box = operators.box(id: expression.nameID) {
+                    return try evaluate(
+                        box.value.expression, environment: &environment,
+                        operators: &operators, depth: depth + 1,
+                        variables: variables)
+                }
             }
             return value
         }
@@ -4967,6 +4978,19 @@ private func evaluateCallAndSet(
     switch expression.kind {
     case .functionCall(let name, let arguments):
         guard let box = operators.box(id: expression.nameID) else {
+            // The sequence builtins are the queue benchmark's
+            // inner loop: dispatch them by interned id, without
+            // splitting the name or mapping the arguments into a
+            // fresh array per call. Anything else (including a
+            // qualified M!Append and a wrong argument count)
+            // keeps the general builtin path and its errors.
+            if let value = try evaluateSequenceBuiltin(
+                nameID: expression.nameID, arguments: arguments,
+                environment: &environment, operators: &operators,
+                depth: depth, variables: variables
+            ) {
+                return value
+            }
             // Standard-module operators (Sequences, FiniteSets, TLC)
             // from the TLA+ frontend.
             return try evaluateBuiltin(
@@ -7222,6 +7246,28 @@ func isMember(
                 message: "Attempted to check if non-sequence "
                     + "\(element) is an element of Seq")
         }
+        if sequence.isEmpty {
+            // <<>> is a member without evaluating the range.
+            return true
+        }
+        // A range bound in the environment (a constant such as
+        // Items) is decided once for every element instead of
+        // re-deciding `item \in Items` from the expression per
+        // element, which was the queue benchmark's TypeOK cost.
+        // Other range shapes keep the per-element path, whose
+        // source-order search decides failure shapes (a set
+        // literal of typed model values, a builder range).
+        if case .identifier = arguments[0].value.kind,
+           let range = environment.value(
+               forID: arguments[0].value.nameID),
+           !isRuntimeMarker(range) {
+            for item in sequence {
+                if try !valueMembership(item, in: range) {
+                    return false
+                }
+            }
+            return true
+        }
         for item in sequence {
             if try !isMember(
                 item, ofSetExpression: arguments[0].value,
@@ -7959,6 +8005,100 @@ func firstElement(
         let elements = try setElements(
             of: value, context: "RandomElement set operand")
         return canonicalSetElements(elements).first
+    }
+}
+
+/// Interned ids of the sequence builtins, minted once: an
+/// `Expr` for `Append(...)` carries the same id from
+/// construction, so dispatch is an integer comparison.
+private enum SequenceBuiltinID {
+    static let len = NameInterner.id(for: "Len")
+    static let head = NameInterner.id(for: "Head")
+    static let tail = NameInterner.id(for: "Tail")
+    static let append = NameInterner.id(for: "Append")
+}
+
+/// `Len` / `Head` / `Tail` / `Append` without the general
+/// builtin path's name split and argument-array map. Returns
+/// nil when the call is not one of these at the right arity,
+/// leaving the general path (and its error messages) in
+/// charge. Evaluation order and failure messages match
+/// `evaluateBuiltin` exactly; `Tail` there evaluates its
+/// argument twice (the string check, then the sequence), so
+/// the fast path takes it only for a side-effect-free
+/// argument (an identifier or a literal, the queue shape).
+private func evaluateSequenceBuiltin(
+    nameID: Int,
+    arguments: [CallArgument],
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Value? {
+    switch nameID {
+    case SequenceBuiltinID.len where arguments.count == 1:
+        let argument = try evaluate(
+            arguments[0].value, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        if case .string(let string) = argument {
+            return .int(string.count)
+        }
+        guard let elements = sequenceElements(of: argument) else {
+            throw TLAError.evaluation(
+                message: "The argument of Len should be a sequence, "
+                    + "but instead it is:\n" + tlaToString(argument))
+        }
+        return .int(elements.count)
+    case SequenceBuiltinID.head where arguments.count == 1:
+        let argument = try evaluate(
+            arguments[0].value, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        guard let elements = sequenceElements(of: argument) else {
+            throw TLAError.evaluation(
+                message: "Head of an empty or non-sequence value")
+        }
+        guard let first = elements.first else {
+            throw TLAError.evaluation(
+                message: "Attempted to apply Head to the empty sequence.")
+        }
+        return first
+    case SequenceBuiltinID.tail where arguments.count == 1:
+        switch arguments[0].value.kind {
+        case .identifier, .literal:
+            break
+        default:
+            return nil
+        }
+        let argument = try evaluate(
+            arguments[0].value, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        if case .string(let string) = argument {
+            guard !string.isEmpty else {
+                throw TLAError.evaluation(
+                    message: "Tail of an empty or non-sequence value")
+            }
+            return .string(String(string.dropFirst()))
+        }
+        guard let elements = sequenceElements(of: argument),
+              !elements.isEmpty else {
+            throw TLAError.evaluation(
+                message: "Tail of an empty or non-sequence value")
+        }
+        return .array(Array(elements.dropFirst()))
+    case SequenceBuiltinID.append where arguments.count == 2:
+        let base = try evaluate(
+            arguments[0].value, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        guard let elements = sequenceElements(of: base) else {
+            throw TLAError.evaluation(
+                message: "Append to a non-sequence value")
+        }
+        let element = try evaluate(
+            arguments[1].value, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        return .array(elements + [element])
+    default:
+        return nil
     }
 }
 
@@ -9250,7 +9390,32 @@ func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
 /// underscore at position 1 and length above 2 (`t_1` is typed,
 /// `t_` and `ab_1` are not), matching TLC's ModelValue.
 func isTypedModelValue(_ name: String) -> Bool {
-    name.count > 2 && name[name.index(name.startIndex, offsetBy: 1)] == "_"
+    // Byte test first: this runs per model-value candidate in
+    // set membership, and grapheme counting/indexing showed in
+    // the queue profile. A second byte of "_" means the first
+    // grapheme is one ASCII character; with an all-ASCII name
+    // the byte count is the grapheme count. Anything else
+    // falls back to the grapheme reading.
+    let utf8 = name.utf8
+    guard utf8.count > 2 else { return false }
+    var iterator = utf8.makeIterator()
+    _ = iterator.next()
+    guard iterator.next() == UInt8(ascii: "_") else { return false }
+    if utf8.allSatisfy({ $0 < 128 }) { return true }
+    return name.count > 2
+        && name[name.index(name.startIndex, offsetBy: 1)] == "_"
+}
+
+/// The evaluator's internal markers (a deferred operator-argument
+/// error, a lazy function constructor) ride in the environment
+/// as model values with a control-character prefix; reading the
+/// identifier rethrows or applies them, so a fast path that
+/// reads the binding directly must not treat one as a value.
+func isRuntimeMarker(_ value: Value) -> Bool {
+    if case .modelValue(let name) = value {
+        return name.hasPrefix("\u{1}")
+    }
+    return false
 }
 
 /// Deep normalization, as PrintT performs on its copy: every
@@ -9292,6 +9457,21 @@ func areTriviallyComparable(_ left: Value, _ right: Value) -> Bool {
          (.string, .string), (.string, .enumeration),
          (.enumeration, .string), (.enumeration, .enumeration):
         return true
+    case (.modelValue(let leftName), .modelValue(let rightName)):
+        // checkComparable rejects only typed model values of
+        // different types; every other model-value pair compares
+        // (unequal unless identical). The queue benchmark's
+        // TypeOK searches Items = {a, b, c} per sequence element,
+        // so paying the full comparison walk per candidate was
+        // measurable there.
+        return !(isTypedModelValue(leftName)
+            && isTypedModelValue(rightName)
+            && leftName.first != rightName.first)
+    case (.modelValue(let name), _), (_, .modelValue(let name)):
+        // An untyped model value compares unequal to any other
+        // value; a typed one rejects non-model values, which
+        // the full walk still decides.
+        return !isTypedModelValue(name)
     default:
         return false
     }

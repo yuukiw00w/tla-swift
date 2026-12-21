@@ -266,6 +266,37 @@ of CPU to ~12%; what remains is spread across the evaluator
 proper and `Value` witness traffic. `-workers 2` on
 philosophers agrees with the serial result.
 
+The fortieth slice (2026-12-21) went after the queue, which
+none of the earlier optimisation had moved much. A `gprofng`
+profile (release, twenty runs) had retain/release at ~25%,
+the builtin dispatch (`String.split` on the operator name
+plus an arguments-array map per `Len`/`Head`/`Tail`/`Append`
+call) at ~9% inclusive, `Seq(S)` membership re-deciding each
+element against the range expression, and `checkComparable`
+paid per model-value candidate when searching `Items`.
+`Len`/`Head`/`Tail`/`Append` now dispatch by interned id
+with the general builtin path (and its errors) as fallback,
+a `Seq(S)` range bound in the environment is decided once
+per sequence, model-value pairs are trivially comparable
+unless typed values of different types (the one case
+`checkComparable` rejects), the identifier marker test is a
+single byte, `isTypedModelValue` is a byte test, the
+per-state environment is built in one entry-array pass, and
+successor generation skips the PickSuccessor guard arrays
+when no guard mentions it. Same-session interleaved release
+A/B, single worker, wall time including startup (queue
+median of seven, philosophers median of three, commit two
+runs each side); state counts unchanged, peak RSS unchanged
+(queue ~36 MB, philosophers ~44 MB, commit ~92 MB), the
+900-test corpus batch stayed at 895/900 (99.4%), and
+`-workers 2` on the queue agrees with the serial result:
+
+| Model | Before (10f4d00) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 70.5 s | 61.9 s |
+| Dining philosophers | 8.53 s | 8.08 s |
+| Bounded queue | 1.07 s | 0.58 s |
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

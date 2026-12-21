@@ -887,6 +887,9 @@ struct TLALowering {
             allOperators: allOperators
         )
         model.constantEnvironment = Environment(constantValues)
+        model.variableIDs = module.variables.map {
+            NameInterner.id(for: $0)
+        }
         model.postconditions = postconditions
         for name in config?.possible ?? [] {
             guard let definition = definitions[name] else {
