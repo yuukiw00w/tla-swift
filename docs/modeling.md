@@ -1884,3 +1884,61 @@ unchanged, state counts and the 900-test corpus batch
 roughly 23% of CPU; what remains is identifier reads
 returning `Value` copies out of the environment and the
 successor body copy itself.
+
+## Forty-third slice: THEOREM/PROOF proof syntax
+
+The TLAPM surface lands, scoped to the prover that exists.
+The parser accepts `THEOREM` / `LEMMA` / `PROPOSITION` /
+`COROLLARY` (named `Name == statement` or bare), statements
+that are plain expressions or `ASSUME ... PROVE ...` (with
+`NEW [CONSTANT|VARIABLE|...] name` introductions), and proofs:
+`PROOF OBVIOUS`, `PROOF OMITTED`, `PROOF BY [ONLY] facts
+[DEF defs]` (facts are step references, definition or
+earlier-theorem names, or backend invocations kept verbatim),
+and structured step proofs `<1>1. ... <1> QED` with nested
+proofs and the `SUFFICES` / `CASE` / `HAVE` / `PICK` /
+`TAKE` / `WITNESS` / `DEFINE` step forms. Duplicate labels,
+steps after QED, a missing step period, an empty BY, mixed
+levels without nesting, and a stray PROOF are parse errors.
+The checker ignores theorems, as TLC does, and a
+THEOREM-only module lowers like an ASSUME-only one (no state
+graph), so arithmetic theorems need no Spec.
+
+`proveTheoremsTLA` decomposes each proof into obligations
+and discharges them with the existing prover, nothing else:
+`Spec => []Inv` by induction, but only when the antecedent
+unfolds through definitions to a conjunction containing
+`[][Next]_...` and a state-predicate (Init) conjunct --
+fairness conjuncts only strengthen it, and any other
+antecedent is an unproven obligation, because induction
+over the module's Init/Next would not prove the stated
+implication. `Inv /\ [Next]_vars => Inv'` (or `Inv /\ Next`)
+is the step half alone. Other state-predicate goals are
+linear implications `context => goal` over the same
+fragment as invariant proving: context is the ASSUME items
+and the discharged steps before, proof-introduced names
+(`NEW`, PICK/TAKE binders) are integer variables, dropped
+conjuncts only enlarge the system, and a witness refutes
+only after exact verification. A QED step closes from
+discharged Init and preservation steps, a SUFFICES step
+must imply the goal and then replaces it, CASE adds its
+assumption for its subproof only, and BY facts must name
+discharged steps, earlier proved theorems, or definitions.
+`OMITTED` is an unproven obligation with that reason,
+never proved; so are liveness and other temporal goals,
+PICK/WITNESS steps, unknown BY facts, and backend
+invocations (`BY SMTT(...)` -- there is no backend to run).
+`tla prove` on a module with theorems prints the
+obligations and exits 0 (all proved), 1 (one refuted), or
+3 (some unproven). `Examples/prove-theorem.tla` is the
+invariant shape.
+
+The TLAPM gap that remains, stated plainly: no backends
+(SMT, Isabelle, Zenon, PTL), no library lemmas, no temporal
+reasoning beyond invariant induction, no ASSUME/PROVE in
+nested expression position, BY facts are names rather than
+arbitrary expressions, and step-structure checking goes no
+further than the obligations each step generates (a TAKE
+step, for instance, introduces its names without checking
+the goal is universally quantified). VM 615 tests pass,
+corpus 900 batch 895/900 (99.4%) unchanged.

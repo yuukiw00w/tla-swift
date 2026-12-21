@@ -121,8 +121,9 @@ explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
 Unlike tla-ts, there is no TLAPM reimplementation; `tla prove`
 discharges safety invariants by induction over the linear integer
-fragment instead (see "Prove" below), which is a small subset of
-what TLAPM does. Temporal properties and liveness are checked over the
+fragment, and decomposes THEOREM/PROOF proofs into obligations
+for the same prover (see "Prove" below), which is a small subset
+of what TLAPM does. Temporal properties and liveness are checked over the
 explored state graph (see below). A `.tla` module can also be checked
 directly (see "TLA+ input" below).
 
@@ -218,13 +219,33 @@ proof. Crash-freedom is not part of the obligation, and the
 checker's search pruning (`@constraint`, `@actionConstraint`,
 VIEW, SYMMETRY) is not assumed, so a proof here implies the
 invariant in the checker while a refuting step might be one the
-checker prunes. There is no proof syntax, no temporal reasoning,
-and no SMT/Isabelle backend: this is the minimal TLAPM analogue,
-not a TLAPM reimplementation. The library entry points are
-`prove(source:moduleName:invariants:lemmas:)`,
+checker prunes. There is no temporal reasoning beyond invariant
+induction and no SMT/Isabelle backend: this is the minimal TLAPM
+analogue, not a TLAPM reimplementation. The library entry points
+are `prove(source:moduleName:invariants:lemmas:)`,
 `proveTLA(source:config:...)`, and `prove(_:moduleName:...)` for
 DSL models, returning `ProofResult`
 (`proved` / `refuted` / `undecided`).
+
+A `.tla` module may also carry `THEOREM` / `LEMMA` /
+`PROPOSITION` / `COROLLARY` declarations with structured
+proofs (`PROOF OBVIOUS` / `OMITTED` / `BY ... DEF ...`, and
+`<1>1. ... <1> QED` steps, nested, with `SUFFICES` / `CASE` /
+`HAVE` / `PICK` / `TAKE` / `WITNESS` / `DEFINE` and
+`ASSUME ... PROVE ...` statements). The checker ignores them,
+as TLC does. `tla prove` on such a module decomposes each
+proof into obligations and discharges what it can:
+`Spec => []Inv` by induction, `Inv /\ [Next]_vars => Inv'` as
+the step half, state-predicate implications by the linear
+fragment, and a QED step from the discharged steps before it.
+`OMITTED`, liveness, unknown `BY` facts, and backend
+invocations are reported as unproven obligations (exit 3),
+never as proved; a refuted obligation exits 1.
+`Examples/prove-theorem.tla` is the shape. The library entry
+point is `proveTheoremsTLA(source:config:modules:)`, returning
+`[TheoremProofResult]` with per-obligation statuses. TLAPM
+proper — SMT/Isabelle/Zenon/PTL backends, library lemmas,
+temporal reasoning — remains out of scope.
 
 ## Temporal properties
 

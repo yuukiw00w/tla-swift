@@ -727,7 +727,8 @@ then implement smallest-first:
       slice, below): `Init => Inv` and `Inv /\ Next => Inv'`
       over the linear integer fragment, with strengthening
       lemmas; `tla prove` CLI and `prove` API
-- [ ] Proof syntax parsing (`THEOREM`, `PROOF`, steps, `OBVIOUS`, `OMITTED`)
+- [x] Proof syntax parsing (`THEOREM`, `PROOF`, steps, `OBVIOUS`,
+      `OMITTED`; forty-third slice, below)
 - [ ] Obligation generation and backends (decide: port, or shell out is
       explicitly not acceptable for parity with tla-ts rules)
 - [ ] `tla tlapm Module.tla` CLI entry point
@@ -1621,3 +1622,37 @@ then implement smallest-first:
       copy itself; a borrowing identifier path (or delta
       successors fingerprinted without materialising unchanged
       variables) is the next candidate
+
+## Forty-third slice: THEOREM/PROOF proof syntax
+
+- [x] Parser accepts THEOREM/LEMMA/PROPOSITION/COROLLARY
+      (named or bare), ASSUME ... PROVE statements, and
+      structured proofs: PROOF OBVIOUS / OMITTED /
+      BY [ONLY] facts [DEF defs], step proofs
+      (`<1>1. ... <1> QED`) with nested proofs and the
+      SUFFICES/CASE/HAVE/PICK/TAKE/WITNESS/DEFINE step
+      forms. Duplicate labels, steps after QED, a missing
+      step period, an empty BY, and a stray PROOF are parse
+      errors. The checker ignores theorems, as TLC does;
+      a THEOREM-only module lowers like an ASSUME-only one
+- [x] `proveTheoremsTLA` decomposes each proof into
+      obligations (Slice43Tests, 10 tests): `Spec => []Inv`
+      by induction when the antecedent unfolds to
+      Init /\ [][Next]_vars, `Inv /\ [Next]_vars => Inv'`
+      as the step half, state-predicate implications by
+      the linear fragment (proof-introduced NEW/PICK/TAKE
+      names are integer variables), a QED step from the
+      discharged steps before it. OMITTED, liveness,
+      PICK/WITNESS, unknown BY facts, and backend
+      invocations (`BY SMTT(...)`) are unproven
+      obligations with reasons, never proved. `tla prove`
+      on a .tla module with theorems prints the
+      obligations; exit 0 all proved, 1 refuted, 3 some
+      unproven. Example: `Examples/prove-theorem.tla`
+- [x] VM 615 tests pass (605 + 10), corpus 900 batch
+      895/900 (99.4%) unchanged. Remaining TLAPM gap:
+      backends (SMT/Isabelle/Zenon/PTL), library lemmas,
+      temporal reasoning beyond invariant induction,
+      ASSUME/PROVE in nested expression position, and
+      proof-structure checking beyond the obligations
+      each step generates
