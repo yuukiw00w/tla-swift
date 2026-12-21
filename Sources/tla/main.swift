@@ -11,6 +11,7 @@ let usage = """
 usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
        tla lint [-config FILE] <file.swift|file.tla>
        tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+                 [--smt[=PATH]] [--smt-timeout SECONDS]
                  <file.swift|file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
@@ -56,6 +57,14 @@ exit codes:
      such as an out-of-bounds subscript); a trace is printed.
      For lint, at least one warning was printed
   2  usage, file, parse, or semantic error
+
+prove --smt enables an external SMT solver (z3/cvc5, discovered
+from $TLA_SMT_SOLVER or PATH, or --smt=PATH) as the fallback for
+obligations the linear fragment cannot decide (nonlinear
+arithmetic, quantification over infinite domains); unsat proves,
+a sat model refutes only after exact verification, and
+unknown/timeout/no solver stays undecided. A BY SMTT step in a
+.tla proof requests the backend even without --smt.
 
 prove discharges the induction obligations Init => Inv and
 Inv /\\ Next => Inv' for the invariants (their conjunction is
@@ -205,6 +214,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
     var proveFilePath: String?
     var proveInvariants: [String] = []
     var proveLemmas: [String] = []
+    var proveSMT: SMTBackendOptions?
     while !proveArguments.isEmpty {
         let argument = proveArguments.removeFirst()
         func nextProveValue(_ flag: String) -> String {
@@ -224,6 +234,17 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             proveInvariants.append(nextProveValue("--invariant"))
         case "--lemma":
             proveLemmas.append(nextProveValue("--lemma"))
+        case "--smt":
+            proveSMT = proveSMT ?? SMTBackendOptions()
+        case "--smt-timeout":
+            let value = nextProveValue("--smt-timeout")
+            guard let seconds = Double(value), seconds > 0 else {
+                fail("--smt-timeout requires a positive number, "
+                    + "got '\(value)'")
+            }
+            proveSMT = SMTBackendOptions(
+                executablePath: proveSMT?.executablePath,
+                timeoutSeconds: seconds)
         default:
             if argument.hasPrefix("--invariant=") {
                 proveInvariants.append(
@@ -231,6 +252,12 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             } else if argument.hasPrefix("--lemma=") {
                 proveLemmas.append(
                     String(argument.dropFirst("--lemma=".count)))
+            } else if argument.hasPrefix("--smt=") {
+                proveSMT = SMTBackendOptions(
+                    executablePath: String(
+                        argument.dropFirst("--smt=".count)),
+                    timeoutSeconds:
+                        proveSMT?.timeoutSeconds ?? 10)
             } else if argument.hasPrefix("-") {
                 FileHandle.standardError.write(Data("\(usage)\n".utf8))
                 fail("unknown prove option '\(argument)'")
@@ -275,7 +302,8 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             if proveInvariants.isEmpty, proveLemmas.isEmpty {
                 let theorems = try proveTheoremsTLA(
                     source: proveSource, config: config,
-                    modules: siblingFiles(beside: proveFilePath))
+                    modules: siblingFiles(beside: proveFilePath),
+                    smt: proveSMT)
                 if !theorems.isEmpty {
                     var exitCode: Int32 = 0
                     for theorem in theorems {
@@ -317,7 +345,8 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 invariants: proveInvariants.isEmpty
                     ? nil : proveInvariants,
                 lemmas: proveLemmas,
-                modules: siblingFiles(beside: proveFilePath))
+                modules: siblingFiles(beside: proveFilePath),
+                smt: proveSMT)
         } else if proveFilePath.hasSuffix(".swift") {
             attempt = try proveWithSuggestions(
                 source: proveSource,
@@ -327,7 +356,8 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 invariants: proveInvariants.isEmpty
                     ? nil : proveInvariants,
                 lemmas: proveLemmas,
-                files: siblingFiles(beside: proveFilePath))
+                files: siblingFiles(beside: proveFilePath),
+                smt: proveSMT)
         } else {
             fail("expected a .swift model or a .tla module, "
                 + "got \((proveFilePath as NSString).lastPathComponent)")

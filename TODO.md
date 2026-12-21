@@ -1656,3 +1656,26 @@ then implement smallest-first:
       ASSUME/PROVE in nested expression position, and
       proof-structure checking beyond the obligations
       each step generates
+
+## Forty-fourth slice: SMT backend
+
+- [x] External SMT solver fallback for proof obligations
+      the linear fragment cannot decide (Slice44Tests, 11
+      tests): branch conjunctions (step and implication)
+      translated to SMT-LIB -- nonlinear integer arithmetic,
+      quantification over Int/Nat/BOOLEAN/ranges and finite
+      literal sets, dictionary entries and lengths as
+      variables, division/remainder with a nonzero literal
+      divisor in both floor and truncating semantics;
+      untranslatable conjuncts dropped (enlarging only).
+      `unsat` proves, `sat` refutes only after exact model
+      verification, `unknown`/timeout/missing solver/sort
+      conflict stays unproven with a reason. No solver
+      bundled: discovery is $TLA_SMT_SOLVER, then z3/cvc5
+      on PATH (z3 4.15.4 verified on the VM); real-solver
+      tests skip when none is found, fake-solver scripts
+      pin the contract. `tla prove --smt[=PATH]
+      [--smt-timeout SECONDS]`, library `smt:` options, and
+      `BY SMTT(...)` steps (discovering a solver even
+      without the flag). Examples/prove-smt.tla,
+      Examples/prove-nonlinear.swift

@@ -2009,7 +2009,8 @@ public func prove(
     moduleName: String,
     invariants: [String]? = nil,
     lemmas: [String] = [],
-    files: [String: String] = [:]
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofResult {
     try runWithLargeStack { () throws(TLAError) -> ProofResult in
         TLCRuntime.shared.runLock.lock()
@@ -2019,7 +2020,7 @@ public func prove(
             model.analyzed(
                 moduleName: moduleName, files: files,
                 checkAbstract: false, maxStates: 100_000),
-            invariants: invariants, lemmas: lemmas)
+            invariants: invariants, lemmas: lemmas, smt: smt)
     }
 }
 
@@ -2030,7 +2031,8 @@ public func proveWithSuggestions(
     moduleName: String,
     invariants: [String]? = nil,
     lemmas: [String] = [],
-    files: [String: String] = [:]
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofAttempt {
     try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
         TLCRuntime.shared.runLock.lock()
@@ -2040,6 +2042,6 @@ public func proveWithSuggestions(
             model.analyzed(
                 moduleName: moduleName, files: files,
                 checkAbstract: false, maxStates: 100_000),
-            invariants: invariants, lemmas: lemmas)
+            invariants: invariants, lemmas: lemmas, smt: smt)
     }
 }

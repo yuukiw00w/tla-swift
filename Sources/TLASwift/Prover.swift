@@ -33,11 +33,17 @@
 /// enlarges it: infeasibility of the enlarged system is still
 /// a proof, and a witness still has to verify exactly.
 ///
+/// Branches the linear fragment cannot decide can fall back
+/// to an external SMT solver (SMTBackend.swift) when one is
+/// configured: the branch conjunction is translated to
+/// SMT-LIB, `unsat` proves, and a `sat` model refutes only
+/// after the same exact verification.
+///
 /// This is deliberately far from TLAPM: THEOREM/PROOF syntax
 /// is parsed and decomposed into obligations for this prover
 /// (ProofSyntax.swift), but there is no temporal reasoning
-/// beyond invariant induction, no backends (SMT, Isabelle,
-/// Zenon), and no library lemmas. It
+/// beyond invariant induction, no Isabelle/Zenon backend,
+/// and no library lemmas. It
 /// proves safety invariants of the analysed model only, and
 /// without the checker's search pruning: `@constraint` /
 /// `@actionConstraint` / VIEW / SYMMETRY assumptions are not
@@ -126,7 +132,8 @@ public func prove(
     moduleName: String,
     invariants: [String]? = nil,
     lemmas: [String] = [],
-    files: [String: String] = [:]
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofResult {
     try runWithLargeStack { () throws(TLAError) -> ProofResult in
         TLCRuntime.shared.runLock.lock()
@@ -136,7 +143,8 @@ public func prove(
             source: source, moduleName: moduleName, files: files,
             checkAbstract: false, maxStates: 100_000)
         return try proveModel(
-            model, invariants: invariants, lemmas: lemmas)
+            model, invariants: invariants, lemmas: lemmas,
+            smt: smt)
     }
 }
 
@@ -152,7 +160,8 @@ public func proveWithSuggestions(
     moduleName: String,
     invariants: [String]? = nil,
     lemmas: [String] = [],
-    files: [String: String] = [:]
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofAttempt {
     try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
         TLCRuntime.shared.runLock.lock()
@@ -162,7 +171,8 @@ public func proveWithSuggestions(
             source: source, moduleName: moduleName, files: files,
             checkAbstract: false, maxStates: 100_000)
         return try proveModelWithSuggestions(
-            model, invariants: invariants, lemmas: lemmas)
+            model, invariants: invariants, lemmas: lemmas,
+            smt: smt)
     }
 }
 
@@ -174,7 +184,8 @@ public func proveTLA(
     config: String? = nil,
     invariants: [String]? = nil,
     lemmas: [String] = [],
-    modules: [String: String] = [:]
+    modules: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofResult {
     try runWithLargeStack { () throws(TLAError) -> ProofResult in
         TLCRuntime.shared.runLock.lock()
@@ -189,7 +200,8 @@ public func proveTLA(
         let (_, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
         return try proveModel(
-            model, invariants: invariants, lemmas: lemmas)
+            model, invariants: invariants, lemmas: lemmas,
+            smt: smt)
     }
 }
 
@@ -200,7 +212,8 @@ public func proveTLAWithSuggestions(
     config: String? = nil,
     invariants: [String]? = nil,
     lemmas: [String] = [],
-    modules: [String: String] = [:]
+    modules: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofAttempt {
     try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
         TLCRuntime.shared.runLock.lock()
@@ -215,7 +228,8 @@ public func proveTLAWithSuggestions(
         let (_, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
         return try proveModelWithSuggestions(
-            model, invariants: invariants, lemmas: lemmas)
+            model, invariants: invariants, lemmas: lemmas,
+            smt: smt)
     }
 }
 
@@ -227,10 +241,11 @@ public func proveTLAWithSuggestions(
 func proveModelWithSuggestions(
     _ model: AnalyzedModel,
     invariants selected: [String]?,
-    lemmas: [String]
+    lemmas: [String],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofAttempt {
     let result = try proveModel(
-        model, invariants: selected, lemmas: lemmas)
+        model, invariants: selected, lemmas: lemmas, smt: smt)
     guard case .refuted(let counterexample) = result,
           case .step = counterexample.obligation
     else {
@@ -247,7 +262,8 @@ func proveModelWithSuggestions(
     let capped = Array(candidates.prefix(12))
     func proves(_ extra: [String]) -> Bool {
         (try? proveModel(
-            model, invariants: selected, lemmas: lemmas + extra))?
+            model, invariants: selected, lemmas: lemmas + extra,
+            smt: smt))?
             .isProved == true
     }
     for candidate in capped where proves([candidate]) {
@@ -280,7 +296,8 @@ private struct ProofPredicate {
 func proveModel(
     _ model: AnalyzedModel,
     invariants selected: [String]?,
-    lemmas: [String]
+    lemmas: [String],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> ProofResult {
     let operatorsByName = model.operatorsByName
     var predicates: [ProofPredicate] = []
@@ -324,7 +341,8 @@ func proveModel(
             obligation: nil)
     }
 
-    var prover = Prover(model: model, predicates: predicates)
+    var prover = Prover(
+        model: model, predicates: predicates, smt: smt)
     return prover.run()
 }
 
@@ -336,7 +354,8 @@ func proveModel(
 func provePredicateExprs(
     _ model: AnalyzedModel,
     predicates: [(name: String, expression: Expr)],
-    includeInitial: Bool = true
+    includeInitial: Bool = true,
+    smt: SMTBackendOptions? = nil
 ) -> ProofResult {
     let operatorsByName = model.operatorsByName
     let expanded = predicates.map {
@@ -356,7 +375,7 @@ func provePredicateExprs(
     }
     var prover = Prover(
         model: model, predicates: expanded,
-        includeInitial: includeInitial)
+        includeInitial: includeInitial, smt: smt)
     return prover.run()
 }
 
@@ -383,7 +402,8 @@ func proveImplication(
     _ model: AnalyzedModel,
     assumptions: [Expr],
     goal: Expr,
-    extraIntegerNames: Set<String> = []
+    extraIntegerNames: Set<String> = [],
+    smt: SMTBackendOptions? = nil
 ) -> ImplicationOutcome {
     let operatorsByName = model.operatorsByName
     let expandedAssumptions = assumptions.map {
@@ -445,7 +465,7 @@ func proveImplication(
     }
     var prover = Prover(
         model: model, predicates: [],
-        extraIntegerNames: extraIntegerNames)
+        extraIntegerNames: extraIntegerNames, smt: smt)
     var unprovenReason: String?
     for branch in branches {
         switch prover.implicationBranch(
@@ -506,16 +526,21 @@ private struct Prover {
     /// Whether `run` discharges the initial obligation too;
     /// a proof step `Inv /\ Next => Inv'` needs only the step.
     let includeInitial: Bool
+    /// The SMT backend fallback for branches the linear
+    /// fragment cannot decide, when configured.
+    let smt: SMTBackendOptions?
 
     init(
         model: AnalyzedModel, predicates: [ProofPredicate],
         extraIntegerNames: Set<String> = [],
-        includeInitial: Bool = true
+        includeInitial: Bool = true,
+        smt: SMTBackendOptions? = nil
     ) {
         self.model = model
         self.predicates = predicates
         self.extraIntegerNames = extraIntegerNames
         self.includeInitial = includeInitial
+        self.smt = smt
         operators = model.operatorTable
         variableNames = model.variables.map(\.name)
         variableIndexByName = Dictionary(
@@ -1508,7 +1533,7 @@ private func solveLinear(
 
 /// Where a proof variable lives in a concrete state, for
 /// witness reconstruction.
-private struct ProofVariable {
+struct ProofVariable {
     enum Kind {
         /// An integer state variable or dictionary entry.
         case integer
@@ -3223,12 +3248,15 @@ extension Prover {
                 return nil
             }
         }
+        let undecidedBefore = undecided
+        var branchProved = true
         for alternative in alternatives {
             let variables = alternative.variables.keys.sorted()
             switch solveLinear(alternative.constraints, variables: variables) {
             case .infeasible:
                 continue
             case .undecided(let reason):
+                branchProved = false
                 recordUndecided(reason, obligation: action.name)
             case .witness(let witness):
                 if let counterexample = verifyWitness(
@@ -3239,7 +3267,41 @@ extension Prover {
                 {
                     return counterexample
                 }
+                branchProved = false
             }
+        }
+        if branchProved {
+            return nil
+        }
+        // SMT fallback: the whole branch conjunction, with
+        // untranslatable conjuncts dropped (enlarging the
+        // system). `unsat` proves the branch; a `sat` model
+        // refutes only after exact verification.
+        guard let smt else { return nil }
+        switch smtAttempt(
+            conjuncts: conjuncts, model: model,
+            extraIntegerNames: extraIntegerNames, options: smt)
+        {
+        case .proved:
+            undecided = undecidedBefore
+        case .sat(let witness, let variables):
+            let undecidedBeforeVerify = undecided
+            if let counterexample = verifyWitness(
+                witness: witness, proofVariables: variables,
+                conjuncts: conjuncts,
+                action: action, arguments: arguments)
+            {
+                return counterexample
+            }
+            undecided = undecidedBeforeVerify
+            recordUndecided(
+                "the SMT solver found a model for a step of "
+                    + "'\(action.name)' that exact evaluation "
+                    + "does not confirm, so the obligation is "
+                    + "neither proved nor refuted",
+                obligation: action.name)
+        case .unproven(let reason):
+            recordUndecided(reason, obligation: action.name)
         }
         return nil
     }
@@ -3310,10 +3372,38 @@ extension Prover {
                 }
             }
         }
-        if let unprovenReason {
+        guard let unprovenReason else {
+            return .proved
+        }
+        // SMT fallback on the whole branch, as in
+        // `solveBranch`: `unsat` proves, a `sat` model
+        // refutes only after exact verification.
+        guard let smt else {
             return .unproven(reason: unprovenReason)
         }
-        return .proved
+        switch smtAttempt(
+            conjuncts: conjuncts, model: model,
+            extraIntegerNames: extraIntegerNames, options: smt)
+        {
+        case .proved:
+            return .proved
+        case .sat(let witness, let variables):
+            if let state = verifyImplicationWitness(
+                witness: witness, proofVariables: variables,
+                conjuncts: conjuncts,
+                assumptions: assumptions, goal: goal,
+                extraIntegerNames: extraIntegerNames)
+            {
+                return .refutedState(state)
+            }
+            return .unproven(
+                reason: unprovenReason
+                    + "; the SMT solver found a model that "
+                    + "exact evaluation does not confirm")
+        case .unproven(let reason):
+            return .unproven(
+                reason: unprovenReason + "; " + reason)
+        }
     }
 
     /// Exact verification of an implication witness: build

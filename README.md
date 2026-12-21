@@ -238,13 +238,16 @@ proof into obligations and discharges what it can:
 `Spec => []Inv` by induction, `Inv /\ [Next]_vars => Inv'` as
 the step half, state-predicate implications by the linear
 fragment, and a QED step from the discharged steps before it.
-`OMITTED`, liveness, unknown `BY` facts, and backend
-invocations are reported as unproven obligations (exit 3),
-never as proved; a refuted obligation exits 1.
-`Examples/prove-theorem.tla` is the shape. The library entry
-point is `proveTheoremsTLA(source:config:modules:)`, returning
+`OMITTED`, liveness, and unknown `BY` facts are reported as
+unproven obligations (exit 3), never as proved; a refuted
+obligation exits 1. A `BY SMTT(...)` step requests the SMT
+backend explicitly and discovers a solver even without
+`--smt` (other backends stay unproven).
+`Examples/prove-theorem.tla` and `Examples/prove-smt.tla` are
+the shapes. The library entry point is
+`proveTheoremsTLA(source:config:modules:smt:)`, returning
 `[TheoremProofResult]` with per-obligation statuses. TLAPM
-proper — SMT/Isabelle/Zenon/PTL backends, library lemmas,
+proper — Isabelle/Zenon/PTL backends, library lemmas,
 temporal reasoning — remains out of scope.
 
 ## Temporal properties

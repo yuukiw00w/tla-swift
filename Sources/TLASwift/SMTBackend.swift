@@ -1,0 +1,1184 @@
+import Foundation
+
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
+
+/// An external SMT solver backend for proof obligations the
+/// built-in linear fragment cannot decide: nonlinear integer
+/// arithmetic and quantification over infinite domains.
+///
+/// The obligation (assumptions plus the negated goal, or one
+/// branch of `Inv /\ guards /\ ~Inv'`) is translated to
+/// SMT-LIB and handed to the solver process on stdin.
+/// Conjuncts outside the translatable fragment are dropped,
+/// which only enlarges the system -- the same stance as the
+/// linear fragment -- so the soundness contract is:
+///
+/// - `unsat` is a proof of the obligation;
+/// - `sat` is a refutation only after the solver's model
+///   verifies by exact evaluation (a bogus or partial model
+///   is never reported as a counterexample);
+/// - `unknown`, a timeout, a missing solver, and an
+///   obligation with nothing translatable stay unproven,
+///   with the reason named.
+///
+/// Integers are mathematical (SMT `Int`), as in the linear
+/// fragment; division and remainder translate only with a
+/// nonzero literal divisor, where the TLA+ floor semantics
+/// (`\div`, `%`) and the Swift truncating semantics (`/`,
+/// `%`) are both encoded exactly. An untyped TLA+ variable
+/// read arithmetically is declared `Int` (a variable read
+/// both arithmetically and as another sort makes the whole
+/// attempt untranslatable rather than guessed).
+///
+/// No solver is bundled. Install one (for example z3:
+/// https://github.com/Z3Prover/z3/releases) and either pass
+/// its path, set `$TLA_SMT_SOLVER`, or put `z3` / `cvc5` on
+/// `PATH` for discovery. A `BY SMTT(...)` proof step
+/// requests this backend explicitly and discovers a solver
+/// when no option was given; `tla prove --smt` enables it
+/// as the fallback for ordinary proving.
+public struct SMTBackendOptions: Equatable, Sendable {
+    /// The solver executable; nil discovers one from
+    /// `$TLA_SMT_SOLVER`, then `z3` / `cvc5` on `PATH`.
+    public var executablePath: String?
+    /// Per-obligation solver timeout, in seconds.
+    public var timeoutSeconds: Double
+
+    public init(
+        executablePath: String? = nil,
+        timeoutSeconds: Double = 10
+    ) {
+        self.executablePath = executablePath
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    /// Discovers a solver executable: `$TLA_SMT_SOLVER`
+    /// first, then `z3`, then `cvc5` on `PATH`. Only
+    /// executable paths are returned, so a nil result means
+    /// no solver is available (callers report the obligation
+    /// unproven rather than failing).
+    public static func discoverExecutable(
+        environment: [String: String] =
+            ProcessInfo.processInfo.environment,
+        isExecutable: (String) -> Bool = {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }
+    ) -> String? {
+        if let override = environment["TLA_SMT_SOLVER"],
+           !override.isEmpty, isExecutable(override) {
+            return override
+        }
+        let directories = (environment["PATH"] ?? "")
+            .split(separator: ":").map(String.init)
+        for name in ["z3", "cvc5"] {
+            for directory in directories where !directory.isEmpty {
+                let candidate = directory + "/" + name
+                if isExecutable(candidate) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The executable to run: the explicit path when given
+    /// (even if missing, so the failure names it), else the
+    /// discovered one.
+    func resolvedExecutable() -> String? {
+        executablePath ?? Self.discoverExecutable()
+    }
+}
+
+/// The outcome of one SMT attempt on one obligation branch.
+enum SMTBranchOutcome {
+    /// The solver answered `unsat`: the branch has no
+    /// counterexample.
+    case proved
+    /// The solver answered `sat` with this model, as a
+    /// linear-style witness plus where each witness variable
+    /// lives, for exact verification by the caller.
+    case sat(
+        witness: [String: Int],
+        variables: [String: ProofVariable])
+    /// Anything else, with the reason the obligation stays
+    /// unproven.
+    case unproven(reason: String)
+}
+
+/// Attempts one obligation branch (a conjunction that must
+/// be unsatisfiable for the obligation to hold) with the
+/// SMT backend.
+func smtAttempt(
+    conjuncts: [Expr],
+    model: AnalyzedModel,
+    extraIntegerNames: Set<String>,
+    options: SMTBackendOptions
+) -> SMTBranchOutcome {
+    guard let executable = options.resolvedExecutable() else {
+        return .unproven(
+            reason: "SMT backend requested but no solver was "
+                + "found (set $TLA_SMT_SOLVER or put z3/cvc5 "
+                + "on PATH)")
+    }
+    var translator = SMTTranslator(
+        model: model, extraIntegerNames: extraIntegerNames)
+    var assertions: [String] = []
+    var dropped = 0
+    for conjunct in conjuncts {
+        if let term = translator.translate(
+            conjunct, expected: .bool) {
+            assertions.append(term)
+        } else {
+            dropped += 1
+        }
+        if let conflict = translator.sortConflict {
+            return .unproven(
+                reason: "SMT translation gave up: \(conflict)")
+        }
+    }
+    guard !assertions.isEmpty else {
+        return .unproven(
+            reason: "SMT translation gave up: no conjunct of "
+                + "the obligation is in the translatable "
+                + "fragment (integer/Bool arithmetic, "
+                + "quantification over Int/Nat/ranges)")
+    }
+    _ = dropped
+    var script = "(set-option :produce-models true)\n"
+    for declaration in translator.declarations {
+        script += "(declare-const \(declaration.name) "
+            + "\(declaration.sort.smtName))\n"
+    }
+    for side in translator.sideAssertions {
+        script += "(assert \(side))\n"
+    }
+    for assertion in assertions {
+        script += "(assert \(assertion))\n"
+    }
+    script += "(check-sat)\n(get-model)\n"
+
+    let run = runSolver(
+        executable: executable, script: script,
+        timeoutSeconds: options.timeoutSeconds)
+    switch run {
+    case .failed(let reason):
+        return .unproven(reason: reason)
+    case .output(let output):
+        let firstLine = output
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .first.map(String.init) ?? ""
+        switch firstLine.trimmingCharacters(
+            in: .whitespaces) {
+        case "unsat":
+            return .proved
+        case "sat":
+            let values = parseSolverModel(output)
+            var witness: [String: Int] = [:]
+            var variables: [String: ProofVariable] = [:]
+            for declaration in translator.declarations {
+                guard let origin = declaration.origin,
+                      let value = values[declaration.rawName],
+                      case .int(let intValue) = value
+                else { continue }
+                witness[origin.key] = intValue
+                variables[origin.key] = origin.proofVariable
+            }
+            return .sat(witness: witness, variables: variables)
+        case "unknown":
+            return .unproven(
+                reason: "SMT solver answered unknown "
+                    + "(the obligation stays unproven)")
+        default:
+            let excerpt = output.prefix(200)
+                .replacingOccurrences(of: "\n", with: " ")
+            return .unproven(
+                reason: "SMT solver output was not understood: "
+                    + "\(excerpt)")
+        }
+    }
+}
+
+private enum SolverRun {
+    case output(String)
+    case failed(String)
+}
+
+/// Runs the solver with the script on stdin, enforcing the
+/// timeout. Arguments follow the solver's own SMT-LIB
+/// stdin convention, by executable name; an unknown name
+/// gets no arguments (the script alone).
+private func runSolver(
+    executable: String, script: String, timeoutSeconds: Double
+) -> SolverRun {
+    guard FileManager.default.isExecutableFile(
+        atPath: executable)
+    else {
+        return .failed(
+            "SMT solver not found or not executable: "
+                + executable)
+    }
+    let name = (executable as NSString).lastPathComponent
+    let arguments: [String]
+    switch name {
+    case "z3":
+        arguments = ["-in", "-smt2"]
+    case "cvc5":
+        arguments = ["--lang=smt2"]
+    default:
+        arguments = []
+    }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    let stdin = Pipe()
+    let stdout = Pipe()
+    process.standardInput = stdin
+    process.standardOutput = stdout
+    process.standardError = stdout
+    do {
+        try process.run()
+    } catch {
+        return .failed(
+            "SMT solver could not be launched (\(executable)): "
+                + error.localizedDescription)
+    }
+    let outputBox = LockedBox(Data())
+    let reader = Thread {
+        let data = stdout.fileHandleForReading
+            .readDataToEndOfFile()
+        outputBox.set(data)
+    }
+    reader.start()
+    DispatchQueue.global().async {
+        stdin.fileHandleForWriting.write(Data(script.utf8))
+        try? stdin.fileHandleForWriting.close()
+    }
+    let deadline = Date().addingTimeInterval(
+        max(timeoutSeconds, 0.01))
+    while process.isRunning, Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    if process.isRunning {
+        process.terminate()
+        let grace = Date().addingTimeInterval(1)
+        while process.isRunning, Date() < grace {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        return .failed(
+            "SMT solver timed out after "
+                + "\(timeoutSeconds) seconds "
+                + "(the obligation stays unproven)")
+    }
+    // Let the reader drain the pipe.
+    let drainDeadline = Date().addingTimeInterval(2)
+    while !reader.isFinished, Date() < drainDeadline {
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    let output = String(
+        decoding: outputBox.get(), as: UTF8.self)
+    return .output(output)
+}
+
+/// A lock-guarded cell for handing pipe output back from
+/// the reader thread.
+private final class LockedBox<Value>: @unchecked Sendable {
+    private var value: Value
+    private let lock = NSLock()
+
+    init(_ value: Value) { self.value = value }
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// Parses a solver model: z3's `(define-fun name () Sort
+/// value)` entries and the `((name value) ...)` shape.
+/// Only Int and Bool values are read; anything else is
+/// skipped (the exact verification then decides).
+private func parseSolverModel(
+    _ output: String
+) -> [String: Value] {
+    var values: [String: Value] = [:]
+    let tokens = smtTokens(output)
+    var index = 0
+    func peek(_ offset: Int = 0) -> String? {
+        index + offset < tokens.count
+            ? tokens[index + offset] : nil
+    }
+    // Skip the leading sat/unsat/unknown line's token.
+    if let first = peek(),
+       ["sat", "unsat", "unknown"].contains(first) {
+        index += 1
+    }
+    while index < tokens.count {
+        if peek() == "(", peek(1) == "define-fun",
+           let name = peek(2) {
+            // (define-fun name (params) Sort value)
+            var cursor = index + 3
+            var depth = 0
+            // Skip the parameter list.
+            while cursor < tokens.count {
+                if tokens[cursor] == "(" { depth += 1 }
+                if tokens[cursor] == ")" {
+                    depth -= 1
+                    if depth == 0 { cursor += 1; break }
+                }
+                cursor += 1
+            }
+            cursor += 1  // the sort
+            if let (value, consumed) = parseSMTValue(
+                tokens, at: cursor) {
+                values[unquoteSMTSymbol(name)] = value
+                index = cursor + consumed
+                continue
+            }
+        }
+        if peek() == "(", let name = peek(1),
+           name != "define-fun",
+           let (value, consumed) = parseSMTValue(
+               tokens, at: index + 2),
+           peek(2 + consumed) == ")" {
+            values[unquoteSMTSymbol(name)] = value
+            index += 3 + consumed
+            continue
+        }
+        index += 1
+    }
+    return values
+}
+
+/// An Int or Bool value at a token position: `5`, `(- 5)`,
+/// `true`, `false`.
+private func parseSMTValue(
+    _ tokens: [String], at index: Int
+) -> (Value, Int)? {
+    guard index < tokens.count else { return nil }
+    switch tokens[index] {
+    case "true":
+        return (.bool(true), 1)
+    case "false":
+        return (.bool(false), 1)
+    case "(":
+        guard index + 3 < tokens.count,
+              tokens[index + 1] == "-",
+              let magnitude = Int(tokens[index + 2]),
+              tokens[index + 3] == ")"
+        else { return nil }
+        return (.int(-magnitude), 4)
+    default:
+        guard let value = Int(tokens[index]) else {
+            return nil
+        }
+        return (.int(value), 1)
+    }
+}
+
+/// Splits SMT-LIB output into parentheses, quoted symbols,
+/// strings, and atoms.
+private func smtTokens(_ text: String) -> [String] {
+    var tokens: [String] = []
+    var current = ""
+    var quoted: Character?
+    func flush() {
+        if !current.isEmpty {
+            tokens.append(current)
+            current = ""
+        }
+    }
+    for character in text {
+        if let quote = quoted {
+            current.append(character)
+            if character == quote {
+                quoted = nil
+                flush()
+            }
+            continue
+        }
+        switch character {
+        case "(", ")":
+            flush()
+            tokens.append(String(character))
+        case "|", "\"":
+            flush()
+            quoted = character
+            current.append(character)
+        case " ", "\n", "\t", "\r":
+            flush()
+        default:
+            current.append(character)
+        }
+    }
+    flush()
+    return tokens
+}
+
+private func unquoteSMTSymbol(_ name: String) -> String {
+    if name.hasPrefix("|"), name.hasSuffix("|"),
+       name.count >= 2 {
+        return String(name.dropFirst().dropLast())
+    }
+    return name
+}
+
+/// Quotes a name as an SMT-LIB symbol when it is not a
+/// plain symbol already.
+private func smtSymbol(_ name: String) -> String {
+    let plain = name.allSatisfy {
+        $0.isLetter || $0.isNumber
+            || "_~!@$%^&*_-+=<>.?/".contains($0)
+    } && !(name.first?.isNumber ?? false)
+    return plain && !name.isEmpty ? name : "|\(name)|"
+}
+
+// MARK: - Translation
+
+private enum SMTSort: Equatable {
+    case int
+    case bool
+
+    var smtName: String {
+        switch self {
+        case .int: return "Int"
+        case .bool: return "Bool"
+        }
+    }
+}
+
+private struct SMTDeclaration {
+    /// The SMT-LIB symbol (quoted when needed).
+    let name: String
+    /// The unquoted spelling, which the model parser keys
+    /// values by.
+    let rawName: String
+    let sort: SMTSort
+    /// Where the value lives for witness reconstruction;
+    /// nil for abstract variables (lengths are recorded
+    /// with their proof variable, bound names never reach
+    /// declarations).
+    let origin: SMTOrigin?
+}
+
+private struct SMTOrigin {
+    let key: String
+    let proofVariable: ProofVariable
+}
+
+/// Translates obligation conjuncts to SMT-LIB terms. A nil
+/// term means the conjunct is outside the fragment and is
+/// dropped (enlarging the system, never shrinking it);
+/// `sortConflict` means a name was read at two sorts and
+/// the whole attempt must be abandoned.
+private struct SMTTranslator {
+    let model: AnalyzedModel
+    let extraIntegerNames: Set<String>
+    private(set) var declarations: [SMTDeclaration] = []
+    private var declaredSorts: [String: SMTSort] = [:]
+    private(set) var sideAssertions: [String] = []
+    private(set) var sortConflict: String?
+    /// Bound names (quantifier binders) to their term and
+    /// sort; a finite-domain binder maps to each literal in
+    /// turn during expansion.
+    var bound: [String: (term: String, sort: SMTSort)] = [:]
+
+    init(model: AnalyzedModel, extraIntegerNames: Set<String>) {
+        self.model = model
+        self.extraIntegerNames = extraIntegerNames
+    }
+
+    /// Declares (once) a free variable and returns its term.
+    mutating func declare(
+        _ name: String, sort: SMTSort, origin: SMTOrigin?
+    ) -> String? {
+        if let existing = declaredSorts[name] {
+            if existing != sort {
+                sortConflict = "'\(name)' is read as both "
+                    + "\(existing.smtName) and \(sort.smtName)"
+                return nil
+            }
+            return smtSymbol(name)
+        }
+        declaredSorts[name] = sort
+        declarations.append(SMTDeclaration(
+            name: smtSymbol(name), rawName: name, sort: sort,
+            origin: origin))
+        return smtSymbol(name)
+    }
+
+    /// The sort a state variable is declared at, when its
+    /// type (or the expected sort, for an untyped TLA+
+    /// variable) decides one.
+    func variableSort(
+        _ name: String, expected: SMTSort?
+    ) -> SMTSort? {
+        switch model.variableTypes[name] {
+        case .int:
+            return .int
+        case .bool:
+            return .bool
+        case nil:
+            return expected ?? .int
+        default:
+            return nil
+        }
+    }
+
+    mutating func stateVariable(
+        _ name: String, after: Bool, expected: SMTSort?
+    ) -> (term: String, sort: SMTSort)? {
+        guard model.variables.contains(where: { $0.name == name }),
+              let sort = variableSort(name, expected: expected)
+        else { return nil }
+        let declaredName = after ? "\(name)'" : name
+        let origin = sort == .int
+            ? SMTOrigin(
+                key: proofKeyForSMT(stateName: name, after: after),
+                proofVariable: ProofVariable(
+                    stateName: name, dictionaryKey: nil,
+                    after: after, kind: .integer))
+            : nil
+        guard let term = declare(
+            declaredName, sort: sort, origin: origin)
+        else { return nil }
+        return (term, sort)
+    }
+
+    /// Translates an expression; `expected` is the sort the
+    /// context needs, used to type untyped variables and to
+    /// reject sort mismatches as untranslatable.
+    mutating func translate(
+        _ expression: Expr, expected: SMTSort?
+    ) -> String? {
+        guard let (term, sort) = translateSorted(
+            expression, expected: expected)
+        else { return nil }
+        if let expected, sort != expected { return nil }
+        return term
+    }
+
+    mutating func translateSorted(
+        _ expression: Expr, expected: SMTSort?
+    ) -> (term: String, sort: SMTSort)? {
+        switch expression.kind {
+        case .literal(.int(let value)):
+            return (value < 0 ? "(- \(-value))" : "\(value)", .int)
+        case .literal(.bool(let value)):
+            return (value ? "true" : "false", .bool)
+        case .identifier(let name):
+            if let boundEntry = bound[name] {
+                return boundEntry
+            }
+            if let constant = model.constantValues[name] {
+                switch constant {
+                case .int(let value):
+                    return (
+                        value < 0 ? "(- \(-value))" : "\(value)",
+                        .int)
+                case .bool(let value):
+                    return (value ? "true" : "false", .bool)
+                default:
+                    return nil
+                }
+            }
+            if extraIntegerNames.contains(name) {
+                let origin = SMTOrigin(
+                    key: proofKeyForSMT(
+                        stateName: name, after: false),
+                    proofVariable: ProofVariable(
+                        stateName: name, dictionaryKey: nil,
+                        after: false, kind: .integer))
+                guard let term = declare(
+                    name, sort: .int, origin: origin)
+                else { return nil }
+                return (term, .int)
+            }
+            return stateVariable(
+                name, after: false, expected: expected)
+        case .prime(let inner):
+            guard case .identifier(let name) = inner.kind
+            else { return nil }
+            return stateVariable(
+                name, after: true, expected: expected)
+        case .unchanged(let inner):
+            guard case .identifier(let name) = inner.kind,
+                  let before = stateVariable(
+                      name, after: false, expected: nil),
+                  let after = stateVariable(
+                      name, after: true, expected: before.sort)
+            else { return nil }
+            return ("(= \(after.term) \(before.term))", .bool)
+        case .label(_, let body):
+            return translateSorted(body, expected: expected)
+        case .unary(.not, let inner):
+            guard let term = translate(inner, expected: .bool)
+            else { return nil }
+            return ("(not \(term))", .bool)
+        case .unary(.negate, let inner):
+            guard let term = translate(inner, expected: .int)
+            else { return nil }
+            return ("(- \(term))", .int)
+        case .binary(let op, let left, let right):
+            return translateBinary(op, left, right)
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            guard let conditionTerm = translate(
+                condition, expected: .bool),
+                  let thenSorted = translateSorted(
+                      thenExpr, expected: expected),
+                  let elseTerm = translate(
+                      elseExpr, expected: thenSorted.sort)
+            else { return nil }
+            return (
+                "(ite \(conditionTerm) \(thenSorted.term) "
+                    + "\(elseTerm))",
+                thenSorted.sort)
+        case .index(let base, let key), .tlaIndex(let base, let key):
+            return dictionaryEntry(base: base, key: key)
+        case .member(let base, let name):
+            return memberTerm(base: base, name: name)
+        case .functionCall(let name, let arguments):
+            return functionCallTerm(name: name, arguments: arguments)
+        case .quantified(let isUniversal, let binders, let body):
+            return quantifiedTerm(
+                isUniversal: isUniversal, binders: binders,
+                body: body)
+        case .letIn(let bindings, let body):
+            // Parameterless LET definitions substitute away.
+            var definitions: [String: Expr] = [:]
+            for binding in bindings
+            where binding.parameters.isEmpty
+                && binding.operatorParameters.isEmpty {
+                definitions[binding.name] = binding.value
+            }
+            guard definitions.count == bindings.count,
+                  let substituted = substituting(
+                      body,
+                      replacementFreeNames: Set(
+                          definitions.values.flatMap {
+                              freeIdentifiers($0)
+                          }),
+                      replace: { definitions[$0] })
+            else { return nil }
+            return translateSorted(
+                substituted, expected: expected)
+        default:
+            return nil
+        }
+    }
+
+    mutating func translateBinary(
+        _ op: BinaryOperator, _ left: Expr, _ right: Expr
+    ) -> (term: String, sort: SMTSort)? {
+        switch op {
+        case .and, .or, .implies, .iff:
+            guard let leftTerm = translate(left, expected: .bool),
+                  let rightTerm = translate(right, expected: .bool)
+            else { return nil }
+            let symbol = switch op {
+            case .and: "and"
+            case .or: "or"
+            case .implies: "=>"
+            default: "="
+            }
+            return ("(\(symbol) \(leftTerm) \(rightTerm))", .bool)
+        case .less, .lessOrEqual, .greater, .greaterOrEqual:
+            guard let leftTerm = translate(left, expected: .int),
+                  let rightTerm = translate(right, expected: .int)
+            else { return nil }
+            let symbol = switch op {
+            case .less: "<"
+            case .lessOrEqual: "<="
+            case .greater: ">"
+            default: ">="
+            }
+            return ("(\(symbol) \(leftTerm) \(rightTerm))", .bool)
+        case .equal, .notEqual:
+            guard let leftSorted = translateSorted(
+                left, expected: nil),
+                  let rightTerm = translate(
+                      right, expected: leftSorted.sort)
+            else { return nil }
+            let equality = "(= \(leftSorted.term) \(rightTerm))"
+            return (
+                op == .equal ? equality : "(not \(equality))",
+                .bool)
+        case .add, .subtract, .multiply:
+            guard let leftTerm = translate(left, expected: .int),
+                  let rightTerm = translate(right, expected: .int)
+            else { return nil }
+            let symbol = switch op {
+            case .add: "+"
+            case .subtract: "-"
+            default: "*"
+            }
+            return ("(\(symbol) \(leftTerm) \(rightTerm))", .int)
+        case .divide, .remainder, .tlaDivide, .tlaRemainder:
+            return divisionTerm(
+                op: op, left: left, right: right)
+        case .power:
+            guard case .literal(.int(let exponent)) = right.kind,
+                  (1...8).contains(exponent),
+                  let base = translate(left, expected: .int)
+            else { return nil }
+            var term = base
+            for _ in 1..<exponent {
+                term = "(* \(term) \(base))"
+            }
+            return (term, .int)
+        case .membership, .notMembership:
+            guard let predicate = membershipTerm(
+                element: left, domain: right)
+            else { return nil }
+            return (
+                op == .membership
+                    ? predicate : "(not \(predicate))",
+                .bool)
+        default:
+            return nil
+        }
+    }
+
+    /// Division/remainder with a nonzero literal divisor,
+    /// where both semantics encode exactly: TLA+ floors
+    /// (SMT `div`/`mod` directly), Swift truncates (the
+    /// floor quotient adjusted when the signs differ and
+    /// the remainder is nonzero).
+    mutating func divisionTerm(
+        op: BinaryOperator, left: Expr, right: Expr
+    ) -> (term: String, sort: SMTSort)? {
+        guard case .literal(.int(let divisor)) = right.kind,
+              divisor != 0,
+              let dividend = translate(left, expected: .int)
+        else { return nil }
+        let divisorTerm = divisor < 0
+            ? "(- \(-divisor))" : "\(divisor)"
+        let floorQuotient = "(div \(dividend) \(divisorTerm))"
+        let floorRemainder = "(mod \(dividend) \(divisorTerm))"
+        switch op {
+        case .tlaDivide:
+            return (floorQuotient, .int)
+        case .tlaRemainder:
+            return (floorRemainder, .int)
+        case .divide, .remainder:
+            let adjust = "(ite (and (not (= \(floorRemainder) 0)) "
+                + "(not (= (>= \(dividend) 0) "
+                + "\(divisor >= 0 ? "true" : "false")))) 1 0)"
+            let truncQuotient = "(+ \(floorQuotient) \(adjust))"
+            if op == .divide {
+                return (truncQuotient, .int)
+            }
+            return (
+                "(- \(dividend) (* \(truncQuotient) "
+                    + "\(divisorTerm)))",
+                .int)
+        default:
+            return nil
+        }
+    }
+
+    /// `element \in domain` for the domains with an exact
+    /// SMT reading: Int, Nat, BOOLEAN, ranges, and finite
+    /// literal sets of integers/Bools.
+    mutating func membershipTerm(
+        element: Expr, domain: Expr
+    ) -> String? {
+        switch domain.kind {
+        case .identifier("Int"):
+            return translate(element, expected: .int)
+                .map { _ in "true" }
+        case .identifier("Nat"):
+            guard let term = translate(element, expected: .int)
+            else { return nil }
+            return "(>= \(term) 0)"
+        case .identifier("BOOLEAN"):
+            return translate(element, expected: .bool)
+                .map { _ in "true" }
+        case .binary(.range, let low, let high):
+            guard let elementTerm = translate(
+                element, expected: .int),
+                  let lowTerm = translate(low, expected: .int),
+                  let highTerm = translate(high, expected: .int)
+            else { return nil }
+            return "(and (>= \(elementTerm) \(lowTerm)) "
+                + "(<= \(elementTerm) \(highTerm)))"
+        case .setLiteral(let elements):
+            guard let elementSorted = translateSorted(
+                element, expected: nil)
+            else { return nil }
+            var equalities: [String] = []
+            for candidate in elements {
+                guard let term = translate(
+                    candidate, expected: elementSorted.sort)
+                else { return nil }
+                equalities.append(
+                    "(= \(elementSorted.term) \(term))")
+            }
+            if equalities.isEmpty { return "false" }
+            if equalities.count == 1 { return equalities[0] }
+            return "(or \(equalities.joined(separator: " ")))"
+        default:
+            // A named finite set of integers/Bools (a
+            // constant) expands like a literal.
+            if case .identifier(let name) = domain.kind,
+               let constant = model.constantValues[name],
+               case .set(let elements) = constant,
+               elements.allSatisfy({
+                   if case .int = $0 { return true }
+                   if case .bool = $0 { return true }
+                   return false
+               }) {
+                let literal = Expr(
+                    .setLiteral(elements.map {
+                        Expr(.literal($0), line: domain.line)
+                    }),
+                    line: domain.line)
+                return membershipTerm(
+                    element: element, domain: literal)
+            }
+            return nil
+        }
+    }
+
+    /// `balances[.alice]`: an integer dictionary entry as
+    /// its own variable, keyed for witness reconstruction.
+    mutating func dictionaryEntry(
+        base: Expr, key: Expr
+    ) -> (term: String, sort: SMTSort)? {
+        let after: Bool
+        let baseName: String
+        switch base.kind {
+        case .identifier(let name):
+            baseName = name
+            after = false
+        case .prime(let inner):
+            guard case .identifier(let name) = inner.kind
+            else { return nil }
+            baseName = name
+            after = true
+        case .dictionaryLiteral(let entries):
+            // A literal dictionary read at a literal key.
+            guard case .literal(let keyValue) = key.kind,
+                  let entry = entries.first(where: {
+                      if case .literal(let entryKey) = $0.key.kind {
+                          return entryKey == keyValue
+                      }
+                      if case .memberAccess(_, let caseName)
+                          = $0.key.kind,
+                         case .enumeration(_, let keyCase) = keyValue {
+                          return caseName == keyCase
+                      }
+                      return false
+                  })
+            else { return nil }
+            return translateSorted(entry.value, expected: .int)
+        default:
+            return nil
+        }
+        guard case .dictionary(_, .int, _) =
+            model.variableTypes[baseName]
+        else { return nil }
+        let keyValue: Value
+        switch key.kind {
+        case .literal(let value):
+            keyValue = value
+        case .memberAccess(let typeName, let caseName):
+            // The enum type comes from the dictionary's key
+            // type when the access is unqualified.
+            if let typeName {
+                keyValue = .enumeration(
+                    typeName: typeName, caseName: caseName)
+            } else if case .dictionary(
+                .enumeration(let enumName, _), _, _) =
+                model.variableTypes[baseName] {
+                keyValue = .enumeration(
+                    typeName: enumName, caseName: caseName)
+            } else {
+                return nil
+            }
+        default:
+            return nil
+        }
+        let declaredName = "\(baseName)[\(keyValue)]"
+            + (after ? "'" : "")
+        let origin = SMTOrigin(
+            key: proofKeyForSMT(
+                stateName: baseName, dictionaryKey: keyValue,
+                after: after),
+            proofVariable: ProofVariable(
+                stateName: baseName, dictionaryKey: keyValue,
+                after: after, kind: .integer))
+        guard let term = declare(
+            declaredName, sort: .int, origin: origin)
+        else { return nil }
+        return (term, .int)
+    }
+
+    /// `queue.count` / `seen.isEmpty`: a nonnegative length
+    /// variable (append shifts it exactly).
+    mutating func memberTerm(
+        base: Expr, name: String
+    ) -> (term: String, sort: SMTSort)? {
+        guard name == "count" || name == "isEmpty" else {
+            return nil
+        }
+        guard let length = lengthTerm(base) else { return nil }
+        if name == "count" {
+            return (length, .int)
+        }
+        return ("(= \(length) 0)", .bool)
+    }
+
+    mutating func lengthTerm(_ expression: Expr) -> String? {
+        switch expression.kind {
+        case .identifier(let name):
+            guard model.variables.contains(
+                where: { $0.name == name })
+            else {
+                if let constant = model.constantValues[name] {
+                    switch constant {
+                    case .array(let elements):
+                        return "\(elements.count)"
+                    case .set(let elements):
+                        return "\(elements.count)"
+                    default:
+                        return nil
+                    }
+                }
+                return nil
+            }
+            let kind: ProofVariable.Kind
+            switch model.variableTypes[name] {
+            case .array, .int, nil:
+                kind = .length
+            case .set:
+                kind = .cardinality
+            default:
+                return nil
+            }
+            let declaredName = "len@\(name)"
+            let isNew = declaredSorts[declaredName] == nil
+            let origin = SMTOrigin(
+                key: proofKeyForSMT(
+                    stateName: name, after: false, kind: kind),
+                proofVariable: ProofVariable(
+                    stateName: name, dictionaryKey: nil,
+                    after: false, kind: kind))
+            guard let term = declare(
+                declaredName, sort: .int, origin: origin)
+            else { return nil }
+            if isNew {
+                sideAssertions.append("(>= \(term) 0)")
+            }
+            return term
+        case .prime(let inner):
+            guard case .identifier(let name) = inner.kind,
+                  model.variables.contains(
+                      where: { $0.name == name })
+            else { return nil }
+            let declaredName = "len@\(name)'"
+            let isNew = declaredSorts[declaredName] == nil
+            let origin = SMTOrigin(
+                key: proofKeyForSMT(
+                    stateName: name, after: true, kind: .length),
+                proofVariable: ProofVariable(
+                    stateName: name, dictionaryKey: nil,
+                    after: true, kind: .length))
+            guard let term = declare(
+                declaredName, sort: .int, origin: origin)
+            else { return nil }
+            if isNew {
+                sideAssertions.append("(>= \(term) 0)")
+            }
+            return term
+        case .append(let base, _):
+            guard let length = lengthTerm(base) else {
+                return nil
+            }
+            return "(+ \(length) 1)"
+        case .arrayLiteral(let elements),
+             .setLiteral(let elements):
+            return "\(elements.count)"
+        default:
+            return nil
+        }
+    }
+
+    mutating func functionCallTerm(
+        name: String, arguments: [CallArgument]
+    ) -> (term: String, sort: SMTSort)? {
+        guard arguments.count == 1,
+              name == "Len" || name == "Cardinality",
+              let length = lengthTerm(arguments[0].value)
+        else { return nil }
+        return (length, .int)
+    }
+
+    /// Quantification over Int/Nat/BOOLEAN/ranges (native
+    /// SMT quantifiers with the domain as a restriction)
+    /// and over finite literal sets (expanded).
+    mutating func quantifiedTerm(
+        isUniversal: Bool, binders: [TLABinder], body: Expr
+    ) -> (term: String, sort: SMTSort)? {
+        guard !binders.isEmpty,
+              binders.allSatisfy({ $0.tupleNames == nil })
+        else { return nil }
+        return quantifiedBinders(
+            isUniversal: isUniversal,
+            binders: ArraySlice(binders), body: body)
+    }
+
+    mutating func quantifiedBinders(
+        isUniversal: Bool, binders: ArraySlice<TLABinder>,
+        body: Expr
+    ) -> (term: String, sort: SMTSort)? {
+        guard let binder = binders.first else {
+            guard let term = translate(body, expected: .bool)
+            else { return nil }
+            return (term, .bool)
+        }
+        let rest = binders.dropFirst()
+        // Finite literal domain: expand per element.
+        if let elements = finiteDomainElements(binder.domain) {
+            guard elements.count <= 64 else { return nil }
+            var terms: [String] = []
+            for element in elements {
+                let saved = bound[binder.name]
+                bound[binder.name] = element
+                let translated = quantifiedBinders(
+                    isUniversal: isUniversal, binders: rest,
+                    body: body)
+                bound[binder.name] = saved
+                guard let translated else { return nil }
+                terms.append(translated.term)
+            }
+            if terms.isEmpty {
+                return (isUniversal ? "true" : "false", .bool)
+            }
+            if terms.count == 1 {
+                return (terms[0], .bool)
+            }
+            let symbol = isUniversal ? "and" : "or"
+            return (
+                "(\(symbol) \(terms.joined(separator: " ")))",
+                .bool)
+        }
+        // Infinite domain: a native quantifier. The binder
+        // name must not collide with a declaration.
+        let sort: SMTSort
+        var restriction: String?
+        switch binder.domain.kind {
+        case .identifier("Int"):
+            sort = .int
+        case .identifier("Nat"):
+            sort = .int
+            restriction = "(>= \(smtSymbol(binder.name)) 0)"
+        case .identifier("BOOLEAN"):
+            sort = .bool
+        case .binary(.range, let low, let high):
+            sort = .int
+            guard let lowTerm = translate(low, expected: .int),
+                  let highTerm = translate(high, expected: .int)
+            else { return nil }
+            restriction = "(and (>= \(smtSymbol(binder.name)) "
+                + "\(lowTerm)) (<= \(smtSymbol(binder.name)) "
+                + "\(highTerm)))"
+        default:
+            return nil
+        }
+        guard declaredSorts[binder.name] == nil else {
+            return nil
+        }
+        let saved = bound[binder.name]
+        bound[binder.name] = (smtSymbol(binder.name), sort)
+        let inner = quantifiedBinders(
+            isUniversal: isUniversal, binders: rest, body: body)
+        bound[binder.name] = saved
+        guard let inner else { return nil }
+        let quantifiedBody: String
+        if let restriction {
+            quantifiedBody = isUniversal
+                ? "(=> \(restriction) \(inner.term))"
+                : "(and \(restriction) \(inner.term))"
+        } else {
+            quantifiedBody = inner.term
+        }
+        let quantifier = isUniversal ? "forall" : "exists"
+        return (
+            "(\(quantifier) ((\(smtSymbol(binder.name)) "
+                + "\(sort.smtName))) \(quantifiedBody))",
+            .bool)
+    }
+
+    /// The elements of a finite literal domain, as terms.
+    func finiteDomainElements(
+        _ domain: Expr
+    ) -> [(term: String, sort: SMTSort)]? {
+        let values: [Value]
+        switch domain.kind {
+        case .setLiteral(let elements):
+            var collected: [Value] = []
+            for element in elements {
+                guard case .literal(let value) = element.kind
+                else { return nil }
+                collected.append(value)
+            }
+            values = collected
+        case .identifier(let name):
+            guard let constant = model.constantValues[name],
+                  case .set(let elements) = constant
+            else { return nil }
+            values = elements
+        default:
+            return nil
+        }
+        var terms: [(String, SMTSort)] = []
+        for value in values {
+            switch value {
+            case .int(let intValue):
+                terms.append((
+                    intValue < 0
+                        ? "(- \(-intValue))" : "\(intValue)",
+                    .int))
+            case .bool(let boolValue):
+                terms.append((boolValue ? "true" : "false", .bool))
+            default:
+                return nil
+            }
+        }
+        return terms
+    }
+}
+
+/// The proof-variable key spelling shared with the linear
+/// fragment (see `Prover.proofKey`).
+func proofKeyForSMT(
+    stateName: String, dictionaryKey: Value? = nil,
+    after: Bool = false, kind: ProofVariable.Kind = .integer
+) -> String {
+    var key = stateName
+    if let dictionaryKey {
+        key += "\u{1}\(dictionaryKey)"
+    }
+    switch kind {
+    case .integer: break
+    case .length: key += "\u{3}len"
+    case .cardinality: key += "\u{3}card"
+    case .abstract: key += "\u{3}abs"
+    }
+    if after { key += "\u{2}" }
+    return key
+}

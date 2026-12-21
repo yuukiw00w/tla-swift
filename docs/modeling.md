@@ -1942,3 +1942,59 @@ further than the obligations each step generates (a TAKE
 step, for instance, introduces its names without checking
 the goal is universally quantified). VM 615 tests pass,
 corpus 900 batch 895/900 (99.4%) unchanged.
+
+## Forty-fourth slice: SMT backend
+
+The first TLAPM backend. Obligations the linear fragment
+cannot decide -- a step branch of `Inv /\ guards /\ ~Inv'`
+or a state-predicate implication branch -- can fall back
+to an external SMT solver. The branch conjunction is
+translated to SMT-LIB (`Sources/TLASwift/SMTBackend.swift`)
+and the solver runs as a subprocess with a per-obligation
+timeout (default 10 s). No solver is bundled or committed:
+install z3 (https://github.com/Z3Prover/z3/releases) or
+cvc5, put it on `PATH`, or set `$TLA_SMT_SOLVER` to its
+path. Discovery is `$TLA_SMT_SOLVER`, then `z3`, then
+`cvc5` on `PATH`; only executable paths count, so an
+absent solver is a named unproven reason, never a failure.
+
+Entry points: `tla prove --smt` (or `--smt=PATH`,
+`--smt-timeout SECONDS`) enables the fallback for ordinary
+proving; the library entry points (`prove`, `proveTLA`,
+`proveTheoremsTLA`, and the DSL forms) take an `smt:`
+option. A `BY SMTT(...)` proof step requests the backend
+explicitly and discovers a solver even when no option was
+given; other backend names (`Isabelle`, `Zenon`, ...)
+stay unproven obligations. In tests without a solver the
+real-solver cases skip (`SMTBackendOptions
+.discoverExecutable()` gates them) and fake-solver scripts
+pin the contract deterministically.
+
+Translation covers integer/Bool arithmetic including
+nonlinear terms and literal-exponent powers, division and
+remainder with a nonzero literal divisor (TLA+ floor and
+Swift truncating semantics both encoded exactly),
+comparisons and equality at Int/Bool, conditionals,
+membership in `Int`/`Nat`/`BOOLEAN`/ranges/finite literal
+sets, quantification over those domains (native SMT
+quantifiers with the domain as a restriction; finite
+domains expanded), integer dictionary entries and
+array/set lengths as variables (append shifts a length
+exactly), primed variables, and `UNCHANGED`. Conjuncts
+outside the fragment are dropped, which only enlarges the
+system -- the linear fragment's stance -- so the
+soundness contract is: `unsat` is a proof; `sat` refutes
+only after the solver's model verifies by exact
+evaluation through the same witness verification as the
+linear fragment (a bogus or partial model stays
+unproven); `unknown`, a timeout, a missing solver, a sort
+conflict (a name read at two sorts), and an obligation
+with nothing translatable stay unproven with the reason
+named. Integers are mathematical, as in the linear
+fragment; an untyped TLA+ variable read arithmetically is
+declared `Int`, the same assumption the linear fragment
+makes. Examples: `Examples/prove-smt.tla`
+(`\A i \in Int : i * i >= 0` and `n*n + m*m >= 2*n*m` by
+`BY SMTT`) and `Examples/prove-nonlinear.swift`
+(`y >= x * x` preserved by `x += 1, y += 2 * x + 1`:
+undecided without `--smt`, proved with it).

@@ -14,12 +14,15 @@
 /// `Spec => []Inv` by induction (`Init => Inv` and
 /// `Inv /\ Next => Inv'`), state-predicate implications by
 /// the linear fragment, and a QED step from the steps before
-/// it. Everything else -- `OMITTED`, liveness, a `BY` naming
-/// a backend or an unknown fact, a step form outside the
-/// fragment -- is reported as an unproven obligation with a
-/// reason, never as proved. This is deliberately far from
-/// TLAPM: no SMT/Isabelle/Zenon/PTL backends, no library
-/// lemmas, no temporal reasoning beyond invariant induction,
+/// it. A `BY SMTT(...)` step requests the SMT backend
+/// (SMTBackend.swift), discovering a solver when none was
+/// configured. Everything else -- `OMITTED`, liveness, a
+/// `BY` naming another backend or an unknown fact, a step
+/// form outside the fragment -- is reported as an unproven
+/// obligation with a reason, never as proved. This is
+/// deliberately far from TLAPM: no Isabelle/Zenon/PTL
+/// backends, no library lemmas, no temporal reasoning
+/// beyond invariant induction,
 /// and no proof checking of the step structure beyond the
 /// obligations each step generates.
 
@@ -97,7 +100,8 @@ public struct TheoremProofResult: Equatable, Sendable {
 public func proveTheoremsTLA(
     source: String,
     config: String? = nil,
-    modules: [String: String] = [:]
+    modules: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TheoremProofResult] {
     try runWithLargeStack { () throws(TLAError) -> [TheoremProofResult] in
         TLCRuntime.shared.runLock.lock()
@@ -111,7 +115,7 @@ public func proveTheoremsTLA(
         TLCRuntime.shared.reset()
         let (module, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
-        var engine = TheoremEngine(model: model)
+        var engine = TheoremEngine(model: model, smt: smt)
         return module.theorems.map { engine.prove($0) }
     }
 }
@@ -569,6 +573,11 @@ private struct ProofContext {
 
 private struct TheoremEngine {
     let model: AnalyzedModel
+    /// The SMT backend for obligations the linear fragment
+    /// cannot decide, when configured. A `BY SMTT(...)`
+    /// step requests the backend explicitly and discovers
+    /// a solver even when this is nil.
+    let smt: SMTBackendOptions?
     /// Statements of theorems proved earlier in the module,
     /// by name, usable as BY facts.
     var provedTheorems: [String: Expr] = [:]
@@ -791,6 +800,7 @@ private struct TheoremEngine {
             return unproven("no goal to discharge")
         }
         var facts = context.facts
+        var backendSMT: SMTBackendOptions?
         if let byFacts {
             for fact in byFacts.facts {
                 if fact.hasPrefix("<") {
@@ -806,12 +816,18 @@ private struct TheoremEngine {
                     // A definition name: unfolding is already
                     // how the prover reads operators.
                     continue
+                } else if fact == "SMTT" || fact.hasPrefix("SMTT(")
+                    || fact == "SMT" || fact.hasPrefix("SMT(") {
+                    // The SMT backend, requested explicitly:
+                    // use the configured options, or discover
+                    // a solver ($TLA_SMT_SOLVER, then PATH).
+                    backendSMT = smt ?? SMTBackendOptions()
                 } else if fact.contains("(") {
                     return unproven(
-                        "BY \(fact): proof backends are not "
-                            + "available; the obligation was "
-                            + "attempted with the built-in prover "
-                            + "only")
+                        "BY \(fact): that proof backend is not "
+                            + "available (SMTT is); the obligation "
+                            + "was attempted with the built-in "
+                            + "prover only")
                 } else {
                     return unproven(
                         "BY \(fact): unknown fact (not a proved "
@@ -835,7 +851,8 @@ private struct TheoremEngine {
         }
         return dischargeGoal(
             substitutedGoal, facts: substitutedFacts,
-            context: context, name: name, line: line)
+            context: context, name: name, line: line,
+            smt: backendSMT ?? smt)
     }
 
     /// Substitutes parameterless local DEFINEs into an
@@ -862,7 +879,8 @@ private struct TheoremEngine {
         facts: [Expr],
         context: ProofContext,
         name: String,
-        line: Int
+        line: Int,
+        smt: SMTBackendOptions? = nil
     ) -> TheoremObligation {
         func obligation(_ status: TheoremObligation.Status)
             -> TheoremObligation {
@@ -876,13 +894,13 @@ private struct TheoremEngine {
         if case .binary(.and, let left, let right) = goal.kind {
             let leftObligation = dischargeGoal(
                 left, facts: facts, context: context,
-                name: name, line: line)
+                name: name, line: line, smt: smt)
             if !leftObligation.isProved {
                 return leftObligation
             }
             return dischargeGoal(
                 right, facts: facts, context: context,
-                name: name, line: line)
+                name: name, line: line, smt: smt)
         }
         // Nested implication `A => (Spec => []Inv)` (the
         // SUFFICES shape) flattens to `(A /\ Spec) => []Inv`.
@@ -900,7 +918,7 @@ private struct TheoremEngine {
                 line: goal.line)
             return dischargeGoal(
                 flattened, facts: facts, context: context,
-                name: name, line: line)
+                name: name, line: line, smt: smt)
         }
         // `Spec => []Inv`: induction, when the antecedent
         // unfolds to Init /\ [][Next]_vars (fairness conjuncts
@@ -927,7 +945,7 @@ private struct TheoremEngine {
             }
             return inductionObligation(
                 invariant: invariant, includeInitial: true,
-                name: name, line: line)
+                name: name, line: line, smt: smt)
         }
         // `Inv /\ [Next]_vars => Inv'` (or `Inv /\ Next`):
         // the step half of induction.
@@ -937,7 +955,7 @@ private struct TheoremEngine {
            antecedentIsStep(antecedent, invariant: invariant) {
             return inductionObligation(
                 invariant: invariant, includeInitial: false,
-                name: name, line: line)
+                name: name, line: line, smt: smt)
         }
         // QED of an invariant proof: the goal follows from
         // discharged Init=>Inv and Inv/\Next=>Inv' steps,
@@ -954,7 +972,7 @@ private struct TheoremEngine {
         }
         switch proveImplication(
             model, assumptions: facts, goal: goal,
-            extraIntegerNames: context.extraNames)
+            extraIntegerNames: context.extraNames, smt: smt)
         {
         case .proved:
             return obligation(.proved)
@@ -969,7 +987,8 @@ private struct TheoremEngine {
         invariant: Expr,
         includeInitial: Bool,
         name: String,
-        line: Int
+        line: Int,
+        smt: SMTBackendOptions? = nil
     ) -> TheoremObligation {
         let invariantName: String
         if case .identifier(let identifier) = invariant.kind {
@@ -980,7 +999,7 @@ private struct TheoremEngine {
         switch provePredicateExprs(
             model,
             predicates: [(name: invariantName, expression: invariant)],
-            includeInitial: includeInitial)
+            includeInitial: includeInitial, smt: smt)
         {
         case .proved:
             return TheoremObligation(
