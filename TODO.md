@@ -1296,3 +1296,57 @@ then implement smallest-first:
       (Mac permitted that day; bundle sync to the Mac mini,
       511 tests green on macOS 27 as on Linux, CLI smoke
       checks passed: counter exit 1, TwoPhaseCommit exit 0)
+
+## Thirty-third slice: retain/release reduction (trail scoping)
+
+- [x] Profile first (gprofng, philosophers): `swift_retain`
+      ~17% + `swift_release` ~15%, `Value` witness
+      copy/destroy ~9% — the evaluator copied the
+      environment and operator table per operator call and
+      binder scope (a copy retains every entry; the first
+      write copy-on-writes the backing store) and copied
+      `AnalyzedOperator` out of the table per lookup.
+      `borrowing` parameters alone measured flat (the
+      compiler already borrowed), so the scope became
+      trail-based instead
+- [x] One `Environment` and `OperatorTable` thread through
+      evaluation by `inout`; parameters, binders (quantified,
+      set-builder, function-constructor, CHOOSE, membership),
+      LET bindings, EXCEPT `@`, and builtin operator
+      arguments (SelectSeq/SortSeq/TLCGetAndSet/BagOfAll)
+      bind in place and restore on scope exit, including on
+      a throw (`savedValues`/`restore`, `savedOperators`/
+      `restore`). Arguments still evaluate in the caller's
+      bindings, binder domains in the unbound environment,
+      deferred/lazy argument markers unchanged. Owned
+      convenience overloads keep non-hot callers (solver,
+      lowering, liveness, analysis) on value semantics.
+      Parallel workers trail on their own table copies;
+      commit order, serial-fallback conditions, fingerprint
+      store, and trace replay untouched
+- [x] Operators boxed in the table (`OperatorBox`): a call
+      or identifier lookup retains one reference instead of
+      copying the operator's strings, parameter array, and
+      expression tree; presence checks (`contains`) do not
+      copy either. Table copies share immutable boxes;
+      rebinding installs a fresh box, so copies never alias
+      a mutation (prepared-model rewriting included)
+- [x] Verify on Linux (519 tests green, 8 new in
+      Slice33Tests: trail save/restore, boxed-operator
+      presence/restore, parameter/binder/LET/operator-
+      argument shadowing restoring the outer binding,
+      nested same-name parameters, throw restoring
+      bindings, workers=1/2 equality); corpus 900 batch
+      unchanged at 893/900 (99.2%); benchmark state counts
+      unchanged (282,251 / 128,889 / 44,044), peak RSS
+      unchanged (~92/~45/~36 MB). Same-session interleaved
+      release A/B on a loaded VM (load ~1.3-2.5, medians):
+      philosophers 12.79 s -> 11.05 s, commit 101.5 s ->
+      89.3 s (two runs each), queue 1.81 s -> 1.80 s;
+      absolute times are inflated versus quiet-session
+      records, the interleaving is the comparison.
+      Philosophers profile after: retain+release ~12% of
+      CPU, down from ~31%. `-workers 2` philosophers agrees
+      with serial (128,889 states, no violation)
+- [ ] macOS verification of this slice (519 tests + CLI
+      smoke on the Mac mini) still to run

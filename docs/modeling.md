@@ -1560,3 +1560,52 @@ The package floor is macOS 27 (user decision, 2026-12-21):
 directly. Availability workarounds for the old macOS 12
 floor (the `String.contains` replacements) are reverted;
 older macOS releases are not a target. Linux is unaffected.
+
+## Thirty-third slice: trail-based evaluator scoping
+
+Retain/release was the dominant evaluator cost after name
+interning (roughly a third of philosophers CPU in a gprofng
+profile, plus the `Value` witness copy/destroy routines):
+every operator call and binder scope copied the environment
+and operator table, a copy retains every entry's value, and
+the first write copy-on-writes the backing store; every
+operator lookup also copied the `AnalyzedOperator` — strings,
+parameter array, expression tree — out of the table.
+`borrowing` parameters on the evaluator family measured flat
+on their own (the compiler already borrowed), so scoping
+became trail-based: one environment and operator table thread
+through evaluation by `inout`, and parameters, binders, LET
+bindings, EXCEPT's `@`, and builtin operator arguments bind
+in place and restore on scope exit, including when evaluation
+throws. The observable order is unchanged — call arguments
+evaluate in the caller's bindings before any parameter binds,
+binder domains evaluate unbound, deferred and lazy argument
+markers behave as before — and shadowing restores the outer
+binding exactly, which Slice33Tests pins for parameters,
+binders, LET, operator arguments, nested same-name
+parameters, and a throw inside an operator body. Non-hot
+callers (the predicate solver, lowering, liveness, analysis)
+keep value semantics through owned convenience overloads.
+Parallel BFS workers each trail on their own operator-table
+copy, so no trail mutation is shared; commit order, the
+serial-fallback conditions, the fingerprint store, and trace
+replay are untouched, and workers=1/2 results agree.
+
+Operators are boxed in the table, so a lookup retains a
+single reference and reads fields through the box; presence
+checks do not copy the operator out either. A table copy
+shares the immutable boxes and rebinding a name installs a
+fresh box, so prepared-model rewriting and LET/operator-
+argument rebinding never alias another copy's operator.
+
+Measured same-session with interleaved before/after release
+runs on a loaded VM (absolute times inflated; the
+interleaving is the comparison): philosophers and commit
+medians improved by roughly an eighth, queue was flat, peak
+memory and all state counts were unchanged, and the 900-test
+corpus batch stayed at 893/900. In the philosophers profile,
+retain+release fell from roughly 31% of CPU to roughly 12%;
+the remaining cost is spread across the evaluator proper
+(`successors`, `evaluatePrimary`, `evaluateBinary`,
+`isMember`) and `Value` witness traffic, with no single
+dominant routine.

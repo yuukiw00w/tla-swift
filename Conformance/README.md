@@ -235,6 +235,37 @@ trail-based environment, not more name work. The slice also
 raised the package floor to macOS 27 (user decision),
 reverting the `String.contains` availability workarounds.
 
+The thirty-third slice (2026-12-21) took that step. A
+`gprofng` profile of philosophers had `swift_retain` ~17% and
+`swift_release` ~15%, with `Value` witness copy/destroy ~9%:
+the evaluator copied the environment and operator table per
+operator call and binder scope (a copy retains every entry,
+the first write copy-on-writes) and copied `AnalyzedOperator`
+out of the table per lookup. `borrowing` parameters alone
+measured flat, so scoping became trail-based — one
+environment and operator table thread through evaluation by
+`inout`, bindings restore on scope exit including on a throw,
+arguments still evaluate in the caller's bindings — and
+operators are boxed in the table so a lookup retains one
+reference. Parallel workers trail on their own copies;
+verdicts, counts, traces, and the serial-fallback conditions
+are unchanged, as are peak memory (~92/~45/~36 MB) and the
+900-test corpus batch (893/900, 99.2%). Same-session
+interleaved release A/B on a loaded VM (load ~1.3-2.5;
+absolute times inflated versus the quiet-session records
+above, medians of three, commit two runs each):
+
+| Model | Before (eee5938) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 101.5 s | 89.3 s |
+| Dining philosophers | 12.79 s | 11.05 s |
+| Bounded queue | 1.81 s | 1.80 s |
+
+In the philosophers profile, retain+release fell from ~31%
+of CPU to ~12%; what remains is spread across the evaluator
+proper and `Value` witness traffic. `-workers 2` on
+philosophers agrees with the serial result.
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 
