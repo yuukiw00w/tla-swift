@@ -1716,3 +1716,33 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac unreachable
       at slice time; bundle-sync and run the full suite
       there when it returns)
+
+## Forty-seventh slice: SF1 and user-supplied variants
+
+- [x] SF1 rule for strongly fair actions: WF1's
+      enabledness obligation weakens to the premise
+      `R /\ ~S ~> ENABLED <<A>>_vars \/ S`, proved by the
+      same chain search with SF1 disabled inside it;
+      SF1 reliance recorded and checked against a
+      THEOREM antecedent's own fairness, with the theorem
+      engine built per antecedent fairness (Slice47Tests,
+      11 tests). The flap proves under SF and is refuted
+      under WF, in source, macro, and THEOREM forms.
+      Examples/flap-strong-fair.swift
+- [x] User-supplied variant expressions, tried ahead of
+      the automatic candidates and type-checked as Int:
+      `/// @variant EXPR` source tag, `variant:` API
+      argument (Swift or TLA+ expression), `tla prove
+      --variant EXPR`, DSL `variant:` term with a DSL
+      `proveTemporal(_:moduleName:...)` entry point, and
+      macro `@Variant("EXPR")`. The transfer counter
+      needs `3 * a + b`; without it only labelled finite
+      exhaustion proves. Examples/prove-variant.swift.
+      Finite-domain enumeration generalised to Bool/Int/
+      enum literal equality, bare value reads,
+      conditional change terms, and Bool-read untyped
+      variables, so the TLA+ flap discharges by
+      obligations
+- [ ] macOS verification of this slice (Mac unreachable
+      at slice time; bundle-sync and run the full suite
+      there when it returns)

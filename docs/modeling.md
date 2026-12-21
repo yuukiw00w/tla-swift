@@ -2104,3 +2104,88 @@ fairness), a false leads-to on an unbounded model
 (unproven, never proved), the signal (`[]<>` proved,
 `<>[]` refuted), and the THEOREM forms with and without
 fairness in Spec.
+
+## Forty-seventh slice: SF1 and user-supplied variants
+
+The forty-sixth slice used strong fairness only as weak and
+searched variants from a fixed candidate set. Both limits
+are lifted.
+
+SF1: for a strongly fair instance `A`, WF1's enabledness
+obligation `Inv /\ R /\ ~S => ENABLED <<A>>_vars` is
+replaced by the premise `R /\ ~S ~> ENABLED <<A>>_vars \/ S`
+-- enabled infinitely often, or the target already reached.
+The preservation/variant obligations are unchanged. The
+argument: if `S` never held, preservation keeps `R`, the
+variant never increases and is bounded below, so `A` steps
+(which reach `S` or decrease the variant) happen finitely
+often; but the premise then gives `ENABLED <<A>>` infinitely
+often, and strong fairness makes `A` happen infinitely
+often -- contradiction. The premise is proved by the same
+chain search with SF1 disabled inside it (strong fairness
+usable there only as weak), so the proof cannot circle
+through its own premise. `LeadsToProof` records which
+actions an SF1 step relied on as strongly fair, and a
+THEOREM antecedent assuming only `WF_vars(A)` does not
+cover it. The theorem engine is also built per antecedent
+fairness now: two specs in one module assuming WF and SF
+on the same action no longer share an engine that borrows
+the stronger assumption. The flap model pins the
+distinction: `send` is enabled only while the server is up,
+`flap` keeps switching it off, so weak fairness refutes
+`<>isSent` and SF1 proves it (source, macro, and THEOREM
+forms; Examples/flap-strong-fair.swift).
+
+User-supplied variants: a ranking expression can be named
+where the automatic candidates cannot spell one (a weighted
+sum of two variables is the shape). Spellings, all carrying
+the same `Expr` into `AnalyzedTemporalProperty` as
+proof-only data the checker and codegen ignore:
+
+- source: `/// @variant 3 * a + b` beside a temporal tag;
+  without one, or on an action, it is a semantic error;
+- API: `proveTemporal(..., variant: "3 * a + b")` (Swift
+  expression) and `proveTemporalTLA(..., variant: ...)`
+  (TLA+ expression), overriding a property's own variant;
+- CLI: `tla prove --variant EXPR`;
+- DSL: `Eventually("drained", ..., variant: Term(3) * a.term
+  + b.term)` and kin, with a new temporal-proof entry point
+  `proveTemporal(_:moduleName:...)` for DSL models;
+- macros: `@Variant("3 * a + b")` beside `@Eventually` and
+  kin. The string form is deliberate: a peer macro's
+  argument is type-checked in place, where `a` and `b` are
+  instance members and do not resolve; the generated DSL
+  term is type-checked as usual, so the string is spelling
+  only. The macro re-reads it with SwiftParser (a new
+  product dependency of the macro target, from the existing
+  swift-syntax package).
+
+Every spelling is resolved and type-checked as `Int`
+against the model (unknown names and non-`Int` expressions
+are errors), and a supplied variant is tried ahead of the
+automatic candidates, named `user variant \`3 * a + b\`` in
+the method. The transfer counter pins necessity: draining
+`b` leaves `a` put and refilling `b` raises it, so no
+single-variable candidate or chain discharges it -- without
+the supplied variant only the labelled finite exhaustion
+proves it (Examples/prove-variant.swift).
+
+Two finite-domain generalisations fell out of making the
+TLA+ flap dischargeable, both in `Prover.swift`'s exact
+enumeration: literal-equality domains now cover Bool, Int,
+and enum literals (with a sentinel that compares unequal
+without trapping), bare reads in value position
+(`server' = server`), and equality against a conditional
+whose branch literals join the domain (the enabledness
+change term `server # IF server = "up" ...`); and an
+untyped variable read as a Bool (`~isSent`, Bool-literal
+comparisons) enumerates as both Bool values plus a
+sentinel model value, which traps exactly where a non-Bool
+value would. Reads that could tell an omitted value from
+the sentinel (arithmetic, membership, call arguments,
+comparison against a non-literal) still reject the domain.
+Enabledness predicates also drop unchanged assignments'
+`x # x` change terms. Intermediate predicates remain
+searched, not supplied; there is still no PTL calculus.
+Slice47Tests (11 tests) pin SF1 against WF, the THEOREM
+fairness split, and every variant spelling.

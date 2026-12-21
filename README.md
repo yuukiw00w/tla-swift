@@ -104,7 +104,7 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
 swift run tla lint [-config FILE] <file.swift|file.tla>
 swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
-                    <file.swift|file.tla>
+                    [--variant EXPR] <file.swift|file.tla>
 swift run tla --help
 ```
 
@@ -121,7 +121,7 @@ explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
 Unlike tla-ts, there is no TLAPM reimplementation; `tla prove`
 discharges safety invariants by induction over the linear integer
-fragment, temporal properties by WF1/variant proof obligations
+fragment, temporal properties by WF1/SF1/variant proof obligations
 under the fairness tags, and decomposes THEOREM/PROOF proofs
 into obligations for the same prover (see "Prove" below), which
 is a small subset of what TLAPM does. Temporal properties and
@@ -254,14 +254,32 @@ named, unless the finite checker refutes the property with a
 lasso or exhausts the graph (labelled as exhaustive, and
 skipped where search pruning would change the behavior set).
 Without fairness, only a target that already holds is provable:
-stuttering forever is a legal behavior. Strong fairness is used
-only as weak fairness, and the intermediate predicates and
-variants are searched from a fixed candidate set, not supplied
-by the user -- there is no PTL calculus and no liveness proof
-script. `Examples/prove-temporal.swift` is the shape; the
-library entry points are `proveTemporal(source:moduleName:...)`
-and `proveTemporalTLA(source:config:...)`, returning
-`[TemporalProofResult]`.
+stuttering forever is a legal behavior. Under strong fairness
+on `A`, the SF1 rule replaces WF1's enabledness obligation
+with the weaker premise `R /\ ~S ~> ENABLED <<A>>_vars \/ S`
+-- the action need only be enabled infinitely often, not
+continuously -- and that premise is itself proved by the same
+chain search with SF1 disabled inside it, so the argument
+cannot circle. The ranking function can also be supplied:
+a `/// @variant 3 * a + b` tag beside a temporal tag, the
+`variant:` argument of the library entry points (a Swift
+expression for source input, a TLA+ expression for `.tla`
+input), `tla prove --variant EXPR`, a DSL
+`Eventually(..., variant:)` term, or a macro
+`@Variant("3 * a + b")` beside `@Eventually` and kin. A
+supplied variant is type-checked as `Int` and tried ahead of
+the automatic candidates, which cannot spell a weighted sum
+of two variables; it is proof-only and changes neither the
+checker nor the generated TLA+. Intermediate predicates are
+still searched from a fixed candidate set -- there is no PTL
+calculus and no liveness proof script.
+`Examples/prove-temporal.swift`, `Examples/prove-variant.swift`,
+and `Examples/flap-strong-fair.swift` (SF1; the same model
+under weak fairness is refuted) are the shapes; the library
+entry points are `proveTemporal(source:moduleName:...)`,
+`proveTemporalTLA(source:config:...)`, and
+`proveTemporal(_:moduleName:...)` for DSL and macro models,
+returning `[TemporalProofResult]`.
 
 A `.tla` module may also carry `THEOREM` / `LEMMA` /
 `PROPOSITION` / `COROLLARY` declarations with structured
