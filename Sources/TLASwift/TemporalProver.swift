@@ -1250,6 +1250,37 @@ struct TemporalProver {
             // is the expensive half to prove; all three are
             // still required, so the outcome is unchanged.
             for variant in variantCandidates() {
+                // Candidate pruning: a ranking the pending
+                // assumptions already force below zero can
+                // never discharge the bounded obligation
+                // (it refutes or stays unproven, and either
+                // way the candidate is skipped), so do not
+                // spend the obligation on it. Only the
+                // plain arithmetic rankings are checked;
+                // indicator and count rankings are bounded
+                // by construction and would only spend the
+                // check.
+                let plainRanking: Bool
+                switch variant.expr.kind {
+                case .identifier, .unary(.negate, _),
+                     .binary(.add, _, _),
+                     .binary(.subtract, _, _),
+                     .binary(.multiply, _, _):
+                    plainRanking = true
+                default:
+                    plainRanking = false
+                }
+                if plainRanking, syntacticImplication(
+                    model: model,
+                    assumptions: pendingAssumptions,
+                    goal: Expr(
+                        .binary(
+                            .less, variant.expr,
+                            Expr(.literal(.int(0)), line: 0)),
+                        line: variant.expr.line))
+                {
+                    continue
+                }
                 let bounded = proveImplicationCached(
                     assumptions: pendingAssumptions,
                     goal: Expr(

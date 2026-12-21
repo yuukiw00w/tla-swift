@@ -424,6 +424,614 @@ func isLinearRanking(model: AnalyzedModel, expression: Expr) -> Bool {
     return true
 }
 
+// MARK: - Syntactic fast path
+
+/// Whether `assumptions => goal` follows syntactically:
+/// the goal is a conjunct of the assumptions, or follows
+/// from assumption conjuncts by monotonicity of a linear
+/// comparison, or by a case split on a disjunctive goal
+/// (the ENABLED shape `b > 0 \/ (b <= 0 /\ a > 0)` under
+/// `a > 0`). Only side-constraint-free linear comparisons
+/// are recognised -- exactly the shapes whose extracted
+/// constraints the linear fragment would also decide -- so
+/// taking the fast path never changes an outcome, a
+/// reason, or a method string; it only skips the
+/// Fourier-Motzkin elimination (and the DNF branch
+/// product) for obligations that are already settled by
+/// their statement. An identical nonlinear conjunct, for
+/// example, is deliberately not taken: the fragment drops
+/// it and stays unproven, and so does this.
+func syntacticImplication(
+    model: AnalyzedModel,
+    assumptions: [Expr],
+    goal: Expr,
+    extraIntegerNames: Set<String> = []
+) -> Bool {
+    let prover = Prover(
+        model: model, predicates: [],
+        extraIntegerNames: extraIntegerNames)
+    return prover.syntacticallyImplies(
+        assumptions: assumptions, goal: goal)
+}
+
+extension Prover {
+    /// One term of a normalised linear form.
+    struct FormTerm: Hashable {
+        let name: String
+        let coefficient: Int
+    }
+
+    /// A primitive linear form with a canonical sign: the
+    /// first coefficient (by variable name) is positive.
+    /// `2a - 2b`, `a - b`, and `b - a` all normalise to
+    /// the same key up to the interval they carry, which
+    /// is what makes monotonicity a dictionary lookup.
+    struct FormKey: Hashable {
+        let terms: [FormTerm]
+    }
+
+    /// The values one normalised form is known to take:
+    /// an interval plus excluded points (disequalities).
+    struct FormInterval {
+        var lower: Int?
+        var upper: Int?
+        var excluded: Set<Int> = []
+
+        var isEmpty: Bool {
+            guard let lower, let upper else { return false }
+            if lower > upper { return true }
+            return lower == upper && excluded.contains(lower)
+        }
+
+        mutating func merge(_ other: FormInterval) {
+            if let otherLower = other.lower {
+                lower = lower.map { max($0, otherLower) }
+                    ?? otherLower
+            }
+            if let otherUpper = other.upper {
+                upper = upper.map { min($0, otherUpper) }
+                    ?? otherUpper
+            }
+            excluded.formUnion(other.excluded)
+        }
+
+        /// Whether every value in this interval lies in
+        /// `needed`.
+        func isWithin(_ needed: FormInterval) -> Bool {
+            if let neededLower = needed.lower {
+                guard let lower, lower >= neededLower
+                else { return false }
+            }
+            if let neededUpper = needed.upper {
+                guard let upper, upper <= neededUpper
+                else { return false }
+            }
+            for value in needed.excluded {
+                if excluded.contains(value) { continue }
+                if let lower, value < lower { continue }
+                if let upper, value > upper { continue }
+                return false
+            }
+            return true
+        }
+    }
+
+    enum ComparisonFact {
+        /// The comparison is a constant truth value.
+        case constant(Bool)
+        /// The comparison bounds one normalised form.
+        case interval(FormKey, FormInterval)
+    }
+
+    /// The interval fact of a linear comparison, or nil
+    /// when the shape is not one (a nonlinear side, a
+    /// side constraint, a non-comparison). `negated`
+    /// reads the comparison under a `not`.
+    func comparisonFact(
+        _ expression: Expr, negated: Bool = false
+    ) -> ComparisonFact? {
+        switch expression.kind {
+        case .label(_, let body):
+            return comparisonFact(body, negated: negated)
+        case .unary(.not, let inner):
+            return comparisonFact(inner, negated: !negated)
+        case .binary(let op, let left, let right):
+            let effective: BinaryOperator
+            switch (op, negated) {
+            case (.less, false), (.greaterOrEqual, true):
+                effective = .less
+            case (.lessOrEqual, false), (.greater, true):
+                effective = .lessOrEqual
+            case (.greater, false), (.lessOrEqual, true):
+                effective = .greater
+            case (.greaterOrEqual, false), (.less, true):
+                effective = .greaterOrEqual
+            case (.equal, false), (.notEqual, true):
+                effective = .equal
+            case (.notEqual, false), (.equal, true):
+                effective = .notEqual
+            default:
+                return nil
+            }
+            guard let leftForm = sideFreeLinearForm(left),
+                  let rightForm = sideFreeLinearForm(right),
+                  let difference = leftForm.adding(
+                      rightForm, sign: -1)
+            else { return nil }
+            return differenceFact(
+                coefficients: difference.coefficients,
+                constant: difference.constant,
+                op: effective)
+        default:
+            return nil
+        }
+    }
+
+    /// The linear form of an expression when it has one
+    /// with no side constraints. The common arithmetic
+    /// shapes are built directly, without the proof
+    /// variable table and side alternatives the general
+    /// lineariser allocates; shapes that can only carry
+    /// side constraints (a conditional ranking, a
+    /// division, a square) are refused without asking it.
+    func sideFreeLinearForm(_ expression: Expr) -> LinearForm? {
+        switch simpleLinearForm(expression) {
+        case .some(let form):
+            return form
+        case .none:
+            break
+        }
+        guard let result = linearForm(expression),
+              result.side.count == 1,
+              result.side[0].isEmpty
+        else { return nil }
+        return result.form
+    }
+
+    /// A side-constraint-free linear form for the plain
+    /// arithmetic shapes, built without allocations the
+    /// general lineariser makes. The outer nil means the
+    /// shape may still have such a form through the
+    /// general lineariser; `.some(nil)` means it cannot,
+    /// so the caller need not ask.
+    func simpleLinearForm(
+        _ expression: Expr, after: Bool = false
+    ) -> LinearForm?? {
+        switch expression.kind {
+        case .literal(.int(let value)):
+            return .some(LinearForm(constant: value))
+        case .literal:
+            return .some(nil)
+        case .identifier(let name):
+            if let constant = model.constantValues[name] {
+                guard case .int(let value) = constant
+                else { return .some(nil) }
+                return .some(LinearForm(constant: value))
+            }
+            guard variableIndexByName[name] != nil
+                    && isIntegerVariable(name)
+                    || extraIntegerNames.contains(name)
+            else { return .some(nil) }
+            let key = proofKey(stateName: name, after: after)
+            return .some(LinearForm(coefficients: [key: 1]))
+        case .unary(.negate, let inner):
+            switch simpleLinearForm(inner, after: after) {
+            case .some(let form):
+                return .some(form?.scaled(by: -1))
+            case .none:
+                return .none
+            }
+        case .binary(.add, let left, let right),
+             .binary(.subtract, let left, let right):
+            let sign: Int
+            if case .binary(.add, _, _) = expression.kind {
+                sign = 1
+            } else {
+                sign = -1
+            }
+            switch (simpleLinearForm(left, after: after),
+                    simpleLinearForm(right, after: after)) {
+            case (.some(let leftForm), .some(let rightForm)):
+                guard let leftForm, let rightForm else {
+                    return .some(nil)
+                }
+                return .some(leftForm.adding(rightForm, sign: sign))
+            default:
+                return .none
+            }
+        case .binary(.multiply, let left, let right):
+            switch (simpleLinearForm(left, after: after),
+                    simpleLinearForm(right, after: after)) {
+            case (.some(let leftForm), .some(let rightForm)):
+                guard let leftForm, let rightForm else {
+                    return .some(nil)
+                }
+                if leftForm.isConstant {
+                    return .some(rightForm.scaled(
+                        by: leftForm.constant))
+                }
+                if rightForm.isConstant {
+                    return .some(leftForm.scaled(
+                        by: rightForm.constant))
+                }
+                // A product of two non-constants only
+                // linearises through side constraints.
+                return .some(nil)
+            default:
+                return .none
+            }
+        case .binary(.power, let base, let exponent):
+            guard case .some(let exponentForm)
+                    = simpleLinearForm(exponent, after: after),
+                  let exponentForm, exponentForm.isConstant
+            else { return .some(nil) }
+            switch exponentForm.constant {
+            case 0:
+                return .some(LinearForm(constant: 1))
+            case 1:
+                return simpleLinearForm(base, after: after)
+            default:
+                return .some(nil)
+            }
+        case .binary(.divide, _, _), .binary(.remainder, _, _),
+             .binary(.tlaDivide, _, _),
+             .binary(.tlaRemainder, _, _),
+             .conditional, .quantified, .setBuilder,
+             .functionConstructor, .choose, .letIn, .lambda,
+             .enabled, .always, .eventually, .leadsTo,
+             .actionBox, .actionDiamond, .fairness, .trap,
+             .unchanged:
+            return .some(nil)
+        case .prime(let inner):
+            return simpleLinearForm(inner, after: true)
+        case .label(_, let body):
+            return simpleLinearForm(body, after: after)
+        case .index(let base, let key),
+             .tlaIndex(let base, let key):
+            guard case .literal(let keyValue) = key.kind,
+                  case .identifier(let name) = base.kind,
+                  isDictionaryVariable(name)
+                    || model.variableTypes[name] == nil
+                    || model.variableTypes[name] == .int
+            else { return .none }
+            let key = proofKey(
+                stateName: name, dictionaryKey: keyValue,
+                after: after)
+            return .some(LinearForm(coefficients: [key: 1]))
+        case .member(let base, let field)
+            where field != "count" && field != "isEmpty"
+                && field != "first":
+            guard case .identifier(let name) = base.kind,
+                  isDictionaryVariable(name)
+                    || model.variableTypes[name] == nil
+                    || model.variableTypes[name] == .int
+            else { return .none }
+            let key = proofKey(
+                stateName: name,
+                dictionaryKey: .string(field), after: after)
+            return .some(LinearForm(coefficients: [key: 1]))
+        case .functionCall(let name, _)
+            where name != "Len" && name != "Cardinality":
+            return .some(nil)
+        default:
+            return .none
+        }
+    }
+
+    /// The fact of `sum(coeff * var) + constant <op> 0`,
+    /// normalised to an interval on the primitive form.
+    func differenceFact(
+        coefficients: [String: Int],
+        constant: Int,
+        op: BinaryOperator
+    ) -> ComparisonFact? {
+        let nonzero = coefficients.values.contains(0)
+            ? coefficients.filter { $0.value != 0 }
+            : coefficients
+        if nonzero.isEmpty {
+            switch op {
+            case .less: return .constant(constant < 0)
+            case .lessOrEqual: return .constant(constant <= 0)
+            case .greater: return .constant(constant > 0)
+            case .greaterOrEqual:
+                return .constant(constant >= 0)
+            case .equal: return .constant(constant == 0)
+            case .notEqual: return .constant(constant != 0)
+            default: return nil
+            }
+        }
+        guard constant != Int.min else { return nil }
+        var divisor = 0
+        for coefficient in nonzero.values {
+            guard coefficient != Int.min else { return nil }
+            divisor = gcd(divisor, abs(coefficient))
+        }
+        guard divisor > 0 else { return nil }
+        var terms: [FormTerm]
+        if nonzero.count == 1, let only = nonzero.first {
+            terms = [FormTerm(
+                name: only.key,
+                coefficient: only.value / divisor)]
+        } else {
+            terms = nonzero.map {
+                FormTerm(
+                    name: $0.key, coefficient: $0.value / divisor)
+            }.sorted { $0.name < $1.name }
+        }
+        // difference = sign * divisor * form + constant,
+        // with the form's first coefficient positive.
+        var sign = 1
+        if terms[0].coefficient < 0 {
+            sign = -1
+            terms = terms.map {
+                FormTerm(
+                    name: $0.name,
+                    coefficient: -$0.coefficient)
+            }
+        }
+        let key = FormKey(terms: terms)
+        // Bounds on the difference, as `difference <= bound`
+        // and `difference >= bound` halves.
+        var interval = FormInterval()
+        func applyUpperBound(_ bound: Int) -> Bool {
+            // sign * divisor * form <= bound - constant
+            let (rhs, overflow) = bound
+                .subtractingReportingOverflow(constant)
+            guard !overflow else { return false }
+            if sign > 0 {
+                interval.upper = floorDiv(rhs, divisor)
+            } else {
+                interval.lower = ceilDiv(-rhs, divisor)
+            }
+            return true
+        }
+        func applyLowerBound(_ bound: Int) -> Bool {
+            let (rhs, overflow) = bound
+                .subtractingReportingOverflow(constant)
+            guard !overflow else { return false }
+            if sign > 0 {
+                interval.lower = ceilDiv(rhs, divisor)
+            } else {
+                interval.upper = floorDiv(-rhs, divisor)
+            }
+            return true
+        }
+        switch op {
+        case .less:
+            guard applyUpperBound(-1) else { return nil }
+        case .lessOrEqual:
+            guard applyUpperBound(0) else { return nil }
+        case .greater:
+            guard applyLowerBound(1) else { return nil }
+        case .greaterOrEqual:
+            guard applyLowerBound(0) else { return nil }
+        case .equal:
+            guard applyUpperBound(0), applyLowerBound(0)
+            else { return nil }
+        case .notEqual:
+            // sign * divisor * form = -constant has an
+            // integer solution only when the divisor
+            // divides the constant; otherwise the
+            // disequality is a constant truth.
+            guard constant % divisor == 0 else {
+                return .constant(true)
+            }
+            interval.excluded = [sign > 0
+                ? -constant / divisor
+                : constant / divisor]
+        default:
+            return nil
+        }
+        return .interval(key, interval)
+    }
+
+    /// Collects the interval facts of the assumption
+    /// conjuncts. A conjunct outside the recognised
+    /// shapes contributes nothing, exactly as extraction
+    /// drops it.
+    func syntacticFacts(
+        assumptions: [Expr]
+    ) -> (facts: [FormKey: FormInterval], contradictory: Bool) {
+        var facts: [FormKey: FormInterval] = [:]
+        var contradictory = false
+        func add(_ expression: Expr) {
+            switch expression.kind {
+            case .label(_, let body):
+                add(body)
+            case .binary(.and, let left, let right):
+                add(left)
+                add(right)
+            default:
+                guard let fact = comparisonFact(expression)
+                else { return }
+                switch fact {
+                case .constant(let holds):
+                    if !holds { contradictory = true }
+                case .interval(let key, let interval):
+                    var merged = facts[key] ?? FormInterval()
+                    merged.merge(interval)
+                    if merged.isEmpty { contradictory = true }
+                    facts[key] = merged
+                }
+            }
+        }
+        for assumption in assumptions { add(assumption) }
+        return (facts, contradictory)
+    }
+
+    /// Whether the goal follows from the assumption
+    /// conjuncts by the syntactic shapes above.
+    func syntacticallyImplies(
+        assumptions: [Expr], goal: Expr
+    ) -> Bool {
+        let (facts, contradictory) = syntacticFacts(
+            assumptions: assumptions)
+        if contradictory { return true }
+        return goalImplied(goal, facts: facts, budget: 64)
+    }
+
+    func goalImplied(
+        _ goal: Expr,
+        facts: [FormKey: FormInterval],
+        budget: Int
+    ) -> Bool {
+        switch goal.kind {
+        case .label(_, let body):
+            return goalImplied(body, facts: facts, budget: budget)
+        case .literal(.bool(let value)):
+            return value
+        case .binary(.and, let left, let right):
+            return goalImplied(left, facts: facts, budget: budget)
+                && goalImplied(right, facts: facts, budget: budget)
+        case .binary(.or, let left, let right):
+            if goalImplied(left, facts: facts, budget: budget)
+                || goalImplied(right, facts: facts, budget: budget) {
+                return true
+            }
+            // Case split: under the negation of one
+            // disjunct, the other may follow (the ENABLED
+            // shape). The budget keeps nested disjunctions
+            // from multiplying the splits.
+            guard budget > 0 else { return false }
+            return goalImplied(
+                    right, assuming: left, negated: true,
+                    facts: facts, budget: budget - 1)
+                || goalImplied(
+                    left, assuming: right, negated: true,
+                    facts: facts, budget: budget - 1)
+        case .binary(.implies, let left, let right):
+            return goalImplied(
+                right, assuming: left, negated: false,
+                facts: facts, budget: budget)
+        case .binary(.iff, let left, let right):
+            return goalImplied(
+                    right, assuming: left, negated: false,
+                    facts: facts, budget: budget)
+                && goalImplied(
+                    left, assuming: right, negated: false,
+                    facts: facts, budget: budget)
+        case .unary(.not, let inner):
+            switch inner.kind {
+            case .binary(.and, let left, let right):
+                return goalImplied(
+                    Expr(
+                        .binary(
+                            .or,
+                            Expr(.unary(.not, left), line: left.line),
+                            Expr(.unary(.not, right), line: right.line)),
+                        line: goal.line),
+                    facts: facts, budget: budget)
+            case .binary(.or, let left, let right):
+                return goalImplied(
+                    Expr(.unary(.not, left), line: left.line),
+                    facts: facts, budget: budget)
+                    && goalImplied(
+                        Expr(.unary(.not, right), line: right.line),
+                        facts: facts, budget: budget)
+            case .unary(.not, let innermost):
+                return goalImplied(
+                    innermost, facts: facts, budget: budget)
+            default:
+                break
+            }
+            return comparisonImplied(goal, facts: facts)
+        case .conditional(let condition, let then, let otherwise):
+            if goalImplied(then, facts: facts, budget: budget)
+                && goalImplied(otherwise, facts: facts, budget: budget) {
+                return true
+            }
+            if goalImplied(condition, facts: facts, budget: budget) {
+                return goalImplied(then, facts: facts, budget: budget)
+            }
+            let negated = Expr(
+                .unary(.not, condition), line: condition.line)
+            if goalImplied(negated, facts: facts, budget: budget) {
+                return goalImplied(
+                    otherwise, facts: facts, budget: budget)
+            }
+            return false
+        default:
+            return comparisonImplied(goal, facts: facts)
+        }
+    }
+
+    /// The goal under one extra assumption (or its
+    /// negation), when that assumption carries interval
+    /// facts. An assumption outside the recognised shapes
+    /// adds nothing, so this only ever strengthens the
+    /// facts by facts that really hold.
+    func goalImplied(
+        _ goal: Expr,
+        assuming assumption: Expr,
+        negated: Bool,
+        facts: [FormKey: FormInterval],
+        budget: Int
+    ) -> Bool {
+        let extra = negated
+            ? Expr(.unary(.not, assumption), line: assumption.line)
+            : assumption
+        let (extraFacts, contradictory) = syntacticFacts(
+            assumptions: [extra])
+        if contradictory { return true }
+        var merged = facts
+        for (key, interval) in extraFacts {
+            var combined = merged[key] ?? FormInterval()
+            combined.merge(interval)
+            if combined.isEmpty { return true }
+            merged[key] = combined
+        }
+        return goalImplied(goal, facts: merged, budget: budget)
+    }
+
+    func comparisonImplied(
+        _ goal: Expr, facts: [FormKey: FormInterval]
+    ) -> Bool {
+        guard let fact = comparisonFact(goal) else { return false }
+        switch fact {
+        case .constant(let holds):
+            return holds
+        case .interval(let key, let needed):
+            guard let have = facts[key] else { return false }
+            return have.isWithin(needed)
+        }
+    }
+
+    /// Whether extracted constraints already contradict
+    /// each other on one normalised form (the negated
+    /// goal against an assumption conjunct, say), so the
+    /// branch is infeasible without elimination. A subset
+    /// contradiction is an infeasibility the elimination
+    /// would also find; nothing else is pruned, so a
+    /// feasible branch reaches the solver untouched and
+    /// its witness is the solver's own.
+    func constraintsContradictory(
+        _ constraints: [LinearConstraint]
+    ) -> Bool {
+        var facts: [FormKey: FormInterval] = [:]
+        for constraint in constraints {
+            // coefficients <= rhs, as a difference fact:
+            // sum(coeff * var) - rhs <= 0.
+            let (constant, overflow) = (0)
+                .subtractingReportingOverflow(constraint.rhs)
+            guard !overflow,
+                  let fact = differenceFact(
+                      coefficients: constraint.coefficients,
+                      constant: constant, op: .lessOrEqual)
+            else { continue }
+            switch fact {
+            case .constant(let holds):
+                if !holds { return true }
+            case .interval(let key, let interval):
+                var merged = facts[key] ?? FormInterval()
+                merged.merge(interval)
+                if merged.isEmpty { return true }
+                facts[key] = merged
+            }
+        }
+        return false
+    }
+}
+
 /// Decides `assumptions => goal` by searching for a
 /// counterexample state: every disjunctive branch of
 /// `assumptions /\ ~goal` becomes linear constraints;
@@ -467,6 +1075,17 @@ func proveImplication(
                     + "`Inv /\\ Next => Inv'` step obligation "
                     + "are outside the prover fragment")
         }
+    }
+    // Syntactic fast path: a goal that is already a
+    // conjunct of the assumptions, or follows by
+    // monotonicity / a disjunctive case split, needs no
+    // branch product or elimination.
+    if syntacticImplication(
+        model: model, assumptions: expandedAssumptions,
+        goal: expandedGoal,
+        extraIntegerNames: extraIntegerNames)
+    {
+        return .proved
     }
     // Finite-domain obligations (enum/Bool variables only)
     // are decided exactly by enumeration: enum equality is
@@ -4225,13 +4844,27 @@ extension Prover {
         }
         for invariantBranch in invariantBranches {
             for guardBranch in guardBranches {
-                for negatedBranches in negatedBranchSets {
+                for (index, negatedBranches)
+                    in negatedBranchSets.enumerated() {
                     guard let negatedBranches else {
                         recordUndecided(
                             "the negated invariant has too many "
                                 + "disjunctive branches",
                             obligation: action.name)
                         return nil
+                    }
+                    // Syntactic fast path: the after-state
+                    // predicate already follows from the
+                    // invariant/guard conjuncts (an unchanged
+                    // variable, a guard's monotonicity, a
+                    // variant bound against its binding), so
+                    // no negated branch of it can hold.
+                    if syntacticallyImplies(
+                        assumptions: invariantBranch + guardBranch
+                            + relationalConjuncts,
+                        goal: afterPredicates[index])
+                    {
+                        continue
                     }
                     for negatedBranch in negatedBranches {
                         let conjuncts = invariantBranch + guardBranch
@@ -4327,6 +4960,11 @@ extension Prover {
         let undecidedBefore = undecided
         var branchProved = true
         for alternative in alternatives {
+            // A same-form contradiction among the extracted
+            // constraints is infeasible without elimination.
+            if constraintsContradictory(alternative.constraints) {
+                continue
+            }
             let variables = alternative.variables.keys.sorted()
             switch solveLinear(alternative.constraints, variables: variables) {
             case .infeasible:
@@ -4402,6 +5040,9 @@ extension Prover {
         }
         var unprovenReason: String?
         for alternative in alternatives {
+            if constraintsContradictory(alternative.constraints) {
+                continue
+            }
             let variables = alternative.variables.keys.sorted()
             switch solveLinear(alternative.constraints, variables: variables) {
             case .infeasible:
