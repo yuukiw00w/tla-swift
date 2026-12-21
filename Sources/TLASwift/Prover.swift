@@ -41,9 +41,9 @@
 ///
 /// This is deliberately far from TLAPM: THEOREM/PROOF syntax
 /// is parsed and decomposed into obligations for this prover
-/// (ProofSyntax.swift), but there is no temporal reasoning
-/// beyond invariant induction, no Isabelle/Zenon backend,
-/// and no library lemmas. It
+/// (ProofSyntax.swift), temporal properties discharge by
+/// WF1/variant obligations (TemporalProver.swift), but there
+/// is no Isabelle/Zenon/PTL backend and no library lemmas. It
 /// proves safety invariants of the analysed model only, and
 /// without the checker's search pruning: `@constraint` /
 /// `@actionConstraint` / VIEW / SYMMETRY assumptions are not
@@ -421,9 +421,10 @@ func proveImplication(
         if containsTemporalOperator(expression) {
             return .unproven(
                 reason: "temporal statement: only "
-                    + "`Spec => []Inv` is discharged (by "
-                    + "induction); other temporal obligations "
-                    + "are outside the prover fragment")
+                    + "`Spec => []Inv` (by induction) and the "
+                    + "leads-to/eventually forms (by WF1/variant "
+                    + "obligations) are discharged; this shape "
+                    + "is outside the prover fragment")
         }
         if containsPrime(expression) {
             return .unproven(
@@ -431,6 +432,17 @@ func proveImplication(
                     + "`Inv /\\ Next => Inv'` step obligation "
                     + "are outside the prover fragment")
         }
+    }
+    // Finite-domain obligations (enum/Bool variables only)
+    // are decided exactly by enumeration: enum equality is
+    // outside the linear fragment, and there are only
+    // finitely many states to check.
+    if let finite = finiteImplicationOutcome(
+        model, assumptions: expandedAssumptions,
+        goal: expandedGoal,
+        extraIntegerNames: extraIntegerNames)
+    {
+        return finite
     }
     var branches: [[Expr]] = [[]]
     for assumption in expandedAssumptions {
@@ -490,6 +502,455 @@ func proveImplication(
     return .proved
 }
 
+/// The outcome of a step obligation
+/// `assumptions /\ [Next]_vars => goal'`.
+enum StepOutcome {
+    case proved
+    /// A verified step from a state satisfying the
+    /// assumptions to one falsifying the goal. The state
+    /// need not be reachable.
+    case refuted(ProofCounterexample)
+    case unproven(reason: String)
+
+    var isProved: Bool {
+        if case .proved = self { return true }
+        return false
+    }
+}
+
+/// Discharges `assumptions /\ [Next]_vars => goal'`, the
+/// step obligation temporal proof rules decompose into
+/// (TemporalProver.swift). `goal` is read in the after
+/// state; `bindings` introduces fresh integer names for
+/// before-state values the goal compares against (the
+/// variant), with the matching equality added to the
+/// assumptions. `actions` restricts the step to those
+/// actions (a fair action's own step); nil is every action.
+/// `includeStuttering` adds the unchanged-state case as a
+/// state implication. Same fragment and exact-verification
+/// discipline as invariant induction.
+func proveStepImplication(
+    _ model: AnalyzedModel,
+    assumptions: [Expr],
+    goal: Expr,
+    goalName: String,
+    actions: [AnalyzedAction]? = nil,
+    instances: [(action: AnalyzedAction, arguments: [Value])]?
+        = nil,
+    includeStuttering: Bool = true,
+    bindings: [(name: String, before: Expr)] = [],
+    smt: SMTBackendOptions? = nil
+) -> StepOutcome {
+    let operatorsByName = model.operatorsByName
+    var expandedAssumptions = assumptions.map {
+        expandOperators($0, operators: operatorsByName)
+    }
+    let expandedGoal = expandOperators(
+        goal, operators: operatorsByName)
+    var expandedBindings: [(name: String, before: Expr)] = []
+    for binding in bindings {
+        let before = expandOperators(
+            binding.before, operators: operatorsByName)
+        expandedBindings.append((binding.name, before))
+        expandedAssumptions.append(Expr(
+            .binary(
+                .equal, before,
+                Expr(.identifier(binding.name), line: before.line)),
+            line: before.line))
+    }
+    for expression in expandedAssumptions + [expandedGoal] {
+        if let impure = firstImpureName(in: expression) {
+            return .unproven(
+                reason: "the obligation reads the TLC runtime "
+                    + "('\(impure)')")
+        }
+        if containsTemporalOperator(expression)
+            || containsPrime(expression) {
+            return .unproven(
+                reason: "the step obligation is not a state "
+                    + "predicate pair")
+        }
+    }
+    if includeStuttering {
+        // The unchanged step: assumptions => goal in the
+        // same state, with each bound name equal to its
+        // before expression (the equalities above), so a
+        // variant comparison reads `variant <= variant`.
+        switch proveImplication(
+            model, assumptions: expandedAssumptions,
+            goal: expandedGoal,
+            extraIntegerNames: Set(bindings.map(\.name)),
+            smt: smt)
+        {
+        case .proved:
+            break
+        case .refutedState(let state):
+            return .refuted(ProofCounterexample(
+                obligation: .step(action: "Stuttering"),
+                invariant: goalName,
+                before: state, after: state))
+        case .unproven(let reason):
+            return .unproven(
+                reason: "the stuttering case: " + reason)
+        }
+    }
+    // A finite-domain model: decide the step obligation by
+    // enumerating every before state and its successors.
+    if let finite = finiteStepOutcome(
+        model, assumptions: expandedAssumptions,
+        goal: expandedGoal, goalName: goalName,
+        actions: actions, instances: instances,
+        bindings: expandedBindings)
+    {
+        return finite
+    }
+    var prover = Prover(
+        model: model,
+        predicates: expandedAssumptions.enumerated().map {
+            ProofPredicate(
+                name: "assumption \($0.offset)",
+                expanded: $0.element)
+        },
+        extraIntegerNames: Set(bindings.map(\.name)),
+        includeInitial: false, smt: smt,
+        stepGoal: ProofPredicate(
+            name: goalName, expanded: expandedGoal),
+        stepGoalBindings: expandedBindings)
+    return prover.runStep(
+        actions: actions ?? model.actions, instances: instances)
+}
+
+// MARK: - Finite-domain obligations
+
+/// The finite domain of a variable type, when the type has
+/// one exactly (Bool, enum, and optionals of those). Int
+/// and String domains in `ValueType.domain` are parameter
+/// bounds, not the type, so they do not qualify.
+private func exactFiniteDomain(_ type: ValueType?) -> [Value]? {
+    switch type {
+    case .bool, .enumeration:
+        return type?.domain
+    case .optional(.bool), .optional(.enumeration):
+        return type?.domain
+    default:
+        return nil
+    }
+}
+
+/// Every combination of the given variables' finite
+/// domains, as full states over the initial values. Nil
+/// when a read variable has no exact finite domain, an
+/// unknown name is read, or the product is too large.
+private func finiteStates(
+    _ model: AnalyzedModel,
+    reading expressions: [Expr],
+    extraIntegerNames: Set<String> = [],
+    allVariables: Bool = false,
+    boundNames: Set<String> = []
+) -> [[Value]]? {
+    var read: Set<String> = []
+    for expression in expressions {
+        read.formUnion(freeIdentifiers(expression))
+    }
+    let variableNames = Set(model.variables.map(\.name))
+    let constantNames = Set(model.constantValues.keys)
+    for name in read
+    where !variableNames.contains(name)
+        && !constantNames.contains(name)
+        && !boundNames.contains(name) {
+        return nil
+    }
+    if !read.isDisjoint(with: extraIntegerNames) { return nil }
+    var domains: [(index: Int, domain: [Value])] = []
+    var combinations = 1
+    for (index, variable) in model.variables.enumerated()
+    where allVariables || read.contains(variable.name) {
+        let domain: [Value]
+        if let exact = exactFiniteDomain(
+            model.variableTypes[variable.name]) {
+            domain = exact
+        } else if let literalDomain = literalEqualityDomain(
+            of: variable.name, in: expressions) {
+            domain = literalDomain
+        } else {
+            return nil
+        }
+        combinations *= domain.count
+        if combinations > 8192 { return nil }
+        domains.append((index, domain))
+    }
+    var states: [[Value]] = [model.initialValues]
+    if states[0].count != model.variables.count {
+        states = [model.variables.map { _ in .int(0) }]
+    }
+    for (index, domain) in domains {
+        states = states.flatMap { state in
+            domain.map { value in
+                var copy = state
+                copy[index] = value
+                return copy
+            }
+        }
+    }
+    return states
+}
+
+
+/// A finite domain for a variable read only in equality
+/// comparisons against literals (the TLA+ string-state
+/// shape: `status = "queued"`): the literals compared
+/// against, plus one sentinel standing for every other
+/// value. Equality is the only operation, so the sentinel
+/// behaves exactly as any unlisted value would. Nil when
+/// the variable is read any other way.
+private func literalEqualityDomain(
+    of name: String, in expressions: [Expr]
+) -> [Value]? {
+    var literals: [Value] = []
+    var valid = true
+    func walk(_ expression: Expr, bound: Set<String>) {
+        guard valid else { return }
+        switch expression.kind {
+        case .binary(let op, let left, let right)
+        where op == .equal || op == .notEqual:
+            for (side, other) in [(left, right), (right, left)] {
+                if case .identifier(let read) = side.kind,
+                   read == name, !bound.contains(name) {
+                    guard case .literal(let value) = other.kind
+                    else {
+                        valid = false
+                        return
+                    }
+                    if !literals.contains(value) {
+                        literals.append(value)
+                    }
+                    return
+                }
+            }
+            walk(left, bound: bound)
+            walk(right, bound: bound)
+        case .identifier(let read) where read == name
+            && !bound.contains(name):
+            valid = false
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            for binder in binders { walk(binder.domain, bound: bound) }
+            walk(body, bound: bound.union(
+                binders.flatMap(\.boundNames)))
+        case .setBuilder(let element, let binders, let predicate):
+            for binder in binders { walk(binder.domain, bound: bound) }
+            let inner = bound.union(binders.flatMap(\.boundNames))
+            walk(element, bound: inner)
+            if let predicate { walk(predicate, bound: inner) }
+        case .choose(let binder, let body):
+            walk(binder.domain, bound: bound)
+            walk(body, bound: bound.union(binder.boundNames))
+        default:
+            for child in expressionChildren(of: expression) {
+                walk(child, bound: bound)
+            }
+        }
+    }
+    for expression in expressions { walk(expression, bound: []) }
+    guard valid else { return nil }
+    // The sentinel: a string no literal equals. Only string
+    // and untyped variables reach here with string literals;
+    // other literal kinds keep their own sentinel shape.
+    if literals.allSatisfy({
+        if case .string = $0 { return true }
+        return false
+    }) {
+        var sentinel = "\u{1}other"
+        while literals.contains(.string(sentinel)) {
+            sentinel += "\u{1}"
+        }
+        return literals + [.string(sentinel)]
+    }
+    return nil
+}
+
+/// Evaluates a Bool expression in a state; nil on a trap
+/// or a non-Bool value.
+private func evaluateBool(
+    _ expression: Expr,
+    in state: [Value],
+    model: AnalyzedModel,
+    operators: inout OperatorTable,
+    extraBindings: [String: Value] = [:]
+) -> Bool? {
+    var environment = environment(for: state, model: model)
+    for (name, value) in extraBindings {
+        environment.set(value, forID: NameInterner.id(for: name))
+    }
+    do throws(TLAError) {
+        let value = try evaluate(
+            expression, environment: &environment,
+            operators: &operators,
+            variables: model.variables.map(\.name))
+        guard case .bool(let holds) = value else { return nil }
+        return holds
+    } catch {
+        return nil
+    }
+}
+
+/// `assumptions => goal` by enumeration, when every
+/// variable read has an exact finite domain. Nil (fall
+/// through to the linear fragment) on a trap.
+private func finiteImplicationOutcome(
+    _ model: AnalyzedModel,
+    assumptions: [Expr],
+    goal: Expr,
+    extraIntegerNames: Set<String>
+) -> ImplicationOutcome? {
+    guard let states = finiteStates(
+        model, reading: assumptions + [goal],
+        extraIntegerNames: extraIntegerNames)
+    else { return nil }
+    var operators = model.operatorTable
+    for state in states {
+        var assumptionsHold = true
+        for assumption in assumptions {
+            guard let holds = evaluateBool(
+                assumption, in: state, model: model,
+                operators: &operators)
+            else { return nil }
+            if !holds {
+                assumptionsHold = false
+                break
+            }
+        }
+        guard assumptionsHold else { continue }
+        guard let goalHolds = evaluateBool(
+            goal, in: state, model: model, operators: &operators)
+        else { return nil }
+        if !goalHolds {
+            return .refutedState(
+                zip(model.variables, state).map {
+                    VariableValue(name: $0.name, value: $1)
+                })
+        }
+    }
+    return .proved
+}
+
+/// The step obligation by enumeration, when every variable
+/// has an exact finite domain. Nil on a trap or an impure
+/// action, falling through to the linear fragment.
+private func finiteStepOutcome(
+    _ model: AnalyzedModel,
+    assumptions: [Expr],
+    goal: Expr,
+    goalName: String,
+    actions: [AnalyzedAction]?,
+    instances: [(action: AnalyzedAction, arguments: [Value])]?,
+    bindings: [(name: String, before: Expr)]
+) -> StepOutcome? {
+    let relevantActions = instances?.map(\.action)
+        ?? actions ?? model.actions
+    for action in relevantActions {
+        for path in action.paths {
+            let expressions = path.guards + path.primeConstraints
+                + path.assignments.map(\.value)
+            if expressions.contains(where: {
+                firstImpureName(in: $0) != nil
+            }) {
+                return nil
+            }
+        }
+    }
+    var reading = assumptions + [goal] + bindings.map(\.before)
+    var boundNames: Set<String> = []
+    for action in relevantActions {
+        boundNames.formUnion(action.parameters.map(\.name))
+        for path in action.paths {
+            reading += path.guards + path.primeConstraints
+            reading += path.assignments.map(\.value)
+        }
+    }
+    guard let states = finiteStates(
+        model, reading: reading,
+        allVariables: true, boundNames: boundNames)
+    else { return nil }
+    var operators = model.operatorTable
+    let variableNames = model.variables.map(\.name)
+    let variableIndexByName = Dictionary(
+        uniqueKeysWithValues: model.variables.enumerated().map {
+            ($0.element.name, $0.offset)
+        })
+    for before in states {
+        var assumptionsHold = true
+        for assumption in assumptions {
+            guard let holds = evaluateBool(
+                assumption, in: before, model: model,
+                operators: &operators)
+            else { return nil }
+            if !holds {
+                assumptionsHold = false
+                break
+            }
+        }
+        guard assumptionsHold else { continue }
+        var bindingValues: [String: Value] = [:]
+        for binding in bindings {
+            var bindingEnvironment = environment(
+                for: before, model: model)
+            do throws(TLAError) {
+                bindingValues[binding.name] = try evaluate(
+                    binding.before,
+                    environment: &bindingEnvironment,
+                    operators: &operators,
+                    variables: variableNames)
+            } catch {
+                return nil
+            }
+        }
+        let work: [(AnalyzedAction, [[Value]])]
+        if let instances {
+            work = instances.map { ($0.action, [$0.arguments]) }
+        } else {
+            work = relevantActions.map {
+                ($0, argumentCombinations($0.parameters))
+            }
+        }
+        for (action, combinations) in work {
+            var expansionEnvironment = environment(
+                for: before, model: model)
+            let results = successors(
+                of: before, action: action, model: model,
+                combinations: combinations,
+                environment: &expansionEnvironment,
+                operators: &operators,
+                variableIndexByName: variableIndexByName,
+                variableNames: variableNames)
+            for result in results {
+                if result.crash != nil { return nil }
+                guard let after = result.state else { continue }
+                guard let goalHolds = evaluateBool(
+                    goal, in: after, model: model,
+                    operators: &operators,
+                    extraBindings: bindingValues)
+                else { return nil }
+                if !goalHolds {
+                    return .refuted(ProofCounterexample(
+                        obligation: .step(
+                            action: action.callDescription(
+                                arguments: combinations[
+                                    result.combination])),
+                        invariant: goalName,
+                        before: zip(model.variables, before).map {
+                            VariableValue(name: $0.name, value: $1)
+                        },
+                        after: zip(model.variables, after).map {
+                            VariableValue(name: $0.name, value: $1)
+                        }))
+                }
+            }
+        }
+    }
+    return .proved
+}
+
 /// Whether an expression contains a temporal operator
 /// (`[]`, `<>`, `~>`, `[A]_vars`, `<<A>>_vars`, fairness).
 func containsTemporalOperator(_ expression: Expr) -> Bool {
@@ -529,18 +990,38 @@ private struct Prover {
     /// The SMT backend fallback for branches the linear
     /// fragment cannot decide, when configured.
     let smt: SMTBackendOptions?
+    /// A step goal distinct from the before predicates, for
+    /// temporal proof obligations (`proveStepImplication`):
+    /// the before predicates are the assumptions, and this
+    /// predicate -- read in the after state -- is what every
+    /// step must reach. Nil is invariant preservation: every
+    /// predicate must hold again after the step.
+    let stepGoal: ProofPredicate?
+    /// Fresh integer names bound to a before-state expression
+    /// (`__variantBefore` bound to the variant), so a step
+    /// goal can compare an after-state reading against the
+    /// before value. The matching assumption
+    /// (`variant = __variantBefore`) holds by construction
+    /// and is skipped when a witness is verified exactly;
+    /// the goal is then evaluated with the name bound to the
+    /// expression's before-state value.
+    let stepGoalBindings: [(name: String, before: Expr)]
 
     init(
         model: AnalyzedModel, predicates: [ProofPredicate],
         extraIntegerNames: Set<String> = [],
         includeInitial: Bool = true,
-        smt: SMTBackendOptions? = nil
+        smt: SMTBackendOptions? = nil,
+        stepGoal: ProofPredicate? = nil,
+        stepGoalBindings: [(name: String, before: Expr)] = []
     ) {
         self.model = model
         self.predicates = predicates
         self.extraIntegerNames = extraIntegerNames
         self.includeInitial = includeInitial
         self.smt = smt
+        self.stepGoal = stepGoal
+        self.stepGoalBindings = stepGoalBindings
         operators = model.operatorTable
         variableNames = model.variables.map(\.name)
         variableIndexByName = Dictionary(
@@ -608,10 +1089,33 @@ private struct Prover {
     }
 
     mutating func evaluatePredicates(
-        in state: [Value]
+        in state: [Value],
+        extraBindings: [String: Value] = [:],
+        skipBoundAssumptions: Bool = false
+    ) -> PredicateOutcome {
+        evaluatePredicateList(
+            predicates, in: state,
+            extraBindings: extraBindings,
+            skipBoundAssumptions: skipBoundAssumptions)
+    }
+
+    mutating func evaluatePredicateList(
+        _ list: [ProofPredicate],
+        in state: [Value],
+        extraBindings: [String: Value] = [:],
+        skipBoundAssumptions: Bool = false
     ) -> PredicateOutcome {
         var environment = environment(for: state, model: model)
-        for predicate in predicates {
+        for (name, value) in extraBindings {
+            environment.set(value, forID: NameInterner.id(for: name))
+        }
+        let boundNames = Set(stepGoalBindings.map(\.name))
+        for predicate in list {
+            if skipBoundAssumptions,
+               !freeIdentifiers(predicate.expanded)
+                .isDisjoint(with: boundNames) {
+                continue
+            }
             do throws(TLAError) {
                 let value = try evaluate(
                     predicate.expanded, environment: &environment,
@@ -629,6 +1133,46 @@ private struct Prover {
             }
         }
         return .holds
+    }
+
+    /// The step half of a temporal obligation: every step of
+    /// the given actions from a state satisfying the before
+    /// predicates reaches a state satisfying `stepGoal`.
+    /// Stuttering is the caller's obligation (a state
+    /// implication), since `[Next]_vars` includes it.
+    mutating func runStep(
+        actions: [AnalyzedAction],
+        instances: [(action: AnalyzedAction, arguments: [Value])]?
+            = nil
+    ) -> StepOutcome {
+        if let impure = impureNameInRelevantExpressions() {
+            return .unproven(
+                reason: "the model reads the TLC runtime "
+                    + "('\(impure)'), whose value depends on the "
+                    + "search, not the state")
+        }
+        if let instances {
+            for instance in instances {
+                if let counterexample = stepCounterexample(
+                    for: instance.action,
+                    onlyArguments: [instance.arguments])
+                {
+                    return .refuted(counterexample)
+                }
+            }
+        } else {
+            for action in actions {
+                if let counterexample = stepCounterexample(
+                    for: action)
+                {
+                    return .refuted(counterexample)
+                }
+            }
+        }
+        if let undecided {
+            return .unproven(reason: undecided.reason)
+        }
+        return .proved
     }
 
     func impureNameInRelevantExpressions() -> String? {
@@ -649,7 +1193,7 @@ private struct Prover {
     }
 }
 
-private func firstImpureName(in expression: Expr) -> String? {
+func firstImpureName(in expression: Expr) -> String? {
     switch expression.kind {
     case .identifier(let name), .functionCall(let name, _):
         let plain = name.split(separator: "!").last.map(String.init)
@@ -2987,7 +3531,8 @@ extension Prover {
     /// a verified refutation, or nil when every branch is
     /// proved or undecided (recorded on the prover).
     mutating func stepCounterexample(
-        for action: AnalyzedAction
+        for action: AnalyzedAction,
+        onlyArguments: [[Value]]? = nil
     ) -> ProofCounterexample? {
         let operatorsByName = model.operatorsByName
         // Invariant branches are shared across paths and
@@ -3013,7 +3558,8 @@ extension Prover {
                 return nil
             }
         }
-        for arguments in argumentCombinations(action.parameters) {
+        for arguments in onlyArguments
+            ?? argumentCombinations(action.parameters) {
             let parameterValues = Dictionary(
                 uniqueKeysWithValues: zip(
                     action.parameters.map(\.name), arguments))
@@ -3090,8 +3636,11 @@ extension Prover {
         // The after-state reading of each predicate: substitute
         // assignments (non-relational) or prime the variables
         // (relational, with assignment equalities added below).
+        // A step goal replaces the preserved predicates: the
+        // before predicates are assumptions, and only the
+        // goal must hold after the step.
         var afterPredicates: [Expr] = []
-        for predicate in predicates {
+        for predicate in stepGoal.map({ [$0] }) ?? predicates {
             let after: Expr?
             if relational {
                 let variableNames = Set(self.variableNames)
@@ -3506,13 +4055,36 @@ extension Prover {
             let before = concreteState(
                 witness: witness, proofVariables: proofVariables,
                 finiteValues: combination, after: false)
-            switch evaluatePredicates(in: before) {
+            switch evaluatePredicates(
+                in: before, skipBoundAssumptions: stepGoal != nil)
+            {
             case .holds:
                 break
             case .fails:
                 continue
             case .crashed(let message):
                 sawCrash = message
+                continue
+            }
+            // Bound names take their before-state values, so
+            // the goal can compare against them exactly.
+            var bindingValues: [String: Value] = [:]
+            var bindingCrash: String?
+            for binding in stepGoalBindings {
+                var bindingEnvironment = environment(
+                    for: before, model: model)
+                do throws(TLAError) {
+                    bindingValues[binding.name] = try evaluate(
+                        binding.before,
+                        environment: &bindingEnvironment,
+                        operators: &operators,
+                        variables: variableNames)
+                } catch {
+                    bindingCrash = crashMessage(error)
+                }
+            }
+            if let bindingCrash {
+                sawCrash = bindingCrash
                 continue
             }
             var expansionEnvironment = environment(
@@ -3531,7 +4103,15 @@ extension Prover {
                     continue
                 }
                 guard let after = result.state else { continue }
-                switch evaluatePredicates(in: after) {
+                let afterOutcome: PredicateOutcome
+                if let stepGoal {
+                    afterOutcome = evaluatePredicateList(
+                        [stepGoal], in: after,
+                        extraBindings: bindingValues)
+                } else {
+                    afterOutcome = evaluatePredicates(in: after)
+                }
+                switch afterOutcome {
                 case .holds:
                     continue
                 case .fails(let name):

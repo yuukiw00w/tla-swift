@@ -76,8 +76,15 @@ integer fragment and reports undecided (exit 3) outside it,
 never a guessed proof. On a .tla module with THEOREM/PROOF
 declarations, prove instead decomposes each proof into
 obligations (Spec => []Inv by induction, state-predicate
-steps by the linear fragment) and reports each as proved,
+steps by the linear fragment, Spec => P ~> Q and kin by
+temporal proof obligations) and reports each as proved,
 refuted (exit 1), or unproven (exit 3; OMITTED included).
+Temporal properties (@leadsTo / @eventually /
+@alwaysEventually / @eventuallyAlways, or .cfg PROPERTYs)
+are proved by WF1/variant obligations under the fairness
+tags, chained through intermediate predicates; what the
+obligations cannot discharge is unproven unless the finite
+checker refutes it or exhausts the graph.
 
 lint statically reports model smells decidable without exploring
 the state space: nothing checked (no invariant or property),
@@ -281,6 +288,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
         fail("cannot read \(proveFilePath): \(error.localizedDescription)")
     }
     let attempt: ProofAttempt
+    var temporalResults: [TemporalProofResult] = []
     do {
         if proveFilePath.hasSuffix(".tla") {
             let siblingConfig =
@@ -347,6 +355,12 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 lemmas: proveLemmas,
                 modules: siblingFiles(beside: proveFilePath),
                 smt: proveSMT)
+            if proveInvariants.isEmpty {
+                temporalResults = try proveTemporalTLA(
+                    source: proveSource, config: config,
+                    modules: siblingFiles(beside: proveFilePath),
+                    smt: proveSMT)
+            }
         } else if proveFilePath.hasSuffix(".swift") {
             attempt = try proveWithSuggestions(
                 source: proveSource,
@@ -358,6 +372,15 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 lemmas: proveLemmas,
                 files: siblingFiles(beside: proveFilePath),
                 smt: proveSMT)
+            if proveInvariants.isEmpty {
+                temporalResults = try proveTemporal(
+                    source: proveSource,
+                    moduleName: moduleName(
+                        fromFileName: (proveFilePath as NSString)
+                            .lastPathComponent),
+                    files: siblingFiles(beside: proveFilePath),
+                    smt: proveSMT)
+            }
         } else {
             fail("expected a .swift model or a .tla module, "
                 + "got \((proveFilePath as NSString).lastPathComponent)")
@@ -371,12 +394,19 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             : state.map { "\($0.name) = \($0.value)" }
                 .joined(separator: ", ")
     }
+    var proveExitCode: Int32 = 0
+    // A model with temporal properties but no invariant:
+    // the invariant attempt is vacuous, not undecided.
+    let invariantAttemptIsVacuous = !temporalResults.isEmpty
+        && proveInvariants.isEmpty
+        && attempt.result == .undecided(
+            reason: "the model has no invariant to prove",
+            obligation: nil)
     switch attempt.result {
     case .proved(let invariants, let obligations):
         print("Prove: \(invariants.joined(separator: ", ")) proved "
             + "by induction (\(obligations) obligations: Init => Inv "
             + "and Inv /\\ Next => Inv' for each action; no state bound)")
-        exit(0)
     case .refuted(let counterexample):
         switch counterexample.obligation {
         case .initial:
@@ -403,12 +433,33 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                     + " proves the invariant; rerun with \(flags))")
             }
         }
-        exit(1)
+        proveExitCode = 1
     case .undecided(let reason, let obligation):
-        let whereabouts = obligation.map { " (obligation: \($0))" } ?? ""
-        print("Prove: undecided\(whereabouts): \(reason)")
-        exit(3)
+        if !invariantAttemptIsVacuous {
+            let whereabouts = obligation.map {
+                " (obligation: \($0))"
+            } ?? ""
+            print("Prove: undecided\(whereabouts): \(reason)")
+            proveExitCode = 3
+        }
     }
+    for result in temporalResults {
+        switch result.status {
+        case .proved(let method):
+            print("Prove temporal: \(result.property) proved "
+                + "by \(method)")
+        case .unproven(let reason):
+            print("Prove temporal: \(result.property) "
+                + "unproven: \(reason)")
+            if proveExitCode == 0 { proveExitCode = 3 }
+        case .refuted(let violation):
+            print("Prove temporal: \(result.property) "
+                + "refuted by a checker lasso "
+                + "(\(violation.actions.joined(separator: ", ")))")
+            proveExitCode = 1
+        }
+    }
+    exit(proveExitCode)
 }
 
 var filePath: String?

@@ -12,19 +12,21 @@
 /// `proveTheoremsTLA` decomposes each proof into obligations
 /// and discharges what it can with the existing prover:
 /// `Spec => []Inv` by induction (`Init => Inv` and
-/// `Inv /\ Next => Inv'`), state-predicate implications by
-/// the linear fragment, and a QED step from the steps before
-/// it. A `BY SMTT(...)` step requests the SMT backend
+/// `Inv /\ Next => Inv'`), `Spec => P ~> Q` and the
+/// eventually forms by WF1/variant temporal obligations
+/// (TemporalProver.swift, fairness checked against the
+/// antecedent), state-predicate implications by the linear
+/// fragment, and a QED step from the steps before it. A
+/// `BY SMTT(...)` step requests the SMT backend
 /// (SMTBackend.swift), discovering a solver when none was
-/// configured. Everything else -- `OMITTED`, liveness, a
-/// `BY` naming another backend or an unknown fact, a step
-/// form outside the fragment -- is reported as an unproven
-/// obligation with a reason, never as proved. This is
-/// deliberately far from TLAPM: no Isabelle/Zenon/PTL
-/// backends, no library lemmas, no temporal reasoning
-/// beyond invariant induction,
-/// and no proof checking of the step structure beyond the
-/// obligations each step generates.
+/// configured. Everything else -- `OMITTED`, a `BY` naming
+/// another backend or an unknown fact, a step form outside
+/// the fragment -- is reported as an unproven obligation
+/// with a reason, never as proved. This is deliberately far
+/// from TLAPM: no Isabelle/Zenon/PTL backends, no library
+/// lemmas, no liveness proof script language, and no proof
+/// checking of the step structure beyond the obligations
+/// each step generates.
 
 /// One obligation generated from a theorem proof.
 public struct TheoremObligation: Equatable, Sendable {
@@ -581,6 +583,9 @@ private struct TheoremEngine {
     /// Statements of theorems proved earlier in the module,
     /// by name, usable as BY facts.
     var provedTheorems: [String: Expr] = [:]
+    /// The temporal proof engine, built on first use: its
+    /// invariant hypothesis is proved once per module.
+    var temporalEngine: TemporalProver?
 
     mutating func prove(_ theorem: TLATheorem) -> TheoremProofResult {
         let name = theorem.name
@@ -947,6 +952,95 @@ private struct TheoremEngine {
                 invariant: invariant, includeInitial: true,
                 name: name, line: line, smt: smt)
         }
+        // `Spec => P ~> Q`, `Spec => <>Q`, `Spec => []<>Q`,
+        // `Spec => <>[]Q`: temporal proof obligations
+        // (TemporalProver.swift). The fairness the proof
+        // relies on must be assumed by the antecedent
+        // itself; fairness from elsewhere in the module is
+        // not borrowed.
+        if case .binary(.implies, let antecedent, let consequent)
+            = goal.kind,
+           isTemporalGoal(consequent) {
+            guard antecedentCoversSpec(antecedent) else {
+                return obligation(.unproven(
+                    reason: "temporal theorem whose antecedent "
+                        + "does not unfold to "
+                        + "Init /\\ [][Next]_vars; the temporal "
+                        + "proof rules do not apply"))
+            }
+            if temporalEngine == nil {
+                temporalEngine = TemporalProver(
+                    model: model, smt: smt)
+            }
+            guard var engine = temporalEngine else {
+                return obligation(.unproven(
+                    reason: "temporal engine unavailable"))
+            }
+            let outcome: LeadsToOutcome
+            switch consequent.kind {
+            case .eventually(let inner)
+            where isAlways(inner):
+                if case .always(let target) = inner.kind {
+                    outcome = engine.proveEventuallyAlways(
+                        target: expandOperators(
+                            target,
+                            operators: model.operatorsByName))
+                } else {
+                    outcome = .unproven(reason: "unreachable")
+                }
+            case .leadsTo(let source, let target):
+                outcome = engine.proveLeadsTo(
+                    from: expandOperators(
+                        source, operators: model.operatorsByName),
+                    to: expandOperators(
+                        target, operators: model.operatorsByName))
+            case .eventually(let target):
+                if let initial = engine.initialPredicate() {
+                    outcome = engine.proveLeadsTo(
+                        from: initial,
+                        to: expandOperators(
+                            target,
+                            operators: model.operatorsByName))
+                } else {
+                    outcome = .unproven(
+                        reason: "the initial states cannot be "
+                            + "written as one predicate")
+                }
+            case .always(let inner):
+                if case .eventually(let target) = inner.kind {
+                    outcome = engine.proveLeadsTo(
+                        from: engine.invariantPredicate(),
+                        to: expandOperators(
+                            target,
+                            operators: model.operatorsByName))
+                } else {
+                    outcome = .unproven(
+                        reason: "only []<>Q is discharged, "
+                            + "not this always form")
+                }
+            default:
+                outcome = .unproven(
+                    reason: "temporal goal outside the "
+                        + "discharged forms")
+            }
+            temporalEngine = engine
+            switch outcome {
+            case .proved(let proof):
+                let assumed = fairnessNames(in: antecedent)
+                let missing = proof.fairActions
+                    .subtracting(assumed)
+                if missing.isEmpty {
+                    return obligation(.proved)
+                }
+                return obligation(.unproven(
+                    reason: "the proof needs fairness on "
+                        + missing.sorted().joined(separator: ", ")
+                        + ", which the antecedent does not "
+                        + "assume"))
+            case .unproven(let reason):
+                return obligation(.unproven(reason: reason))
+            }
+        }
         // `Inv /\ [Next]_vars => Inv'` (or `Inv /\ Next`):
         // the step half of induction.
         if case .binary(.implies, let antecedent, let consequent)
@@ -1019,6 +1113,48 @@ private struct TheoremEngine {
     /// to a conjunction containing `[][Next]_...` and a
     /// state-predicate conjunct (the Init part). Fairness
     /// and other temporal conjuncts only strengthen it.
+    /// `P ~> Q`, `<>Q`, `[]<>Q`, or `<>[]Q`.
+    func isTemporalGoal(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .leadsTo, .eventually:
+            return true
+        case .always(let inner):
+            if case .eventually = inner.kind { return true }
+            return false
+        default:
+            return false
+        }
+    }
+
+    func isAlways(_ expression: Expr) -> Bool {
+        if case .always = expression.kind { return true }
+        return false
+    }
+
+    /// The action names a fairness conjunct assumes, in the
+    /// expanded antecedent: `WF_vars(Start)` and kin.
+    /// Fairness on `Next` as a whole names no single action
+    /// and does not count: it does not guarantee any one
+    /// action is ever taken.
+    func fairnessNames(in antecedent: Expr) -> Set<String> {
+        let expanded = expandOperators(
+            antecedent, operators: model.operatorsByName)
+        var names: Set<String> = []
+        for conjunct in conjunctionParts(expanded) {
+            if case .fairness(_, _, let action) = conjunct.kind {
+                switch action.kind {
+                case .identifier(let name):
+                    names.insert(name)
+                case .functionCall(let name, _):
+                    names.insert(name)
+                default:
+                    continue
+                }
+            }
+        }
+        return names
+    }
+
     func antecedentCoversSpec(_ antecedent: Expr) -> Bool {
         let expanded = expandOperators(
             antecedent, operators: model.operatorsByName)
