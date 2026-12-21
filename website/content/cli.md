@@ -1,0 +1,86 @@
+# CLI
+
+```shell
+swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
+swift run tla lint [-config FILE] <file.swift|file.tla>
+swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+                    <file.swift|file.tla>
+swift run tla --help
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound |
+| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes; a counterexample trace is printed. For `lint`, at least one warning. For `prove`, an obligation was refuted |
+| 2 | Usage, file, parse, or semantic error |
+| 3 | `prove` could not decide (outside the linear fragment) |
+
+## Check and compile
+
+`tla <file.swift>` transpiles the model to TLA+, prints the module,
+and model checks it. The generated module round-trips: parsing it
+back and checking it gives the same verdict and explored-state count
+as checking the Swift directly, for every shipped example — that is a
+test.
+
+Deadlock is not reported by default, as in tla-ts for a source file: a
+job that reaches `done` terminates intentionally. Pass
+`-checkDeadlock` to make it fail. `-workers N` (default 1) expands
+each BFS level on up to N threads; results commit in exactly the
+serial BFS order, so the verdict, distinct-state count, and
+counterexample trace are identical for any N. Models that can observe
+the run-global TLC runtime, `@refines` models, and simulation runs
+stay serial.
+
+## Checking `.tla` modules
+
+A `.tla` file is parsed and checked directly, reading the `.cfg`
+beside it when one exists, as TLC does:
+
+```shell
+$ swift run tla Examples/TwoPhaseCommit.tla
+Checking TwoPhaseCommit.tla with TwoPhaseCommit.cfg
+Check: no violation; state space exhausted (explored 9 states)
+```
+
+The parser covers the module shape tla-swift generates plus typical
+hand-written specs, and the `.cfg` supports `SPECIFICATION` or
+`INIT` / `NEXT`, `INVARIANT`, `PROPERTY`, `CONSTRAINT`,
+`ACTION_CONSTRAINT`, `CONSTANTS`, `CHECK_DEADLOCK`, `VIEW`,
+`SYMMETRY`, `POSTCONDITION`, and `ALIAS`. TLC's CLI flags are
+accepted: `-config`, `-continue`, `-dfid N`, `-simulate` /
+`-generate`, `-deadlock`, `-Dkey=value`, `-coverage`, `-workers N`,
+and display-only flags that do not change the verdict. Without a
+`.cfg`, tla-swift infers the specification so a generated module
+round-trips, where TLC would check nothing.
+
+## Lint
+
+`tla lint <file>` statically reports model smells decidable without
+exploring the state space: `no-invariant`,
+`liveness-without-fairness`, `no-actions`, unused declarations,
+`never-assigned-variable`, `stuttering-action`,
+`never-enabled-action`, `wide-parameter-bounds`,
+`duplicate-action-path`, and `trivial-invariant`. Rules are
+deliberately conservative, so there are no suppressions to configure.
+Output is one `file:line: warning: [rule] message` per finding; exit
+0 when clean, 1 with warnings, 2 on error.
+
+## Prove
+
+`tla prove <file>` proves invariants by induction instead of exploring
+reachable states: it discharges `Init => Inv` and
+`Inv /\ Next => Inv'` over every state satisfying the invariant,
+reachable or not, so a proof needs no state bound. A refutation may
+only show the invariant is not inductive and needs strengthening:
+
+{{example:prove-strengthening.swift}}
+
+The checker passes this model, `prove` refutes `small` alone, and
+`prove --lemma inSync` proves it with the lemma conjoined to the
+induction hypothesis. The step search is exact for the linear integer
+fragment (Fourier–Motzkin elimination, witnesses verified by exact
+evaluation); outside the fragment the answer is `undecided` (exit 3)
+with a reason, never a guessed proof. There is no proof syntax, no
+temporal reasoning, and no SMT/Isabelle backend: this is the minimal
+TLAPM analogue, not a TLAPM reimplementation.

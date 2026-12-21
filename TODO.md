@@ -762,8 +762,10 @@ then implement smallest-first:
 - [ ] Self-check: run tla-swift on its own model files
 - [ ] Lint plugin / SwiftLint rules for model files (tla-ts has a lint
       plugin; decide the Swift equivalent)
-- [ ] Documentation site and guides (quickstart, state and actions,
-      invariants, types and bounds, temporal properties, CLI, API, errors)
+- [x] Documentation site and guides (thirty-sixth slice:
+      overview, quickstart, frontends, tags, CLI, conformance,
+      design; playground and bug showcase from the tla-ts site
+      remain open)
 - [ ] GitHub repository creation (currently blocked: the Muse GitHub App
       gets 403 on create; the user creates the repo, then we push)
 - [ ] CI (Linux + macOS), GitHub Action, release process, Homebrew formula
@@ -1414,3 +1416,25 @@ then implement smallest-first:
       module and DSL models proved
 - [ ] TLAPM proper remains open above: proof syntax, temporal
       proving, backends, library lemmas
+
+## Thirty-sixth slice: website/docs
+
+- [x] Static site under `website/`, modelled on the tla-ts
+      website's docs section (the original is a React/Vite app
+      with playground and bug showcase; this is the
+      dependency-free equivalent): seven Markdown pages
+      (overview, quickstart, frontends, tags, CLI, conformance,
+      design) in `website/content/`, built by
+      `website/build_site.py` (python3 standard library only)
+      into gitignored `website/dist/` plus `llms.txt`
+- [x] No drift: example code is embedded from `Examples/` via
+      `{{example:Name.swift}}` placeholders at build time,
+      conformance numbers are pinned against
+      `Conformance/README.md`, and internal links are checked —
+      by the generator (fails the build) and by Slice36Tests
+      (5 tests) in `swift test`
+- [x] CI gains a `site` job (build + generated-pages check);
+      `.github/workflows/pages.yml` deploys `website/dist` to
+      GitHub Pages. Neither has run on GitHub yet (repository
+      does not exist; Pages needs enabling). Playground and bug
+      showcase remain open

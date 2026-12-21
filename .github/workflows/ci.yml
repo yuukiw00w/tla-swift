@@ -74,3 +74,18 @@ jobs:
           expect 0 "$tla" lint Examples/bounded-counter.swift
           expect 1 "$tla" lint Examples/job.swift
           expect 0 "$tla" lint Examples/TwoPhaseCommit.tla
+
+  site:
+    name: website build and link check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 website/build_site.py
+      - name: generated pages exist
+        shell: bash
+        run: |
+          for page in index quickstart frontends tags cli conformance design; do
+            test -f "website/dist/$page.html" || { echo "missing $page.html"; exit 1; }
+          done
+          test -f website/dist/llms.txt

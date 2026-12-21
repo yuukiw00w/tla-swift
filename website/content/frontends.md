@@ -1,0 +1,57 @@
+# Frontends
+
+One common IR (the analysed model plus its action paths) sits under
+three frontends. The same model written three ways generates
+byte-identical TLA+ and identical check results — that equivalence is
+pinned by tests, not hoped for. See [Design](design.html) for why.
+
+## Source frontend
+
+The zero-setup path: a `.swift` file of top-level declarations, or a
+struct whose stored properties are the state and whose `mutating`
+methods are the actions. This is what the `tla` CLI reads, and what
+the [Quickstart](quickstart.html) shows. It needs no imports and no
+annotations beyond the doc-comment [tags](tags.html).
+
+The supported subset covers enums as finite domains, dictionaries as
+total functions over their key domain, arrays as TLA+ sequences,
+sets, optionals (`nil` is the TLC model value `Null`), guards and
+early returns as enabling conditions, `switch`, local bindings, pure
+helper functions, computed properties, and bounded `for`-in. Anything
+outside the subset is an explicit error with a line number.
+
+## Result-builder DSL
+
+Models as values, with the Swift compiler type-checking assignments,
+comparisons, and subscripts. Bounds can be narrowed in the type,
+which the source frontend cannot express. This is
+`Examples/dsl-bank.swift`:
+
+{{example:dsl-bank.swift}}
+
+`check(bankModel(), moduleName: "Bank")` and
+`compile(bankModel(), moduleName: "Bank")` run the same checker and
+code generator as the source frontend. Because a model is a value,
+model families parameterise over constants and fragments compose.
+
+## Swift Macros
+
+Real declarations, annotated. `@Model` on a struct generates the DSL
+construction code as `Bank.tlaModel`, and the generated code is
+type-checked by the Swift compiler. This is
+`Examples/macro-bank.swift`:
+
+{{example:macro-bank.swift}}
+
+Classification matches the source struct sugar: stored `var` is
+state, `let` a constant, computed properties derived operators,
+`mutating` methods actions, `Bool` methods invariants. Type-safe tag
+attributes (`@Fair`, `@Eventually`, `@LeadsTo`, `@Bounded`,
+`@Refines`, ...) replace the doc-comment tags. One spelling differs:
+annotated code is real Swift, so dictionary reads need the
+`default:` form, which the macro drops because model dictionaries are
+total.
+
+The macro frontend is the only part that depends on swift-syntax
+(pinned to the toolchain's major version); the library and CLI do not
+link it beyond the plugin.

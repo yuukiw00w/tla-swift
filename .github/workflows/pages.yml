@@ -1,0 +1,42 @@
+name: Pages
+
+# GitHub Pages deployment for website/. Prepared before the GitHub
+# repository exists, like ci.yml: the build step is validated
+# locally and in CI's site job, but this workflow has not run on
+# GitHub yet. It needs Pages enabled with "GitHub Actions" as the
+# source in the repository settings.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "Examples/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 website/build_site.py
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/dist
+      - id: deployment
+        uses: actions/deploy-pages@v4

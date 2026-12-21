@@ -4,3 +4,6 @@
 /out.json
 /out.ndjson
 /sub/
+
+# Generated website output (website/build_site.py).
+/website/dist/

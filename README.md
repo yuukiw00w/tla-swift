@@ -676,12 +676,22 @@ CI platform.
 
 CI is prepared in
 [.github/workflows/ci.yml](.github/workflows/ci.yml): `swift
-test` on Linux (the `swift:6.4` container) and macOS, plus a
-Linux release build with CLI smoke checks (check and lint exit
-codes on the examples). The workflow's YAML and its Linux
-commands are validated locally; it has not run on GitHub yet —
-the repository does not exist there — and the macOS job's
-toolchain setup in particular is unverified.
+test` on Linux (the `swift:6.4` container) and macOS, a Linux
+release build with CLI smoke checks (check and lint exit codes
+on the examples), and a website build. The workflow's YAML and
+its Linux commands are validated locally; it has not run on
+GitHub yet — the repository does not exist there — and the
+macOS job's toolchain setup in particular is unverified.
+
+The documentation site lives in [website/](website/README.md):
+Markdown sources under `website/content/`, built by the
+dependency-free `python3 website/build_site.py` into
+`website/dist/` (gitignored) with internal-link checking and
+example code embedded from `Examples/` at build time, so pages
+cannot drift from the shipped examples.
+[.github/workflows/pages.yml](.github/workflows/pages.yml)
+deploys it to GitHub Pages once the repository exists and Pages
+is enabled.
 
 ## Credit and license
 
