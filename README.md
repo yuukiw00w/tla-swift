@@ -121,10 +121,12 @@ explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
 Unlike tla-ts, there is no TLAPM reimplementation; `tla prove`
 discharges safety invariants by induction over the linear integer
-fragment, and decomposes THEOREM/PROOF proofs into obligations
-for the same prover (see "Prove" below), which is a small subset
-of what TLAPM does. Temporal properties and liveness are checked over the
-explored state graph (see below). A `.tla` module can also be checked
+fragment, temporal properties by WF1/variant proof obligations
+under the fairness tags, and decomposes THEOREM/PROOF proofs
+into obligations for the same prover (see "Prove" below), which
+is a small subset of what TLAPM does. Temporal properties and
+liveness are also checked over the explored state graph (see
+below). A `.tla` module can also be checked
 directly (see "TLA+ input" below).
 
 ### Lint
@@ -219,13 +221,47 @@ proof. Crash-freedom is not part of the obligation, and the
 checker's search pruning (`@constraint`, `@actionConstraint`,
 VIEW, SYMMETRY) is not assumed, so a proof here implies the
 invariant in the checker while a refuting step might be one the
-checker prunes. There is no temporal reasoning beyond invariant
-induction and no SMT/Isabelle backend: this is the minimal TLAPM
-analogue, not a TLAPM reimplementation. The library entry points
-are `prove(source:moduleName:invariants:lemmas:)`,
+checker prunes. There is no Isabelle backend: this is the
+minimal TLAPM analogue, not a TLAPM reimplementation. The
+library entry points are
+`prove(source:moduleName:invariants:lemmas:)`,
 `proveTLA(source:config:...)`, and `prove(_:moduleName:...)` for
 DSL models, returning `ProofResult`
 (`proved` / `refuted` / `undecided`).
+
+Temporal properties are proved by obligations, not by exploring
+the graph. For `R ~> S` under weak fairness on one action
+instance `A`, the WF1 obligations are
+`Inv /\ R /\ ~S => ENABLED <<A>>_vars`,
+`Inv /\ R /\ ~S /\ [Next]_vars => S' \/ R'`, and
+`Inv /\ R /\ ~S /\ <<A>>_vars => S'`; a variant `v` (a
+natural-number ranking) weakens the last two to
+`S' \/ (R' /\ v' <= v)` and `S' \/ v' < v`, plus
+`Inv /\ R /\ ~S => v >= 0`. `Inv` is the model's invariant
+conjunction, used only once it has itself been proved by
+induction. A chain of such steps through intermediate
+predicates drawn from the model (its Bool operators,
+variable/literal comparisons, each disjoined with the target)
+and variant candidates drawn from integer variables and
+computed properties, enum ordinals, Bool variables, and
+collection counts proves `P ~> Q`; `<>Q` is `Init ~> Q`,
+`[]<>Q` is `Inv ~> Q`, and `<>[]Q` reaches a preserved
+predicate implying `Q`. Each obligation is a state or step
+implication for the same fragment (finite-domain obligations
+are decided by exact enumeration). What the obligations cannot
+discharge is `unproven` with the closest failing obligation
+named, unless the finite checker refutes the property with a
+lasso or exhausts the graph (labelled as exhaustive, and
+skipped where search pruning would change the behavior set).
+Without fairness, only a target that already holds is provable:
+stuttering forever is a legal behavior. Strong fairness is used
+only as weak fairness, and the intermediate predicates and
+variants are searched from a fixed candidate set, not supplied
+by the user -- there is no PTL calculus and no liveness proof
+script. `Examples/prove-temporal.swift` is the shape; the
+library entry points are `proveTemporal(source:moduleName:...)`
+and `proveTemporalTLA(source:config:...)`, returning
+`[TemporalProofResult]`.
 
 A `.tla` module may also carry `THEOREM` / `LEMMA` /
 `PROPOSITION` / `COROLLARY` declarations with structured
@@ -237,18 +273,22 @@ as TLC does. `tla prove` on such a module decomposes each
 proof into obligations and discharges what it can:
 `Spec => []Inv` by induction, `Inv /\ [Next]_vars => Inv'` as
 the step half, state-predicate implications by the linear
-fragment, and a QED step from the discharged steps before it.
-`OMITTED`, liveness, and unknown `BY` facts are reported as
+fragment, `Spec => P ~> Q` / `Spec => <>Q` / `Spec => []<>Q` /
+`Spec => <>[]Q` by the temporal obligations above (the
+fairness the proof relies on must be assumed by the antecedent
+itself), and a QED step from the discharged steps before it.
+`OMITTED` and unknown `BY` facts are reported as
 unproven obligations (exit 3), never as proved; a refuted
 obligation exits 1. A `BY SMTT(...)` step requests the SMT
 backend explicitly and discovers a solver even without
 `--smt` (other backends stay unproven).
-`Examples/prove-theorem.tla` and `Examples/prove-smt.tla` are
-the shapes. The library entry point is
+`Examples/prove-theorem.tla`, `Examples/prove-smt.tla`, and
+`Examples/prove-temporal.tla` are the shapes. The library
+entry point is
 `proveTheoremsTLA(source:config:modules:smt:)`, returning
 `[TheoremProofResult]` with per-obligation statuses. TLAPM
-proper — Isabelle/Zenon/PTL backends, library lemmas,
-temporal reasoning — remains out of scope.
+proper — Isabelle/Zenon/PTL backends, library lemmas, a
+temporal proof script language — remains out of scope.
 
 ## Temporal properties
 

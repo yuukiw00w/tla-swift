@@ -2020,3 +2020,87 @@ with the inherited environment, exactly as before; a
 wrapper script named `z3` still receives z3's stdin
 arguments. Slice45Tests pin the plan and the
 non-executable-script behavior.
+
+## Forty-sixth slice: temporal proof
+
+Leads-to, eventually, always-eventually, and
+eventually-always are proved by obligations
+(`Sources/TLASwift/TemporalProver.swift`), not by exploring
+the state graph. The rules are Lamport's WF1 and its
+well-founded generalisation, for one designated fair
+action instance `A` (a parameterized fair action
+contributes one candidate per argument combination, since
+WF1 needs one instance continuously enabled; rotating
+enabledness across instances is exactly what weak fairness
+does not rule out):
+
+    Inv /\ R /\ ~S => ENABLED <<A>>_vars
+    Inv /\ R /\ ~S /\ [Next]_vars => S' \/ R'
+    Inv /\ R /\ ~S /\ <<A>>_vars => S'
+
+With a variant `v`, the last two weaken to
+`S' \/ (R' /\ v' <= v)` and `S' \/ v' < v`, plus
+`Inv /\ R /\ ~S => v >= 0`; the before value enters the
+step goal through a fresh bound name, so the existing step
+machinery discharges it. Every `A` step must reach or
+decrease, including stuttering ones: stronger than WF1
+needs, and sound. `Inv` is the invariant conjunction only
+once induction has proved it. `ENABLED <<A>>` is written
+as a state predicate (some path's guards hold and its
+assignments change a variable); relational or trapping
+actions cannot be written that way and stay unproven.
+
+One step rarely spans a property, so a breadth-first
+search chains steps through intermediate predicates: Bool
+operators (state predicates only -- a TLA+ definition
+carrying prime or temporal content is not a candidate),
+variable/literal equalities and inequalities, each also
+disjoined with the target. Variants come from integer
+variables and computed properties and their negations,
+enum ordinals both ways, Bool variables as 0/1, and
+collection counts. `<>Q` is `Init ~> Q` over the exact
+initial states written as one predicate, `[]<>Q` is
+`Inv ~> Q` (TRUE without a proved invariant), and
+`<>[]Q` reaches a candidate that implies `Q` and every
+step preserves. Without fairness only an already-true
+target proves. Strong fairness is used only as weak.
+
+Obligations are state/step implications for the existing
+fragment, generalised in `Prover.swift`: a step goal
+distinct from the before assumptions, fresh bound names
+for before values, and exact enumeration when every
+variable read has an exact finite domain (Bool/enum, or a
+string variable read only in equality comparisons against
+literals, enumerated as those literals plus a sentinel).
+That last case is what makes TLA+ string-state models
+(`status = "queued"`) dischargeable at all.
+
+When the obligations cannot discharge a property, the
+finite checker is the fallback: a lasso refutes, an
+exhausted graph proves for this finite model and is
+labelled exhaustive. The fallback is skipped under VIEW,
+SYMMETRY, or refinements, and exhaustion does not count
+under constraints, where the explored behaviors are not
+the behaviors the proof is about.
+
+THEOREM form: `Spec => P ~> Q`, `Spec => <>Q`,
+`Spec => []<>Q`, and `Spec => <>[]Q` discharge through
+the same engine, and the fairness the proof relied on
+must be assumed by the antecedent's own conjuncts --
+fairness elsewhere in the module is not borrowed, and
+`WF_vars(Next)` does not count, since it guarantees no
+single action. Source tags and `.cfg` PROPERTYs go
+through `proveTemporal` / `proveTemporalTLA`; `tla prove`
+reports them beside the invariant attempt.
+
+Against TLAPM/PTL this is a fixed rule set with searched
+intermediates and variants, not a temporal calculus: no
+liveness proof scripts, no user-supplied variant or
+intermediate predicate, no fairness beyond the weak form
+of one designated instance. Slice46Tests pin the fair job
+(WF1 chain), the unfair job (refuted by lasso), the
+countdown (variant, and unproven/refuted without
+fairness), a false leads-to on an unbounded model
+(unproven, never proved), the signal (`[]<>` proved,
+`<>[]` refuted), and the THEOREM forms with and without
+fairness in Spec.

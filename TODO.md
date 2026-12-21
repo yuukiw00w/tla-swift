@@ -1695,3 +1695,24 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac unreachable
       at slice time; bundle-sync and run the full suite
       there when it returns)
+
+## Forty-sixth slice: temporal proof
+
+- [x] Leads-to/eventually/always-eventually/
+      eventually-always proof by WF1 and variant
+      obligations under fairness, chained through
+      intermediate predicates drawn from the model
+      (Slice46Tests, 11 tests): `proveTemporal` /
+      `proveTemporalTLA` for source tags and .cfg
+      PROPERTYs, `Spec => P ~> Q` / `<>Q` / `[]<>Q` /
+      `<>[]Q` THEOREM forms with the fairness checked
+      against the antecedent, finite-domain obligations
+      decided by exact enumeration (including TLA+
+      string-state equality), checker lasso/exhaustion
+      as a labelled fallback. Examples/prove-temporal.swift,
+      Examples/prove-temporal.tla. No PTL calculus, no
+      user-supplied variant/intermediate, strong fairness
+      used only as weak
+- [ ] macOS verification of this slice (Mac unreachable
+      at slice time; bundle-sync and run the full suite
+      there when it returns)
