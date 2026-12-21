@@ -7,17 +7,17 @@
 /// `Value` equality (equal values hash equal) and spread well
 /// enough for the bucket table — collisions are resolved by
 /// equality, so correctness never depends on hash quality.
-func fastValueHash(_ value: Value) -> UInt64 {
+func fastValueHash(_ value: borrowing Value) -> UInt64 {
     var hash: UInt64 = 0xcbf2_9ce4_8422_2325
     mixValue(value, into: &hash)
     return hash
 }
 
-func fastStateHash(_ state: [Value]) -> UInt64 {
+func fastStateHash(_ state: borrowing [Value]) -> UInt64 {
     var hash: UInt64 = 0xcbf2_9ce4_8422_2325
     mix(UInt64(state.count), into: &hash)
-    for value in state {
-        mixValue(value, into: &hash)
+    for index in state.indices {
+        mixValue(state[index], into: &hash)
     }
     return hash
 }
@@ -42,7 +42,9 @@ private func mixString(_ string: String, into hash: inout UInt64) {
     }
 }
 
-private func mixValue(_ value: Value, into hash: inout UInt64) {
+private func mixValue(
+    _ value: borrowing Value, into hash: inout UInt64
+) {
     switch value {
     case .int(let int):
         mix(1, into: &hash)
@@ -164,11 +166,13 @@ struct StateFingerprint: Equatable, Hashable, Sendable {
     var lo: UInt64
 }
 
-func stateFingerprint(of state: [Value]) -> StateFingerprint {
+func stateFingerprint(
+    of state: borrowing [Value]
+) -> StateFingerprint {
     var mixer = FingerprintMixer()
     mixer.mix(UInt64(state.count))
-    for value in state {
-        mixer.mixValue(value)
+    for index in state.indices {
+        mixer.mixValue(state[index])
     }
     return StateFingerprint(hi: mixer.hi, lo: mixer.lo)
 }
@@ -205,7 +209,7 @@ private struct FingerprintMixer {
         }
     }
 
-    mutating func mixValue(_ value: Value) {
+    mutating func mixValue(_ value: borrowing Value) {
         switch value {
         case .int(let int):
             mix(1)

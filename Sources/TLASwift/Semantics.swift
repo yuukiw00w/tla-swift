@@ -90,10 +90,14 @@ struct AnalyzedAction: Equatable, Sendable {
 
     /// The call as it appears in a counterexample trace, with Swift argument
     /// labels: `deposit(amount: -3)`, `deposit(-3)`, `deposit(by: -3)`.
-    func callDescription(arguments: [Value]) -> String {
+    func callDescription(arguments: borrowing [Value]) -> String {
         guard !parameters.isEmpty else { return name }
-        let parts = zip(parameters, arguments).map { parameter, value in
-            parameter.label.map { "\($0): \(value)" } ?? "\(value)"
+        // Index in place: zipping copied each parameter (its
+        // strings and domain) per call description.
+        let parts = parameters.indices.map { index in
+            parameters[index].label.map {
+                "\($0): \(arguments[index])"
+            } ?? "\(arguments[index])"
         }
         return "\(name)(\(parts.joined(separator: ", ")))"
     }

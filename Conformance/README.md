@@ -327,6 +327,37 @@ median of two runs each side); state counts unchanged, the
 | Dining philosophers | 7.96 s, ~44.6 MB | 6.92 s, ~41.0 MB |
 | Bounded queue | 0.60 s, ~35.8 MB | 0.50 s, ~32.3 MB |
 
+The forty-second slice (2026-12-21) borrowed state bodies
+through successor generation. The philosophers profile had
+`swift_retain`/`swift_release` at roughly 38% of CPU, with
+the attributed callers mostly inside `successors` itself:
+copying each `AnalyzedParameter` and `ActionPath` out of
+iteration per argument combination, the state/action/model/
+combinations/base environment passed by value, the argument
+array copied into every result, and `identity(of:)` copying
+the state when no VIEW/SYMMETRY transform applies. Now
+`successors` borrows its inputs, threads one environment
+`inout` across a state's actions with parameter bindings
+restored by trail, indexes parameters/paths/guards/
+assignments in place, and returns the combination index
+instead of an argument copy; the per-successor helpers and
+fingerprint walks borrow their arrays too. Same-session
+interleaved release A/B, single worker, wall time including
+startup (queue median of seven, philosophers median of
+three, commit median of two runs each side; commit runs were
+noisy — 52.02/52.36 s before, 53.85/49.04 s after, plus an
+RSS pair at 52.67 s -> 48.70 s); peak RSS unchanged, state
+counts unchanged, the 900-test corpus batch stayed at
+895/900 (99.4%), and `-workers 1`/`-workers 2` agree on
+queue and philosophers. Philosophers retain+release fell to
+roughly 23% of CPU:
+
+| Model | Before (d7ba89b) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 52.19 s, ~78.8 MB | 51.45 s, ~78.8 MB |
+| Dining philosophers | 6.89 s, ~41.1 MB | 4.70 s, ~41.3 MB |
+| Bounded queue | 0.53 s, ~32.4 MB | 0.46 s, ~32.3 MB |
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

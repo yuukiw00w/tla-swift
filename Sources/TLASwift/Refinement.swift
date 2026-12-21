@@ -392,12 +392,13 @@ private func resolveViewRefinement(
         let state = queue[frontier]
         frontier += 1
         let before = ordered(try viewState(state))
-        let baseEnvironment = environment(for: state, model: abstract)
+        var expansionEnvironment = environment(
+            for: state, model: abstract)
         for (actionIndex, action) in abstract.actions.enumerated() {
             for step in successors(
                 of: state, action: action, model: abstract,
                 combinations: combinations[actionIndex],
-                baseEnvironment: baseEnvironment,
+                environment: &expansionEnvironment,
                 operators: &operators,
                 variableIndexByName: variableIndexByName,
                 variableNames: abstract.variables.map(\.name)
@@ -618,12 +619,12 @@ final class RefinementContext {
         if let cached = successorCache[mapped] { return (cached, nil) }
         var steps: [(instance: ActionInstance, state: [Value])] = []
         var abstractOperators = abstractOperators
-        let baseEnvironment = abstractEnvironment(mapped)
+        var expansionEnvironment = abstractEnvironment(mapped)
         for (actionIndex, action) in abstract.model.actions.enumerated() {
             for step in successors(
                 of: mapped, action: action, model: abstract.model,
                 combinations: abstractCombinations[actionIndex],
-                baseEnvironment: baseEnvironment,
+                environment: &expansionEnvironment,
                 operators: &abstractOperators,
                 variableIndexByName: abstractVariableIndex,
                 variableNames: abstract.variables
@@ -642,7 +643,8 @@ final class RefinementContext {
                 steps.append((
                     instance: ActionInstance(
                         actionIndex: instanceOffset + actionIndex,
-                        arguments: step.arguments),
+                        arguments: abstractCombinations[actionIndex][
+                            step.combination]),
                     state: successor))
             }
         }

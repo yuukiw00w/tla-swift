@@ -1578,3 +1578,46 @@ then implement smallest-first:
       (44,044 / 128,889 / 282,251), corpus 900 batch 895/900
       (99.4%) unchanged, workers=1/2 agree on queue and
       philosophers
+
+## Forty-second slice: borrowing through successor generation
+
+- [x] Profiled philosophers (gprofng, release): retain/release
+      ~38% of CPU. Attributed retain callers inside successor
+      generation: `successors` itself ~26%, copying each
+      `AnalyzedParameter` out of `zip(action.parameters, ...)`
+      ~18%, `Environment.value(forID:)` returning a `Value`
+      copy per identifier read ~16%, copying each `ActionPath`
+      out of `action.paths.enumerated()` ~13%
+- [x] Optimisations, semantics unchanged (Slice42Tests, 3
+      tests): `successors` borrows the state body, action,
+      model, combinations, and name tables, and threads the
+      caller's environment `inout` with parameter bindings
+      restored by trail, so one environment serves every
+      action of a state expansion; parameters, paths, guards,
+      and assignments are indexed in place instead of copied
+      per combination; results carry the combination index
+      instead of a copy of the argument array (instances and
+      call descriptions are derived only where a trace,
+      fairness set, or edge needs them); `identity(of:)`
+      returns a nil key for the no-transform case instead of
+      copying the state; the per-successor predicate helpers,
+      `environment(for:)`, `Environment.withState`, the
+      fingerprint/hash walks, and `callDescription` borrow
+      their state/argument arrays
+- [x] Same-session interleaved release A/B, single worker,
+      wall time including startup (queue median of seven,
+      philosophers median of three, commit median of two runs
+      each side; commit runs were noisy, 52.02/52.36 s before
+      and 53.85/49.04 s after, with a further RSS pair at
+      52.67 s -> 48.70 s): queue 0.53 s -> 0.46 s,
+      philosophers 6.89 s -> 4.70 s, commit 52.19 s ->
+      51.45 s; peak RSS unchanged (~32.3 / ~41.3 / ~78.8 MB),
+      state counts unchanged (44,044 / 128,889 / 282,251),
+      corpus 900 batch 895/900 (99.4%) unchanged,
+      workers=1/2 agree on queue and philosophers.
+      Philosophers profile after: retain+release ~23% of CPU.
+      What remains is identifier reads returning `Value`
+      copies out of the environment and the successor body
+      copy itself; a borrowing identifier path (or delta
+      successors fingerprinted without materialising unchanged
+      variables) is the next candidate

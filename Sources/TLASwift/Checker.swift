@@ -144,10 +144,12 @@ struct StateGraph {
             let combination =
                 combinationsByAction[actionIndex][
                     Int(parentCombinations[node])]
+            var expansionEnvironment = environment(
+                for: state, model: model)
             let steps = successors(
                 of: state, action: action, model: model,
                 combinations: [combination],
-                baseEnvironment: environment(for: state, model: model),
+                environment: &expansionEnvironment,
                 operators: &operators,
                 variableIndexByName: variableIndexByName,
                 variableNames: variableNames,
@@ -638,7 +640,7 @@ func modelIsPureForParallelSearch(_ model: AnalyzedModel) -> Bool {
 /// ignored at commit; purity makes the extra evaluation
 /// unobservable.
 private struct ParallelSuccessor {
-    var arguments: [Value]
+    var combination: Int
     var state: [Value]?
     var crash: String?
     var identityFingerprint: StateFingerprint?
@@ -814,7 +816,7 @@ private func runCheckSearch(
         }
     )
     func evaluatePredicate(
-        named name: String, in state: [Value],
+        named name: String, in state: borrowing [Value],
         environment providedEnvironment: Environment? = nil
     ) -> (holds: Bool?, crash: String?) {
         guard let predicate = operators[name] else {
@@ -844,7 +846,7 @@ private func runCheckSearch(
     /// The violated invariant's name, or a crash message when evaluating
     /// an invariant traps (e.g. it reads `queue[0]` of an empty queue).
     func violatedInvariant(
-        in state: [Value], initial: Bool = false,
+        in state: borrowing [Value], initial: Bool = false,
         environment providedEnvironment: Environment? = nil
     ) -> (invariant: AnalyzedInvariant?, crash: String?) {
         var environment = providedEnvironment
@@ -876,7 +878,7 @@ private func runCheckSearch(
     /// are not checked there (tla-ts: "a bug that needs count = 3 is
     /// outside the search").
     func constraintHolds(
-        in state: [Value],
+        in state: borrowing [Value],
         environment providedEnvironment: Environment? = nil
     ) -> (holds: Bool, crash: String?) {
         // One environment for every constraint, not one per name.
@@ -897,7 +899,8 @@ private func runCheckSearch(
     /// holds on a transition. Plain names read the after state;
     /// `before.<variable>` reads the before state.
     func stepPredicateHolds(
-        named name: String, kind: String, before: [Value], after: [Value]
+        named name: String, kind: String,
+        before: borrowing [Value], after: borrowing [Value]
     ) -> (holds: Bool, crash: String?) {
         guard let predicate = operators[name] else {
             return (false, "unknown predicate '\(name)'")
@@ -928,10 +931,15 @@ private func runCheckSearch(
     /// state, its VIEW value, and/or the least permuted form under
     /// SYMMETRY (Symmetry.swift). A view that traps, or holds an
     /// infinite set TLC cannot fingerprint, is a crash.
-    func identity(of state: [Value]) -> (key: [Value]?, crash: String?) {
+    func identity(
+        of state: borrowing [Value]
+    ) -> (key: [Value]?, crash: String?) {
+        // No transform: the key is the concrete state, reported
+        // as nil so the caller fingerprints the body it already
+        // holds instead of a copy of it.
         guard model.viewName != nil || !model.symmetryPermutations.isEmpty
-        else { return (state, nil) }
-        var base = state
+        else { return (nil, nil) }
+        var base = copiedState(state)
         if let viewName = model.viewName {
             guard let view = operators[viewName] else {
                 return (nil, "unknown view '\(viewName)'")
@@ -987,7 +995,9 @@ private func runCheckSearch(
             }
         }
     }
-    func recordTemporalValues(for state: [Value], index: Int) {
+    func recordTemporalValues(
+        for state: borrowing [Value], index: Int
+    ) {
         guard !temporalPredicateNames.isEmpty else { return }
         var environment = environment(for: state, model: model)
         var operators = operators
@@ -1020,12 +1030,6 @@ private func runCheckSearch(
                     at: index)
             }
         }
-    }
-    func combinationIndex(
-        actionIndex: Int, arguments: [Value]
-    ) -> Int {
-        combinationsByAction[actionIndex]
-            .firstIndex(of: arguments) ?? 0
     }
     /// Insert a distinct state: fingerprint-table entry, parent
     /// link, frontier body, and temporal predicate values. The
@@ -1080,7 +1084,7 @@ private func runCheckSearch(
     // `_POSSIBLE` predicates witnessed so far.
     var witnessedPossible: Set<String> = []
     func trackPossible(
-        in state: [Value],
+        in state: borrowing [Value],
         environment providedEnvironment: Environment? = nil
     ) {
         for name in model.possiblePredicates
@@ -1094,7 +1098,9 @@ private func runCheckSearch(
     }
     /// An action-level _POSSIBLE predicate (mentions primed
     /// variables) is witnessed by a transition.
-    func trackPossibleTransition(from state: [Value], to successor: [Value]) {
+    func trackPossibleTransition(
+        from state: borrowing [Value], to successor: borrowing [Value]
+    ) {
         for name in model.possiblePredicates
         where !witnessedPossible.contains(name) {
             guard let predicate = operators[name] else { continue }
@@ -1321,20 +1327,24 @@ private func runCheckSearch(
                     // The current level's bodies are the frontier:
                     // not yet dropped.
                     let state = graph.bodies[index]!
-                    let baseEnvironment = environment(for: state, model: model)
+                    var expansionEnvironment = environment(
+                        for: state, model: model)
                     var operators = operators
-                    return model.actions.enumerated().map { actionIndex, action in
+                    return model.actions.indices.map { actionIndex in
                         successors(
-                            of: state, action: action, model: model,
+                            of: state,
+                            action: model.actions[actionIndex],
+                            model: model,
                             combinations: combinationsByAction[actionIndex],
-                            baseEnvironment: baseEnvironment,
+                            environment: &expansionEnvironment,
                             operators: &operators,
                             variableIndexByName: variableIndexByName,
                             variableNames: variableNames,
                             deferPickSuccessor: false
                         ).map { step in
                             var bundle = ParallelSuccessor(
-                                arguments: step.arguments, state: step.state,
+                                combination: step.combination,
+                                state: step.state,
                                 crash: step.crash)
                             if let successor = step.state {
                                 let successorIdentity = identity(of: successor)
@@ -1497,15 +1507,24 @@ private func runCheckSearch(
                     guard expandable[frontier] else { continue }
                     for (actionIndex, action) in model.actions.enumerated() {
                         for bundle in bundlesByState[position][actionIndex] {
-                            let instance = ActionInstance(
-                                actionIndex: actionIndex,
-                                arguments: bundle.arguments)
+                            // Arguments are derived from the
+                            // combination index only here, where a
+                            // trace or instance may need them; the
+                            // bundle itself carries no copy.
+                            let arguments =
+                                combinationsByAction[actionIndex][
+                                    bundle.combination]
+                            func makeInstance() -> ActionInstance {
+                                ActionInstance(
+                                    actionIndex: actionIndex,
+                                    arguments: arguments)
+                            }
                             func traceToSuccessor() -> [TraceStep] {
                                 var trace = graph.traceSteps(
                                     to: frontier, model: model)
                                 trace.append(TraceStep(
                                     action: action.callDescription(
-                                        arguments: bundle.arguments),
+                                        arguments: arguments),
                                     state: displayState(
                                         bundle.state!, model: model)))
                                 return trace
@@ -1516,7 +1535,7 @@ private func runCheckSearch(
                                 crashTrace.append(graph.traceStep(
                                     nodeIndex: frontier,
                                     action: action.callDescription(
-                                        arguments: bundle.arguments),
+                                        arguments: arguments),
                                     model: model))
                                 if let outcome = report(.crashed(Crash(
                                     message: crash,
@@ -1631,12 +1650,13 @@ private func runCheckSearch(
                                successor != state {
                                 if graph.enabledFairInstances[frontier] == nil {
                                     graph.enabledFairInstances[frontier] =
-                                        [instance]
+                                        [makeInstance()]
                                 } else {
                                     graph.enabledFairInstances[frontier]?
-                                        .insert(instance)
+                                        .insert(makeInstance())
                                 }
-                                graph.fairnessByInstance[instance] = fairness
+                                graph.fairnessByInstance[makeInstance()] =
+                                    fairness
                             }
                             if successor != state {
                                 if let propertyCrash =
@@ -1694,9 +1714,7 @@ private func runCheckSearch(
                                     depth: graph.depths[frontier] + 1,
                                     parent: frontier,
                                     actionIndex: actionIndex,
-                                    combination: combinationIndex(
-                                        actionIndex: actionIndex,
-                                        arguments: bundle.arguments),
+                                    combination: bundle.combination,
                                     identityFingerprint:
                                         successorFingerprint,
                                     concreteFingerprint:
@@ -1705,10 +1723,11 @@ private func runCheckSearch(
                             }
                             if hasTemporal {
                                 let edge = GraphEdge(
-                                    to: successorIndex, instance: instance,
+                                    to: successorIndex,
+                                    instance: makeInstance(),
                                     call: action.callDescription(
-                                        arguments: bundle.arguments),
-                                    fairInstances: [instance])
+                                        arguments: arguments),
+                                    fairInstances: [makeInstance()])
                                 if !graph.edges[frontier].contains(edge) {
                                     graph.edges[frontier].append(edge)
                                 }
@@ -1783,16 +1802,20 @@ private func runCheckSearch(
                     graph.fairnessByInstance[instance] = fairness
                 }
             }
-            let baseEnvironment = environment(for: state, model: model)
-            for (actionIndex, action) in model.actions.enumerated() {
+            var expansionEnvironment = environment(
+                for: state, model: model)
+            for actionIndex in model.actions.indices {
+                let action = model.actions[actionIndex]
                 for step in successors(
                     of: state, action: action, model: model,
                     combinations: combinationsByAction[actionIndex],
-                    baseEnvironment: baseEnvironment,
+                    environment: &expansionEnvironment,
                     operators: &operators,
                     variableIndexByName: variableIndexByName,
                     variableNames: variableNames
                 ) {
+                    let stepArguments =
+                        combinationsByAction[actionIndex][step.combination]
                     if let crash = step.crash {
                         // The crashing call is the last trace step, in
                         // the state it crashed in (the action did not
@@ -1801,7 +1824,7 @@ private func runCheckSearch(
                         crashTrace.append(graph.traceStep(
                             nodeIndex: frontier,
                             action: action.callDescription(
-                                arguments: step.arguments),
+                                arguments: stepArguments),
                             model: model
                         ))
                         if let outcome = report(.crashed(Crash(
@@ -1813,14 +1836,16 @@ private func runCheckSearch(
                     }
                     guard let successor = step.state else { continue }
                     TLCRuntime.shared.generatedStates += 1
-                    let instance = ActionInstance(
-                        actionIndex: actionIndex, arguments: step.arguments
-                    )
+                    func makeInstance() -> ActionInstance {
+                        ActionInstance(
+                            actionIndex: actionIndex,
+                            arguments: stepArguments)
+                    }
                     func traceToSuccessor() -> [TraceStep] {
                         var trace = graph.traceSteps(to: frontier, model: model)
                         trace.append(TraceStep(
                             action: action.callDescription(
-                                arguments: step.arguments),
+                                arguments: stepArguments),
                             state: displayState(successor, model: model)
                         ))
                         return trace
@@ -1866,7 +1891,7 @@ private func runCheckSearch(
                             pickEnvironment[variable.name + "'"] = value
                         }
                         for (parameter, value) in zip(
-                            action.parameters, step.arguments) {
+                            action.parameters, stepArguments) {
                             pickEnvironment[parameter.name] = value
                         }
                         var pickCrash: String?
@@ -1992,11 +2017,13 @@ private func runCheckSearch(
                         // that changes a variable counts as enabled
                         // or taken.
                         if graph.enabledFairInstances[frontier] == nil {
-                            graph.enabledFairInstances[frontier] = [instance]
+                            graph.enabledFairInstances[frontier] =
+                                [makeInstance()]
                         } else {
-                            graph.enabledFairInstances[frontier]?.insert(instance)
+                            graph.enabledFairInstances[frontier]?
+                                .insert(makeInstance())
                         }
-                        graph.fairnessByInstance[instance] = fairness
+                        graph.fairnessByInstance[makeInstance()] = fairness
                     }
                     // `@always` is `[][P]_vars`: a step that changes
                     // no variable is exempt, stuttering included.
@@ -2096,9 +2123,7 @@ private func runCheckSearch(
                             depth: graph.depths[frontier] + 1,
                             parent: frontier,
                             actionIndex: actionIndex,
-                            combination: combinationIndex(
-                                actionIndex: actionIndex,
-                                arguments: step.arguments),
+                            combination: step.combination,
                             identityFingerprint: successorFingerprint,
                             concreteFingerprint: hasIdentityTransform
                                 ? stateFingerprint(of: successor)
@@ -2108,7 +2133,8 @@ private func runCheckSearch(
                     // safety-only search (the benchmark shape) does
                     // not store the graph.
                     if hasTemporal {
-                        var fairInstances: Set<ActionInstance> = [instance]
+                        var fairInstances: Set<ActionInstance> =
+                            [makeInstance()]
                         for context in refinements
                         where context.hasTemporal {
                             if let before = context.mapped(
@@ -2121,9 +2147,9 @@ private func runCheckSearch(
                             }
                         }
                         let edge = GraphEdge(
-                            to: successorIndex, instance: instance,
+                            to: successorIndex, instance: makeInstance(),
                             call: action.callDescription(
-                                arguments: step.arguments),
+                                arguments: stepArguments),
                             fairInstances: fairInstances
                         )
                         if !graph.edges[frontier].contains(edge) {
@@ -2193,12 +2219,14 @@ private func simulationTemporalViolation(
 ) -> CheckResult? {
     guard let finalState = traceStates.last else { return nil }
     var operators = operators
+    var expansionEnvironment = environment(
+        for: finalState, model: model)
     for (actionIndex, action) in model.actions.enumerated()
     where action.fairness != nil {
         let steps = successors(
             of: finalState, action: action, model: model,
             combinations: combinationsByAction[actionIndex],
-            baseEnvironment: environment(for: finalState, model: model),
+            environment: &expansionEnvironment,
             operators: &operators,
             variableIndexByName: variableIndexByName,
             variableNames: model.variables.map(\.name))
@@ -2480,7 +2508,8 @@ private func runSimulation(
                 break
             }
             setRuntime(level: step + 1)
-            let baseEnvironment = environment(for: state, model: model)
+            var expansionEnvironment = environment(
+                for: state, model: model)
             var entries: [(
                 call: String, actionName: String,
                 state: [Value]?, crash: String?, pickGuards: [Expr],
@@ -2490,17 +2519,20 @@ private func runSimulation(
                 for successor in successors(
                     of: state, action: action, model: model,
                     combinations: combinationsByAction[actionIndex],
-                    baseEnvironment: baseEnvironment,
+                    environment: &expansionEnvironment,
                     operators: &operators,
                     variableIndexByName: variableIndexByName,
                     variableNames: variableNames
                 ) {
                     entries.append((
-                        call: action.callDescription(arguments: successor.arguments),
+                        call: action.callDescription(
+                            arguments: combinationsByAction[actionIndex][
+                                successor.combination]),
                         actionName: action.name,
                         state: successor.state, crash: successor.crash,
                         pickGuards: successor.pickGuards,
-                        arguments: successor.arguments))
+                        arguments: combinationsByAction[actionIndex][
+                            successor.combination]))
                 }
             }
             // Random order, then the first entry that survives:
@@ -2782,7 +2814,7 @@ private func withExploredStates(
 /// The name of an infinite set contained in a value, if any. TLC
 /// cannot fingerprint Nat / Int / STRING / Seq(S), so a state
 /// variable holding one (nested included) is an evaluation failure.
-func infiniteSetName(in value: Value) -> String? {
+func infiniteSetName(in value: borrowing Value) -> String? {
     switch value {
     case .infiniteSet(.interval):
         // A long interval is held by its bounds and fingerprints
@@ -2808,9 +2840,13 @@ func infiniteSetName(in value: Value) -> String? {
     }
 }
 
-func infiniteSetName(in state: [Value]) -> String? {
-    for value in state {
-        if let name = infiniteSetName(in: value) { return name }
+func infiniteSetName(
+    in state: borrowing [Value]
+) -> String? {
+    for index in state.indices {
+        if let name = infiniteSetName(in: state[index]) {
+            return name
+        }
     }
     return nil
 }
@@ -2822,12 +2858,27 @@ func crashMessage(_ error: TLAError) -> String {
     return error.description
 }
 
-func environment(for state: [Value], model: AnalyzedModel) -> Environment {
+func environment(
+    for state: borrowing [Value], model: borrowing AnalyzedModel
+) -> Environment {
     model.constantEnvironment.withState(
         state,
         variableIDs: model.variableIDs.count == state.count
             ? model.variableIDs
             : model.variables.map(\.nameID))
+}
+
+/// A materialised copy of a borrowed state body: the one
+/// copy successor generation cannot avoid, since the
+/// successor is a new body sharing the unchanged variables'
+/// payloads.
+func copiedState(_ state: borrowing [Value]) -> [Value] {
+    var copy: [Value] = []
+    copy.reserveCapacity(state.count)
+    for index in state.indices {
+        copy.append(state[index])
+    }
+    return copy
 }
 
 /// Successor states of one action, over every combination of parameter
@@ -2840,17 +2891,31 @@ func environment(for state: [Value], model: AnalyzedModel) -> Environment {
 /// out-of-bounds subscript, `removeFirst()` on an empty array, overflow)
 /// is reported as a crash for that call, never as a disabled action:
 /// silently disabling it would let a buggy model pass.
+///
+/// Borrowing (forty-second slice): the state body, action,
+/// model, and combinations are borrowed, and the caller's
+/// environment is threaded `inout` with the parameter bindings
+/// restored by trail on exit, so one environment serves every
+/// action of a state expansion. Results carry the combination
+/// index, not a copy of its argument array; callers derive the
+/// arguments from their combinations table only when a trace,
+/// instance, or parent link actually needs them. The loops
+/// below index into parameters, paths, guards, and assignments
+/// in place: iterating them by value copied each
+/// `AnalyzedParameter` / `ActionPath` (and retained their
+/// strings and arrays) per combination, which the philosophers
+/// profile put at roughly a third of all `swift_retain` calls.
 func successors(
-    of state: [Value],
-    action: AnalyzedAction,
-    model: AnalyzedModel,
-    combinations: [[Value]],
-    baseEnvironment: Environment,
+    of state: borrowing [Value],
+    action: borrowing AnalyzedAction,
+    model: borrowing AnalyzedModel,
+    combinations: borrowing [[Value]],
+    environment: inout Environment,
     operators: inout OperatorTable,
-    variableIndexByName: [String: Int],
-    variableNames: [String],
+    variableIndexByName: borrowing [String: Int],
+    variableNames: borrowing [String],
     deferPickSuccessor: Bool = true
-) -> [(arguments: [Value], state: [Value]?,
+) -> [(combination: Int, state: [Value]?,
         crash: String?, pickGuards: [Expr])] {
     // PickSuccessor guards defer until the finished successor is
     // known to be new or seen (see TLCRuntime.deferPickSuccessor).
@@ -2860,7 +2925,15 @@ func successors(
     if deferPickSuccessor {
         TLCRuntime.shared.deferPickSuccessor = true
     }
+    // Parameter bindings are trail-scoped: whatever the
+    // environment held for those names (a shadowed constant, or
+    // nothing) is back in place when the next action expands.
+    let savedParameters = environment.savedValues(
+        forIDs: action.parameters.indices.map {
+            action.parameters[$0].nameID
+        })
     defer {
+        environment.restore(savedParameters)
         if deferPickSuccessor {
             TLCRuntime.shared.deferPickSuccessor = false
         }
@@ -2869,7 +2942,7 @@ func successors(
     // successors are already seen and never display it. Callers
     // build it from the action and arguments when a trace, a
     // parent link, or an edge actually needs it.
-    var results: [(arguments: [Value], state: [Value]?,
+    var results: [(combination: Int, state: [Value]?,
                    crash: String?, pickGuards: [Expr])] = []
     results.reserveCapacity(combinations.count)
     // PickSuccessor guards per path, once: recomputing them per
@@ -2877,17 +2950,20 @@ func successors(
     // Most actions have none; the scan for one is cheaper than
     // building the per-path arrays on every expansion (the
     // queue benchmark expands 44k states through here).
-    let hasPickSuccessor = action.paths.contains { path in
-        path.guards.contains { guardExpression in
-            if case .functionCall(let name, _) = guardExpression.kind {
-                return name == "PickSuccessor"
+    var hasPickSuccessor = false
+    for pathIndex in action.paths.indices where !hasPickSuccessor {
+        for guardIndex in action.paths[pathIndex].guards.indices {
+            if case .functionCall(let name, _) =
+                action.paths[pathIndex].guards[guardIndex].kind,
+               name == "PickSuccessor" {
+                hasPickSuccessor = true
+                break
             }
-            return false
         }
     }
     let pickGuardsByPath: [[Expr]] = hasPickSuccessor
-        ? action.paths.map { path in
-            path.guards.compactMap { guardExpression in
+        ? action.paths.indices.map { pathIndex in
+            action.paths[pathIndex].guards.compactMap { guardExpression in
                 if case .functionCall(let name, let arguments)
                     = guardExpression.kind, name == "PickSuccessor" {
                     return arguments.first?.value
@@ -2896,20 +2972,19 @@ func successors(
             }
         }
         : []
-    // One environment overwritten per argument combination, not
-    // a dictionary copy per combination: the parameter names are
-    // the same every iteration and evaluation does not retain it.
-    var environment = baseEnvironment
-    for arguments in combinations {
-        for (parameter, value) in zip(action.parameters, arguments) {
-            environment.set(value, forID: parameter.nameID)
+    for combinationIndex in combinations.indices {
+        for parameterIndex in action.parameters.indices {
+            environment.set(
+                combinations[combinationIndex][parameterIndex],
+                forID: action.parameters[parameterIndex].nameID)
         }
-        for (pathIndex, path) in action.paths.enumerated() {
+        for pathIndex in action.paths.indices {
             do throws(TLAError) {
                 var enabled = true
-                for guardExpression in path.guards {
+                for guardIndex in action.paths[pathIndex].guards.indices {
                     let value = try evaluate(
-                        guardExpression, environment: &environment,
+                        action.paths[pathIndex].guards[guardIndex],
+                        environment: &environment,
                         operators: &operators,
                         variables: variableNames
                     )
@@ -2924,39 +2999,46 @@ func successors(
                     }
                 }
                 guard enabled else { continue }
-                if !path.primeConstraints.isEmpty {
+                if !action.paths[pathIndex].primeConstraints.isEmpty {
                     // Relational path: successors are the solver's
                     // solutions for the constraints plus the
                     // assignments and UNCHANGED variables, read as
                     // primed equalities.
-                    var conjuncts = path.primeConstraints
-                    for assignment in path.assignments {
+                    var conjuncts = action.paths[pathIndex].primeConstraints
+                    for assignmentIndex
+                    in action.paths[pathIndex].assignments.indices {
+                        let name =
+                            action.paths[pathIndex]
+                                .assignments[assignmentIndex].name
+                        let value =
+                            action.paths[pathIndex]
+                                .assignments[assignmentIndex].value
                         conjuncts.append(Expr(
                             .binary(
                                 .equal,
                                 Expr(
                                     .prime(Expr(
-                                        .identifier(assignment.name),
-                                        line: assignment.value.line
+                                        .identifier(name),
+                                        line: value.line
                                     )),
-                                    line: assignment.value.line
+                                    line: value.line
                                 ),
-                                assignment.value
+                                value
                             ),
-                            line: assignment.value.line
+                            line: value.line
                         ))
                     }
-                    for name in path.unchangedNames {
+                    for name in action.paths[pathIndex].unchangedNames {
                         conjuncts.append(Expr(
-                            .unchanged(Expr(.identifier(name), line: path.guards.first?.line ?? 0)),
-                            line: path.guards.first?.line ?? 0
+                            .unchanged(Expr(.identifier(name), line: action.paths[pathIndex].guards.first?.line ?? 0)),
+                            line: action.paths[pathIndex].guards.first?.line ?? 0
                         ))
                     }
                     let predicate = conjuncts.dropFirst().reduce(conjuncts[0]) {
                         Expr(.binary(.and, $0, $1), line: $1.line)
                     }
                     var solver = PredicateSolver(
-                        variables: variableNames,
+                        variables: variableNames.map { $0 },
                         operators: operators, primed: true
                     )
                     let solutions = try solver.solve(
@@ -2965,7 +3047,7 @@ func successors(
                     )
                     var seen: Set<[Value]> = []
                     for solution in solutions {
-                        var next = state
+                        var next = copiedState(state)
                         for (index, variable) in model.variables.enumerated() {
                             guard let value = solution[variable.name] else {
                                 throw TLAError.evaluation(
@@ -2980,32 +3062,38 @@ func successors(
                             }
                         }
                         if seen.insert(next).inserted {
-                            results.append((arguments: arguments, state: next, crash: nil, pickGuards: hasPickSuccessor ? pickGuardsByPath[pathIndex] : []))
+                            results.append((combination: combinationIndex, state: next, crash: nil, pickGuards: hasPickSuccessor ? pickGuardsByPath[pathIndex] : []))
                         }
                     }
                     continue
                 }
-                var next = state
-                for assignment in path.assignments {
-                    guard let index = variableIndexByName[assignment.name] else {
+                var next = copiedState(state)
+                for assignmentIndex
+                in action.paths[pathIndex].assignments.indices {
+                    let name =
+                        action.paths[pathIndex]
+                            .assignments[assignmentIndex].name
+                    guard let index = variableIndexByName[name] else {
                         throw TLAError.evaluation(
-                            message: "unknown variable '\(assignment.name)'"
+                            message: "unknown variable '\(name)'"
                         )
                     }
                     let assigned = try evaluate(
-                        assignment.value, environment: &environment,
+                        action.paths[pathIndex]
+                            .assignments[assignmentIndex].value,
+                        environment: &environment,
                         operators: &operators,
                         variables: variableNames
                     )
-                    if let type = model.variableTypes[assignment.name] {
+                    if let type = model.variableTypes[name] {
                         next[index] = normalized(assigned, as: type)
                     } else {
                         next[index] = assigned
                     }
                 }
-                results.append((arguments: arguments, state: next, crash: nil, pickGuards: hasPickSuccessor ? pickGuardsByPath[pathIndex] : []))
+                results.append((combination: combinationIndex, state: next, crash: nil, pickGuards: hasPickSuccessor ? pickGuardsByPath[pathIndex] : []))
             } catch {
-                results.append((arguments: arguments, state: nil, crash: crashMessage(error), pickGuards: []))
+                results.append((combination: combinationIndex, state: nil, crash: crashMessage(error), pickGuards: []))
             }
         }
     }

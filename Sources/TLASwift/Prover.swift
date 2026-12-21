@@ -3107,12 +3107,13 @@ extension Prover {
                 sawCrash = message
                 continue
             }
-            let baseEnvironment = environment(for: before, model: model)
+            var expansionEnvironment = environment(
+                for: before, model: model)
             var operators = self.operators
             let results = successors(
                 of: before, action: action, model: model,
                 combinations: [arguments],
-                baseEnvironment: baseEnvironment,
+                environment: &expansionEnvironment,
                 operators: &operators,
                 variableIndexByName: variableIndexByName,
                 variableNames: variableNames)

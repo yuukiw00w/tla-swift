@@ -141,15 +141,16 @@ struct Environment: Equatable, Sendable {
     /// shared constant buffer on the first append. A variable
     /// shadowing a constant replaces its entry, as `set` did.
     func withState(
-        _ state: [Value], variableIDs: [Int]
+        _ state: borrowing [Value], variableIDs: borrowing [Int]
     ) -> Environment {
         var entries = entries
         entries.reserveCapacity(entries.count + state.count)
-        for (id, value) in zip(variableIDs, state) {
+        for position in state.indices {
+            let id = variableIDs[position]
             if let index = entries.firstIndex(where: { $0.id == id }) {
-                entries[index].value = value
+                entries[index].value = state[position]
             } else {
-                entries.append(Entry(id: id, value: value))
+                entries.append(Entry(id: id, value: state[position]))
             }
         }
         var environment = Environment()

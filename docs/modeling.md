@@ -1841,3 +1841,46 @@ down on all three (~35.8 -> ~32.3 MB, ~44.6 -> ~41.0 MB,
 is evaluator retain/release around the reference payloads
 themselves; borrowing state bodies through successor
 generation is the next candidate.
+
+## Forty-second slice: borrowing through successor generation
+
+The philosophers profile put `swift_retain`/`swift_release` at
+roughly 38% of CPU, and the attributed callers were mostly
+inside successor generation itself: copying each
+`AnalyzedParameter` out of a `zip` over the action's
+parameters and each `ActionPath` out of `enumerated()` — per
+argument combination, retaining their strings and arrays —
+plus the state, action, model, combinations, and base
+environment passed by value, the argument array copied into
+every result, and `identity(of:)` copying the state even when
+no VIEW/SYMMETRY transform applies.
+
+`successors` now borrows the state body, action, model,
+combinations, and name tables, and threads the caller's
+environment `inout`: parameter bindings are trail-scoped and
+restored on exit, so one environment serves every action of a
+state expansion (serial, parallel phase A, simulation,
+refinement, prover, and trace replay all share the shape).
+Parameters, paths, guards, and assignments are indexed in
+place. Results carry the combination index; the argument
+array is derived from the combinations table only where a
+trace, a fairness instance, or a graph edge needs it, and the
+parent-link combination index no longer needs a linear search
+by argument equality. `identity(of:)` reports a nil key for
+the concrete state, and the per-successor helpers
+(invariant/constraint/step predicates, `environment(for:)`,
+`Environment.withState`, fingerprint and hash walks,
+`callDescription`) borrow their arrays.
+
+Semantics are unchanged (Slice42Tests pins cross-action
+parameter bindings, crash-trace call names, and workers=1/2
+agreement on a dictionary-state model). Same-session
+interleaved release A/B, single worker (queue median of
+seven, philosophers median of three, commit median of two;
+commit runs noisy): queue 0.53 s -> 0.46 s, philosophers
+6.89 s -> 4.70 s, commit 52.19 s -> 51.45 s, peak RSS
+unchanged, state counts and the 900-test corpus batch
+(895/900) unchanged. Philosophers retain+release fell to
+roughly 23% of CPU; what remains is identifier reads
+returning `Value` copies out of the environment and the
+successor body copy itself.
