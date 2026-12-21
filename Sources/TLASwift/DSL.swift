@@ -143,6 +143,7 @@ enum DeclRef: Equatable, Sendable {
     case constant(ConstantDecl)
     case enumDecl(EnumDecl)
     case computed(ComputedDecl)
+    case function(FunctionDecl)
 
     var name: String {
         switch self {
@@ -150,6 +151,7 @@ enum DeclRef: Equatable, Sendable {
         case .constant(let decl): return decl.name
         case .enumDecl(let decl): return decl.name
         case .computed(let decl): return decl.name
+        case .function(let decl): return decl.name
         }
     }
 }
@@ -225,6 +227,15 @@ public struct Term<T: ModelValue>: Sendable {
         self.init(
             expr: literalExpr(value.modelValue),
             refs: T.modelType.enumDecls.map(DeclRef.enumDecl)
+        )
+    }
+
+    /// An array literal term from element terms: `Term([a, b])`,
+    /// as the source frontend's `[a, b]`.
+    public init<E: ModelValue>(_ elements: [Term<E>]) where T == [E] {
+        self.init(
+            expr: Expr(.arrayLiteral(elements.map(\.expr)), line: 1),
+            refs: mergedRefs(elements.map(\.refs))
         )
     }
 
@@ -933,6 +944,181 @@ public func AssignLocal<T: ModelValue>(
     )
 }
 
+
+/// One `case` of a DSL `Switch`: patterns (nil for the default
+/// case) and the statements that run when the subject matches.
+public struct SwitchCaseClause: Sendable {
+    let patterns: [Expr]?
+    let patternRefs: [DeclRef]
+    let statements: [ActionStatement]
+    let line: Int
+}
+
+@resultBuilder
+public enum SwitchBuilder {
+    public static func buildExpression(
+        _ clause: SwitchCaseClause
+    ) -> [SwitchCaseClause] { [clause] }
+    public static func buildBlock(
+        _ parts: [SwitchCaseClause]...
+    ) -> [SwitchCaseClause] { parts.flatMap { $0 } }
+    public static func buildOptional(
+        _ part: [SwitchCaseClause]?
+    ) -> [SwitchCaseClause] { part ?? [] }
+    public static func buildEither(
+        first part: [SwitchCaseClause]
+    ) -> [SwitchCaseClause] { part }
+    public static func buildEither(
+        second part: [SwitchCaseClause]
+    ) -> [SwitchCaseClause] { part }
+    public static func buildArray(
+        _ parts: [[SwitchCaseClause]]
+    ) -> [SwitchCaseClause] { parts.flatMap { $0 } }
+}
+
+/// A `case` clause of a `Switch`. Patterns are literals, enum
+/// cases, or constants, as in the source frontend; analysis
+/// checks exhaustiveness.
+public func Case<T: ModelValue>(
+    _ patterns: Term<T>..., line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> SwitchCaseClause {
+    SwitchCaseClause(
+        patterns: patterns.map(\.expr),
+        patternRefs: mergedRefs(patterns.map(\.refs)),
+        statements: body(), line: line)
+}
+
+/// The `default` clause of a `Switch`: taken when no other
+/// pattern matches.
+public func DefaultCase(
+    line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> SwitchCaseClause {
+    SwitchCaseClause(
+        patterns: nil, patternRefs: [], statements: body(), line: line)
+}
+
+/// A switch in an action body: each case is a path whose enabling
+/// condition is subject == pattern, as in the source frontend.
+public func Switch<T: ModelValue>(
+    _ subject: Term<T>, line: Int = #line,
+    @SwitchBuilder cases: () -> [SwitchCaseClause]
+) -> ActionStatement {
+    let clauses = cases()
+    return ActionStatement(
+        stmts: [Stmt(
+            .switchStmt(
+                subject: subject.expr,
+                cases: clauses.map {
+                    SwitchCase(
+                        patterns: $0.patterns,
+                        body: $0.statements.flatMap(\.stmts),
+                        line: $0.line)
+                }),
+            line: line
+        )],
+        refs: mergedRefs(
+            [subject.refs] + clauses.map(\.patternRefs)
+                + clauses.flatMap { $0.statements.map(\.refs) })
+    )
+}
+
+/// An enum's cases as an iterable term, for `ForEach`: the
+/// `Account.allCases` of the source frontend.
+public func AllCases<E: ModelEnum>(_ type: E.Type) -> Term<[E]> {
+    Term(
+        expr: Expr(
+            .memberAccess(
+                typeName: String(describing: E.self),
+                caseName: "allCases"),
+            line: 1),
+        refs: E.modelType.enumDecls.map(DeclRef.enumDecl)
+    )
+}
+
+private func forEachStatement(
+    name: String, iterable: ForIterable, refs: [DeclRef],
+    statements: [ActionStatement], line: Int
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .forIn(
+                name: name, iterable: iterable,
+                body: statements.flatMap(\.stmts)),
+            line: line
+        )],
+        refs: mergedRefs([refs] + statements.map(\.refs))
+    )
+}
+
+/// Bounded iteration in an action body, expanded at analysis
+/// time, as `for` in the source frontend: over an enum's
+/// `AllCases`, an array or set term, or a range. A dynamic set
+/// iterates in every order (one path per ordering); a dynamic
+/// array or dictionary is a semantic error, as in the source
+/// frontend.
+public func ForEach<E: ModelValue>(
+    _ name: String, in iterable: Term<[E]>, line: Int = #line,
+    @ActionBuilder body: (Term<E>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<E>(expr: Expr(.identifier(name), line: line), refs: [])
+    return forEachStatement(
+        name: name, iterable: .expression(iterable.expr),
+        refs: iterable.refs, statements: body(bound), line: line)
+}
+
+public func ForEach<E: ModelValue>(
+    _ name: String, in iterable: Term<Set<E>>, line: Int = #line,
+    @ActionBuilder body: (Term<E>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<E>(expr: Expr(.identifier(name), line: line), refs: [])
+    return forEachStatement(
+        name: name, iterable: .expression(iterable.expr),
+        refs: iterable.refs, statements: body(bound), line: line)
+}
+
+public func ForEach(
+    _ name: String, in range: ClosedRange<Int>, line: Int = #line,
+    @ActionBuilder body: (Term<Int>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<Int>(expr: Expr(.identifier(name), line: line), refs: [])
+    return forEachStatement(
+        name: name,
+        iterable: .range(
+            lower: Term(range.lowerBound).expr,
+            upper: Term(range.upperBound).expr, inclusive: true),
+        refs: [], statements: body(bound), line: line)
+}
+
+public func ForEach(
+    _ name: String, from lower: Term<Int>, through upper: Term<Int>,
+    line: Int = #line,
+    @ActionBuilder body: (Term<Int>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<Int>(expr: Expr(.identifier(name), line: line), refs: [])
+    return forEachStatement(
+        name: name,
+        iterable: .range(
+            lower: lower.expr, upper: upper.expr, inclusive: true),
+        refs: mergedRefs([lower.refs, upper.refs]),
+        statements: body(bound), line: line)
+}
+
+public func ForEach(
+    _ name: String, from lower: Term<Int>, upTo upper: Term<Int>,
+    line: Int = #line,
+    @ActionBuilder body: (Term<Int>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<Int>(expr: Expr(.identifier(name), line: line), refs: [])
+    return forEachStatement(
+        name: name,
+        iterable: .range(
+            lower: lower.expr, upper: upper.expr, inclusive: false),
+        refs: mergedRefs([lower.refs, upper.refs]),
+        statements: body(bound), line: line)
+}
+
 // MARK: - Model components
 
 /// Fairness on an action: weak (`@fair`) or strong (`@strongFair`),
@@ -1075,6 +1261,93 @@ public func Action<
     )
 }
 
+
+public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>,
+    fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl],
+        bounds: [
+            a.domain.map { (a.name, $0) },
+            b.domain.map { (b.name, $0) },
+            c.domain.map { (c.name, $0) },
+            d.domain.map { (d.name, $0) },
+            e.domain.map { (e.name, $0) },
+        ].compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term),
+        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs]),
+        line: line
+    )
+}
+
+public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue, F: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>, _ f: Param<F>,
+    fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>, Term<F>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl, f.decl],
+        bounds: [
+            a.domain.map { (a.name, $0) },
+            b.domain.map { (b.name, $0) },
+            c.domain.map { (c.name, $0) },
+            d.domain.map { (d.name, $0) },
+            e.domain.map { (e.name, $0) },
+            f.domain.map { (f.name, $0) },
+        ].compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term, f.term),
+        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs, f.term.refs]),
+        line: line
+    )
+}
+
+public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue, F: ModelValue, G: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>, _ f: Param<F>, _ g: Param<G>,
+    fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>, Term<F>, Term<G>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl, f.decl, g.decl],
+        bounds: [
+            a.domain.map { (a.name, $0) },
+            b.domain.map { (b.name, $0) },
+            c.domain.map { (c.name, $0) },
+            d.domain.map { (d.name, $0) },
+            e.domain.map { (e.name, $0) },
+            f.domain.map { (f.name, $0) },
+            g.domain.map { (g.name, $0) },
+        ].compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term, f.term, g.term),
+        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs, f.term.refs, g.term.refs]),
+        line: line
+    )
+}
+
+public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue, F: ModelValue, G: ModelValue, H: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>, _ f: Param<F>, _ g: Param<G>, _ h: Param<H>,
+    fairness: ActionFairness? = nil, line: Int = #line,
+    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>, Term<F>, Term<G>, Term<H>) -> [ActionStatement]
+) -> ModelComponent {
+    actionComponent(
+        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl, f.decl, g.decl, h.decl],
+        bounds: [
+            a.domain.map { (a.name, $0) },
+            b.domain.map { (b.name, $0) },
+            c.domain.map { (c.name, $0) },
+            d.domain.map { (d.name, $0) },
+            e.domain.map { (e.name, $0) },
+            f.domain.map { (f.name, $0) },
+            g.domain.map { (g.name, $0) },
+            h.domain.map { (h.name, $0) },
+        ].compactMap { $0 },
+        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term, f.term, g.term, h.term),
+        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs, f.term.refs, g.term.refs, h.term.refs]),
+        line: line
+    )
+}
+
 private func predicateComponent(
     name: String, predicate: Term<Bool>, tags: [DeclTag], line: Int
 ) -> ModelComponent {
@@ -1192,6 +1465,341 @@ public func Symmetric<E: ModelEnum>(
     return ModelComponent(kind: .declare, refs: [.enumDecl(decl)])
 }
 
+
+/// The state before a step, read field by field inside an
+/// `Always` / `ActionConstraint` predicate: `before.count` is the
+/// before value of the state variable `count`, and
+/// `before(count)` spells the same read through the variable's
+/// handle (which also carries its declaration into the model).
+/// Plain names in the predicate read the state after the step, as
+/// `@always` in the source frontend.
+@dynamicMemberLookup
+public struct BeforeTerms: @unchecked Sendable {
+    final class Box {
+        var fields: [(name: String, annotation: TypeAnnotation)] = []
+        var refs: [DeclRef] = []
+    }
+
+    let box = Box()
+
+    init() {}
+
+    private func record(_ name: String, _ annotation: TypeAnnotation) {
+        if !box.fields.contains(where: { $0.name == name }) {
+            box.fields.append((name: name, annotation: annotation))
+        }
+    }
+
+    public subscript<U: ModelValue>(
+        dynamicMember member: String
+    ) -> Term<U> {
+        record(member, U.modelType.annotation)
+        return Term<U>(
+            expr: Expr(.identifier("before.\(member)"), line: 1),
+            refs: U.modelType.enumDecls.map(DeclRef.enumDecl)
+        )
+    }
+
+    public func callAsFunction<T: ModelValue>(
+        _ variable: Var<T>
+    ) -> Term<T> {
+        record(variable.name, T.modelType.annotation)
+        box.refs = mergedRefs([box.refs, variable.term.refs])
+        return Term<T>(
+            expr: Expr(.identifier("before.\(variable.name)"), line: 1),
+            refs: variable.term.refs
+        )
+    }
+}
+
+/// The annotation type of a step predicate's `before` parameter
+/// in the macros frontend:
+///
+/// ```swift
+/// @Always
+/// func neverDecreases(before: BeforeState) -> Bool {
+///     count >= before.count
+/// }
+/// ```
+///
+/// A labelled tuple of the state variables, as the source
+/// frontend spells it, is not valid Swift for a single field, so
+/// the before state is this dynamic-member type instead: each
+/// `before.<variable>` read is that variable's type. The method
+/// body is a model, read syntactically by `@Model`; it is not
+/// meant to be called, and a read traps if it is.
+@dynamicMemberLookup
+public struct BeforeState: Sendable {
+    public init() {}
+
+    public subscript<T>(dynamicMember member: String) -> T {
+        fatalError(
+            "BeforeState is a model annotation for @Always / "
+                + "@ActionConstraint predicates; the predicate body "
+                + "is checked by the model checker, not called")
+    }
+}
+
+private func stepComponent(
+    name: String, tag: String,
+    predicate: (BeforeTerms) -> Term<Bool>, line: Int
+) -> ModelComponent {
+    let before = BeforeTerms()
+    let term = predicate(before)
+    let fields = before.box.fields.map {
+        TupleField(label: $0.name, annotation: $0.annotation, line: line)
+    }
+    let decl = FunctionDecl(
+        name: name,
+        parameters: [ParameterDecl(
+            label: "before", name: "before",
+            annotation: .tuple(fields), line: line)],
+        returnAnnotation: .named("Bool"),
+        isMutating: false, inStruct: false,
+        body: [Stmt(.returnValue(term.expr), line: line)],
+        line: line,
+        tags: [DeclTag(name: tag, argument: nil, line: line)]
+    )
+    return ModelComponent(
+        kind: .predicate(decl),
+        refs: mergedRefs([term.refs, before.box.refs]))
+}
+
+/// A rule about steps (`@always`, `[][P]_vars`): plain names read
+/// the state after the step, `before.<variable>` the state
+/// before it. Steps that change no variable are exempt, as in
+/// the source frontend.
+public func Always(
+    _ name: String, line: Int = #line,
+    _ predicate: (BeforeTerms) -> Term<Bool>
+) -> ModelComponent {
+    stepComponent(name: name, tag: "always", predicate: predicate, line: line)
+}
+
+/// Transition pruning (`@actionConstraint`): steps where the
+/// predicate is false are dropped from the search instead of
+/// checked.
+public func ActionConstraint(
+    _ name: String, line: Int = #line,
+    _ predicate: (BeforeTerms) -> Term<Bool>
+) -> ModelComponent {
+    stepComponent(
+        name: name, tag: "actionConstraint", predicate: predicate,
+        line: line)
+}
+
+/// An action constraint reading only the after state, as
+/// `@actionConstraint` without a `before` parameter in the
+/// source frontend.
+public func ActionConstraint(
+    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+) -> ModelComponent {
+    predicateComponent(
+        name: name, predicate: predicate,
+        tags: [DeclTag(name: "actionConstraint", argument: nil, line: line)],
+        line: line
+    )
+}
+
+/// A pure helper function with a handle, so actions and
+/// predicates can call it: `let doubled = Helper("doubled",
+/// Param<Int>("value", unlabeled: true)) { value in value * 2 }`,
+/// then `doubled(count)`. Helpers are pure: arguments, constants,
+/// and other helpers only; reading state is the same semantic
+/// error as in the source frontend. Recursion cannot be spelled
+/// (the handle does not exist inside its own body), which is the
+/// source frontend's rule by construction. The declaration
+/// travels with the terms that call it, as a `Derived`'s does;
+/// `Declare` pins it explicitly.
+protocol HelperHandle: Sendable {
+    var helperDecl: FunctionDecl { get }
+    var helperRefs: [DeclRef] { get }
+}
+
+private func helperComponentRefs(
+    decl: FunctionDecl, bodyRefs: [DeclRef]
+) -> [DeclRef] {
+    mergedRefs([[.function(decl)], bodyRefs])
+}
+
+private func helperCall<R: ModelValue>(
+    name: String, labels: [String?], arguments: [Expr], refs: [DeclRef]
+) -> Term<R> {
+    Term<R>(
+        expr: Expr(
+            .functionCall(
+                name: name,
+                arguments: zip(labels, arguments).map {
+                    CallArgument(label: $0.0, value: $0.1)
+                }),
+            line: 1),
+        refs: refs
+    )
+}
+
+public struct Helper1<A: ModelValue, R: ModelValue>: HelperHandle {
+    public let name: String
+    let helperDecl: FunctionDecl
+    let helperRefs: [DeclRef]
+    let labels: [String?]
+
+    public func callAsFunction<X: TermConvertible>(_ a: X) -> Term<R>
+    where X.ModelValueType == A {
+        helperCall(
+            name: name, labels: labels, arguments: [a.term.expr],
+            refs: mergedRefs([helperRefs, a.term.refs]))
+    }
+}
+
+public struct Helper2<A: ModelValue, B: ModelValue, R: ModelValue>:
+    HelperHandle
+{
+    public let name: String
+    let helperDecl: FunctionDecl
+    let helperRefs: [DeclRef]
+    let labels: [String?]
+
+    public func callAsFunction<X: TermConvertible, Y: TermConvertible>(
+        _ a: X, _ b: Y
+    ) -> Term<R> where X.ModelValueType == A, Y.ModelValueType == B {
+        helperCall(
+            name: name, labels: labels,
+            arguments: [a.term.expr, b.term.expr],
+            refs: mergedRefs([helperRefs, a.term.refs, b.term.refs]))
+    }
+}
+
+public struct Helper3<
+    A: ModelValue, B: ModelValue, C: ModelValue, R: ModelValue
+>: HelperHandle {
+    public let name: String
+    let helperDecl: FunctionDecl
+    let helperRefs: [DeclRef]
+    let labels: [String?]
+
+    public func callAsFunction<
+        X: TermConvertible, Y: TermConvertible, Z: TermConvertible
+    >(
+        _ a: X, _ b: Y, _ c: Z
+    ) -> Term<R>
+    where X.ModelValueType == A, Y.ModelValueType == B,
+        Z.ModelValueType == C
+    {
+        helperCall(
+            name: name, labels: labels,
+            arguments: [a.term.expr, b.term.expr, c.term.expr],
+            refs: mergedRefs(
+                [helperRefs, a.term.refs, b.term.refs, c.term.refs]))
+    }
+}
+
+public struct Helper4<
+    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue,
+    R: ModelValue
+>: HelperHandle {
+    public let name: String
+    let helperDecl: FunctionDecl
+    let helperRefs: [DeclRef]
+    let labels: [String?]
+
+    public func callAsFunction<
+        X: TermConvertible, Y: TermConvertible, Z: TermConvertible,
+        W: TermConvertible
+    >(
+        _ a: X, _ b: Y, _ c: Z, _ d: W
+    ) -> Term<R>
+    where X.ModelValueType == A, Y.ModelValueType == B,
+        Z.ModelValueType == C, W.ModelValueType == D
+    {
+        helperCall(
+            name: name, labels: labels,
+            arguments: [a.term.expr, b.term.expr, c.term.expr, d.term.expr],
+            refs: mergedRefs(
+                [helperRefs, a.term.refs, b.term.refs, c.term.refs,
+                 d.term.refs]))
+    }
+}
+
+private func helperDecl<R: ModelValue>(
+    name: String, parameters: [ParameterDecl], body: Term<R>, line: Int
+) -> FunctionDecl {
+    FunctionDecl(
+        name: name, parameters: parameters,
+        returnAnnotation: R.modelType.annotation,
+        isMutating: false, inStruct: false,
+        body: [Stmt(.returnValue(body.expr), line: line)],
+        line: line, tags: [])
+}
+
+public func Helper<A: ModelValue, R: ModelValue>(
+    _ name: String, _ a: Param<A>, line: Int = #line,
+    body: (Term<A>) -> Term<R>
+) -> Helper1<A, R> {
+    let term = body(a.term)
+    let decl = helperDecl(
+        name: name, parameters: [a.decl], body: term, line: line)
+    return Helper1(
+        name: name, helperDecl: decl,
+        helperRefs: helperComponentRefs(
+            decl: decl, bodyRefs: mergedRefs([a.term.refs, term.refs])),
+        labels: [a.label])
+}
+
+public func Helper<A: ModelValue, B: ModelValue, R: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, line: Int = #line,
+    body: (Term<A>, Term<B>) -> Term<R>
+) -> Helper2<A, B, R> {
+    let term = body(a.term, b.term)
+    let decl = helperDecl(
+        name: name, parameters: [a.decl, b.decl], body: term, line: line)
+    return Helper2(
+        name: name, helperDecl: decl,
+        helperRefs: helperComponentRefs(
+            decl: decl,
+            bodyRefs: mergedRefs([a.term.refs, b.term.refs, term.refs])),
+        labels: [a.label, b.label])
+}
+
+public func Helper<A: ModelValue, B: ModelValue, C: ModelValue, R: ModelValue>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
+    line: Int = #line,
+    body: (Term<A>, Term<B>, Term<C>) -> Term<R>
+) -> Helper3<A, B, C, R> {
+    let term = body(a.term, b.term, c.term)
+    let decl = helperDecl(
+        name: name, parameters: [a.decl, b.decl, c.decl],
+        body: term, line: line)
+    return Helper3(
+        name: name, helperDecl: decl,
+        helperRefs: helperComponentRefs(
+            decl: decl,
+            bodyRefs: mergedRefs(
+                [a.term.refs, b.term.refs, c.term.refs, term.refs])),
+        labels: [a.label, b.label, c.label])
+}
+
+public func Helper<
+    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue,
+    R: ModelValue
+>(
+    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
+    _ d: Param<D>, line: Int = #line,
+    body: (Term<A>, Term<B>, Term<C>, Term<D>) -> Term<R>
+) -> Helper4<A, B, C, D, R> {
+    let term = body(a.term, b.term, c.term, d.term)
+    let decl = helperDecl(
+        name: name, parameters: [a.decl, b.decl, c.decl, d.decl],
+        body: term, line: line)
+    return Helper4(
+        name: name, helperDecl: decl,
+        helperRefs: helperComponentRefs(
+            decl: decl,
+            bodyRefs: mergedRefs(
+                [a.term.refs, b.term.refs, c.term.refs, d.term.refs,
+                 term.refs])),
+        labels: [a.label, b.label, c.label, d.label])
+}
+
 /// One field of a `Refines` mapping: an abstract variable's name
 /// and the concrete term it maps from. Fields are heterogeneous,
 /// so each erases its term's type.
@@ -1254,6 +1862,35 @@ public func Declare<T: ModelValue>(_ derived: Derived<T>) -> ModelComponent {
     ModelComponent(kind: .declare, refs: derived.term.refs)
 }
 
+public func Declare<A: ModelValue, R: ModelValue>(
+    _ helper: Helper1<A, R>
+) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: helper.helperRefs)
+}
+
+public func Declare<A: ModelValue, B: ModelValue, R: ModelValue>(
+    _ helper: Helper2<A, B, R>
+) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: helper.helperRefs)
+}
+
+public func Declare<
+    A: ModelValue, B: ModelValue, C: ModelValue, R: ModelValue
+>(
+    _ helper: Helper3<A, B, C, R>
+) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: helper.helperRefs)
+}
+
+public func Declare<
+    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue,
+    R: ModelValue
+>(
+    _ helper: Helper4<A, B, C, D, R>
+) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: helper.helperRefs)
+}
+
 // MARK: - The model value and its entry points
 
 /// A DSL model: a value, built by a result builder, that
@@ -1284,6 +1921,7 @@ public struct TLAModel: Sendable {
             case .constant(let decl): model.constants.append(decl)
             case .enumDecl(let decl): model.enums.append(decl)
             case .computed(let decl): model.computed.append(decl)
+            case .function(let decl): model.functions.append(decl)
             }
         }
         var bounds: [(action: String, name: String, domain: [Value])] = []

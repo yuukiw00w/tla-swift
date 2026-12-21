@@ -454,14 +454,17 @@ private let macroImplementations: [String: Macro.Type] = [
     )
 }
 
-@Test func macroDiagnosesHelperMethod() {
+// Helper methods landed in the thirty-fourth slice; what is
+// still diagnosed is recursion, which the source frontend also
+// rejects.
+@Test func macroDiagnosesRecursiveHelper() {
     assertMacroExpansion(
         """
         @Model
         struct Counter {
             var count = 0
             func doubled(_ value: Int) -> Int {
-                value * 2
+                doubled(value)
             }
         }
         """,
@@ -469,16 +472,15 @@ private let macroImplementations: [String: Macro.Type] = [
         struct Counter {
             var count = 0
             func doubled(_ value: Int) -> Int {
-                value * 2
+                doubled(value)
             }
         }
         """,
         diagnostics: [
             DiagnosticSpec(
-                message: "'doubled' is neither an action (mutating) "
-                    + "nor an invariant (-> Bool); helper methods "
-                    + "are not in the macros frontend yet",
-                line: 4, column: 5
+                message: "recursion is not supported in helpers; "
+                    + "'doubled' calls itself",
+                line: 5, column: 9
             )
         ],
         macros: macroImplementations

@@ -580,19 +580,20 @@ generates the `ModelEnum` conformance.
       `@EventuallyAlways` / `@LeadsTo`, `@Constraint`, `@View`,
       `@Bounded("amount", 1...2)` for parameter domains,
       `@Model(symmetric: User.self)`; `@Always` /
-      `@ActionConstraint` are diagnosed (the DSL has no step
-      predicate yet)
+      `@ActionConstraint` step predicates landed in the
+      thirty-fourth slice (below)
 - [x] Equivalence tests: counter, struct counter with a computed
       property, dictionary bank, fair job, view, symmetric users,
       bounded deposit, and a queue with locals/branches generate
       identical TLA+ and check results to the source frontend;
       macro expansion and diagnostic tests pin the generated
       code and the unsupported-syntax errors
-- [ ] Macro gaps, each a clear diagnostic today: helper methods,
-      loops and switch in actions, `@always` /
-      `@actionConstraint`, actions with more than four
-      parameters, nested types; dictionary reads need the
-      `default:` spelling real Swift requires
+- [x] Macro gaps closed in the thirty-fourth slice (below):
+      helper methods, loops and switch in actions, `@always` /
+      `@actionConstraint`, actions with up to eight parameters.
+      Still diagnostics: nested types, `while`, value-binding
+      switch patterns, recursive helpers; dictionary reads need
+      the `default:` spelling real Swift requires
 - [ ] Constraints that remain by design: macros see syntax only,
       no type information beyond annotation spellings; they need
       a SwiftSyntax dependency (604.0.0, the toolchain's major
@@ -1350,3 +1351,40 @@ then implement smallest-first:
       with serial (128,889 states, no violation)
 - [ ] macOS verification of this slice (519 tests + CLI
       smoke on the Mac mini) still to run
+
+
+## Thirty-fourth slice: DSL/macros gaps
+
+- [x] Step predicates in the DSL: `Always` / `ActionConstraint`
+      components taking a `BeforeTerms` reader (`before.count`
+      dynamic member, or `before(count)` through the handle),
+      recording the fields read as the source frontend's
+      labelled-tuple `before` parameter; no-`before` action
+      constraint keeps its spelling. Macros: `@Always` /
+      `@ActionConstraint` on a Bool method taking
+      `before: BeforeState` (a single-field labelled tuple is
+      not valid Swift, so the before state is a dynamic-member
+      annotation type), generating the DSL component
+- [x] Helpers in the DSL: `Helper` handles (one to four
+      parameters), declaration travelling with call terms,
+      purity/state-reading as the analyser's existing errors,
+      recursion unspellable by construction. Macros:
+      non-mutating returning methods are helpers (parameterless
+      ones derived operators), member pre-scan for forward
+      references, dependency-ordered derived/helper handles,
+      recursion diagnosed at the call
+- [x] Action arity to eight parameters in both frontends
+      (analyser combination limit unchanged); `Switch` /
+      `Case` / `DefaultCase` and bounded `ForEach` (`AllCases`,
+      range, array/set term) in the DSL, lowering to the same
+      statement AST; macro `switch` / `for` translation, with
+      implicit case patterns typed from the subject's written
+      annotation and diagnosed without one
+- [x] Equivalence tests (Slice34Tests, 20 tests): step
+      predicates, helpers (including Bool and 3/4-parameter,
+      state-reading error), six- and eight-parameter actions,
+      switch with default, for-in over allCases/range/set, in
+      DSL and macros, each identical TLA+ and check results to
+      the source frontend. The old macro helper diagnostic test
+      became a recursion diagnostic test (helpers landed;
+      expectation corrected, not weakened)

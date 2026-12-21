@@ -415,9 +415,12 @@ values a function can parameterise (a limit passed through a
 `Constant`) or compose from fragments, an enum's cases are its finite
 domain, and `Param<Int>("amount", in: 1...2)` narrows a parameter to
 an explicit domain the source frontend cannot spell. Names are still
-strings, so duplicate or unknown names are semantic errors, and
-helpers, locals, loops, and switch are source-frontend-only for now.
-See `Examples/dsl-bank.swift` and [docs/modeling.md](docs/modeling.md).
+strings, so duplicate or unknown names are semantic errors. Step
+predicates (`Always` / `ActionConstraint` with a `before` reader),
+pure helpers (`Helper`, one to four parameters), actions of up to
+eight parameters, `Switch`, and bounded `ForEach` are in the DSL
+too, each pinned equivalent to the source spelling. See
+`Examples/dsl-bank.swift` and [docs/modeling.md](docs/modeling.md).
 
 ## The Swift Macros frontend
 
@@ -428,8 +431,11 @@ enum generates its `ModelEnum` conformance. Stored properties are
 state, `mutating` methods are actions, computed properties are
 derived operators, and `-> Bool` methods are invariants, with
 type-safe tag attributes (`@Fair`, `@Eventually`, `@View`,
-`@Bounded("amount", 1...2)`, `@Model(symmetric: User.self)`)
-replacing the source frontend's comment tags:
+`@Always` / `@ActionConstraint` step predicates taking
+`before: BeforeState`, `@Bounded("amount", 1...2)`,
+`@Model(symmetric: User.self)`) replacing the source frontend's
+comment tags; helper methods, `switch`, and bounded `for` loops
+in actions are part of the subset:
 
 ```swift
 import TLASwift
@@ -462,9 +468,9 @@ It lowers to the same IR, so the generated TLA+ and check result
 are identical to the source and DSL spellings (the equivalence
 tests pin that for the counter, bank, queue, job, view, and
 symmetric examples). A macro sees syntax only, so the supported
-syntax is the model subset and anything outside it — loops,
-switch, helper methods — is a macro diagnostic, not a silent
-misreading. Annotated code must be valid Swift, so a dictionary
+syntax is the model subset and anything outside it — `while`
+loops, value-binding switch patterns, recursive helpers — is a
+macro diagnostic, not a silent misreading. Annotated code must be valid Swift, so a dictionary
 read carries the `default:` Swift requires (the model dictionary
 is total, so the default is dropped). The package gains a
 SwiftSyntax dependency for the macro plugin. See

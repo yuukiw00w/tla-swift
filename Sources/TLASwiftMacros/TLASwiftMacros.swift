@@ -10,8 +10,8 @@
 // path is shared with the other frontends unchanged.
 //
 // A macro sees syntax only. Anything outside the supported model
-// subset (loops, switch, helper calls, force unwrap, ...) is a
-// diagnostic at the offending syntax, never a silent misreading.
+// subset (while loops, force unwrap, ...) is a diagnostic at the
+// offending syntax, never a silent misreading.
 
 import SwiftCompilerPlugin
 import SwiftDiagnostics
@@ -119,6 +119,7 @@ public struct ModelMacro: MemberMacro {
         let symmetricTypes = try symmetricArguments(node)
 
         var model = ModelMembers()
+        model.prescan(structDecl.memberBlock.members)
         for member in structDecl.memberBlock.members {
             try model.collect(member.decl, context: context)
         }
@@ -211,12 +212,63 @@ struct ModelMembers {
     var variables: Set<String> = []
     var constants: Set<String> = []
     var derived: Set<String> = []
+    var helpers: Set<String> = []
+    /// Annotation spellings by member name, where written: the
+    /// switch translation needs a subject's type to spell an
+    /// implicit enum-case pattern as a term.
+    var types: [String: String] = [:]
 
     var context: ExprContext {
         ExprContext(
             variables: variables, constants: constants, derived: derived,
-            parameters: [], locals: [], substitutions: [:]
+            helpers: helpers, types: types,
+            parameters: [], parameterTypes: [:], locals: [],
+            substitutions: [:], beforeParameter: nil,
+            recursingHelper: nil
         )
+    }
+
+    /// Registers member names and annotation spellings before any
+    /// body is translated, so a member may read a variable,
+    /// computed property, or helper declared below it, as in the
+    /// source frontend. Classification here is best-effort;
+    /// `collect` re-checks each member and diagnoses properly.
+    mutating func prescan(_ members: MemberBlockItemListSyntax) {
+        for member in members {
+            if let variable = member.decl.as(VariableDeclSyntax.self) {
+                let isVar = variable.bindingSpecifier.text == "var"
+                for binding in variable.bindings {
+                    guard let name = binding.pattern
+                        .as(IdentifierPatternSyntax.self)?.identifier.text
+                    else { continue }
+                    if let annotation = binding.typeAnnotation?.type {
+                        types[name] = annotation.trimmedDescription
+                    }
+                    if binding.accessorBlock != nil {
+                        derived.insert(name)
+                    } else if isVar {
+                        variables.insert(name)
+                    } else {
+                        constants.insert(name)
+                    }
+                }
+            } else if let function = member.decl.as(FunctionDeclSyntax.self) {
+                let isMutating = function.modifiers.contains {
+                    $0.name.text == "mutating"
+                }
+                let returnType = function.signature.returnClause?
+                    .type.trimmedDescription
+                let parameterCount = function.signature
+                    .parameterClause.parameters.count
+                guard !isMutating, let returnType else { continue }
+                if parameterCount == 0, returnType != "Bool" {
+                    derived.insert(function.name.text)
+                    types[function.name.text] = returnType
+                } else if (1...4).contains(parameterCount) {
+                    helpers.insert(function.name.text)
+                }
+            }
+        }
     }
 
     mutating func collect(
@@ -345,14 +397,6 @@ struct ModelMembers {
         order += 1
         let line = order
         let tags = try Tags(decl.attributes)
-        if tags.always || tags.actionConstraint {
-            throw ModelDiagnostic(
-                node: Syntax(decl),
-                message: "@Always / @actionConstraint step properties "
-                    + "are not in the macros frontend yet; use the "
-                    + "source frontend for this model"
-            )
-        }
         if decl.genericParameterClause != nil
             || decl.signature.effectSpecifiers != nil {
             throw unsupported(decl, "a generic, async, or throwing method")
@@ -378,6 +422,167 @@ struct ModelMembers {
                 context: context, line: line)])
             return
         }
+
+        // A step predicate: `@Always` / `@ActionConstraint` on a
+        // Bool method taking the before state. A labelled tuple
+        // of the state variables is not valid Swift for a single
+        // field, so the parameter is spelled `BeforeState` and
+        // each `before.<variable>` read is that variable's type.
+        if tags.always || tags.actionConstraint {
+            let tagName = tags.always ? "@Always" : "@ActionConstraint"
+            guard returnType == "Bool", !isMutating else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "\(tagName) predicate '\(name)' is a "
+                        + "non-mutating method returning Bool"
+                )
+            }
+            guard tags.predicateKind == nil, !tags.invariant,
+                  !tags.fair, !tags.strongFair, !tags.view,
+                  !tags.action, tags.bounds.isEmpty
+            else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "\(tagName) predicate '\(name)' cannot "
+                        + "carry another tag"
+                )
+            }
+            let constructor = tags.always ? "Always" : "ActionConstraint"
+            if parameters.isEmpty {
+                guard tags.actionConstraint else {
+                    throw ModelDiagnostic(
+                        node: Syntax(decl),
+                        message: "@Always predicate '\(name)' takes "
+                            + "the state before the step, e.g. "
+                            + "'func \(name)(before: BeforeState) "
+                            + "-> Bool'; a Bool predicate without "
+                            + "parameters is already checked in "
+                            + "every state"
+                    )
+                }
+                let term = try predicateTerm(body.statements, context: context)
+                components.append([
+                    "TLASwift.ActionConstraint(\"\(name)\", \(term), "
+                        + "line: \(line))"
+                ])
+                return
+            }
+            guard parameters.count == 1,
+                  let parameter = parameters.first,
+                  parameter.ellipsis == nil,
+                  parameter.defaultValue == nil
+            else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "\(tagName) predicate '\(name)' takes "
+                        + "the state before the step as one "
+                        + "parameter, e.g. 'func \(name)(before: "
+                        + "BeforeState) -> Bool'"
+                )
+            }
+            let parameterType = parameter.type.trimmedDescription
+            guard parameterType == "BeforeState"
+                || parameterType == "TLASwift.BeforeState"
+            else {
+                throw ModelDiagnostic(
+                    node: Syntax(parameter),
+                    message: "\(tagName) predicate '\(name)' takes "
+                        + "the state before the step as "
+                        + "'before: BeforeState', reading it field "
+                        + "by field as 'before.<variable>'"
+                )
+            }
+            let beforeName = (parameter.secondName ?? parameter.firstName).text
+            var stepContext = context
+            stepContext.beforeParameter = beforeName
+            let term = try predicateTerm(body.statements, context: stepContext)
+            components.append([
+                "TLASwift.\(constructor)(\"\(name)\", line: \(line)) "
+                    + "{ \(beforeName) in",
+                "    \(term)",
+                "}",
+            ])
+            return
+        }
+
+        // A pure helper: a non-mutating method returning a value
+        // from its parameters (and constants and other helpers).
+        // Reading state is the analyser's semantic error, as in
+        // the source frontend; recursion is diagnosed here,
+        // since the generated handle cannot see itself.
+        if !isMutating, let returnType,
+           returnType != "Void", returnType != "()",
+           !parameters.isEmpty || returnType != "Bool",
+           !tags.action, !tags.invariant, tags.predicateKind == nil,
+           !tags.fair, !tags.strongFair, !tags.view,
+           tags.bounds.isEmpty {
+            guard parameters.count <= 4 else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "helper '\(name)' has more than four "
+                        + "parameters, the DSL's current limit"
+                )
+            }
+            var parameterNames: [String] = []
+            var parameterDecls: [String] = []
+            var parameterTypes: [String] = []
+            for parameter in parameters {
+                if parameter.ellipsis != nil || parameter.defaultValue != nil {
+                    throw unsupported(parameter, "this parameter")
+                }
+                let internalName = (parameter.secondName
+                    ?? parameter.firstName).text
+                let label = parameter.firstName.text
+                var paramDecl = "TLASwift.Param<"
+                    + "\(parameter.type.trimmedDescription)>"
+                    + "(\"\(internalName)\""
+                if label == "_" {
+                    paramDecl += ", unlabeled: true"
+                } else if label != internalName {
+                    paramDecl += ", label: \"\(label)\""
+                }
+                paramDecl += ")"
+                parameterNames.append(internalName)
+                parameterDecls.append(paramDecl)
+                parameterTypes.append(parameter.type.trimmedDescription)
+            }
+            var helperContext = context
+            helperContext.parameters = Set(parameterNames)
+            helperContext.recursingHelper = name
+            let term = try predicateTerm(
+                body.statements, context: helperContext)
+            if parameters.isEmpty {
+                // A parameterless returning method is a derived
+                // operator, as a computed property is.
+                handles.append(Handle(
+                    name: name,
+                    declaration: "let \(name): "
+                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived"
+                        + "(\"\(name)\", \(term), line: \(line))",
+                    isDerived: true
+                ))
+                derived.insert(name)
+                types[name] = returnType
+                return
+            }
+            let generics = (parameterTypes + [returnType])
+                .joined(separator: ", ")
+            let params = parameterDecls.joined(separator: ", ")
+            let closureParams = parameterNames.joined(separator: ", ")
+            handles.append(Handle(
+                name: name,
+                declaration: "let \(name): "
+                    + "TLASwift.Helper\(parameters.count)<\(generics)> = "
+                    + "TLASwift.Helper"
+                    + "(\"\(name)\", \(params), line: \(line)) "
+                    + "{ \(closureParams) in \(term) }",
+                isDerived: true
+            ))
+            helpers.insert(name)
+            return
+        }
+
         let isPredicate = tags.predicateKind != nil || tags.invariant
             || (!isMutating && !tags.action && returnType == "Bool")
         if isPredicate {
@@ -418,9 +623,9 @@ struct ModelMembers {
         guard isMutating || tags.action else {
             throw ModelDiagnostic(
                 node: Syntax(decl),
-                message: "'\(name)' is neither an action (mutating) "
-                    + "nor an invariant (-> Bool); helper methods "
-                    + "are not in the macros frontend yet"
+                message: "'\(name)' is neither an action (mutating), "
+                    + "an invariant (-> Bool), nor a helper "
+                    + "(returning a value from its parameters)"
             )
         }
         if returnType != nil && returnType != "Void" && returnType != "()" {
@@ -431,15 +636,16 @@ struct ModelMembers {
                     + "a Bool predicate)"
             )
         }
-        guard parameters.count <= 4 else {
+        guard parameters.count <= 8 else {
             throw ModelDiagnostic(
                 node: Syntax(decl),
-                message: "action '\(name)' has more than four "
+                message: "action '\(name)' has more than eight "
                     + "parameters, the DSL's current limit"
             )
         }
         var parameterNames: [String] = []
         var parameterDecls: [String] = []
+        var parameterTypes: [String: String] = [:]
         for parameter in parameters {
             if parameter.ellipsis != nil || parameter.defaultValue != nil {
                 throw unsupported(parameter, "this parameter")
@@ -459,6 +665,7 @@ struct ModelMembers {
             decl += ")"
             parameterNames.append(internalName)
             parameterDecls.append(decl)
+            parameterTypes[internalName] = parameter.type.trimmedDescription
         }
         for boundedName in tags.bounds.keys
         where !parameterNames.contains(boundedName) {
@@ -471,6 +678,7 @@ struct ModelMembers {
 
         var actionContext = context
         actionContext.parameters = Set(parameterNames)
+        actionContext.parameterTypes = parameterTypes
         let statements = try translateStatements(
             Array(body.statements), context: actionContext
         )
@@ -495,15 +703,17 @@ struct ModelMembers {
         components.append(lines)
     }
 
-    /// Derived handles ordered so each reads only earlier ones.
-    /// Reads are detected in the generated declaration text, so a
-    /// computed property may read one declared below it.
+    /// Derived and helper handles ordered so each reads only
+    /// earlier ones. Reads are detected in the generated
+    /// declaration text, so a computed property or helper may
+    /// read one declared below it.
     func derivedInDependencyOrder(node: AttributeSyntax) throws -> [Handle] {
         let derivedNames = Set(handles.filter(\.isDerived).map(\.name))
         func reads(_ handle: Handle) -> [String] {
             derivedNames.filter {
                 $0 != handle.name
-                    && handle.declaration.contains("\($0).term")
+                    && (handle.declaration.contains("\($0).term")
+                        || handle.declaration.contains("\($0)("))
             }
         }
         var ordered: [Handle] = []
@@ -516,8 +726,9 @@ struct ModelMembers {
             guard !ready.isEmpty else {
                 throw ModelDiagnostic(
                     node: Syntax(node),
-                    message: "computed properties read each other "
-                        + "cyclically: \(remaining.map(\.name).joined(separator: ", "))"
+                    message: "computed properties and helpers read "
+                        + "each other cyclically: "
+                        + "\(remaining.map(\.name).joined(separator: ", "))"
                 )
             }
             for handle in ready {
@@ -643,11 +854,20 @@ struct ExprContext {
     var variables: Set<String>
     var constants: Set<String>
     var derived: Set<String>
+    var helpers: Set<String>
+    /// Annotation spellings by member name, where written.
+    var types: [String: String]
     var parameters: Set<String>
+    var parameterTypes: [String: String]
     var locals: Set<String>
     /// Predicate-local `let` bindings, inlined (a predicate does
     /// not mutate, so inlining is exact there).
     var substitutions: [String: String]
+    /// The step predicate's before parameter name, if inside one.
+    var beforeParameter: String?
+    /// The helper whose body is being translated, if any: a call
+    /// to it is recursion, which the model does not support.
+    var recursingHelper: String?
 
     func isHandle(_ name: String) -> Bool {
         variables.contains(name) || constants.contains(name)
@@ -684,6 +904,13 @@ func translateExpr(_ expr: ExprSyntax, context: ExprContext) throws -> String {
     }
     if let reference = expr.as(DeclReferenceExprSyntax.self) {
         let name = reference.baseName.text
+        if name == context.beforeParameter {
+            throw ModelDiagnostic(
+                node: Syntax(expr),
+                message: "the before state is read field by field, "
+                    + "as 'before.<variable>', not as a whole"
+            )
+        }
         if let substitution = context.substitutions[name] {
             return "(\(substitution))"
         }
@@ -765,6 +992,18 @@ func translateMember(
     }
     if let reference = base.as(DeclReferenceExprSyntax.self) {
         let baseName = reference.baseName.text
+        if baseName == context.beforeParameter {
+            guard context.variables.contains(name) else {
+                throw ModelDiagnostic(
+                    node: Syntax(member),
+                    message: "'\(baseName).\(name)' is read but "
+                        + "'\(name)' is not a state variable; the "
+                        + "before state lists the state variables "
+                        + "read from before the step"
+                )
+            }
+            return "\(baseName)(\(name))"
+        }
         if baseName == "self" {
             return try translateExpr(
                 ExprSyntax(DeclReferenceExprSyntax(baseName: .identifier(name))),
@@ -791,13 +1030,39 @@ func translateMember(
 func translateCall(
     _ call: FunctionCallExprSyntax, context: ExprContext
 ) throws -> String {
+    if let reference = call.calledExpression
+        .as(DeclReferenceExprSyntax.self) {
+        let name = reference.baseName.text
+        if name == context.recursingHelper {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "recursion is not supported in helpers; "
+                    + "'\(name)' calls itself"
+            )
+        }
+        guard context.helpers.contains(name) else {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "'\(name)' is not a helper method of the "
+                    + "model; only pure helpers declared in the "
+                    + "struct can be called"
+            )
+        }
+        guard call.trailingClosure == nil else {
+            throw unsupported(call, "a helper call with a closure")
+        }
+        var arguments: [String] = []
+        for argument in call.arguments {
+            arguments.append(
+                try translateExpr(argument.expression, context: context))
+        }
+        return "\(name)(\(arguments.joined(separator: ", ")))"
+    }
     guard call.trailingClosure == nil,
           let member = call.calledExpression.as(MemberAccessExprSyntax.self),
           let base = member.base
     else {
-        throw unsupported(
-            call, "this call (helper methods are not in the "
-                + "macros frontend yet)")
+        throw unsupported(call, "this call")
     }
     let method = member.declName.baseName.text
     guard method == "contains", call.arguments.count == 1,
@@ -1062,6 +1327,10 @@ func translateStatements(
         return lines
 
     case .stmt(let stmt):
+        if let forStmt = stmt.as(ForStmtSyntax.self) {
+            let lines = try translateFor(forStmt, context: context)
+            return lines + (try translateStatements(rest, context: context))
+        }
         if let guardStmt = stmt.as(GuardStmtSyntax.self) {
             return try translateGuard(guardStmt, rest: rest, context: context)
         }
@@ -1075,6 +1344,10 @@ func translateStatements(
         if let expressionStmt = stmt.as(ExpressionStmtSyntax.self) {
             // An `if` in statement position arrives wrapped.
             let expr = expressionStmt.expression
+            if let switchExpr = expr.as(SwitchExprSyntax.self) {
+                let lines = try translateSwitch(switchExpr, context: context)
+                return lines + (try translateStatements(rest, context: context))
+            }
             if let ifExpr = expr.as(IfExprSyntax.self) {
                 let lines = try translateIf(ifExpr, context: context)
                 return lines + (try translateStatements(rest, context: context))
@@ -1085,12 +1358,186 @@ func translateStatements(
         throw unsupported(stmt, "this statement")
 
     case .expr(let expr):
+        if let switchExpr = expr.as(SwitchExprSyntax.self) {
+            let lines = try translateSwitch(switchExpr, context: context)
+            return lines + (try translateStatements(rest, context: context))
+        }
         if let ifExpr = expr.as(IfExprSyntax.self) {
             let lines = try translateIf(ifExpr, context: context)
             return lines + (try translateStatements(rest, context: context))
         }
         let line = try translateActionExpression(expr, context: context)
         return [line] + (try translateStatements(rest, context: context))
+    }
+}
+
+
+/// A switch in an action body, as the DSL `Switch`: each case is
+/// a path whose enabling condition is subject == pattern, and
+/// analysis checks exhaustiveness, as in the source frontend.
+func translateSwitch(
+    _ switchExpr: SwitchExprSyntax, context: ExprContext
+) throws -> [String] {
+    let subject = switchExpr.subject
+    // An implicit enum-case pattern (`.alice`) needs the
+    // subject's type to spell as a term; it is known when the
+    // subject is a member or parameter with a written annotation.
+    var subjectType: String?
+    if let reference = subject.as(DeclReferenceExprSyntax.self) {
+        let name = reference.baseName.text
+        subjectType = context.parameterTypes[name] ?? context.types[name]
+    }
+    var lines = [
+        "TLASwift.Switch(\(try translateExpr(subject, context: context))) {"
+    ]
+    for element in switchExpr.cases {
+        guard let switchCase = element.as(SwitchCaseSyntax.self) else {
+            throw unsupported(element, "this switch case")
+        }
+        let body = try translateStatements(
+            Array(switchCase.statements), context: context)
+        switch switchCase.label {
+        case .case(let label):
+            var patterns: [String] = []
+            for item in label.caseItems {
+                guard item.whereClause == nil else {
+                    throw unsupported(
+                        item, "a 'where' clause in a switch case")
+                }
+                guard let pattern = item.pattern
+                    .as(ExpressionPatternSyntax.self)
+                else {
+                    throw unsupported(
+                        item.pattern,
+                        "this switch pattern (value-binding "
+                            + "patterns are not supported)")
+                }
+                patterns.append(try translatePattern(
+                    pattern.expression, subjectType: subjectType,
+                    context: context))
+            }
+            lines.append(
+                "    TLASwift.Case(\(patterns.joined(separator: ", "))) {")
+        case .default:
+            lines.append("    TLASwift.DefaultCase {")
+        }
+        lines += body.map { "        \($0)" }
+        lines.append("    }")
+    }
+    lines.append("}")
+    return lines
+}
+
+func translatePattern(
+    _ expr: ExprSyntax, subjectType: String?, context: ExprContext
+) throws -> String {
+    if let member = expr.as(MemberAccessExprSyntax.self),
+       member.base == nil {
+        guard let subjectType else {
+            throw ModelDiagnostic(
+                node: Syntax(expr),
+                message: "the switch subject's type cannot be "
+                    + "determined from its annotation, so the "
+                    + "implicit case pattern "
+                    + "'.\(member.declName.baseName.text)' cannot "
+                    + "be spelled; annotate the subject or write "
+                    + "the qualified case"
+            )
+        }
+        return "TLASwift.Term<\(subjectType)>"
+            + "(\(member.trimmedDescription))"
+    }
+    return try translateExpr(expr, context: context)
+}
+
+/// Bounded iteration in an action body, as the DSL `ForEach`:
+/// over an enum's `allCases`, a range, an array or set variable,
+/// or a literal. Expansion and its limits are analysis's, as in
+/// the source frontend.
+func translateFor(
+    _ forStmt: ForStmtSyntax, context: ExprContext
+) throws -> [String] {
+    guard forStmt.whereClause == nil else {
+        throw unsupported(forStmt, "a 'where' clause in a for loop")
+    }
+    let name: String
+    if let identifier = forStmt.pattern.as(IdentifierPatternSyntax.self) {
+        name = identifier.identifier.text
+    } else if forStmt.pattern.is(WildcardPatternSyntax.self) {
+        name = "_"
+    } else {
+        throw unsupported(forStmt.pattern, "this loop pattern")
+    }
+    var inner = context
+    if name != "_" {
+        inner.locals.insert(name)
+    }
+    let body = try translateStatements(
+        Array(forStmt.body.statements), context: inner)
+    let sequence = forStmt.sequence
+    let header: String
+    if let member = sequence.as(MemberAccessExprSyntax.self),
+       member.declName.baseName.text == "allCases",
+       let base = member.base {
+        header = "TLASwift.ForEach(\"\(name)\", "
+            + "in: TLASwift.AllCases(\(base.trimmedDescription).self))"
+    } else if let range = rangeBounds(sequence) {
+        let lower = try translateExpr(range.lower, context: context)
+        let upper = try translateExpr(range.upper, context: context)
+        let bound = range.inclusive ? "through" : "upTo"
+        header = "TLASwift.ForEach(\"\(name)\", from: \(lower), "
+            + "\(bound): \(upper))"
+    } else if let array = sequence.as(ArrayExprSyntax.self) {
+        // A literal's element type is inferred from its elements;
+        // implicit enum cases need a qualification the macro
+        // cannot invent.
+        for element in array.elements {
+            if let member = element.expression
+                .as(MemberAccessExprSyntax.self), member.base == nil {
+                throw ModelDiagnostic(
+                    node: Syntax(element.expression),
+                    message: "an implicit case in a for-loop "
+                        + "literal cannot be typed; iterate "
+                        + "'allCases' or write the qualified case"
+                )
+            }
+        }
+        let elements = try array.elements.map {
+            try translateExpr($0.expression, context: context)
+        }
+        // The DSL iterable is a term of the array; spell it as
+        // the literal term the source parser would build.
+        header = "TLASwift.ForEach(\"\(name)\", in: "
+            + "TLASwift.Term([\(elements.joined(separator: ", "))]))"
+    } else {
+        header = "TLASwift.ForEach(\"\(name)\", "
+            + "in: \(try translateExpr(sequence, context: context)))"
+    }
+    var lines = ["\(header) { \(name) in"]
+    lines += body.map { "    \($0)" }
+    lines.append("}")
+    return lines
+}
+
+/// The bounds of a range sequence (`1...2`, `1..<limit`), as an
+/// unfolded operator sequence.
+func rangeBounds(
+    _ expr: ExprSyntax
+) -> (lower: ExprSyntax, upper: ExprSyntax, inclusive: Bool)? {
+    guard let sequence = expr.as(SequenceExprSyntax.self) else {
+        return nil
+    }
+    let elements = Array(sequence.elements)
+    guard elements.count == 3,
+          let binary = elements[1].as(BinaryOperatorExprSyntax.self)
+    else { return nil }
+    switch binary.operator.text {
+    case "...":
+        return (elements[0], elements[2], true)
+    case "..<":
+        return (elements[0], elements[2], false)
+    default:
+        return nil
     }
 }
 

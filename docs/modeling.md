@@ -1609,3 +1609,58 @@ the remaining cost is spread across the evaluator proper
 (`successors`, `evaluatePrimary`, `evaluateBinary`,
 `isMember`) and `Value` witness traffic, with no single
 dominant routine.
+
+
+## Thirty-fourth slice: DSL/macros gaps (step predicates, helpers, switch, for-in)
+
+The DSL and macros frontends caught up with the source frontend's
+remaining surface, each addition pinned by equivalence tests
+(Slice34Tests): identical generated TLA+ and identical check
+results for the same model written each way.
+
+Step predicates are `Always` / `ActionConstraint` components
+taking a `BeforeTerms` reader: `before.count` (dynamic member,
+typed by the comparison it appears in) or `before(count)` through
+the variable's handle, which also carries the declaration. The
+component records the fields read, in first-read order, as the
+labelled-tuple parameter the source frontend spells
+`(before: (count: Int))`, so analysis, checking, and code
+generation are the shared path unchanged. An action constraint
+reading only the after state keeps the no-`before` spelling. In
+the macros frontend the parameter is spelled
+`before: BeforeState`: a single-field labelled tuple is not valid
+Swift, so the before state is a dynamic-member annotation type
+whose each `before.<variable>` read has that variable's type;
+`@Model` generates the DSL component with `before(<variable>)`
+reads. The annotated method body is a model, not code to call; a
+read traps if called.
+
+Helpers are `Helper` handles (one to four parameters) whose
+declaration travels with the call terms, as a `Derived`'s does.
+Purity and state-reading are the analyser's existing semantic
+errors; recursion cannot be spelled in the DSL (the handle does
+not exist inside its own body), which is the source rule by
+construction. In the macros frontend a non-mutating method
+returning a value from its parameters is a helper (a
+parameterless one is a derived operator, as a computed property
+is); `@Model` pre-scans member names so a helper, computed
+property, or variable may be read above its declaration, orders
+derived and helper handles by dependency, and diagnoses
+recursion at the call. Helper calls in any body translate by
+name, labels dropped (the DSL call carries the declared labels
+into the IR, where analysis checks them as in the source
+frontend).
+
+Actions take up to eight parameters in both frontends (the
+analyser's argument-combination limit still applies). `Switch` /
+`Case` / `DefaultCase` and bounded `ForEach` (over `AllCases`, a
+range, or an array/set term) lower to the same statement AST the
+source parser builds, so exhaustiveness, expansion, and their
+limits are analysis's. In the macros frontend a switch's implicit
+case patterns need the subject's type, taken from its written
+annotation; without one the macro diagnoses and asks for the
+annotation or the qualified case. A for-loop literal with
+implicit enum cases is likewise diagnosed. Remaining diagnostics
+by design: `while` loops, value-binding switch patterns,
+`where` clauses, helpers over four parameters, actions over
+eight, and nested types.

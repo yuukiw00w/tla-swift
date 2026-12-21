@@ -132,15 +132,17 @@ public macro Refines(_ target: String, spec: String? = nil) =
 public macro Bounded(_ parameter: String, _ domain: ClosedRange<Int>) =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
-/// `@always` step properties are not in the macros frontend yet
-/// (the DSL has no step predicate); `@Model` diagnoses the tag
-/// rather than ignoring it. Use the source frontend for now.
+/// A rule about steps (`@always`, `[][P]_vars`) on a `-> Bool`
+/// method taking the state before the step:
+/// `func neverDecreases(before: BeforeState) -> Bool {
+/// count >= before.count }`. Plain names read the after state.
 @attached(peer)
 public macro Always() =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
-/// `@actionConstraint` is not in the macros frontend yet;
-/// `@Model` diagnoses the tag rather than ignoring it.
+/// Transition pruning (`@actionConstraint`) on a `-> Bool`
+/// method, with a `before: BeforeState` parameter as `@Always`,
+/// or without one to read only the after state.
 @attached(peer)
 public macro ActionConstraint() =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
