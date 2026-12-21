@@ -288,7 +288,7 @@ private func resolveViewRefinement(
     moduleName: String,
     maxStates: Int
 ) throws(TLAError) -> ResolvedRefinement {
-    let operators = abstract.operatorTable
+    var operators = abstract.operatorTable
     guard let view = operators[viewName] else {
         throw TLAError.semantic(
             line: refinement.line,
@@ -398,7 +398,7 @@ private func resolveViewRefinement(
                 of: state, action: action, model: abstract,
                 combinations: combinations[actionIndex],
                 baseEnvironment: baseEnvironment,
-                operators: operators,
+                operators: &operators,
                 variableIndexByName: variableIndexByName,
                 variableNames: abstract.variables.map(\.name)
             ) {
@@ -418,8 +418,8 @@ private func resolveViewRefinement(
                         }
                     }
                     let value = try? evaluate(
-                        predicate.expression, environment: environment,
-                        operators: operators,
+                        predicate.expression, environment: &environment,
+                        operators: &operators,
                         variables: abstract.variables.map(\.name))
                     if value != .bool(true) { pruned = true }
                 }
@@ -617,13 +617,14 @@ final class RefinementContext {
         }
         if let cached = successorCache[mapped] { return (cached, nil) }
         var steps: [(instance: ActionInstance, state: [Value])] = []
+        var abstractOperators = abstractOperators
         let baseEnvironment = abstractEnvironment(mapped)
         for (actionIndex, action) in abstract.model.actions.enumerated() {
             for step in successors(
                 of: mapped, action: action, model: abstract.model,
                 combinations: abstractCombinations[actionIndex],
                 baseEnvironment: baseEnvironment,
-                operators: abstractOperators,
+                operators: &abstractOperators,
                 variableIndexByName: abstractVariableIndex,
                 variableNames: abstract.variables
             ) {
@@ -657,14 +658,15 @@ final class RefinementContext {
                 continue
             }
             var environment = abstractEnvironment(after)
+            var abstractOperators = abstractOperators
             if let parameter = predicate.beforeParameterName {
                 for (variable, value) in zip(abstract.variables, before) {
                     environment["\(parameter).\(variable)"] = value
                 }
             }
             let value = try? evaluate(
-                predicate.expression, environment: environment,
-                operators: abstractOperators,
+                predicate.expression, environment: &environment,
+                operators: &abstractOperators,
                 variables: abstract.variables)
             if value != .bool(true) { return false }
         }
@@ -676,13 +678,14 @@ final class RefinementContext {
     func checkState(
         _ mapped: [Value], initial: Bool
     ) -> (violation: String?, crash: String?) {
-        let environment = abstractEnvironment(mapped)
+        var environment = abstractEnvironment(mapped)
+        var abstractOperators = abstractOperators
         for invariant in abstract.model.invariants
         where initial || !invariant.initialOnly {
             do throws(TLAError) {
                 let value = try evaluate(
-                    invariant.expression, environment: environment,
-                    operators: abstractOperators,
+                    invariant.expression, environment: &environment,
+                    operators: &abstractOperators,
                     variables: abstract.variables)
                 guard case .bool(let holds) = value else {
                     return (nil, "abstract invariant "
@@ -701,8 +704,8 @@ final class RefinementContext {
             guard let predicate = abstractOperators[name] else { continue }
             do throws(TLAError) {
                 let value = try evaluate(
-                    predicate.expression, environment: environment,
-                    operators: abstractOperators,
+                    predicate.expression, environment: &environment,
+                    operators: &abstractOperators,
                     variables: abstract.variables)
                 if value != .bool(true) {
                     return ("the mapped state is outside the abstract "
@@ -756,6 +759,7 @@ final class RefinementContext {
                 continue
             }
             var environment = abstractEnvironment(after)
+            var abstractOperators = abstractOperators
             if let parameter = predicate.beforeParameterName {
                 for (variable, value) in zip(abstract.variables, before) {
                     environment["\(parameter).\(variable)"] = value
@@ -763,8 +767,8 @@ final class RefinementContext {
             }
             do throws(TLAError) {
                 let value = try evaluate(
-                    predicate.expression, environment: environment,
-                    operators: abstractOperators,
+                    predicate.expression, environment: &environment,
+                    operators: &abstractOperators,
                     variables: abstract.variables)
                 if value != .bool(true) {
                     return ("abstract action property '\(name)' does "

@@ -309,7 +309,7 @@ struct PredicateSolver {
         ) -> Domain {
             if case .identifier(let name) = setExpression.kind,
                ["Nat", "Int", "STRING"].contains(name),
-               environment[name] == nil, operators[name] == nil {
+               environment[name] == nil, !operators.contains(name: name) {
                 return .failure(.evaluation(
                     message: "cannot enumerate the infinite set \(name) "
                         + "for \(context); bound it with a finite set"

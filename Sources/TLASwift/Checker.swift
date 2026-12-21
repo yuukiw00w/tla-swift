@@ -129,7 +129,7 @@ struct StateGraph {
                     ($0.element.name, $0.offset)
                 })
         }
-        let operators = cache.operators ?? [:]
+        var operators = cache.operators ?? [:]
         let variableIndexByName = cache.variableIndexByName ?? [:]
         let variableNames = model.variables.map(\.name)
         // The initial body is always retained.
@@ -148,7 +148,7 @@ struct StateGraph {
                 of: state, action: action, model: model,
                 combinations: [combination],
                 baseEnvironment: environment(for: state, model: model),
-                operators: operators,
+                operators: &operators,
                 variableIndexByName: variableIndexByName,
                 variableNames: variableNames,
                 deferPickSuccessor: false)
@@ -400,7 +400,7 @@ private func evaluatePostconditions(
     for name in model.postconditions {
         do throws(TLAError) {
             let value: Value
-            if name == "_JsonTrace", operators[name] == nil {
+            if name == "_JsonTrace", !operators.contains(name: name) {
                 value = try evaluate(
                     Expr(.functionCall(name: "_JsonTrace", arguments: []), line: 0),
                     environment: Environment(model.constantValues),
@@ -799,7 +799,7 @@ private func runCheckSearch(
     // argument combinations and variable indices are fixed for the
     // whole search. Rebuilding any of them per state or per successor
     // dominated the conformance benchmarks.
-    let operators = model.operatorTable
+    var operators = model.operatorTable
     let variableNames = model.variables.map(\.name)
     let refinements = refinementContexts(for: model)
     let hasTemporal = !model.temporalProperties.isEmpty
@@ -820,12 +820,16 @@ private func runCheckSearch(
         guard let predicate = operators[name] else {
             return (nil, "unknown predicate '\(name)'")
         }
+        // Local copies: helpers run on parallel workers too,
+        // and trail mutations must not touch the shared table.
+        var operators = operators
+        var environment = providedEnvironment
+            ?? environment(for: state, model: model)
         do throws(TLAError) {
             let value = try evaluate(
                 predicate.expression,
-                environment: providedEnvironment
-                    ?? environment(for: state, model: model),
-                operators: operators,
+                environment: &environment,
+                operators: &operators,
                 variables: variableNames
             )
             guard case .bool(let holds) = value else {
@@ -843,14 +847,15 @@ private func runCheckSearch(
         in state: [Value], initial: Bool = false,
         environment providedEnvironment: Environment? = nil
     ) -> (invariant: AnalyzedInvariant?, crash: String?) {
-        let environment = providedEnvironment
+        var environment = providedEnvironment
             ?? environment(for: state, model: model)
+        var operators = operators
         for invariant in model.invariants
         where initial || !invariant.initialOnly {
             do throws(TLAError) {
                 let value = try evaluate(
-                    invariant.expression, environment: environment,
-                    operators: operators,
+                    invariant.expression, environment: &environment,
+                    operators: &operators,
                     variables: variableNames
                 )
                 guard case .bool(let holds) = value else {
@@ -898,6 +903,7 @@ private func runCheckSearch(
             return (false, "unknown predicate '\(name)'")
         }
         var environment = environment(for: after, model: model)
+        var operators = operators
         if let parameter = predicate.beforeParameterName {
             for (variable, value) in zip(model.variables, before) {
                 environment["\(parameter).\(variable.name)"] = value
@@ -905,8 +911,8 @@ private func runCheckSearch(
         }
         do throws(TLAError) {
             let value = try evaluate(
-                predicate.expression, environment: environment,
-                operators: operators,
+                predicate.expression, environment: &environment,
+                operators: &operators,
                 variables: variableNames
             )
             guard case .bool(let holds) = value else {
@@ -983,7 +989,8 @@ private func runCheckSearch(
     }
     func recordTemporalValues(for state: [Value], index: Int) {
         guard !temporalPredicateNames.isEmpty else { return }
-        let environment = environment(for: state, model: model)
+        var environment = environment(for: state, model: model)
+        var operators = operators
         for name in temporalPredicateNames {
             func recordCrash(_ message: String, at crashIndex: Int) {
                 if graph.temporalCrashes[name] == nil {
@@ -997,8 +1004,8 @@ private func runCheckSearch(
             }
             do throws(TLAError) {
                 let value = try evaluate(
-                    predicate.expression, environment: environment,
-                    operators: operators, variables: variableNames)
+                    predicate.expression, environment: &environment,
+                    operators: &operators, variables: variableNames)
                 guard case .bool(let holds) = value else {
                     recordCrash(
                         "predicate '\(name)' did not evaluate to Bool",
@@ -1098,8 +1105,8 @@ private func runCheckSearch(
                 environment[variable + "'"] = value
             }
             let value = try? evaluate(
-                predicate.expression, environment: environment,
-                operators: operators,
+                predicate.expression, environment: &environment,
+                operators: &operators,
                 variables: variableNames)
             if value == .bool(true) {
                 witnessedPossible.insert(name)
@@ -1315,12 +1322,13 @@ private func runCheckSearch(
                     // not yet dropped.
                     let state = graph.bodies[index]!
                     let baseEnvironment = environment(for: state, model: model)
+                    var operators = operators
                     return model.actions.enumerated().map { actionIndex, action in
                         successors(
                             of: state, action: action, model: model,
                             combinations: combinationsByAction[actionIndex],
                             baseEnvironment: baseEnvironment,
-                            operators: operators,
+                            operators: &operators,
                             variableIndexByName: variableIndexByName,
                             variableNames: variableNames,
                             deferPickSuccessor: false
@@ -1387,6 +1395,7 @@ private func runCheckSearch(
                         return bundlesByState[position]
                     }
                     let state = graph.bodies[index]!
+                    var operators = operators
                     var byAction = bundlesByState[position]
                     for actionIndex in byAction.indices {
                         for bundleIndex in byAction[actionIndex].indices {
@@ -1437,8 +1446,8 @@ private func runCheckSearch(
                                 }
                                 let value = try? evaluate(
                                     predicate.expression,
-                                    environment: transitionEnvironment,
-                                    operators: operators,
+                                    environment: &transitionEnvironment,
+                                    operators: &operators,
                                     variables: variableNames)
                                 if value == .bool(true) {
                                     bundle.possibleTransitionWitnesses
@@ -1780,7 +1789,7 @@ private func runCheckSearch(
                     of: state, action: action, model: model,
                     combinations: combinationsByAction[actionIndex],
                     baseEnvironment: baseEnvironment,
-                    operators: operators,
+                    operators: &operators,
                     variableIndexByName: variableIndexByName,
                     variableNames: variableNames
                 ) {
@@ -1865,8 +1874,8 @@ private func runCheckSearch(
                             do throws(TLAError) {
                                 let value = try evaluate(
                                     guardExpression,
-                                    environment: pickEnvironment,
-                                    operators: operators,
+                                    environment: &pickEnvironment,
+                                    operators: &operators,
                                     variables: variableNames
                                 )
                                 if value != .bool(true) {
@@ -2183,13 +2192,14 @@ private func simulationTemporalViolation(
     variableIndexByName: [String: Int]
 ) -> CheckResult? {
     guard let finalState = traceStates.last else { return nil }
+    var operators = operators
     for (actionIndex, action) in model.actions.enumerated()
     where action.fairness != nil {
         let steps = successors(
             of: finalState, action: action, model: model,
             combinations: combinationsByAction[actionIndex],
             baseEnvironment: environment(for: finalState, model: model),
-            operators: operators,
+            operators: &operators,
             variableIndexByName: variableIndexByName,
             variableNames: model.variables.map(\.name))
         if steps.contains(where: {
@@ -2259,7 +2269,7 @@ private func runSimulation(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool,
     options: CheckOptions, simulation: CheckOptions.Simulation
 ) -> CheckResult {
-    let operators = model.operatorTable
+    var operators = model.operatorTable
     let combinationsByAction = model.actions.map {
         argumentCombinations($0.parameters)
     }
@@ -2288,8 +2298,8 @@ private func runSimulation(
         }
         do throws(TLAError) {
             let value = try evaluate(
-                expression, environment: environment,
-                operators: operators,
+                expression, environment: &environment,
+                operators: &operators,
                 variables: model.variables.map(\.name)
             )
             guard case .bool(let holds) = value else {
@@ -2481,7 +2491,7 @@ private func runSimulation(
                     of: state, action: action, model: model,
                     combinations: combinationsByAction[actionIndex],
                     baseEnvironment: baseEnvironment,
-                    operators: operators,
+                    operators: &operators,
                     variableIndexByName: variableIndexByName,
                     variableNames: variableNames
                 ) {
@@ -2518,8 +2528,8 @@ private func runSimulation(
                     do throws(TLAError) {
                         let value = try evaluate(
                             reward.expression,
-                            environment: rewardEnvironment,
-                            operators: operators,
+                            environment: &rewardEnvironment,
+                            operators: &operators,
                             variables: model.variables.map(\.name))
                         guard case .int = value else {
                             outcome = .crashed(Crash(
@@ -2587,8 +2597,8 @@ private func runSimulation(
                 }
                 for guardExpression in entry.pickGuards {
                     let picked = (try? evaluate(
-                        guardExpression, environment: pickEnvironment,
-                        operators: operators,
+                        guardExpression, environment: &pickEnvironment,
+                        operators: &operators,
                         variables: model.variables.map(\.name)
                     )) == .bool(true)
                     if !picked {
@@ -2836,7 +2846,7 @@ func successors(
     model: AnalyzedModel,
     combinations: [[Value]],
     baseEnvironment: Environment,
-    operators: OperatorTable,
+    operators: inout OperatorTable,
     variableIndexByName: [String: Int],
     variableNames: [String],
     deferPickSuccessor: Bool = true
@@ -2886,8 +2896,8 @@ func successors(
                 var enabled = true
                 for guardExpression in path.guards {
                     let value = try evaluate(
-                        guardExpression, environment: environment,
-                        operators: operators,
+                        guardExpression, environment: &environment,
+                        operators: &operators,
                         variables: variableNames
                     )
                     guard case .bool(let holds) = value else {
@@ -2970,8 +2980,8 @@ func successors(
                         )
                     }
                     let assigned = try evaluate(
-                        assignment.value, environment: environment,
-                        operators: operators,
+                        assignment.value, environment: &environment,
+                        operators: &operators,
                         variables: variableNames
                     )
                     if let type = model.variableTypes[assignment.name] {

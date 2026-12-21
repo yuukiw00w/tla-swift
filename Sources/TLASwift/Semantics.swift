@@ -4616,48 +4616,66 @@ func inferType(
 /// builds, and a long conjunction then overflows the small
 /// cooperative-thread stack on macOS after about a dozen conjuncts.
 func evaluate(
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int = 0,
+    variables: borrowing [String] = []
+) throws(TLAError) -> Value {
+    switch expression.kind {
+    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _):
+        return try evaluatePrimary(
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
+        )
+    case .functionCall(_, _), .quantified(_, _, _), .setBuilder(_, _, _), .functionConstructor(_, _), .functionSet(_, _), .recordSet(_):
+        return try evaluateCallAndSet(
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
+        )
+    case .except(_, _), .tlaIndex(_, _), .choose(_, _), .letIn(_, _), .prime(_), .enabled(_), .unchanged(_), .always(_), .eventually(_), .leadsTo(_, _), .actionBox(_, _, _), .actionDiamond(_, _), .fairness(_, _, _), .trap(_), .lambda(_, _), .label(_, _), .subexpression(_, _):
+        return try evaluateExceptAndControl(
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
+        )
+    case .unary(_, _):
+        return try evaluateUnary(
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
+        )
+    case .binary(_, _, _):
+        return try evaluateBinary(
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
+        )
+    }
+}
+
+/// Owned-environment convenience for non-hot callers
+/// (analysis-time constant evaluation, tests): copies the
+/// environment and operator table into mutable locals and
+/// forwards to the trail-based evaluator.
+func evaluate(
     _ expression: Expr,
     environment: Environment,
     operators: OperatorTable = [:],
     depth: Int = 0,
     variables: [String] = []
 ) throws(TLAError) -> Value {
-    switch expression.kind {
-    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _):
-        return try evaluatePrimary(
-            expression, environment: environment,
-            operators: operators, depth: depth, variables: variables
-        )
-    case .functionCall(_, _), .quantified(_, _, _), .setBuilder(_, _, _), .functionConstructor(_, _), .functionSet(_, _), .recordSet(_):
-        return try evaluateCallAndSet(
-            expression, environment: environment,
-            operators: operators, depth: depth, variables: variables
-        )
-    case .except(_, _), .tlaIndex(_, _), .choose(_, _), .letIn(_, _), .prime(_), .enabled(_), .unchanged(_), .always(_), .eventually(_), .leadsTo(_, _), .actionBox(_, _, _), .actionDiamond(_, _), .fairness(_, _, _), .trap(_), .lambda(_, _), .label(_, _), .subexpression(_, _):
-        return try evaluateExceptAndControl(
-            expression, environment: environment,
-            operators: operators, depth: depth, variables: variables
-        )
-    case .unary(_, _):
-        return try evaluateUnary(
-            expression, environment: environment,
-            operators: operators, depth: depth, variables: variables
-        )
-    case .binary(_, _, _):
-        return try evaluateBinary(
-            expression, environment: environment,
-            operators: operators, depth: depth, variables: variables
-        )
-    }
+    var environment = environment
+    var operators = operators
+    return try evaluate(
+        expression, environment: &environment,
+        operators: &operators, depth: depth, variables: variables)
 }
 
 @inline(never)
 private func evaluatePrimary(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String]
+    variables: borrowing [String]
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .literal(let value):
@@ -4673,17 +4691,17 @@ private func evaluatePrimary(
                     message: String(marker.dropFirst(10)))
             }
             if value == .modelValue("\u{1}lazyFunction"),
-               let analyzedOperator = operators[expression.nameID] {
+               let box = operators.box(id: expression.nameID) {
                 return try evaluate(
-                    analyzedOperator.expression, environment: environment,
-                    operators: operators, depth: depth + 1,
+                    box.value.expression, environment: &environment,
+                    operators: &operators, depth: depth + 1,
                     variables: variables)
             }
             return value
         }
         // Standard-module identifiers (TLCExt, Bags, _Possible),
         // unless the model defines its own.
-        if operators[expression.nameID] == nil {
+        if !operators.contains(id: expression.nameID) {
             // A qualified standard identifier: M!Int.
             let plainName = name.split(separator: "!").last
                 .map(String.init) ?? name
@@ -4692,7 +4710,7 @@ private func evaluatePrimary(
                 // Trace before every variable is assigned (in
                 // Init, or in a postcondition where variables are
                 // undefined) is an evaluation failure in TLC.
-                let unassigned = variables.filter {
+                let unassigned = (copy variables).filter {
                     environment[$0] == nil
                 }
                 if !unassigned.isEmpty {
@@ -4740,13 +4758,14 @@ private func evaluatePrimary(
             }
         }
         // A computed property (or invariant) referenced by name.
-        if let analyzedOperator = operators[expression.nameID], analyzedOperator.parameters.isEmpty {
+        if let box = operators.box(id: expression.nameID),
+           box.value.parameters.isEmpty {
             guard depth < 10_000 else {
                 throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
             }
             return try evaluate(
-                analyzedOperator.expression, environment: environment,
-                operators: operators, depth: depth + 1, variables: variables
+                box.value.expression, environment: &environment,
+                operators: &operators, depth: depth + 1, variables: variables
             )
         }
         throw TLAError.evaluation(message: "unknown name '\(name)'")
@@ -4758,25 +4777,25 @@ private func evaluatePrimary(
         var evaluated: [DictionaryEntry] = []
         for entry in entries {
             evaluated.append(DictionaryEntry(
-                key: try evaluate(entry.key, environment: environment, operators: operators, depth: depth, variables: variables),
-                value: try evaluate(entry.value, environment: environment, operators: operators, depth: depth, variables: variables)
+                key: try evaluate(entry.key, environment: &environment, operators: &operators, depth: depth, variables: variables),
+                value: try evaluate(entry.value, environment: &environment, operators: &operators, depth: depth, variables: variables)
             ))
         }
         return .dictionary(evaluated)
     case .arrayLiteral(let elements):
         var evaluated: [Value] = []
         for element in elements {
-            evaluated.append(try evaluate(element, environment: environment, operators: operators, depth: depth, variables: variables))
+            evaluated.append(try evaluate(element, environment: &environment, operators: &operators, depth: depth, variables: variables))
         }
         return .array(evaluated)
     case .setLiteral(let elements):
         var evaluated: [Value] = []
         for element in elements {
-            evaluated.append(try evaluate(element, environment: environment, operators: operators, depth: depth, variables: variables))
+            evaluated.append(try evaluate(element, environment: &environment, operators: &operators, depth: depth, variables: variables))
         }
         return .set(canonicalSetElements(evaluated))
     case .member(let base, let name):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
         switch (name, baseValue) {
         case ("count", .array(let elements)), ("count", .set(let elements)):
             return .int(elements.count)
@@ -4791,8 +4810,8 @@ private func evaluatePrimary(
         guard method == "contains", arguments.count == 1 else {
             throw TLAError.evaluation(message: "method '\(method)' is not an expression")
         }
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
-        let element = try evaluate(arguments[0], environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let element = try evaluate(arguments[0], environment: &environment, operators: &operators, depth: depth, variables: variables)
         switch baseValue {
         case .array(let elements), .set(let elements):
             return .bool(elements.contains { valuesEqual($0, element) })
@@ -4800,13 +4819,13 @@ private func evaluatePrimary(
             throw TLAError.evaluation(message: "'contains' on \(baseValue)")
         }
     case .append(let base, let element):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
         guard case .array(let elements) = baseValue else {
             throw TLAError.evaluation(message: "append on a non-array value")
         }
-        return .array(elements + [try evaluate(element, environment: environment, operators: operators, depth: depth, variables: variables)])
+        return .array(elements + [try evaluate(element, environment: &environment, operators: &operators, depth: depth, variables: variables)])
     case .tail(let base):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
         guard case .array(let elements) = baseValue else {
             throw TLAError.evaluation(message: "removeFirst on a non-array value")
         }
@@ -4817,8 +4836,8 @@ private func evaluatePrimary(
         }
         return .array(Array(elements.dropFirst()))
     case .arrayUpdate(let base, let index, let value):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
-        let indexValue = try evaluate(index, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let indexValue = try evaluate(index, environment: &environment, operators: &operators, depth: depth, variables: variables)
         guard case .array(var elements) = baseValue, case .int(let position) = indexValue else {
             throw TLAError.evaluation(message: "array update on a non-array value")
         }
@@ -4827,26 +4846,26 @@ private func evaluatePrimary(
                 message: "array index \(position) out of bounds (count \(elements.count))"
             )
         }
-        elements[position] = try evaluate(value, environment: environment, operators: operators, depth: depth, variables: variables)
+        elements[position] = try evaluate(value, environment: &environment, operators: &operators, depth: depth, variables: variables)
         return .array(elements)
     case .setInsert(let base, let element):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
         guard case .set(let elements) = baseValue else {
             throw TLAError.evaluation(message: "insert on a non-set value")
         }
         return .set(canonicalSetElements(
-            elements + [try evaluate(element, environment: environment, operators: operators, depth: depth, variables: variables)]
+            elements + [try evaluate(element, environment: &environment, operators: &operators, depth: depth, variables: variables)]
         ))
     case .setRemove(let base, let element):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
         guard case .set(let elements) = baseValue else {
             throw TLAError.evaluation(message: "remove on a non-set value")
         }
-        let removed = try evaluate(element, environment: environment, operators: operators, depth: depth, variables: variables)
+        let removed = try evaluate(element, environment: &environment, operators: &operators, depth: depth, variables: variables)
         return .set(elements.filter { !valuesEqual($0, removed) })
     case .index(let base, let key):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
-        let keyValue = try evaluate(key, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let keyValue = try evaluate(key, environment: &environment, operators: &operators, depth: depth, variables: variables)
         if case .array(let elements) = baseValue {
             guard case .int(let position) = keyValue else {
                 throw TLAError.evaluation(message: "array index is not an Int")
@@ -4864,9 +4883,9 @@ private func evaluatePrimary(
         }
         return entry.value
     case .dictionaryUpdate(let base, let key, let value):
-        let baseValue = try evaluate(base, environment: environment, operators: operators, depth: depth, variables: variables)
-        let keyValue = try evaluate(key, environment: environment, operators: operators, depth: depth, variables: variables)
-        let newValue = try evaluate(value, environment: environment, operators: operators, depth: depth, variables: variables)
+        let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let keyValue = try evaluate(key, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let newValue = try evaluate(value, environment: &environment, operators: &operators, depth: depth, variables: variables)
         guard case .dictionary(var entries) = baseValue else {
             throw TLAError.evaluation(message: "dictionary update on a non-dictionary value")
         }
@@ -4877,14 +4896,14 @@ private func evaluatePrimary(
         }
         return .dictionary(entries)
     case .coalesce(let left, let right):
-        let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
+        let leftValue = try evaluate(left, environment: &environment, operators: &operators, depth: depth, variables: variables)
         if case .optional(let wrapped) = leftValue {
             if let wrapped { return wrapped }
-            return try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables)
+            return try evaluate(right, environment: &environment, operators: &operators, depth: depth, variables: variables)
         }
         return leftValue
     case .unwrap(let inner):
-        let innerValue = try evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables)
+        let innerValue = try evaluate(inner, environment: &environment, operators: &operators, depth: depth, variables: variables)
         if case .optional(let wrapped) = innerValue {
             guard let wrapped else {
                 throw TLAError.evaluation(message: "unwrapped nil")
@@ -4894,13 +4913,13 @@ private func evaluatePrimary(
         return innerValue
     case .conditional(let condition, let thenExpr, let elseExpr):
         guard case .bool(let holds) = try evaluate(
-            condition, environment: environment, operators: operators, depth: depth, variables: variables
+            condition, environment: &environment, operators: &operators, depth: depth, variables: variables
         ) else {
             throw TLAError.evaluation(message: "ternary condition is not Bool")
         }
         return try evaluate(
             holds ? thenExpr : elseExpr,
-            environment: environment, operators: operators, depth: depth, variables: variables
+            environment: &environment, operators: &operators, depth: depth, variables: variables
         )
     default:
         throw TLAError.evaluation(message: "unreachable")
@@ -4909,30 +4928,35 @@ private func evaluatePrimary(
 
 @inline(never)
 private func evaluateCallAndSet(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String]
+    variables: borrowing [String]
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .functionCall(let name, let arguments):
-        guard let analyzedOperator = operators[expression.nameID] else {
+        guard let box = operators.box(id: expression.nameID) else {
             // Standard-module operators (Sequences, FiniteSets, TLC)
             // from the TLA+ frontend.
             return try evaluateBuiltin(
                 name: String(name.split(separator: "!").last ?? ""),
                 arguments: arguments.map(\.value),
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         }
         guard depth < 10_000 else {
             throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
         }
-        var callEnvironment = environment
-        var callOperators = operators
-        for (parameter, argument) in zip(analyzedOperator.parameters, arguments) {
-            if let arity = analyzedOperator.operatorParameters[parameter.name] {
+        // Trail scoping: arguments evaluate in the caller's
+        // bindings first, then parameters bind in place and
+        // restore on exit — no environment/operator-table
+        // copy per call (a copy retains every entry, and the
+        // first write copy-on-writes the backing store).
+        var environmentBindings: [(id: Int, value: Value)] = []
+        var operatorBindings: [(id: Int, value: AnalyzedOperator)] = []
+        for (parameter, argument) in zip(box.value.parameters, arguments) {
+            if let arity = box.value.operatorParameters[parameter.name] {
                 // An operator argument is bound, not evaluated: a
                 // LAMBDA becomes an operator over its parameters, an
                 // operator name aliases that operator. Captured names
@@ -4940,34 +4964,34 @@ private func evaluateCallAndSet(
                 // enclosing locals through (a shadowing parameter of
                 // the callee with the captured name would win; SANY
                 // forbids most such rebinding).
-                callOperators[parameter.nameID] = try operatorArgument(
-                    argument.value, arity: arity, operators: operators,
+                operatorBindings.append((parameter.nameID, try operatorArgument(
+                    argument.value, arity: arity, operators: &operators,
                     line: expression.line
-                )
+                )))
                 continue
             }
             if case .functionConstructor = argument.value.kind {
                 // A constructor argument stays lazy: f[1] applies
                 // it at a point without enumerating its domain.
-                callOperators[parameter.nameID] = AnalyzedOperator(
+                operatorBindings.append((parameter.nameID, AnalyzedOperator(
                     name: parameter.name, kind: .helper, parameters: [],
                     returnType: .int, expression: argument.value,
-                    line: expression.line)
-                callEnvironment.set(
-                    .modelValue("\u{1}lazyFunction"),
-                    forID: parameter.nameID)
+                    line: expression.line)))
+                environmentBindings.append((
+                    parameter.nameID,
+                    .modelValue("\u{1}lazyFunction")))
                 continue
             }
             do {
-                callEnvironment.set(
+                environmentBindings.append((
+                    parameter.nameID,
                     normalized(
                         try evaluate(
-                            argument.value, environment: environment,
-                            operators: operators, depth: depth, variables: variables
+                            argument.value, environment: &environment,
+                            operators: &operators, depth: depth, variables: variables
                         ),
                         as: parameter.type
-                    ),
-                    forID: parameter.nameID)
+                    )))
             } catch let error {
                 // TLC binds operator arguments lazily: an argument
                 // whose evaluation fails only fails if the body
@@ -4977,20 +5001,34 @@ private func evaluateCallAndSet(
                 // case rethrows on use. (Side effects of evaluating
                 // the argument, such as PrintT, still happen.)
                 if case .evaluation(let message) = error {
-                    callEnvironment.set(
-                        .modelValue("\u{1}deferred:" + message),
-                        forID: parameter.nameID)
+                    environmentBindings.append((
+                        parameter.nameID,
+                        .modelValue("\u{1}deferred:" + message)))
                 } else {
                     throw error
                 }
             }
         }
+        let savedEnvironment = environment.savedValues(
+            forIDs: environmentBindings.map(\.id))
+        let savedOperators = operators.savedOperators(
+            forIDs: operatorBindings.map(\.id))
+        for binding in environmentBindings {
+            environment.set(binding.value, forID: binding.id)
+        }
+        for binding in operatorBindings {
+            operators[binding.id] = binding.value
+        }
+        defer {
+            environment.restore(savedEnvironment)
+            operators.restore(savedOperators)
+        }
         return normalized(
             try evaluate(
-                analyzedOperator.expression, environment: callEnvironment,
-                operators: callOperators, depth: depth + 1, variables: variables
+                box.value.expression, environment: &environment,
+                operators: &operators, depth: depth + 1, variables: variables
             ),
-            as: analyzedOperator.returnType
+            as: box.value.returnType
         )
     case .quantified(let isUniversal, let binders, let body):
         if binders.count == 1, let tupleNames = binders[0].tupleNames {
@@ -4998,16 +5036,15 @@ private func evaluateCallAndSet(
             // malformed one stops the search, as in TLC.
             let domain = try setElements(
                 of: evaluate(
-                    binders[0].domain, environment: environment,
-                    operators: operators, depth: depth,
+                    binders[0].domain, environment: &environment,
+                    operators: &operators, depth: depth,
                     variables: variables),
                 context: "domain of binder '\(binders[0].name)'")
             try validateComparableElements(domain)
-            // One inner environment overwritten per element, not a
-            // dictionary copy per element: the binder names are
-            // the same every iteration, and evaluation does not
-            // retain the environment.
-            var inner = environment
+            // Trail scoping: bind in place, restore on exit.
+            let saved = environment.savedValues(
+                forIDs: binders[0].boundNameIDs)
+            defer { environment.restore(saved) }
             for element in canonicalSetElements(domain) {
                 guard let components = sequenceElements(of: element),
                       components.count == tupleNames.count else {
@@ -5015,11 +5052,13 @@ private func evaluateCallAndSet(
                         message: "tuple binder '\(binders[0].name)' "
                             + "cannot destructure \(element)")
                 }
-                for (name, component) in zip(tupleNames, components) {
-                    inner[name] = component
+                for (id, component) in zip(
+                    binders[0].boundNameIDs, components
+                ) {
+                    environment.set(component, forID: id)
                 }
                 guard case .bool(let holds) = try evaluate(
-                    body, environment: inner, operators: operators,
+                    body, environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     throw TLAError.evaluation(
@@ -5044,7 +5083,7 @@ private func evaluateCallAndSet(
             if case .identifier(let name) = binder.domain.kind,
                ["Nat", "Int", "STRING"].contains(name),
                environment.value(forID: binder.domain.nameID) == nil,
-               operators[binder.domain.nameID] == nil {
+               !operators.contains(id: binder.domain.nameID) {
                 throw TLAError.evaluation(
                     message: "cannot enumerate the infinite set \(name) "
                         + "for binder '\(binder.name)'; bound it with a finite set"
@@ -5052,8 +5091,8 @@ private func evaluateCallAndSet(
             }
             let domain = try setElements(
                 of: evaluate(
-                    binder.domain, environment: environment,
-                    operators: operators, depth: depth,
+                    binder.domain, environment: &environment,
+                    operators: &operators, depth: depth,
                     variables: variables),
                 context: "domain of binder '\(binder.name)'")
             try validateComparableElements(domain)
@@ -5065,15 +5104,16 @@ private func evaluateCallAndSet(
                     message: "binder domains are too large to enumerate")
             }
         }
-        // One environment mutated in place with save/restore per
-        // binder, not a dictionary copy per element: a quantifier
-        // over five seats in an invariant copied the environment
-        // five times per state before.
-        var inner = environment
-        func search(_ index: Int) throws(TLAError) -> Bool? {
+        // Trail scoping with save/restore per binder: a
+        // quantifier over five seats in an invariant copied
+        // the environment five times per state before.
+        func search(
+            _ index: Int, environment: inout Environment,
+            operators: inout OperatorTable
+        ) throws(TLAError) -> Bool? {
             if index == binders.count {
                 guard case .bool(let holds) = try evaluate(
-                    body, environment: inner, operators: operators,
+                    body, environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     throw TLAError.evaluation(
@@ -5084,14 +5124,9 @@ private func evaluateCallAndSet(
                 return nil
             }
             let binder = binders[index]
-            let saved = binder.boundNameIDs.map {
-                (id: $0, value: inner.value(forID: $0))
-            }
-            defer {
-                for entry in saved {
-                    inner.set(entry.value, forID: entry.id)
-                }
-            }
+            let saved = environment.savedValues(
+                forIDs: binder.boundNameIDs)
+            defer { environment.restore(saved) }
             for element in domains[index] {
                 if let tupleNames = binder.tupleNames {
                     guard let components = sequenceElements(of: element),
@@ -5103,31 +5138,41 @@ private func evaluateCallAndSet(
                     for (id, component) in zip(
                         binder.boundNameIDs, components
                     ) {
-                        inner.set(component, forID: id)
+                        environment.set(component, forID: id)
                     }
                 } else {
-                    inner.set(element, forID: binder.nameID)
+                    environment.set(element, forID: binder.nameID)
                 }
-                if let decided = try search(index + 1) {
+                if let decided = try search(
+                    index + 1, environment: &environment,
+                    operators: &operators
+                ) {
                     return decided
                 }
             }
             return nil
         }
-        if let decided = try search(0) {
+        if let decided = try search(
+            0, environment: &environment, operators: &operators
+        ) {
             return .bool(decided)
         }
         return .bool(isUniversal)
     case .setBuilder(let element, let binders, let predicate):
         var elements: [Value] = []
-        var inner = environment
-        for binding in try binderCombinations(
-            binders, environment: environment, operators: operators, depth: depth, variables: variables
-        ) {
-            for entry in binding { inner.set(entry.value, forID: entry.id) }
+        let combinations = try binderCombinations(
+            binders, environment: &environment, operators: &operators, depth: depth, variables: variables
+        )
+        let saved = environment.savedValues(
+            forIDs: binders.flatMap(\.boundNameIDs))
+        defer { environment.restore(saved) }
+        for binding in combinations {
+            for entry in binding {
+                environment.set(entry.value, forID: entry.id)
+            }
             if let predicate {
                 let value = try evaluate(
-                    predicate, environment: inner, operators: operators, depth: depth, variables: variables
+                    predicate, environment: &environment, operators: &operators, depth: depth, variables: variables
                 )
                 guard case .bool(let holds) = value else {
                     throw TLAError.evaluation(
@@ -5137,7 +5182,7 @@ private func evaluateCallAndSet(
                 guard holds else { continue }
             }
             elements.append(try evaluate(
-                element, environment: inner, operators: operators, depth: depth, variables: variables
+                element, environment: &environment, operators: &operators, depth: depth, variables: variables
             ))
             guard elements.count <= 100_000 else {
                 throw TLAError.evaluation(message: "set builder is too large to enumerate")
@@ -5147,18 +5192,23 @@ private func evaluateCallAndSet(
     case .functionConstructor(let binders, let body):
         var entries: [DictionaryEntry] = []
         entries.reserveCapacity(16)
-        var inner = environment
-        for binding in try binderCombinations(
-            binders, environment: environment, operators: operators, depth: depth, variables: variables
-        ) {
-            for entry in binding { inner.set(entry.value, forID: entry.id) }
+        let combinations = try binderCombinations(
+            binders, environment: &environment, operators: &operators, depth: depth, variables: variables
+        )
+        let saved = environment.savedValues(
+            forIDs: binders.flatMap(\.boundNameIDs))
+        defer { environment.restore(saved) }
+        for binding in combinations {
+            for entry in binding {
+                environment.set(entry.value, forID: entry.id)
+            }
             let key = binders.count == 1 && binders[0].tupleNames == nil
                 ? binding[0].value
                 : .array(binding.map(\.value))
             entries.append(DictionaryEntry(
                 key: key,
                 value: try evaluate(
-                    body, environment: inner, operators: operators, depth: depth, variables: variables
+                    body, environment: &environment, operators: &operators, depth: depth, variables: variables
                 )
             ))
             guard entries.count <= 100_000 else {
@@ -5169,8 +5219,8 @@ private func evaluateCallAndSet(
         }
         return .dictionary(entries)
     case .functionSet(let domain, let codomain):
-        let domainValue = try evaluate(domain, environment: environment, operators: operators, depth: depth, variables: variables)
-        let codomainValue = try evaluate(codomain, environment: environment, operators: operators, depth: depth, variables: variables)
+        let domainValue = try evaluate(domain, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let codomainValue = try evaluate(codomain, environment: &environment, operators: &operators, depth: depth, variables: variables)
         // [{} -> T] is the singleton empty function and
         // [S -> {}] (S non-empty) is empty, even over Nat.
         if domainValue == .set([]) {
@@ -5207,8 +5257,8 @@ private func evaluateCallAndSet(
         var fieldValues: [(name: String, value: Value)] = []
         for field in fields {
             fieldValues.append((field.name, try evaluate(
-                field.domain, environment: environment,
-                operators: operators, depth: depth, variables: variables
+                field.domain, environment: &environment,
+                operators: &operators, depth: depth, variables: variables
             )))
         }
         if fieldValues.contains(where: { $0.value == .set([]) }) {
@@ -5226,8 +5276,8 @@ private func evaluateCallAndSet(
         for field in fields {
             let values = try setElements(
                 of: evaluate(
-                    field.domain, environment: environment,
-                    operators: operators, depth: depth, variables: variables
+                    field.domain, environment: &environment,
+                    operators: &operators, depth: depth, variables: variables
                 ),
                 context: "record-set field '\(field.name)'"
             )
@@ -5255,21 +5305,21 @@ extension Expr.Kind {
 
 @inline(never)
 private func evaluateExceptAndControl(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String]
+    variables: borrowing [String]
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .except(let base, let updates):
         var result = try evaluate(
-            base, environment: environment, operators: operators, depth: depth, variables: variables
+            base, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         for update in updates {
             result = try applyingExcept(
                 update, to: result,
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         }
         return result
@@ -5280,10 +5330,14 @@ private func evaluateExceptAndControl(
         switch base.kind {
         case .functionConstructor(let binders, let body):
             let keyValue = try evaluate(
-                key, environment: environment, operators: operators,
+                key, environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             )
-            var inner = environment
+            // Trail scoping; domain checks run before binding,
+            // as they did against the unbound environment.
+            let saved = environment.savedValues(
+                forIDs: binders.flatMap(\.boundNameIDs))
+            defer { environment.restore(saved) }
             if binders.count == 1, let tupleNames = binders[0].tupleNames {
                 guard case .array(let components) = keyValue,
                       components.count == tupleNames.count else {
@@ -5292,23 +5346,25 @@ private func evaluateExceptAndControl(
                             + "outside its tuple domain"
                     )
                 }
-                for (name, component) in zip(tupleNames, components) {
-                    inner[name] = component
-                }
                 guard try isMember(
                     keyValue, ofSetExpression: binders[0].domain,
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     throw TLAError.evaluation(
                         message: "function applied outside its domain "
                             + "at \(keyValue)"
                     )
+                }
+                for (id, component) in zip(
+                    binders[0].boundNameIDs, components
+                ) {
+                    environment.set(component, forID: id)
                 }
             } else if binders.count == 1 {
                 guard try isMember(
                     keyValue, ofSetExpression: binders[0].domain,
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     throw TLAError.evaluation(
@@ -5316,7 +5372,7 @@ private func evaluateExceptAndControl(
                             + "at \(keyValue)"
                     )
                 }
-                inner[binders[0].name] = keyValue
+                environment.set(keyValue, forID: binders[0].nameID)
             } else {
                 guard case .array(let components) = keyValue,
                       components.count == binders.count else {
@@ -5328,7 +5384,7 @@ private func evaluateExceptAndControl(
                 for (binder, component) in zip(binders, components) {
                     guard try isMember(
                         component, ofSetExpression: binder.domain,
-                        environment: environment, operators: operators,
+                        environment: &environment, operators: &operators,
                         depth: depth, variables: variables
                     ) else {
                         throw TLAError.evaluation(
@@ -5336,15 +5392,17 @@ private func evaluateExceptAndControl(
                                 + "domain at \(keyValue)"
                         )
                     }
-                    inner[binder.name] = component
+                }
+                for (binder, component) in zip(binders, components) {
+                    environment.set(component, forID: binder.nameID)
                 }
             }
             return try evaluate(
-                body, environment: inner, operators: operators, depth: depth, variables: variables
+                body, environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         case .conditional(let condition, let thenExpr, let elseExpr):
             guard case .bool(let holds) = try evaluate(
-                condition, environment: environment, operators: operators,
+                condition, environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             ) else {
                 throw TLAError.evaluation(message: "IF condition is not Bool")
@@ -5354,7 +5412,7 @@ private func evaluateExceptAndControl(
                     .tlaIndex(base: holds ? thenExpr : elseExpr, key: key),
                     line: expression.line
                 ),
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         case .except(let exceptBase, let updates):
             // [f EXCEPT ![k] = v][key]: only updates whose first
@@ -5362,19 +5420,19 @@ private func evaluateExceptAndControl(
             // base ([x \in Nat |-> ...]) is applied at that key
             // alone instead of enumerated.
             let keyValue = try evaluate(
-                key, environment: environment, operators: operators,
+                key, environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             )
             var result = try evaluate(
                 Expr(.tlaIndex(base: exceptBase, key: key), line: expression.line),
-                environment: environment, operators: operators,
+                environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             )
             for update in updates {
                 guard let component = update.path.first else {
                     result = try applyingExcept(
                         update, to: result,
-                        environment: environment, operators: operators,
+                        environment: &environment, operators: &operators,
                         depth: depth, variables: variables)
                     continue
                 }
@@ -5382,8 +5440,8 @@ private func evaluateExceptAndControl(
                 switch component {
                 case .key(let keyExpression):
                     componentKey = try evaluate(
-                        keyExpression, environment: environment,
-                        operators: operators, depth: depth,
+                        keyExpression, environment: &environment,
+                        operators: &operators, depth: depth,
                         variables: variables)
                 case .field(let name):
                     componentKey = .string(name)
@@ -5394,7 +5452,7 @@ private func evaluateExceptAndControl(
                         path: Array(update.path.dropFirst()),
                         value: update.value),
                     to: result,
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
             return result
@@ -5414,7 +5472,7 @@ private func evaluateExceptAndControl(
                         : Expr(
                             .letIn(bindings: others, body: applied),
                             line: expression.line),
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
             return try evaluate(
@@ -5428,7 +5486,7 @@ private func evaluateExceptAndControl(
                     ),
                     line: expression.line
                 ),
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         case .tlaIndex(let innerBase, let innerKey):
             // [k \in S |-> [y \in T |-> e]][a][b]: the outer
@@ -5438,11 +5496,11 @@ private func evaluateExceptAndControl(
             if case .functionConstructor = innerBase.kind {
                 outerConstructor = innerBase
             } else if case .identifier = innerBase.kind,
-                      let analyzedOperator = operators[innerBase.nameID],
-                      analyzedOperator.parameters.isEmpty,
+                      let box = operators.box(id: innerBase.nameID),
+                      box.value.parameters.isEmpty,
                       case .functionConstructor
-                          = analyzedOperator.expression.kind {
-                outerConstructor = analyzedOperator.expression
+                          = box.value.expression.kind {
+                outerConstructor = box.value.expression
             }
             if let outerConstructor,
                case .functionConstructor(let binders, let body)
@@ -5456,24 +5514,24 @@ private func evaluateExceptAndControl(
                     Expr(
                         .tlaIndex(base: substituted, key: key),
                         line: expression.line),
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
         case .functionCall(_, let arguments):
-            if let analyzedOperator = operators[base.nameID],
-               analyzedOperator.parameters.count == arguments.count,
+            if let box = operators.box(id: base.nameID),
+               box.value.parameters.count == arguments.count,
                case .functionConstructor
-                   = analyzedOperator.expression.kind {
+                   = box.value.expression.kind {
                 let substituted = substituting(
-                    analyzedOperator.expression,
+                    box.value.expression,
                     assignments: zip(
-                        analyzedOperator.parameters, arguments
+                        box.value.parameters, arguments
                     ).map { (name: $0.name, value: $1.value) })
                 return try evaluate(
                     Expr(
                         .tlaIndex(base: substituted, key: key),
                         line: expression.line),
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
         case .identifier:
@@ -5483,24 +5541,24 @@ private func evaluateExceptAndControl(
             if environment.value(forID: base.nameID) == nil
                 || environment.value(forID: base.nameID)
                     == .modelValue("\u{1}lazyFunction"),
-               let analyzedOperator = operators[base.nameID],
-               analyzedOperator.parameters.isEmpty,
-               case .functionConstructor = analyzedOperator.expression.kind {
+               let box = operators.box(id: base.nameID),
+               box.value.parameters.isEmpty,
+               case .functionConstructor = box.value.expression.kind {
                 return try evaluate(
                     Expr(
-                        .tlaIndex(base: analyzedOperator.expression, key: key),
+                        .tlaIndex(base: box.value.expression, key: key),
                         line: expression.line),
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
         default:
             break
         }
         let baseValue = try evaluate(
-            base, environment: environment, operators: operators, depth: depth, variables: variables
+            base, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         let keyValue = try evaluate(
-            key, environment: environment, operators: operators, depth: depth, variables: variables
+            key, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         return try tlaApply(baseValue, key: keyValue)
     case .choose(let binder, let body):
@@ -5511,17 +5569,24 @@ private func evaluateExceptAndControl(
             // is found without materialising 2^|S| subsets.
             let base = try setElements(
                 of: evaluate(
-                    subsetInner, environment: environment,
-                    operators: operators, depth: depth,
+                    subsetInner, environment: &environment,
+                    operators: &operators, depth: depth,
                     variables: variables),
                 context: "SUBSET operand")
             try validateComparableElements(base)
             let elements = canonicalSetElements(base)
-            var inner = environment
-            func test(_ subset: [Value]) throws(TLAError) -> Bool {
-                inner[binder.name] = .set(canonicalSetElements(subset))
+            let saved = environment.savedValues(forIDs: [binder.nameID])
+            defer { environment.restore(saved) }
+            func test(
+                _ subset: [Value],
+                environment: inout Environment,
+                operators: inout OperatorTable
+            ) throws(TLAError) -> Bool {
+                environment.set(
+                    .set(canonicalSetElements(subset)),
+                    forID: binder.nameID)
                 guard case .bool(let holds) = try evaluate(
-                    body, environment: inner, operators: operators,
+                    body, environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     throw TLAError.evaluation(
@@ -5535,7 +5600,10 @@ private func evaluateExceptAndControl(
                 var indices = Array(0..<size)
                 while true {
                     let subset = indices.map { elements[$0] }
-                    if try test(subset) {
+                    if try test(
+                        subset, environment: &environment,
+                        operators: &operators
+                    ) {
                         return .set(canonicalSetElements(subset))
                     }
                     var pivot = size - 1
@@ -5560,12 +5628,14 @@ private func evaluateExceptAndControl(
             // TLC, instead of failing on the whole domain first.
             let domain = try setElements(
                 of: evaluate(
-                    binder.domain, environment: environment,
-                    operators: operators, depth: depth, variables: variables
+                    binder.domain, environment: &environment,
+                    operators: &operators, depth: depth, variables: variables
                 ),
                 context: "domain of binder '\(binder.name)'"
             )
-            var inner = environment
+            let saved = environment.savedValues(
+                forIDs: binder.boundNameIDs)
+            defer { environment.restore(saved) }
             for element in canonicalSetElements(domain) {
                 // A function over 1..n equals the tuple, so it
                 // destructures too (TLC rejects it; that is a
@@ -5576,11 +5646,13 @@ private func evaluateExceptAndControl(
                         message: "tuple binder '\(binder.name)' cannot "
                             + "destructure \(element)")
                 }
-                for (name, component) in zip(tupleNames, components) {
-                    inner[name] = component
+                for (id, component) in zip(
+                    binder.boundNameIDs, components
+                ) {
+                    environment.set(component, forID: id)
                 }
                 guard case .bool(let holds) = try evaluate(
-                    body, environment: inner, operators: operators,
+                    body, environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     throw TLAError.evaluation(
@@ -5592,13 +5664,17 @@ private func evaluateExceptAndControl(
                 message: "CHOOSE has no witness in its domain "
                     + "(undefined in TLA+)")
         }
-        var inner = environment
-        for binding in try binderCombinations(
-            [binder], environment: environment, operators: operators, depth: depth, variables: variables
-        ) {
-            for entry in binding { inner.set(entry.value, forID: entry.id) }
+        let combinations = try binderCombinations(
+            [binder], environment: &environment, operators: &operators, depth: depth, variables: variables
+        )
+        let saved = environment.savedValues(forIDs: binder.boundNameIDs)
+        defer { environment.restore(saved) }
+        for binding in combinations {
+            for entry in binding {
+                environment.set(entry.value, forID: entry.id)
+            }
             let value = try evaluate(
-                body, environment: inner, operators: operators, depth: depth, variables: variables
+                body, environment: &environment, operators: &operators, depth: depth, variables: variables
             )
             guard case .bool(let holds) = value else {
                 throw TLAError.evaluation(message: "CHOOSE body did not evaluate to Bool")
@@ -5613,9 +5689,11 @@ private func evaluateExceptAndControl(
             message: "CHOOSE has no witness in its domain (undefined in TLA+)"
         )
     case .letIn(let bindings, let body):
-        var innerOperators = operators
+        let savedOperators = operators.savedOperators(
+            forIDs: bindings.map { NameInterner.id(for: $0.name) })
+        defer { operators.restore(savedOperators) }
         for binding in bindings {
-            innerOperators[binding.name] = AnalyzedOperator(
+            operators[binding.name] = AnalyzedOperator(
                 name: binding.name,
                 kind: .helper,
                 parameters: binding.parameters.map {
@@ -5628,7 +5706,7 @@ private func evaluateExceptAndControl(
             )
         }
         return try evaluate(
-            body, environment: environment, operators: innerOperators, depth: depth, variables: variables
+            body, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
     case .prime(let inner):
         // A primed variable reads the successor value when the
@@ -5647,15 +5725,15 @@ private func evaluateExceptAndControl(
         }
         // A primed expression evaluates in the successor state:
         // plain variables swap to their primed values.
-        if variables.contains(where: { environment[$0 + "'"] != nil }) {
-            var swapped = environment
-            for variable in variables {
+        if (copy variables).contains(where: { environment[$0 + "'"] != nil }) {
+            var swapped = copy environment
+            for variable in copy variables {
                 if let value = environment[variable + "'"] {
                     swapped[variable] = value
                 }
             }
             return try evaluate(
-                inner, environment: swapped, operators: operators,
+                inner, environment: &swapped, operators: &operators,
                 depth: depth + 1, variables: variables)
         }
         throw TLAError.evaluation(
@@ -5666,7 +5744,7 @@ private func evaluateExceptAndControl(
         // satisfies A in the current state. The predicate solver
         // enumerates the finite domains A's constraints determine.
         var solver = PredicateSolver(
-            variables: variables, operators: operators, primed: true
+            variables: copy variables, operators: copy operators, primed: true
         )
         let solutions = try solver.solve(
             action, environment: environment, bound: [],
@@ -5675,7 +5753,7 @@ private func evaluateExceptAndControl(
         return .bool(!solutions.isEmpty)
     case .label(_, let body):
         return try evaluate(
-            body, environment: environment, operators: operators,
+            body, environment: &environment, operators: &operators,
             depth: depth, variables: variables
         )
     case .subexpression(let base, let selector):
@@ -5683,7 +5761,7 @@ private func evaluateExceptAndControl(
             base: base, selector: selector, operators: operators
         )
         return try evaluate(
-            selected, environment: environment, operators: operators,
+            selected, environment: &environment, operators: &operators,
             depth: depth, variables: variables
         )
     case .unchanged:
@@ -5767,7 +5845,7 @@ func expressionChildren(of expression: Expr) -> [Expr] {
 /// body: the 1-based conjunct/disjunct, or the labelled part.
 func selectSubexpression(
     base: Expr, selector: String,
-    operators: OperatorTable
+    operators: borrowing OperatorTable
 ) throws(TLAError) -> Expr {
     let body: Expr
     switch base.kind {
@@ -5822,32 +5900,32 @@ func selectSubexpression(
 
 @inline(never)
 private func evaluateUnary(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String]
+    variables: borrowing [String]
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .unary(.domain, let inner):
         var constructor = inner
         if case .identifier = inner.kind,
            environment.value(forID: inner.nameID) == nil,
-           let analyzedOperator = operators[inner.nameID],
-           analyzedOperator.parameters.isEmpty {
-            constructor = analyzedOperator.expression
+           let box = operators.box(id: inner.nameID),
+           box.value.parameters.isEmpty {
+            constructor = box.value.expression
         }
         if case .functionConstructor(let binders, _) = constructor.kind {
             if binders.count == 1, binders[0].tupleNames == nil {
                 return try evaluate(
-                    binders[0].domain, environment: environment,
-                    operators: operators, depth: depth, variables: variables)
+                    binders[0].domain, environment: &environment,
+                    operators: &operators, depth: depth, variables: variables)
             }
             var domains: [Value] = []
             for binder in binders {
                 domains.append(try evaluate(
-                    binder.domain, environment: environment,
-                    operators: operators, depth: depth, variables: variables))
+                    binder.domain, environment: &environment,
+                    operators: &operators, depth: depth, variables: variables))
             }
             if domains.contains(where: {
                 if case .infiniteSet = $0 { return true }
@@ -5859,8 +5937,8 @@ private func evaluateUnary(
             // built eagerly in TLC, so DOMAIN still evaluates the
             // body (a div-by-zero there fails).
             _ = try evaluate(
-                constructor, environment: environment,
-                operators: operators, depth: depth, variables: variables)
+                constructor, environment: &environment,
+                operators: &operators, depth: depth, variables: variables)
             var tuples: [[Value]] = [[]]
             for domain in domains {
                 let elements = try setElements(
@@ -5872,7 +5950,7 @@ private func evaluateUnary(
             return .set(canonicalSetElements(tuples.map(Value.array)))
         }
         let value = try evaluate(
-            inner, environment: environment, operators: operators, depth: depth, variables: variables
+            inner, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         switch value {
         case .dictionary(let entries):
@@ -5883,7 +5961,7 @@ private func evaluateUnary(
             throw TLAError.evaluation(message: "DOMAIN of a non-function value \(value)")
         }
     case .unary(.subset, let inner):
-        let innerValue = try evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables)
+        let innerValue = try evaluate(inner, environment: &environment, operators: &operators, depth: depth, variables: variables)
         if case .infiniteSet = innerValue {
             return .infiniteSet(.subset(innerValue))
         }
@@ -5900,7 +5978,7 @@ private func evaluateUnary(
         return .set(canonicalSetElements(subsets.map { .set(canonicalSetElements($0)) }))
     case .unary(.unionSet, let inner):
         let sets = try setElements(
-            of: evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables),
+            of: evaluate(inner, environment: &environment, operators: &operators, depth: depth, variables: variables),
             context: "UNION operand"
         )
         // UNION {{1}, Nat}: normalizing the outer set compares
@@ -5919,12 +5997,12 @@ private func evaluateUnary(
         }
         return .set(canonicalSetElements(elements))
     case .unary(.not, let inner):
-        guard case .bool(let value) = try evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables) else {
+        guard case .bool(let value) = try evaluate(inner, environment: &environment, operators: &operators, depth: depth, variables: variables) else {
             throw TLAError.evaluation(message: "'!' requires Bool")
         }
         return .bool(!value)
     case .unary(.negate, let inner):
-        guard case .int(let value) = try evaluate(inner, environment: environment, operators: operators, depth: depth, variables: variables) else {
+        guard case .int(let value) = try evaluate(inner, environment: &environment, operators: &operators, depth: depth, variables: variables) else {
             throw TLAError.evaluation(message: "unary '-' requires Int")
         }
         if value == Int(Int32.min) {
@@ -5939,40 +6017,40 @@ private func evaluateUnary(
 
 @inline(never)
 private func evaluateBinary(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String]
+    variables: borrowing [String]
 ) throws(TLAError) -> Value {
     switch expression.kind {
     case .binary(.and, _, _), .binary(.or, _, _):
         return try evaluateBooleanChain(
-            expression, environment: environment,
-            operators: operators, depth: depth, variables: variables
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         )
     case .binary(.implies, let left, let right):
-        guard case .bool(let leftValue) = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables) else {
+        guard case .bool(let leftValue) = try evaluate(left, environment: &environment, operators: &operators, depth: depth, variables: variables) else {
             throw TLAError.evaluation(message: "'=>' requires Bool operands")
         }
         if !leftValue { return .bool(true) }
-        guard case .bool(let rightValue) = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables) else {
+        guard case .bool(let rightValue) = try evaluate(right, environment: &environment, operators: &operators, depth: depth, variables: variables) else {
             throw TLAError.evaluation(message: "'=>' requires Bool operands")
         }
         return .bool(rightValue)
     case .binary(let membershipOperator, let left, let right)
         where membershipOperator == .membership
             || membershipOperator == .notMembership:
-        let element = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
+        let element = try evaluate(left, environment: &environment, operators: &operators, depth: depth, variables: variables)
         // Membership is decided without enumerating infinite or
         // structured sets (Nat, Seq(S), [S -> T], {x \in Nat : P}).
         let member = try isMember(
             element, ofSetExpression: right,
-            environment: environment, operators: operators, depth: depth, variables: variables
+            environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         return .bool(membershipOperator == .membership ? member : !member)
     case .binary(.subsetEq, let left, let right):
-        let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
+        let leftValue = try evaluate(left, environment: &environment, operators: &operators, depth: depth, variables: variables)
         if case .infiniteSet(.subset(let base)) = leftValue,
            case .infiniteSet = base {
             throw TLAError.evaluation(
@@ -5985,8 +6063,8 @@ private func evaluateBinary(
             // when its shape allows (messages \\subseteq Messages
             // re-enumerated the record sets per element before).
             let inRight = try setMembershipChecker(
-                for: right, environment: environment,
-                operators: operators, depth: depth,
+                for: right, environment: &environment,
+                operators: &operators, depth: depth,
                 variables: variables)
             for element in leftElements {
                 if try !inRight(element) {
@@ -5995,7 +6073,7 @@ private func evaluateBinary(
             }
             return .bool(true)
         }
-        let rightValue = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables)
+        let rightValue = try evaluate(right, environment: &environment, operators: &operators, depth: depth, variables: variables)
         if case .infiniteSet(let infinite) = leftValue {
             // TLC cannot enumerate the left side of \subseteq
             // (Nat \subseteq Int fails), except an interval.
@@ -6015,8 +6093,8 @@ private func evaluateBinary(
             rightElements.contains { valuesEqual($0, element) }
         })
     case .binary(let binaryOperator, let left, let right):
-        let leftValue = try evaluate(left, environment: environment, operators: operators, depth: depth, variables: variables)
-        let rightValue = try evaluate(right, environment: environment, operators: operators, depth: depth, variables: variables)
+        let leftValue = try evaluate(left, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        let rightValue = try evaluate(right, environment: &environment, operators: &operators, depth: depth, variables: variables)
         switch binaryOperator {
         case .add:
             if case .string(let leftString) = leftValue, case .string(let rightString) = rightValue {
@@ -6301,17 +6379,17 @@ private func evaluateBinary(
 /// behaviour match the recursive reading.
 @inline(never)
 private func evaluateBooleanChain(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String]
+    variables: borrowing [String]
 ) throws(TLAError) -> Value {
     guard case .binary(let chainOperator, _, _) = expression.kind else {
         throw TLAError.evaluation(message: "unreachable")
     }
     var operands: [Expr] = []
-    var spine = expression
+    var spine = copy expression
     while case .binary(let spineOperator, let left, let right) = spine.kind,
           spineOperator == chainOperator {
         operands.append(right)
@@ -6321,8 +6399,8 @@ private func evaluateBooleanChain(
     let symbol = chainOperator == .and ? "&&" : "||"
     for operand in operands.reversed() {
         guard case .bool(let value) = try evaluate(
-            operand, environment: environment,
-            operators: operators, depth: depth, variables: variables
+            operand, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         ) else {
             throw TLAError.evaluation(message: "'\(symbol)' requires Bool")
         }
@@ -6343,10 +6421,10 @@ private func evaluateBooleanChain(
 // invariant checks in the benchmarks.
 func setMembershipChecker(
     for setExpression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String] = []
+    variables: borrowing [String] = []
 ) throws(TLAError) -> (Value) throws(TLAError) -> Bool {
     func evaluatesOnce(_ expression: Expr, hops: Int) -> Bool {
         switch expression.kind {
@@ -6363,12 +6441,12 @@ func setMembershipChecker(
             if environment.value(forID: expression.nameID) != nil {
                 return true
             }
-            guard let analyzedOperator = operators[expression.nameID]
+            guard let box = operators.box(id: expression.nameID)
             else { return true }
-            guard analyzedOperator.parameters.isEmpty, hops < 8
+            guard box.value.parameters.isEmpty, hops < 8
             else { return false }
             return evaluatesOnce(
-                analyzedOperator.expression, hops: hops + 1)
+                box.value.expression, hops: hops + 1)
         case .setLiteral(let elementExpressions):
             // All-literal, one kind: canonicalisation cannot
             // reorder a hit past an incomparable element.
@@ -6391,16 +6469,25 @@ func setMembershipChecker(
     }
     if evaluatesOnce(setExpression, hops: 0) {
         let setValue = try evaluate(
-            setExpression, environment: environment,
-            operators: operators, depth: depth, variables: variables
+            setExpression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         )
         return { try valueMembership($0, in: setValue) }
     }
+    // The per-element path re-evaluates the set expression
+    // under the environment as it is now; snapshot it for the
+    // escaping closure. Trail mutations inside isMember
+    // restore themselves, so sequential calls see the same
+    // bindings.
+    var snapshotEnvironment = environment
+    var snapshotOperators = operators
+    let snapshotVariables = copy variables
     return {
         try isMember(
             $0, ofSetExpression: setExpression,
-            environment: environment, operators: operators,
-            depth: depth, variables: variables
+            environment: &snapshotEnvironment,
+            operators: &snapshotOperators,
+            depth: depth, variables: snapshotVariables
         )
     }
 }
@@ -6415,10 +6502,10 @@ func setMembershipChecker(
 func structuredSetMembership(
     element: Value,
     setExpression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String] = []
+    variables: borrowing [String] = []
 ) throws(TLAError) -> Bool? {
     switch setExpression.kind {
     case .functionSet(let domain, let codomain):
@@ -6439,8 +6526,8 @@ func structuredSetMembership(
                     + "\(element) is in a set of functions")
         }
         let domainValue = try evaluate(
-            domain, environment: environment,
-            operators: operators, depth: depth, variables: variables
+            domain, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         )
         if case .infiniteSet(.interval) = domainValue {
             // A finite function cannot have an interval domain
@@ -6453,7 +6540,7 @@ func structuredSetMembership(
             of: domainValue, context: "function-set domain")
         guard entries.count == domainValues.count else { return false }
         if entries.isEmpty { return true }
-        let inCodomain = try setMembershipChecker(for: codomain, environment: environment, operators: operators, depth: depth, variables: variables)
+        let inCodomain = try setMembershipChecker(for: codomain, environment: &environment, operators: &operators, depth: depth, variables: variables)
         for entry in entries {
             // The domain is already evaluated above; membership
             // in it is value membership, not a re-evaluation of
@@ -6479,7 +6566,7 @@ func structuredSetMembership(
             guard let entry = entries.first(where: {
                 valuesEqual($0.key, .string(field.name))
             }) else { return false }
-            guard try setMembershipChecker(for: field.domain, environment: environment, operators: operators, depth: depth, variables: variables)(entry.value)
+            guard try setMembershipChecker(for: field.domain, environment: &environment, operators: &operators, depth: depth, variables: variables)(entry.value)
             else { return false }
         }
         return true
@@ -6490,7 +6577,7 @@ func structuredSetMembership(
                     + "is an element of SUBSET")
         }
         if members.isEmpty { return true }
-        let inBase = try setMembershipChecker(for: inner, environment: environment, operators: operators, depth: depth, variables: variables)
+        let inBase = try setMembershipChecker(for: inner, environment: &environment, operators: &operators, depth: depth, variables: variables)
         for member in members {
             guard try inBase(member) else { return false }
         }
@@ -6514,6 +6601,7 @@ func setElements(of value: Value, context: String) throws(TLAError) -> [Value] {
 /// and CHOOSE witnesses are deterministic. A binder domain must
 /// evaluate to a finite set; `Nat` and friends fail here because
 /// they are not values the evaluator can enumerate.
+/// Owned-environment convenience for non-hot callers.
 func binderCombinations(
     _ binders: [TLABinder],
     environment: Environment,
@@ -6521,11 +6609,25 @@ func binderCombinations(
     depth: Int,
     variables: [String] = []
 ) throws(TLAError) -> [[(id: Int, name: String, value: Value)]] {
+    var environment = environment
+    var operators = operators
+    return try binderCombinations(
+        binders, environment: &environment,
+        operators: &operators, depth: depth, variables: variables)
+}
+
+func binderCombinations(
+    _ binders: [TLABinder],
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String] = []
+) throws(TLAError) -> [[(id: Int, name: String, value: Value)]] {
     var combinations: [[(id: Int, name: String, value: Value)]] = [[]]
     for binder in binders {
         if case .identifier(let name) = binder.domain.kind,
            ["Nat", "Int", "STRING"].contains(name),
-           environment[name] == nil, operators[name] == nil {
+           environment[name] == nil, !operators.contains(name: name) {
             throw TLAError.evaluation(
                 message: "cannot enumerate the infinite set \(name) "
                     + "for binder '\(binder.name)'; bound it with a finite set"
@@ -6533,8 +6635,8 @@ func binderCombinations(
         }
         let domain = try setElements(
             of: evaluate(
-                binder.domain, environment: environment,
-                operators: operators, depth: depth, variables: variables
+                binder.domain, environment: &environment,
+                operators: &operators, depth: depth, variables: variables
             ),
             context: "domain of binder '\(binder.name)'"
         )
@@ -6641,24 +6743,26 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
 private func applyingExcept(
     _ update: TLAExceptUpdate,
     to base: Value,
-    environment: Environment,
-    operators: OperatorTable,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String] = []
+    variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
     guard let component = update.path.first else {
         // `@` reads the old value at this path.
-        var inner = environment
-        inner["@"] = base
+        let atID = NameInterner.id(for: "@")
+        let saved = environment.savedValues(forIDs: [atID])
+        defer { environment.restore(saved) }
+        environment.set(base, forID: atID)
         return try evaluate(
-            update.value, environment: inner, operators: operators, depth: depth, variables: variables
+            update.value, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
     }
     let key: Value
     switch component {
     case .key(let keyExpression):
         key = try evaluate(
-            keyExpression, environment: environment, operators: operators, depth: depth, variables: variables
+            keyExpression, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
     case .field(let name):
         key = .string(name)
@@ -6673,7 +6777,7 @@ private func applyingExcept(
         }
         elements[position - 1] = try applyingExcept(
             rest, to: elements[position - 1],
-            environment: environment, operators: operators, depth: depth, variables: variables
+            environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         return .array(elements)
     case .dictionary(var entries):
@@ -6704,7 +6808,7 @@ private func applyingExcept(
             key: entries[index].key,
             value: try applyingExcept(
                 rest, to: entries[index].value,
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         )
         return .dictionary(entries)
@@ -6718,10 +6822,42 @@ private func applyingExcept(
 /// parameters, or an existing operator named bare (`SelectSeq(s,
 /// IsEven)`). Anything else is an evaluation error, as in TLC, where
 /// an operator argument must be an operator.
+/// Applies an operator argument (a LAMBDA or operator name
+/// bound by a builtin such as SelectSeq) to argument values:
+/// parameters and the operator itself bind by trail and
+/// restore on exit, instead of copying the environment and
+/// operator table per application.
+func applyOperatorArgument(
+    _ analyzedOperator: AnalyzedOperator,
+    arguments: [Value],
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Value {
+    let savedEnvironment = environment.savedValues(
+        forIDs: analyzedOperator.parameters.map(\.nameID))
+    let savedOperators = operators.savedOperators(
+        forIDs: [analyzedOperator.nameID])
+    defer {
+        environment.restore(savedEnvironment)
+        operators.restore(savedOperators)
+    }
+    for (parameter, value) in zip(
+        analyzedOperator.parameters, arguments
+    ) {
+        environment.set(value, forID: parameter.nameID)
+    }
+    operators[analyzedOperator.nameID] = analyzedOperator
+    return try evaluate(
+        analyzedOperator.expression, environment: &environment,
+        operators: &operators, depth: depth, variables: variables)
+}
+
 func operatorArgument(
     _ argument: Expr,
     arity: Int,
-    operators: OperatorTable,
+    operators: inout OperatorTable,
     line: Int
 ) throws(TLAError) -> AnalyzedOperator {
     switch argument.kind {
@@ -6761,7 +6897,7 @@ func operatorArgument(
 
 /// The elements of a sequence value: an array, or a function whose
 /// domain is exactly 1..n (a sequence is such a function in TLA+).
-func sequenceElements(of value: Value) -> [Value]? {
+func sequenceElements(of value: borrowing Value) -> [Value]? {
     switch value {
     case .array(let elements):
         return elements
@@ -6786,20 +6922,20 @@ func sequenceElements(of value: Value) -> [Value]? {
 /// or record sets over such. Decided syntactically, as TLC decides
 /// membership in them without enumeration.
 func isInfiniteSetExpression(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable
 ) -> Bool {
     switch expression.kind {
     case .identifier(let name):
         return ["Nat", "Int", "STRING"].contains(name)
             && environment.value(forID: expression.nameID) == nil
-            && operators[expression.nameID] == nil
+            && !operators.contains(id: expression.nameID)
     case .functionCall(let name, let arguments) where name == "Seq":
         guard arguments.count == 1,
-              operators[expression.nameID] == nil else { return false }
+              !operators.contains(id: expression.nameID) else { return false }
         if isInfiniteSetExpression(
-            arguments[0].value, environment: environment, operators: operators
+            arguments[0].value, environment: &environment, operators: &operators
         ) {
             return true
         }
@@ -6810,18 +6946,18 @@ func isInfiniteSetExpression(
         return true
     case .unary(.subset, let inner):
         return isInfiniteSetExpression(
-            inner, environment: environment, operators: operators
+            inner, environment: &environment, operators: &operators
         )
     case .functionSet(let domain, let codomain):
         return isInfiniteSetExpression(
-            domain, environment: environment, operators: operators
+            domain, environment: &environment, operators: &operators
         ) || isInfiniteSetExpression(
-            codomain, environment: environment, operators: operators
+            codomain, environment: &environment, operators: &operators
         )
     case .recordSet(let fields):
         return fields.contains {
             isInfiniteSetExpression(
-                $0.domain, environment: environment, operators: operators
+                $0.domain, environment: &environment, operators: &operators
             )
         }
     default:
@@ -6844,6 +6980,9 @@ func infiniteSubset(_ left: Expr, _ right: Expr) -> Bool {
 
 /// Membership of a value in a set expression, deciding infinite and
 /// structured sets without enumerating them.
+/// Owned-environment convenience for non-hot callers
+/// (predicate solver, lowering): copies into mutable locals
+/// and forwards to the trail-based membership test.
 func isMember(
     _ element: Value,
     ofSetExpression setExpression: Expr,
@@ -6852,10 +6991,26 @@ func isMember(
     depth: Int,
     variables: [String] = []
 ) throws(TLAError) -> Bool {
+    var environment = environment
+    var operators = operators
+    return try isMember(
+        element, ofSetExpression: setExpression,
+        environment: &environment, operators: &operators,
+        depth: depth, variables: variables)
+}
+
+func isMember(
+    _ element: Value,
+    ofSetExpression setExpression: Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String] = []
+) throws(TLAError) -> Bool {
     if case .identifier(let name) = setExpression.kind,
        ["Nat", "Int", "STRING"].contains(name),
        environment.value(forID: setExpression.nameID) == nil,
-       operators[setExpression.nameID] == nil {
+       !operators.contains(id: setExpression.nameID) {
         switch (name, element) {
         case ("Nat", .int(let value)): return value >= 0
         case ("Int", .int): return true
@@ -6872,7 +7027,7 @@ func isMember(
     }
     if case .functionCall(let name, let arguments) = setExpression.kind,
        name == "Seq", arguments.count == 1,
-       operators[setExpression.nameID] == nil {
+       !operators.contains(id: setExpression.nameID) {
         if case .string = element {
             throw TLAError.evaluation(
                 message: "a string is not a member of Seq(S) in TLC"
@@ -6890,7 +7045,7 @@ func isMember(
         for item in sequence {
             if try !isMember(
                 item, ofSetExpression: arguments[0].value,
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             ) {
                 return false
             }
@@ -6935,7 +7090,7 @@ func isMember(
         for (component, part) in zip(components, parts) {
             guard try isMember(
                 component, ofSetExpression: part,
-                environment: environment, operators: operators,
+                environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             ) else {
                 return false
@@ -6949,8 +7104,8 @@ func isMember(
         // comparing "a" with 1.
         for elementExpression in elementExpressions {
             let candidate = try evaluate(
-                elementExpression, environment: environment,
-                operators: operators, depth: depth, variables: variables)
+                elementExpression, environment: &environment,
+                operators: &operators, depth: depth, variables: variables)
             try checkComparable(candidate, element)
             if valuesEqual(candidate, element) { return true }
         }
@@ -6960,7 +7115,7 @@ func isMember(
         // UNION tries smaller member sets first, so a hit there
         // never reaches a larger set that would reject the probe.
         let outer = try evaluate(
-            inner, environment: environment, operators: operators,
+            inner, environment: &environment, operators: &operators,
             depth: depth, variables: variables)
         let members = try setElements(of: outer, context: "UNION operand")
         func size(of value: Value) -> Int {
@@ -7001,7 +7156,7 @@ func isMember(
     if didResolve {
         return try isMember(
             element, ofSetExpression: resolvedSet,
-            environment: environment, operators: operators,
+            environment: &environment, operators: &operators,
             depth: depth, variables: variables)
     }
     if case .binary(let setOperator, let left, let right)
@@ -7010,26 +7165,26 @@ func isMember(
         // Membership short-circuits: a miss on the left of /\cap
         // never consults the right, as in TLC.
         let inLeft = try isMember(
-            element, ofSetExpression: left, environment: environment,
-            operators: operators, depth: depth, variables: variables)
+            element, ofSetExpression: left, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
         switch setOperator {
         case .intersect:
             guard inLeft else { return false }
             return try isMember(
                 element, ofSetExpression: right,
-                environment: environment, operators: operators,
+                environment: &environment, operators: &operators,
                 depth: depth, variables: variables)
         case .setMinus:
             guard inLeft else { return false }
             return try !isMember(
                 element, ofSetExpression: right,
-                environment: environment, operators: operators,
+                environment: &environment, operators: &operators,
                 depth: depth, variables: variables)
         default:
             if inLeft { return true }
             return try isMember(
                 element, ofSetExpression: right,
-                environment: environment, operators: operators,
+                environment: &environment, operators: &operators,
                 depth: depth, variables: variables)
         }
     }
@@ -7038,15 +7193,17 @@ func isMember(
         // {x \in S : P} and {<<a, b>> \in S : P}: membership binds
         // the element and checks the domain and predicate, without
         // enumerating S (which may be Nat \X Nat).
-        var inner = environment
         let names = binders.flatMap(\.boundNames)
+        let saved = environment.savedValues(
+            forIDs: binders.flatMap(\.boundNameIDs))
+        defer { environment.restore(saved) }
         // A tuple binder checks the domain first: <<1>> is in
         // Seq(Nat) but cannot destructure as <<a, b>>, which TLC
         // reports as an evaluation failure, not FALSE.
         if binders.count == 1, binders[0].tupleNames != nil {
             guard try isMember(
                 element, ofSetExpression: binders[0].domain,
-                environment: environment, operators: operators,
+                environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             ) else {
                 return false
@@ -7057,12 +7214,14 @@ func isMember(
                     message: "tuple binder cannot destructure "
                         + "\(element)")
             }
-            for (name, component) in zip(names, components) {
-                inner[name] = component
+            for (id, component) in zip(
+                binders.flatMap(\.boundNameIDs), components
+            ) {
+                environment.set(component, forID: id)
             }
             _ = builderElement
             guard case .bool(let holds) = try evaluate(
-                predicate, environment: inner, operators: operators,
+                predicate, environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             ) else {
                 throw TLAError.evaluation(
@@ -7080,13 +7239,10 @@ func isMember(
             return false
         }
         guard components.count == names.count else { return false }
-        for (name, component) in zip(names, components) {
-            inner[name] = component
-        }
         if binders.count == 1 {
             guard try isMember(
                 element, ofSetExpression: binders[0].domain,
-                environment: environment, operators: operators, depth: depth, variables: variables
+                environment: &environment, operators: &operators, depth: depth, variables: variables
             ) else {
                 return false
             }
@@ -7094,16 +7250,21 @@ func isMember(
             for (binder, component) in zip(binders, components) {
                 guard try isMember(
                     component, ofSetExpression: binder.domain,
-                    environment: environment, operators: operators,
+                    environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
                     return false
                 }
             }
         }
+        for (id, component) in zip(
+            binders.flatMap(\.boundNameIDs), components
+        ) {
+            environment.set(component, forID: id)
+        }
         _ = builderElement
         guard case .bool(let holds) = try evaluate(
-            predicate, environment: inner, operators: operators, depth: depth, variables: variables
+            predicate, environment: &environment, operators: &operators, depth: depth, variables: variables
         ) else {
             throw TLAError.evaluation(
                 message: "set-builder predicate did not evaluate to Bool"
@@ -7113,7 +7274,7 @@ func isMember(
     }
     if let member = try structuredSetMembership(
         element: element, setExpression: setExpression,
-        environment: environment, operators: operators, depth: depth, variables: variables
+        environment: &environment, operators: &operators, depth: depth, variables: variables
     ) {
         return member
     }
@@ -7126,8 +7287,8 @@ func isMember(
          .unary(.subset, _), .unary(.unionSet, _),
          .functionSet, .recordSet:
         let setValue = try evaluate(
-            setExpression, environment: environment,
-            operators: operators, depth: depth, variables: variables
+            setExpression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         )
         if case .infiniteSet = setValue {
             return try valueMembership(element, in: setValue)
@@ -7136,8 +7297,8 @@ func isMember(
         break
     }
     let setValue = try evaluate(
-        setExpression, environment: environment,
-        operators: operators, depth: depth, variables: variables
+        setExpression, environment: &environment,
+        operators: &operators, depth: depth, variables: variables
     )
     return try valueMembership(element, in: setValue)
 }
@@ -7327,22 +7488,22 @@ func isFiniteSetValue(_ value: Value) throws(TLAError) -> Bool {
 }
 
 func cardinalityOfSetExpression(
-    _ expression: Expr,
-    environment: Environment,
-    operators: OperatorTable,
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String] = []
+    variables: borrowing [String] = []
 ) throws(TLAError) -> Int? {
     func count(of inner: Expr) throws(TLAError) -> Int {
         if let structured = try cardinalityOfSetExpression(
-            inner, environment: environment, operators: operators,
+            inner, environment: &environment, operators: &operators,
             depth: depth, variables: variables
         ) {
             return structured
         }
         return try setElements(
             of: evaluate(
-                inner, environment: environment, operators: operators,
+                inner, environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             ),
             context: "Cardinality operand"
@@ -7351,10 +7512,10 @@ func cardinalityOfSetExpression(
     switch expression.kind {
     case .binary(.range, let low, let high):
         guard case .int(let lowValue) = try evaluate(
-                low, environment: environment, operators: operators,
+                low, environment: &environment, operators: &operators,
                 depth: depth, variables: variables),
               case .int(let highValue) = try evaluate(
-                high, environment: environment, operators: operators,
+                high, environment: &environment, operators: &operators,
                 depth: depth, variables: variables) else {
             return nil
         }
@@ -7377,7 +7538,7 @@ func cardinalityOfSetExpression(
         var product = 1
         for field in fields {
             if isInfiniteSetExpression(
-                field.domain, environment: environment, operators: operators
+                field.domain, environment: &environment, operators: &operators
             ) {
                 // An empty field elsewhere still makes the product
                 // zero; check the finite fields first.
@@ -7391,7 +7552,7 @@ func cardinalityOfSetExpression(
             }
         }
         for field in fields where isInfiniteSetExpression(
-            field.domain, environment: environment, operators: operators
+            field.domain, environment: &environment, operators: &operators
         ) {
             throw TLAError.evaluation(
                 message: "Cardinality of an infinite record set"
@@ -7400,13 +7561,13 @@ func cardinalityOfSetExpression(
         return product
     case .functionSet(let domain, let codomain):
         let domainCount = isInfiniteSetExpression(
-            domain, environment: environment, operators: operators
+            domain, environment: &environment, operators: &operators
         ) ? nil : try count(of: domain)
         if domainCount == 0 { return 1 }
         // [Nat -> {}] is empty: an empty codomain decides before
         // the infinite domain is rejected.
         if !isInfiniteSetExpression(
-            codomain, environment: environment, operators: operators
+            codomain, environment: &environment, operators: &operators
         ), try count(of: codomain) == 0 {
             return 0
         }
@@ -7416,7 +7577,7 @@ func cardinalityOfSetExpression(
             )
         }
         if isInfiniteSetExpression(
-            codomain, environment: environment, operators: operators
+            codomain, environment: &environment, operators: &operators
         ) {
             throw TLAError.evaluation(
                 message: "Cardinality of an infinite function set"
@@ -7439,7 +7600,7 @@ func cardinalityOfSetExpression(
         return result
     case .unary(.subset, let inner):
         if isInfiniteSetExpression(
-            inner, environment: environment, operators: operators
+            inner, environment: &environment, operators: &operators
         ) {
             throw TLAError.evaluation(
                 message: "Cardinality of SUBSET of an infinite set"
@@ -7455,7 +7616,7 @@ func cardinalityOfSetExpression(
     case .identifier(let name)
         where ["Nat", "Int", "STRING"].contains(name)
             && environment.value(forID: expression.nameID) == nil
-            && operators[expression.nameID] == nil:
+            && !operators.contains(id: expression.nameID):
         throw TLAError.evaluation(
             message: "Cardinality of the infinite set \(name)"
         )
@@ -7477,10 +7638,10 @@ func cardinalityOfSetExpression(
 private func evaluateBuiltin(
     name: String,
     arguments: [Expr],
-    environment: Environment,
-    operators: OperatorTable,
+    environment: inout Environment,
+    operators: inout OperatorTable,
     depth: Int,
-    variables: [String] = []
+    variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
     func argument(_ index: Int) throws(TLAError) -> Value {
         guard arguments.indices.contains(index) else {
@@ -7489,8 +7650,8 @@ private func evaluateBuiltin(
             )
         }
         return try evaluate(
-            arguments[index], environment: environment,
-            operators: operators, depth: depth, variables: variables
+            arguments[index], environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         )
     }
     /// An argument that must not denote an infinite set (Nat, Seq(S),
@@ -7503,7 +7664,7 @@ private func evaluateBuiltin(
             )
         }
         if isInfiniteSetExpression(
-            arguments[index], environment: environment, operators: operators
+            arguments[index], environment: &environment, operators: &operators
         ) {
             throw TLAError.evaluation(
                 message: "Cannot convert value: unsupported value type "
@@ -7538,7 +7699,7 @@ private func evaluateBuiltin(
         return try evaluate(
             Expr(.binary(binaryOperator, arguments[0], arguments[1]),
                  line: 0),
-            environment: environment, operators: operators,
+            environment: &environment, operators: &operators,
             depth: depth, variables: variables)
     case "Seq":
         guard arguments.count == 1 else {
@@ -7634,8 +7795,8 @@ private func evaluateBuiltin(
             throw TLAError.evaluation(message: "'Cardinality' takes 1 argument")
         }
         if let count = try cardinalityOfSetExpression(
-            arguments[0], environment: environment,
-            operators: operators, depth: depth, variables: variables
+            arguments[0], environment: &environment,
+            operators: &operators, depth: depth, variables: variables
         ) {
             return .int(count)
         }
@@ -7681,17 +7842,14 @@ private func evaluateBuiltin(
             )
         }
         let predicate = try operatorArgument(
-            arguments[1], arity: 1, operators: operators, line: 0
+            arguments[1], arity: 1, operators: &operators, line: 0
         )
         var selected: [Value] = []
         for element in sequence {
-            var inner = environment
-            inner.set(element, forID: predicate.parameters[0].nameID)
-            var innerOperators = operators
-            innerOperators[predicate.nameID] = predicate
-            guard case .bool(let holds) = try evaluate(
-                predicate.expression, environment: inner,
-                operators: innerOperators, depth: depth + 1, variables: variables
+            guard case .bool(let holds) = try applyOperatorArgument(
+                predicate, arguments: [element],
+                environment: &environment, operators: &operators,
+                depth: depth + 1, variables: variables
             ) else {
                 throw TLAError.evaluation(
                     message: "SelectSeq predicate did not evaluate to Bool"
@@ -7708,17 +7866,17 @@ private func evaluateBuiltin(
             )
         }
         let comparison = try operatorArgument(
-            arguments[1], arity: 2, operators: operators, line: 0
+            arguments[1], arity: 2, operators: &operators, line: 0
         )
-        func precedes(_ left: Value, _ right: Value) throws(TLAError) -> Bool {
-            var inner = environment
-            inner.set(left, forID: comparison.parameters[0].nameID)
-            inner.set(right, forID: comparison.parameters[1].nameID)
-            var innerOperators = operators
-            innerOperators[comparison.nameID] = comparison
-            guard case .bool(let holds) = try evaluate(
-                comparison.expression, environment: inner,
-                operators: innerOperators, depth: depth + 1, variables: variables
+        func precedes(
+            _ left: Value, _ right: Value,
+            environment: inout Environment,
+            operators: inout OperatorTable
+        ) throws(TLAError) -> Bool {
+            guard case .bool(let holds) = try applyOperatorArgument(
+                comparison, arguments: [left, right],
+                environment: &environment, operators: &operators,
+                depth: depth + 1, variables: variables
             ) else {
                 throw TLAError.evaluation(
                     message: "SortSeq comparison did not evaluate to Bool"
@@ -7731,7 +7889,10 @@ private func evaluateBuiltin(
         var sorted: [Value] = []
         for element in sequence {
             var index = sorted.count
-            while index > 0, try precedes(element, sorted[index - 1]) {
+            while index > 0, try precedes(
+                element, sorted[index - 1],
+                environment: &environment, operators: &operators
+            ) {
                 index -= 1
             }
             sorted.insert(element, at: index)
@@ -7742,10 +7903,10 @@ private func evaluateBuiltin(
         // as one: ToString(1..3) is "1..3".
         if case .binary(.range, let low, let high) = arguments[0].kind,
            case .int(let lowValue) = try evaluate(
-               low, environment: environment, operators: operators,
+               low, environment: &environment, operators: &operators,
                depth: depth, variables: variables),
            case .int(let highValue) = try evaluate(
-               high, environment: environment, operators: operators,
+               high, environment: &environment, operators: &operators,
                depth: depth, variables: variables) {
             return .string("\(lowValue)..\(highValue)")
         }
@@ -7826,22 +7987,17 @@ private func evaluateBuiltin(
         }
         let key = try argument(0)
         let update = try operatorArgument(
-            arguments[1], arity: 2, operators: operators, line: 0)
+            arguments[1], arity: 2, operators: &operators, line: 0)
         let old: Value
         if let existing = plainRegisterValue(for: key) {
             old = existing
         } else {
             old = try argument(3)
         }
-        var inner = environment
-        inner.set(old, forID: update.parameters[0].nameID)
-        inner.set(try argument(2), forID: update.parameters[1].nameID)
-        var innerOperators = operators
-        innerOperators[update.name] = update
-        let stored = try evaluate(
-            update.expression, environment: inner,
-            operators: innerOperators, depth: depth + 1,
-            variables: variables)
+        let stored = try applyOperatorArgument(
+            update, arguments: [old, try argument(2)],
+            environment: &environment, operators: &operators,
+            depth: depth + 1, variables: variables)
         _ = try tlcSet(key, stored)
         return old
     case "TestRandomSetOfSubsets":
@@ -7853,7 +8009,7 @@ private func evaluateBuiltin(
         }
         let drawn = try evaluateBuiltin(
             name: "RandomSetOfSubsets", arguments: arguments,
-            environment: environment, operators: operators,
+            environment: &environment, operators: &operators,
             depth: depth, variables: variables)
         guard case .set(let subsets) = drawn else {
             throw TLAError.evaluation(
@@ -7881,8 +8037,8 @@ private func evaluateBuiltin(
         }
         do throws(TLAError) {
             _ = try evaluate(
-                arguments[1], environment: environment,
-                operators: operators, depth: depth, variables: variables
+                arguments[1], environment: &environment,
+                operators: &operators, depth: depth, variables: variables
             )
             return .bool(false)
         } catch {
@@ -7947,8 +8103,8 @@ private func evaluateBuiltin(
             )
         }
         return try evaluate(
-            definition.expression, environment: environment,
-            operators: operators, depth: depth + 1, variables: variables
+            definition.expression, environment: &environment,
+            operators: &operators, depth: depth + 1, variables: variables
         )
     case "ToTrace":
         let value = try argument(0)
@@ -8155,20 +8311,16 @@ private func evaluateBuiltin(
             throw TLAError.evaluation(message: "'BagOfAll' takes 2 arguments")
         }
         let mapping = try operatorArgument(
-            arguments[0], arity: 1, operators: operators, line: 0
+            arguments[0], arity: 1, operators: &operators, line: 0
         )
         let entries = try bagEntries(of: argument(1), operatorName: name)
         var totals: [(key: Value, count: Value)] = []
         var imageKind: String?
         for entry in entries {
-            var inner = environment
-            inner.set(entry.key, forID: mapping.parameters[0].nameID)
-            var innerOperators = operators
-            innerOperators[mapping.name] = mapping
-            let image = try evaluate(
-                mapping.expression, environment: inner,
-                operators: innerOperators, depth: depth + 1,
-                variables: variables
+            let image = try applyOperatorArgument(
+                mapping, arguments: [entry.key],
+                environment: &environment, operators: &operators,
+                depth: depth + 1, variables: variables
             )
             let kind = valueKind(image)
             if let imageKind, imageKind != kind {
@@ -8923,7 +9075,7 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
 /// equality) compares its elements pairwise in TLC, so a set of
 /// incomparable values fails there even though constructing it
 /// did not.
-func validateComparableElements(_ elements: [Value]) throws(TLAError) {
+func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) {
     // An overridden value (Nat, Any, Seq(S)) does not order
     // against other set elements: {Nat, {1}} cannot normalize.
     if elements.count > 1,

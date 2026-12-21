@@ -114,6 +114,26 @@ struct Environment: Equatable, Sendable {
         }
     }
 
+    /// Trail-based scoping (thirty-third slice): the
+    /// evaluator threads one environment by `inout` and
+    /// restores bindings on scope exit instead of copying
+    /// the environment per operator call / binder scope —
+    /// a copy retains every entry's value, and the first
+    /// write copy-on-writes the entry array. `savedValues`
+    /// snapshots the current bindings for `ids` (nil where
+    /// unbound); `restore` puts them back, removing names
+    /// that were unbound. Callers pair them with `defer` so
+    /// a throw restores too.
+    func savedValues(forIDs ids: [Int]) -> [(id: Int, value: Value?)] {
+        ids.map { (id: $0, value: value(forID: $0)) }
+    }
+
+    mutating func restore(_ saved: [(id: Int, value: Value?)]) {
+        for entry in saved {
+            set(entry.value, forID: entry.id)
+        }
+    }
+
     subscript(name: String) -> Value? {
         get { value(forID: NameInterner.id(for: name)) }
         set { set(newValue, forID: NameInterner.id(for: name)) }
@@ -136,31 +156,84 @@ extension Environment: ExpressibleByDictionaryLiteral {
 /// Operator arguments (`f(_)`) bind by name during a call, so
 /// the table is mutable; copying it for a call shares the
 /// dictionary buffer until a binding is added, as before.
+/// One operator, boxed so the evaluator's per-call lookup
+/// retains a single reference instead of copying the
+/// `AnalyzedOperator` (its strings, parameter array, and
+/// expression tree) out of the table. The value is
+/// immutable; a table copy shares boxes, and rebinding a
+/// name installs a fresh box, so copies never alias a
+/// mutation.
+final class OperatorBox: Sendable {
+    let value: AnalyzedOperator
+
+    init(_ value: AnalyzedOperator) {
+        self.value = value
+    }
+}
+
 struct OperatorTable: Sendable {
-    private var byID: [Int: AnalyzedOperator] = [:]
+    private var byID: [Int: OperatorBox] = [:]
 
     init() {}
 
     init(_ operators: [AnalyzedOperator]) {
         byID = Dictionary(uniqueKeysWithValues: operators.map {
-            (NameInterner.id(for: $0.name), $0)
+            (NameInterner.id(for: $0.name), OperatorBox($0))
         })
     }
 
     init(_ dictionary: [String: AnalyzedOperator]) {
         byID = Dictionary(uniqueKeysWithValues: dictionary.map {
-            (NameInterner.id(for: $0.key), $0.value)
+            (NameInterner.id(for: $0.key), OperatorBox($0.value))
         })
     }
 
+    /// Presence without copying the operator out of the table:
+    /// the identifier path asks this per read, and an
+    /// `AnalyzedOperator` copy retains its strings, parameter
+    /// array, and expression tree.
+    func contains(id: Int) -> Bool { byID.index(forKey: id) != nil }
+
+    func contains(name: String) -> Bool {
+        byID.index(forKey: NameInterner.id(for: name)) != nil
+    }
+
+    /// The boxed operator for `id`: one retain, no field
+    /// copies. The evaluator's call and identifier paths use
+    /// this; colder code reads through the subscript.
+    func box(id: Int) -> OperatorBox? { byID[id] }
+
+    func box(name: String) -> OperatorBox? {
+        byID[NameInterner.id(for: name)]
+    }
+
     subscript(id: Int) -> AnalyzedOperator? {
-        get { byID[id] }
-        set { byID[id] = newValue }
+        get { byID[id]?.value }
+        set { byID[id] = newValue.map(OperatorBox.init) }
+    }
+
+    /// Trail-based scoping, as on `Environment`: snapshot
+    /// the bindings for `ids`, restore them on scope exit.
+    func savedOperators(
+        forIDs ids: [Int]
+    ) -> [(id: Int, value: OperatorBox?)] {
+        ids.map { (id: $0, value: byID[$0]) }
+    }
+
+    mutating func restore(
+        _ saved: [(id: Int, value: OperatorBox?)]
+    ) {
+        for entry in saved {
+            byID[entry.id] = entry.value
+        }
     }
 
     subscript(name: String) -> AnalyzedOperator? {
-        get { byID[NameInterner.id(for: name)] }
-        set { byID[NameInterner.id(for: name)] = newValue }
+        get { byID[NameInterner.id(for: name)]?.value }
+        set {
+            byID[NameInterner.id(for: name)] =
+                newValue.map(OperatorBox.init)
+        }
     }
 }
 
