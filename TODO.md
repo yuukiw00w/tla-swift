@@ -1438,3 +1438,30 @@ then implement smallest-first:
       GitHub Pages. Neither has run on GitHub yet (repository
       does not exist; Pages needs enabling). Playground and bug
       showcase remain open
+
+## Thirty-seventh slice: corpus remainder
+
+- [x] Full corpus remeasured and the 37 remaining failures
+      reclassified: 17 are the predicate solver's logical
+      semantics where TLC fails on left-to-right evaluation
+      order (checker/init 5, next 8, unchanged 3, enabled 1),
+      re-examined and kept as a deliberate deviation; the other
+      20 fixed (Slice37Tests, 22 tests): primed expressions
+      reached lazily (ENABLED over a lambda body, definition
+      body `x'`, lazy argument read primed), CHOOSE ordering by
+      string/model-value intern order, lazy-function edges
+      (EXCEPT over infinite-domain constructor, DOMAIN forcing
+      reducible interval bodies only, record selection forcing
+      conversion, tuple binders with function values / plain
+      binders), incomparable Nat/STRING and typed model values,
+      smaller-set-first UNION membership, Any duplicates, Bags
+      overflow, RandomElement over a function set, harness
+      `-tool`, RECURSIVE operator-parameter rejection (SANY
+      flagged bug; the Slice19 Fold expectation corrected to
+      the rejection, not weakened)
+- [x] Corpus: full 3280 batch 3243->3263 (98.9%->99.5%),
+      20 gained and 0 regressed per-test; 900 batch
+      893->895 (99.2%->99.4%). Remaining 17 failures are exactly
+      the solver-order deviation; no parser/semantic gaps left
+      in the eligible corpus. README, website numbers (pinned
+      by Slice36Tests), and Conformance/README updated

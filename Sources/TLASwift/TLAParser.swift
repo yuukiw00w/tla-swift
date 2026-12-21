@@ -1318,11 +1318,15 @@ struct TLAParser {
                         key: Expr(.literal(.int(field)), line: line)
                     ), line: line)
                 } else {
+                    // Record selection r.a is not r["a"]: TLC's
+                    // OPCODE_rs converts through toFcnRcd, which
+                    // enumerates the domain, so a lazy function
+                    // over STRING fails there. The .member kind
+                    // carries that distinction to evaluation.
                     let field = try expectIdentifier().name
-                    expression = Expr(.tlaIndex(
-                        base: expression,
-                        key: Expr(.literal(.string(field)), line: line)
-                    ), line: line)
+                    expression = Expr(
+                        .member(base: expression, name: field),
+                        line: line)
                 }
                 continue
             }

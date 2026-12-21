@@ -27,7 +27,7 @@ tla-swift is a working port built slice by slice, test-first. The
 checker covers safety invariants, temporal properties with fairness,
 deadlock detection, refinement, and induction proving over the linear
 integer fragment. Against the tla-ts conformance corpus it matches the
-declared outcome on 893/900 tests in the regular batch and 3244 of the
+declared outcome on 895/900 tests in the regular batch and 3263 of the
 full eligible 3280 tests; see [Conformance](conformance.html) for the
 numbers and the recorded deviations. Everything outside the supported
 subset fails with an explicit error instead of being silently

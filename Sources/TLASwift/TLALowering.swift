@@ -281,6 +281,16 @@ private func checkTLAImpl(
     // Registers, Trace, and statistics start fresh for each run, as
     // in TLC; ASSUME evaluation during lowering may already set them.
     TLCRuntime.shared.reset()
+    // UniqueString intern order: module text first, then the
+    // .cfg and sibling modules, as TLC parses them.
+    TLCRuntime.shared.seedInternOrder(internOrderNames(in: source))
+    if let config {
+        TLCRuntime.shared.seedInternOrder(internOrderNames(in: config))
+    }
+    for moduleSource in modules.values.sorted() {
+        TLCRuntime.shared.seedInternOrder(
+            internOrderNames(in: moduleSource))
+    }
     // Init evaluation during lowering may already read
     // TLCGet("config") / -D properties.
     TLCRuntime.shared.defines = options.defines
@@ -526,15 +536,19 @@ struct TLALowering {
                     line: declaration.line
                 )
             }
-            // SANY checks only the last parameter against the
-            // RECURSIVE declaration's plain _ slots: an operator
-            // parameter there is an arity mismatch, earlier ones
-            // are accepted (corpus operator_parameter_*).
-            if let last = definition.parameters.last,
-               definition.operatorParameters[last] != nil {
+            // A RECURSIVE declaration has only plain _ slots, so
+            // an operator parameter anywhere in the definition is
+            // an arity mismatch. (SANY's Generator overwrites its
+            // paramsMatch flag per parameter and so accepts an
+            // operator parameter before a plain last one; that is
+            // a flagged SANY bug the corpus records a correct:
+            // rejection for, not reproduced here.)
+            if definition.parameters.contains(where: {
+                definition.operatorParameters[$0] != nil
+            }) {
                 throw semanticError(
                     "RECURSIVE declares '\(declaration.name)' but "
-                        + "its last parameter is an operator parameter",
+                        + "its definition takes an operator parameter",
                     line: declaration.line
                 )
             }
@@ -1735,6 +1749,197 @@ struct TLALowering {
         }
     }
 
+    /// Expands references to definitions whose body mentions a
+    /// prime, wherever they sit in an action conjunct: `V = 1`
+    /// with `V == x'` assigns x' (TLC's getPrimedVar sees the
+    /// prime in the body), and `F(x) = x + 1` with `F(a) == a'`
+    /// reads the next state through the lazy argument. Ordinary
+    /// helper references stay calls, as before.
+    func isKnownOutsideDomain(_ key: Expr, domain: Expr) -> Bool {
+        guard let keyValue = try? evaluate(
+            key, environment: Environment(constantValues),
+            operators: definitionOperators()),
+              let member = try? isMember(
+                keyValue, ofSetExpression: domain,
+                environment: Environment(constantValues),
+                operators: definitionOperators(), depth: 0)
+        else { return false }
+        return !member
+    }
+
+    func expandPrimedReferences(
+        _ expression: Expr, bound: Set<String> = [], depth: Int = 0
+    ) -> Expr {
+        guard depth < 100 else { return expression }
+        func expand(_ expr: Expr, bound: Set<String> = []) -> Expr {
+            expandPrimedReferences(
+                expr, bound: bound, depth: depth + 1)
+        }
+        switch expression.kind {
+        case .identifier(let name):
+            if !bound.contains(name),
+               let definition = definitions[name],
+               definition.parameters.isEmpty,
+               containsPrime(definition.body) {
+                return expand(definition.body)
+            }
+            return expression
+        case .functionCall(let name, let arguments):
+            let expandedArguments = arguments.map {
+                CallArgument(
+                    label: $0.label,
+                    value: expand($0.value, bound: bound))
+            }
+            if !bound.contains(name),
+               let definition = definitions[name],
+               definition.parameters.count == arguments.count,
+               definition.operatorParameters.isEmpty,
+               containsPrime(definition.body) {
+                let assignments = zip(
+                    definition.parameters,
+                    expandedArguments.map(\.value)
+                ).map { (name: $0.0, value: $0.1) }
+                return expand(substituting(
+                    definition.body, assignments: assignments))
+            }
+            return Expr(
+                .functionCall(name: name, arguments: expandedArguments),
+                line: expression.line)
+        case .tlaIndex(let base, let key):
+            if case .identifier(let name) = base.kind,
+               !bound.contains(name),
+               let definition = definitions[name],
+               case .functionConstructor(let binders, let body)
+                   = definition.body.kind,
+               binders.count == 1,
+               containsPrime(body),
+               // A key known to be outside the lambda domain
+               // stays unexpanded so the domain check downstream
+               // fails it, as in TLC's getFcnContext.
+               !isKnownOutsideDomain(key, domain: binders[0].domain) {
+                return expand(substituting(body, assignments: [
+                    (name: binders[0].name,
+                     value: expand(key, bound: bound)),
+                ]))
+            }
+            return Expr(
+                .tlaIndex(
+                    base: expand(base, bound: bound),
+                    key: expand(key, bound: bound)),
+                line: expression.line)
+        case .binary(let binaryOperator, let left, let right):
+            return Expr(
+                .binary(
+                    binaryOperator,
+                    expand(left, bound: bound),
+                    expand(right, bound: bound)),
+                line: expression.line)
+        case .unary(let unaryOperator, let inner):
+            return Expr(
+                .unary(unaryOperator, expand(inner, bound: bound)),
+                line: expression.line)
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            return Expr(
+                .conditional(
+                    condition: expand(condition, bound: bound),
+                    then: expand(thenExpr, bound: bound),
+                    else: expand(elseExpr, bound: bound)),
+                line: expression.line)
+        case .quantified(let isUniversal, let binders, let body):
+            let inner = bound.union(binders.flatMap(\.boundNames))
+            return Expr(
+                .quantified(
+                    isUniversal: isUniversal,
+                    binders: binders.map {
+                        TLABinder(
+                            name: $0.name,
+                            domain: expand($0.domain, bound: bound),
+                            tupleNames: $0.tupleNames)
+                    },
+                    body: expand(body, bound: inner)),
+                line: expression.line)
+        case .functionConstructor(let binders, let body):
+            let inner = bound.union(binders.flatMap(\.boundNames))
+            return Expr(
+                .functionConstructor(
+                    binders: binders.map {
+                        TLABinder(
+                            name: $0.name,
+                            domain: expand($0.domain, bound: bound),
+                            tupleNames: $0.tupleNames)
+                    },
+                    body: expand(body, bound: inner)),
+                line: expression.line)
+        case .setBuilder(let element, let binders, let predicate):
+            let inner = bound.union(binders.flatMap(\.boundNames))
+            return Expr(
+                .setBuilder(
+                    element: expand(element, bound: inner),
+                    binders: binders.map {
+                        TLABinder(
+                            name: $0.name,
+                            domain: expand($0.domain, bound: bound),
+                            tupleNames: $0.tupleNames)
+                    },
+                    predicate: predicate.map {
+                        expand($0, bound: inner)
+                    }),
+                line: expression.line)
+        case .choose(let binder, let body):
+            return Expr(
+                .choose(
+                    binder: TLABinder(
+                        name: binder.name,
+                        domain: expand(binder.domain, bound: bound),
+                        tupleNames: binder.tupleNames),
+                    body: expand(
+                        body,
+                        bound: bound.union(binder.boundNames))),
+                line: expression.line)
+        case .letIn(let bindings, let body):
+            let shadow = bound.union(bindings.map(\.name))
+            return Expr(
+                .letIn(
+                    bindings: bindings.map {
+                        TLALetBinding(
+                            name: $0.name,
+                            parameters: $0.parameters,
+                            value: expand(
+                                $0.value,
+                                bound: shadow.union($0.parameters)),
+                            operatorParameters: $0.operatorParameters)
+                    },
+                    body: expand(body, bound: shadow)),
+                line: expression.line)
+        case .except(let base, let updates):
+            return Expr(
+                .except(
+                    base: expand(base, bound: bound),
+                    updates: updates.map { update in
+                        TLAExceptUpdate(
+                            path: update.path.map { component in
+                                switch component {
+                                case .key(let key):
+                                    return .key(expand(
+                                        key, bound: bound))
+                                case .field:
+                                    return component
+                                }
+                            },
+                            value: expand(
+                                update.value,
+                                bound: bound.union(["@"])))
+                    }),
+                line: expression.line)
+        case .label(let name, let body):
+            return Expr(
+                .label(name: name, body: expand(body, bound: bound)),
+                line: expression.line)
+        default:
+            return expression
+        }
+    }
+
     func substitutingCalls(_ expression: Expr, bindings: [TLALetBinding]) -> Expr {
         if case .functionCall(let name, let arguments) = expression.kind,
            let binding = bindings.first(where: { $0.name == name }),
@@ -2483,8 +2688,8 @@ struct TLALowering {
     func processConjunct(
         _ conjunct: Expr, into builders: [PathBuilder]
     ) throws(TLAError) -> [PathBuilder] {
-        var expanded = substituting(
-            try expanded(conjunct), assignments: variableAliases())
+        var expanded = expandPrimedReferences(substituting(
+            try expanded(conjunct), assignments: variableAliases()))
         // F[2] where F is a function constructor whose body
         // assigns primed variables: applying it is the generator.
         if case .tlaIndex(let base, let key) = expanded.kind,

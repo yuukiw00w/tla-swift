@@ -4793,9 +4793,39 @@ private func evaluatePrimary(
         for element in elements {
             evaluated.append(try evaluate(element, environment: &environment, operators: &operators, depth: depth, variables: variables))
         }
+        // Normalizing {Any, Any} compares Any with itself and
+        // fails in TLC; canonicalisation here would silently
+        // deduplicate it away, so reject the duplicate up front.
+        if evaluated.filter({ $0 == .infiniteSet(.any) }).count > 1 {
+            throw TLAError.evaluation(
+                message: "Attempted to compare Any with itself")
+        }
         return .set(canonicalSetElements(evaluated))
     case .member(let base, let name):
+        // TLA+ record selection r.a converts the function
+        // through toFcnRcd, enumerating its domain: a lazy
+        // constructor over an infinite domain fails, where
+        // r["a"] would apply at the point.
+        if try forcesRecordConversion(
+            base, environment: &environment, operators: &operators,
+            depth: depth, variables: variables) {
+            return try evaluate(
+                Expr(
+                    .tlaIndex(
+                        base: base,
+                        key: Expr(.literal(.string(name)),
+                                  line: expression.line)),
+                    line: expression.line),
+                environment: &environment, operators: &operators,
+                depth: depth, variables: variables)
+        }
         let baseValue = try evaluate(base, environment: &environment, operators: &operators, depth: depth, variables: variables)
+        if case .dictionary(let entries) = baseValue,
+           let entry = entries.first(where: {
+               $0.key == .string(name)
+           }) {
+            return entry.value
+        }
         switch (name, baseValue) {
         case ("count", .array(let elements)), ("count", .set(let elements)):
             return .int(elements.count)
@@ -5301,6 +5331,17 @@ extension Expr.Kind {
         default: return false
         }
     }
+
+    /// Forms that apply at a point without enumerating a
+    /// domain: a constructor, a conditional or EXCEPT over
+    /// one, or a LET whose body is one.
+    var isLazyFunctionForm: Bool {
+        switch self {
+        case .functionConstructor, .conditional, .except, .letIn:
+            return true
+        default: return false
+        }
+    }
 }
 
 @inline(never)
@@ -5339,7 +5380,9 @@ private func evaluateExceptAndControl(
                 forIDs: binders.flatMap(\.boundNameIDs))
             defer { environment.restore(saved) }
             if binders.count == 1, let tupleNames = binders[0].tupleNames {
-                guard case .array(let components) = keyValue,
+                // A function over 1..n converts to the tuple, as
+                // in TLC's toTuple.
+                guard let components = sequenceElements(of: keyValue),
                       components.count == tupleNames.count else {
                     throw TLAError.evaluation(
                         message: "function applied to \(keyValue), "
@@ -5394,7 +5437,25 @@ private func evaluateExceptAndControl(
                     }
                 }
                 for (binder, component) in zip(binders, components) {
-                    environment.set(component, forID: binder.nameID)
+                    if let tupleNames = binder.tupleNames {
+                        // A tuple binder among plain binders
+                        // destructures its component (a function
+                        // over 1..n converts, as in toTuple).
+                        guard let parts = sequenceElements(
+                            of: component),
+                            parts.count == tupleNames.count else {
+                            throw TLAError.evaluation(
+                                message: "function applied to "
+                                    + "\(keyValue), outside its "
+                                    + "tuple domain")
+                        }
+                        for (id, part) in zip(
+                            binder.boundNameIDs, parts) {
+                            environment.set(part, forID: id)
+                        }
+                    } else {
+                        environment.set(component, forID: binder.nameID)
+                    }
                 }
             }
             return try evaluate(
@@ -5459,7 +5520,7 @@ private func evaluateExceptAndControl(
         case .letIn(let bindings, let body):
             if case .identifier(let boundName) = body.kind,
                let binding = bindings.first(where: { $0.name == boundName }),
-               case .functionConstructor = binding.value.kind {
+               binding.value.kind.isLazyFunctionForm {
                 // LET f == [x \in S |-> ...] IN f[k]: apply the
                 // constructor at k without enumerating S.
                 let others = bindings.filter { $0.name != boundName }
@@ -5520,8 +5581,7 @@ private func evaluateExceptAndControl(
         case .functionCall(_, let arguments):
             if let box = operators.box(id: base.nameID),
                box.value.parameters.count == arguments.count,
-               case .functionConstructor
-                   = box.value.expression.kind {
+               box.value.expression.kind.isLazyFunctionForm {
                 let substituted = substituting(
                     box.value.expression,
                     assignments: zip(
@@ -5543,7 +5603,7 @@ private func evaluateExceptAndControl(
                     == .modelValue("\u{1}lazyFunction"),
                let box = operators.box(id: base.nameID),
                box.value.parameters.isEmpty,
-               case .functionConstructor = box.value.expression.kind {
+               box.value.expression.kind.isLazyFunctionForm {
                 return try evaluate(
                     Expr(
                         .tlaIndex(base: box.value.expression, key: key),
@@ -5574,7 +5634,7 @@ private func evaluateExceptAndControl(
                     variables: variables),
                 context: "SUBSET operand")
             try validateComparableElements(base)
-            let elements = canonicalSetElements(base)
+            let elements = chooseOrdered(canonicalSetElements(base))
             let saved = environment.savedValues(forIDs: [binder.nameID])
             defer { environment.restore(saved) }
             func test(
@@ -5636,7 +5696,7 @@ private func evaluateExceptAndControl(
             let saved = environment.savedValues(
                 forIDs: binder.boundNameIDs)
             defer { environment.restore(saved) }
-            for element in canonicalSetElements(domain) {
+            for element in chooseOrdered(canonicalSetElements(domain)) {
                 // A function over 1..n equals the tuple, so it
                 // destructures too (TLC rejects it; that is a
                 // flagged TLC bug).
@@ -5665,7 +5725,8 @@ private func evaluateExceptAndControl(
                     + "(undefined in TLA+)")
         }
         let combinations = try binderCombinations(
-            [binder], environment: &environment, operators: &operators, depth: depth, variables: variables
+            [binder], environment: &environment, operators: &operators, depth: depth, variables: variables,
+            chooseOrder: true
         )
         let saved = environment.savedValues(forIDs: binder.boundNameIDs)
         defer { environment.restore(saved) }
@@ -5898,6 +5959,42 @@ func selectSubexpression(
     return found
 }
 
+/// Whether a function-constructor binder domain is reducible in
+/// TLC's sense: an interval, possibly through a definition. A
+/// product, SUBSET, or infinite domain keeps the constructor
+/// lazy under DOMAIN.
+private func isReducibleDomain(
+    _ domain: Expr, operators: OperatorTable, depth: Int = 0
+) -> Bool {
+    guard depth < 20 else { return false }
+    switch domain.kind {
+    case .binary(.range, _, _):
+        return true
+    case .literal(.set(let elements)):
+        // A folded interval or set enumeration. A folded
+        // product or SUBSET holds tuples/sets and stays lazy.
+        return elements.allSatisfy {
+            switch $0 {
+            case .array, .set, .dictionary, .infiniteSet:
+                return false
+            default:
+                return true
+            }
+        }
+    case .identifier:
+        guard let box = operators.box(id: domain.nameID),
+              box.value.parameters.isEmpty else { return false }
+        return isReducibleDomain(
+            box.value.expression, operators: operators,
+            depth: depth + 1)
+    case .label(_, let body):
+        return isReducibleDomain(
+            body, operators: operators, depth: depth + 1)
+    default:
+        return false
+    }
+}
+
 @inline(never)
 private func evaluateUnary(
     _ expression: borrowing Expr,
@@ -5917,9 +6014,24 @@ private func evaluateUnary(
         }
         if case .functionConstructor(let binders, _) = constructor.kind {
             if binders.count == 1, binders[0].tupleNames == nil {
-                return try evaluate(
+                let domain = try evaluate(
                     binders[0].domain, environment: &environment,
                     operators: &operators, depth: depth, variables: variables)
+                // A constructor over an interval domain is
+                // reducible in TLC: DOMAIN builds it, so the body
+                // runs (a div-by-zero there fails). A product or
+                // SUBSET domain is not reducible, and an infinite
+                // domain stays lazy; DOMAIN is the domain either
+                // way. Reducibility is the domain's shape, since
+                // a small interval evaluates to a plain set here.
+                if isReducibleDomain(
+                    binders[0].domain, operators: operators) {
+                    _ = try evaluate(
+                        constructor, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables)
+                }
+                return domain
             }
             var domains: [Value] = []
             for binder in binders {
@@ -5933,12 +6045,17 @@ private func evaluateUnary(
             }) {
                 return .infiniteSet(.product(domains))
             }
-            // A multi-bound constructor over finite domains is
-            // built eagerly in TLC, so DOMAIN still evaluates the
-            // body (a div-by-zero there fails).
-            _ = try evaluate(
-                constructor, environment: &environment,
-                operators: &operators, depth: depth, variables: variables)
+            // A multi-bound constructor is built eagerly in TLC
+            // when every bound is reducible, so DOMAIN still
+            // evaluates the body (a div-by-zero there fails).
+            if binders.allSatisfy({
+                isReducibleDomain($0.domain, operators: operators)
+            }) {
+                _ = try evaluate(
+                    constructor, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+            }
             var tuples: [[Value]] = [[]]
             for domain in domains {
                 let elements = try setElements(
@@ -6602,6 +6719,66 @@ func setElements(of value: Value, context: String) throws(TLAError) -> [Value] {
 /// evaluate to a finite set; `Nat` and friends fail here because
 /// they are not values the evaluator can enumerate.
 /// Owned-environment convenience for non-hot callers.
+/// TLC's normalized order with UniqueString intern ranks in
+/// place of alphabetical string/model-value order: CHOOSE
+/// witnesses are picked in this order, so the string that
+/// appears first in the module wins over the alphabetically
+/// first, and a runtime-made string sorts after every source
+/// string.
+func internAwareSortKey(_ value: Value) -> String {
+    func paddedRank(_ name: String) -> String {
+        let rank = String(TLCRuntime.shared.internRank(name))
+        return String(repeating: "0", count: max(0, 12 - rank.count))
+            + rank
+    }
+    switch value {
+    case .string(let string):
+        return "2" + paddedRank(string)
+    case .enumeration(_, let caseName):
+        return "3" + paddedRank(caseName)
+    case .modelValue(let name):
+        return "45" + paddedRank(name)
+    case .optional(let wrapped):
+        return wrapped.map { "4" + internAwareSortKey($0) } ?? "4"
+    case .set(let elements):
+        let size = String(elements.count)
+        let paddedSize = String(
+            repeating: "0", count: max(0, 10 - size.count)) + size
+        return "5" + paddedSize
+            + chooseOrdered(elements).map(internAwareSortKey)
+                .joined(separator: ",")
+    case .array(let elements):
+        let size = String(elements.count)
+        let paddedSize = String(
+            repeating: "0", count: max(0, 10 - size.count)) + size
+        return "6" + paddedSize
+            + elements.map(internAwareSortKey).joined(separator: ",")
+    case .dictionary(let entries):
+        let size = String(entries.count)
+        let paddedSize = String(
+            repeating: "0", count: max(0, 10 - size.count)) + size
+        let body = entries
+            .sorted {
+                internAwareSortKey($0.key) < internAwareSortKey($1.key)
+            }
+            .map {
+                internAwareSortKey($0.key) + ":"
+                    + internAwareSortKey($0.value)
+            }
+            .joined(separator: ",")
+        return "7" + paddedSize + body
+    default:
+        return setElementSortKey(value)
+    }
+}
+
+func chooseOrdered(_ elements: [Value]) -> [Value] {
+    elements
+        .map { (key: internAwareSortKey($0), value: $0) }
+        .sorted { $0.key < $1.key }
+        .map(\.value)
+}
+
 func binderCombinations(
     _ binders: [TLABinder],
     environment: Environment,
@@ -6621,7 +6798,8 @@ func binderCombinations(
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
-    variables: borrowing [String] = []
+    variables: borrowing [String] = [],
+    chooseOrder: Bool = false
 ) throws(TLAError) -> [[(id: Int, name: String, value: Value)]] {
     var combinations: [[(id: Int, name: String, value: Value)]] = [[]]
     for binder in binders {
@@ -6633,7 +6811,7 @@ func binderCombinations(
                     + "for binder '\(binder.name)'; bound it with a finite set"
             )
         }
-        let domain = try setElements(
+        let enumerated = try setElements(
             of: evaluate(
                 binder.domain, environment: &environment,
                 operators: &operators, depth: depth, variables: variables
@@ -6642,7 +6820,9 @@ func binderCombinations(
         )
         // Enumerating a binder domain normalizes it, as in TLC:
         // CHOOSE x \in {1, "a"} fails before any witness test.
-        try validateComparableElements(domain)
+        try validateComparableElements(enumerated)
+        let domain = chooseOrder
+            ? chooseOrdered(enumerated) : enumerated
         if let tupleNames = binder.tupleNames {
             var expanded: [[(id: Int, name: String, value: Value)]] = []
             for combination in combinations {
@@ -7630,6 +7810,158 @@ func cardinalityOfSetExpression(
     }
 }
 
+/// Whether a record-selection base is a lazy function form
+/// (constructor, EXCEPT over one, or an operator defined as
+/// one), throwing when converting it to a record would have to
+/// enumerate an infinite domain, as TLC's toFcnRcd does.
+func forcesRecordConversion(
+    _ base: Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Bool {
+    switch base.kind {
+    case .functionConstructor(let binders, _):
+        for binder in binders {
+            let domain = try evaluate(
+                binder.domain, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+            if case .infiniteSet = domain {
+                throw TLAError.evaluation(
+                    message: "Attempted to convert a function with "
+                        + "an infinite domain to a record")
+            }
+        }
+        return true
+    case .except(let exceptBase, _):
+        return try forcesRecordConversion(
+            exceptBase, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+    case .identifier:
+        if environment.value(forID: base.nameID) == nil,
+           let box = operators.box(id: base.nameID),
+           box.value.parameters.isEmpty {
+            return try forcesRecordConversion(
+                box.value.expression, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+        }
+        return false
+    default:
+        return false
+    }
+}
+
+/// The canonical first element of a finite set expression,
+/// constructed without enumerating the set when its shape
+/// allows: RandomElement([1..5 -> 1..100]) picks the constant
+/// smallest function in TLC's enumerator without materialising
+/// 100^5 functions. Nil means the set is empty.
+func firstElement(
+    ofSetExpression expression: Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Value? {
+    switch expression.kind {
+    case .functionSet(let domain, let codomain):
+        let domainValue = try evaluate(
+            domain, environment: &environment, operators: &operators,
+            depth: depth, variables: variables)
+        let domainElements = try setElements(
+            of: domainValue, context: "function-set domain")
+        if domainElements.isEmpty { return .dictionary([]) }
+        guard let first = try firstElement(
+            ofSetExpression: codomain, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        else { return nil }
+        return .dictionary(domainElements.map {
+            DictionaryEntry(key: $0, value: first)
+        })
+    case .recordSet(let fields):
+        var entries: [DictionaryEntry] = []
+        for field in fields {
+            guard let first = try firstElement(
+                ofSetExpression: field.domain,
+                environment: &environment, operators: &operators,
+                depth: depth, variables: variables)
+            else { return nil }
+            entries.append(DictionaryEntry(
+                key: .string(field.name), value: first))
+        }
+        return .dictionary(entries)
+    case .unary(.subset, _):
+        return .set([])
+    case .binary(.product, let left, let right):
+        guard let firstLeft = try firstElement(
+            ofSetExpression: left, environment: &environment,
+            operators: &operators, depth: depth, variables: variables),
+            let firstRight = try firstElement(
+                ofSetExpression: right, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+        else { return nil }
+        if case .array(let components) = firstLeft {
+            return .array(components + [firstRight])
+        }
+        return .array([firstLeft, firstRight])
+    case .binary(.union, let left, let right):
+        let firstLeft = try firstElement(
+            ofSetExpression: left, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        let firstRight = try firstElement(
+            ofSetExpression: right, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        switch (firstLeft, firstRight) {
+        case (nil, let right): return right
+        case (let left, nil): return left
+        case (let left?, let right?):
+            return setElementSortKey(left) <= setElementSortKey(right)
+                ? left : right
+        }
+    case .binary(.range, let low, let high):
+        let lowValue = try evaluate(
+            low, environment: &environment, operators: &operators,
+            depth: depth, variables: variables)
+        let highValue = try evaluate(
+            high, environment: &environment, operators: &operators,
+            depth: depth, variables: variables)
+        guard case .int(let lowInt) = lowValue,
+              case .int(let highInt) = highValue else {
+            throw TLAError.evaluation(
+                message: "interval bounds should be integers")
+        }
+        return lowInt <= highInt ? .int(lowInt) : nil
+    case .identifier:
+        if environment.value(forID: expression.nameID) == nil,
+           let analyzedOperator = operators[expression.nameID],
+           analyzedOperator.parameters.isEmpty {
+            return try firstElement(
+                ofSetExpression: analyzedOperator.expression,
+                environment: &environment, operators: &operators,
+                depth: depth, variables: variables)
+        }
+        fallthrough
+    default:
+        if isInfiniteSetExpression(
+            expression, environment: &environment,
+            operators: &operators) {
+            throw TLAError.evaluation(
+                message: "Cannot convert value: unsupported value "
+                    + "type (an infinite set) in RandomElement")
+        }
+        let value = try evaluate(
+            expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        let elements = try setElements(
+            of: value, context: "RandomElement set operand")
+        return canonicalSetElements(elements).first
+    }
+}
+
 /// Standard-module operators the TLA+ frontend recognises:
 /// Sequences (`Len`, `Head`, `Tail`, `Append`, `SubSeq`, `SelectSeq`
 /// is higher-order and unsupported), FiniteSets (`Cardinality`,
@@ -8427,8 +8759,14 @@ private func evaluateBuiltin(
             subsets.map { Value.set(canonicalSetElements($0)) }
         ))
     case "RandomElement":
-        let elements = try finiteSetArgument(0, name: name)
-        guard let first = canonicalSetElements(elements).first else {
+        guard arguments.count == 1 else {
+            throw TLAError.evaluation(
+                message: "'RandomElement' takes 1 argument")
+        }
+        guard let first = try firstElement(
+            ofSetExpression: arguments[0], environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        else {
             throw TLAError.evaluation(
                 message: "RandomElement of the empty set"
             )
@@ -8995,7 +9333,11 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
             try fail()
         }
         return
-    case (.modelValue, _), (_, .modelValue):
+    case (.modelValue(let name), _), (_, .modelValue(let name)):
+        // A typed model value rejects comparison with a
+        // non-model value (a record, a set, ...); an untyped
+        // one simply compares unequal.
+        if isTypedModelValue(name) { try fail() }
         return
     case (.dictionary(let leftEntries), .dictionary(let rightEntries)):
         guard leftEntries.count == rightEntries.count else { return }
@@ -9080,13 +9422,13 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
     // against other set elements: {Nat, {1}} cannot normalize.
     if elements.count > 1,
        elements.contains(where: { $0.isInfiniteSet }) {
-        // Nat, Int and STRING order among themselves ({Int, Nat}
-        // normalizes, Nat first); any other overridden value, or
-        // mixing with ordinary elements, does not.
+        // Nat and Int order among themselves ({Int, Nat}
+        // normalizes, Nat first); STRING does not order against
+        // either, and any other overridden value, or mixing with
+        // ordinary elements, does not normalize.
         let allNamed = elements.allSatisfy { element in
             element == .infiniteSet(.nat)
                 || element == .infiniteSet(.int)
-                || element == .infiniteSet(.string)
         }
         if !allNamed {
             throw TLAError.evaluation(

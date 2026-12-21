@@ -1220,6 +1220,49 @@ struct PredicateSolver {
                     definition.parameters, arguments.map(\.value)
                 ).map { (name: $0.0.name, value: $0.1) }
             )
+        case .tlaIndex(let base, let key):
+            // ENABLED F[1] with F == [i \in 1..2 |-> x' = i]:
+            // applying the lambda runs its body as an action.
+            // In Init the same shape is not a generator: the
+            // body reads the unassigned x and fails, as in TLC.
+            guard primed else { return expression }
+            var constructor = base
+            if case .identifier(let name) = base.kind,
+               !bound.contains(name),
+               let definition = operators[name],
+               definition.parameters.isEmpty {
+                constructor = definition.expression
+            }
+            guard case .functionConstructor(let binders, let body)
+                    = constructor.kind,
+                  binders.count == 1,
+                  binders[0].tupleNames == nil else {
+                return expression
+            }
+            // A key outside the lambda domain fails, as in
+            // TLC's getFcnContext; substitution alone would
+            // happily assign x' = 3 for F[3] over 1..2.
+            var checkEnvironment = environment
+            var checkOperators = operators
+            if let keyValue = try? evaluate(
+                key, environment: &checkEnvironment,
+                operators: &checkOperators, depth: depth,
+                variables: variables),
+               let member = try? isMember(
+                keyValue, ofSetExpression: binders[0].domain,
+                environment: &checkEnvironment,
+                operators: &checkOperators, depth: depth,
+                variables: variables),
+               !member {
+                throw TLAError.evaluation(
+                    message: "function applied outside its domain "
+                        + "at \(keyValue)")
+            }
+            let rewritten = rewriteTargets(
+                body, bound: bound.union([binders[0].name]))
+            return substituting(
+                rewritten,
+                assignments: [(name: binders[0].name, value: key)])
         case .letIn(let bindings, let body):
             var result = body
             for binding in bindings where binding.parameters.isEmpty

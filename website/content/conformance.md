@@ -8,11 +8,11 @@ TLC.
 
 | Batch | Match |
 |---|---|
-| 900 tests (expressions / standard / checker) | 893/900 (99.2%) |
-| Full eligible corpus, 3280 tests | 3244/3280 (98.9%) |
+| 900 tests (expressions / standard / checker) | 895/900 (99.4%) |
+| Full eligible corpus, 3280 tests | 3263/3280 (99.5%) |
 
-The remaining differences are mostly recorded, intentional
-deviations: the predicate solver uses logical semantics where TLC's
+The 17 remaining differences are all one recorded, intentional
+deviation: the predicate solver uses logical semantics where TLC's
 left-to-right evaluation order fails, and flagged TLC bugs are not
 reproduced. The ranked gaps and every deviation are recorded in
 `Conformance/README.md` in the repository, and the numbers on this

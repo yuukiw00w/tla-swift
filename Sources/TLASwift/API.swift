@@ -581,6 +581,7 @@ public func check(
         TLCRuntime.shared.runLock.lock()
         defer { TLCRuntime.shared.runLock.unlock() }
         TLCRuntime.shared.reset()
+        TLCRuntime.shared.seedInternOrder(internOrderNames(in: source))
         let model = try parseAndAnalyze(
             source: source, moduleName: moduleName, files: files,
             checkAbstract: true, maxStates: maxStates)

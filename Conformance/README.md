@@ -668,6 +668,45 @@ expressions/choose 4 (string/model-value intern order),
 expressions/functions 4 (lazy function edges).
 
 
+Thirty-seventh slice (corpus remainder). The full batch was
+remeasured at 3243/3280 before the slice (one below the recorded
+3244; the per-test diff below is against that measurement) and
+the remaining 37 failures reclassified: 17 are the predicate
+solver's logical semantics where TLC fails on left-to-right
+evaluation order (checker/init 5, checker/next 8,
+checker/unchanged 3, checker/enabled 1) — re-examined and kept
+as a deliberate deviation, since reproducing TLC's evaluation
+order would make correct specs fail on conjunct order. The other
+20 are fixed: primed expressions reached lazily (`ENABLED F[1]`
+over a lambda whose body assigns primed variables, a definition
+whose body is `x'`, a lazy argument read primed), CHOOSE ordering
+by string/model-value intern (first-appearance) order, lazy
+function edges (EXCEPT over an infinite-domain constructor,
+`DOMAIN` forcing a reducible interval-domain body but not a
+product/SUBSET one, record selection forcing conversion,
+tuple binders accepting function values and mixing with plain
+binders), and assorted semantics (incomparable `Nat`/`STRING` and
+typed model values, smaller-set-first UNION membership, `Any`
+duplicates, Bags difference overflow, `RandomElement` over a
+function set without enumerating it, the harness passing `-tool`
+like the original, and rejecting an operator parameter in a
+`RECURSIVE` definition wherever it sits — SANY checks only the
+last parameter, a flagged bug whose `correct:` record is a parse
+error).
+
+| Batch | Before | After |
+| --- | ---: | ---: |
+| 6000 (expressions) | 970/984 (98.6%) | 984/984 (100%) |
+| 6000 (standard) | 1260/1264 (99.7%) | 1264/1264 (100%) |
+| 6000 (checker) | 1013/1032 (98.2%) | 1015/1032 (98.4%) |
+| 6000 total (3280) | 3243/3280 (98.9%) | 3263/3280 (99.5%) |
+| 900 total | 893/900 (99.2%) | 895/900 (99.4%) |
+
+Per-test comparison on the full batch: 20 gained, 0 regressed.
+The 17 remaining failures are exactly the solver-order deviation
+above; there are no parser/semantic gaps left in the eligible
+corpus.
+
 ## Real TLC / SANY verification
 
 `verify_with_tlc.py` checks the generated TLA+ against the official

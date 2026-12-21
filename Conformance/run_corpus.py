@@ -23,6 +23,9 @@ its context.
 
 Deadlock checking is on, as in TLC by default, unless the test's
 config says CHECK_DEADLOCK FALSE or its args pass -deadlock.
+`-tool` is passed unless the test is flagged exit-only, matching
+the tla-ts harness (tool markup changes AssertError's message
+matching).
 
 Metadata `args:` are TLC CLI arguments passed through to the `tla`
 binary; `includes:` are sibling files copied beside the module
@@ -352,6 +355,11 @@ def run_one(binary, test, timeout, max_states):
             else:
                 shutil.copyfile(source_path, target_path)
         command = [binary, "--max-states", str(max_states)]
+        # The tla-ts harness runs TLC with -tool unless the test
+        # is flagged exit-only (AssertError tests, whose exact
+        # message match tool markup would break).
+        if "exit-only" not in flags:
+            command.append("-tool")
         if ("CHECK_DEADLOCK FALSE" not in config
                 and "-deadlock" not in test_args):
             command.append("-checkDeadlock")

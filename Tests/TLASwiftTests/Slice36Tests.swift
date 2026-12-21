@@ -65,7 +65,7 @@ private func sitePages() throws -> [String: String] {
 @Test func websiteConformanceNumbersMatchTheRecord() throws {
     let record = try read("Conformance/README.md")
     let page = try #require(try sitePages()["conformance.md"])
-    for number in ["893/900", "99.2%", "3244", "3280", "98.9%",
+    for number in ["895/900", "99.4%", "3263", "3280", "99.5%",
                    "282,251", "128,889", "44,044"] {
         #expect(record.contains(number), "Conformance/README.md lost \(number)")
         #expect(page.contains(number), "conformance page does not quote \(number)")

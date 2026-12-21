@@ -101,6 +101,17 @@ private func valueNodeCount(_ value: Value, cap: Int) -> Int {
     }
 }
 
+/// Folding a set value into a literal changes membership search
+/// to canonical order. That is only verdict-preserving when the
+/// elements pairwise compare: `1 \in UNION {1..2, {"a"}}` fails
+/// in TLC because the smaller member set is asked first and the
+/// probe does not compare with "a", while the folded set
+/// {1, 2, "a"} would find 1 first.
+private func foldPreservesMembership(_ value: Value) -> Bool {
+    guard case .set(let elements) = value else { return true }
+    return (try? validateComparableElements(elements)) != nil
+}
+
 private final class ModelRewriter {
     let model: AnalyzedModel
     let operatorsByName: OperatorTable
@@ -294,7 +305,8 @@ private final class ModelRewriter {
                         environment: Environment(model.constantValues),
                         operators: operatorsByName,
                         variables: variableNames),
-                        valueNodeCount(value, cap: 100_000) <= 100_000
+                        valueNodeCount(value, cap: 100_000) <= 100_000,
+                        foldPreservesMembership(value)
                     else {
                         dead.insert(analyzedOperator.name)
                         continue
@@ -691,7 +703,8 @@ private final class ModelRewriter {
             let value = try? evaluate(
                 expression, environment: Environment(model.constantValues),
                 operators: operatorsByName, variables: variableNames),
-            valueNodeCount(value, cap: 100_000) <= 100_000
+            valueNodeCount(value, cap: 100_000) <= 100_000,
+            foldPreservesMembership(value)
         else { return expression }
         return Expr(.literal(value), line: expression.line)
     }

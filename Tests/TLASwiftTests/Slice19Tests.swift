@@ -238,12 +238,20 @@ struct Slice19Tests {
     // MARK: Operator arguments and misc syntax
 
     @Test func builtinOperatorsAsArguments() throws {
-        try expectHolds(
-            "Test == Fold(\\cup, {}, {{1}, {2}}) = {1, 2}",
-            extra: "RECURSIVE Fold(_, _, _)\n"
-                + "Fold(op(_, _), acc, s) == IF s = {} THEN acc "
-                + "ELSE LET e == CHOOSE chosen \\in s : TRUE "
-                + "IN Fold(op, op(acc, e), s \\ {e})")
+        // A RECURSIVE declaration has only plain _ slots, so a
+        // recursive Fold taking an operator parameter is a
+        // semantic error. (SANY accepts it when the last
+        // parameter is plain — a flagged bug the corpus records
+        // a correct: rejection for; slice 37. This test pinned
+        // the buggy acceptance before.)
+        #expect(throws: TLAError.self) {
+            try expectHolds(
+                "Test == Fold(\\cup, {}, {{1}, {2}}) = {1, 2}",
+                extra: "RECURSIVE Fold(_, _, _)\n"
+                    + "Fold(op(_, _), acc, s) == IF s = {} THEN acc "
+                    + "ELSE LET e == CHOOSE chosen \\in s : TRUE "
+                    + "IN Fold(op, op(acc, e), s \\ {e})")
+        }
         try expectHolds(
             "Test == SortSeq(<<3, 1, 2>>, <) = <<1, 2, 3>>",
             extends: "Sequences, TLC")

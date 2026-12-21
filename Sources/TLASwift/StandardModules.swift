@@ -90,6 +90,33 @@ final class TLCRuntime: @unchecked Sendable {
     var toolMode = false
     /// `TLCSet("exit", TRUE)` was evaluated: stop with success.
     var exitRequested = false
+    /// UniqueString intern order: TLC orders strings (and model
+    /// values, by name) by when UniqueString first saw them —
+    /// source order for literals and names in the module, then
+    /// runtime-created strings after every source string. CHOOSE
+    /// witnesses follow this order. Seeded from the source text
+    /// at the start of a run; unseeded names rank on first use.
+    private var internRanks: [String: Int] = [:]
+    private var nextInternRank = 0
+
+    func seedInternOrder(_ names: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for name in names where internRanks[name] == nil {
+            internRanks[name] = nextInternRank
+            nextInternRank += 1
+        }
+    }
+
+    func internRank(_ name: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if let rank = internRanks[name] { return rank }
+        let rank = nextInternRank
+        internRanks[name] = rank
+        nextInternRank += 1
+        return rank
+    }
 
     func reset() {
         lock.lock()
@@ -132,6 +159,8 @@ final class TLCRuntime: @unchecked Sendable {
         coverage = false
         toolMode = false
         exitRequested = false
+        internRanks = [:]
+        nextInternRank = 0
     }
 
     /// `TLCGet("all")`: each register index mapped to a tuple
@@ -266,6 +295,89 @@ final class TLCRuntime: @unchecked Sendable {
             ),
         ])
     }
+}
+
+/// String literals and identifiers of a source text in first-
+/// appearance order, for UniqueString intern seeding. Comments
+/// are skipped (TLA+ `\*` and `(* *)`, Swift `//` and `/* */`);
+/// escapes in string literals are resolved the way both
+/// languages spell the common ones.
+func internOrderNames(in source: String) -> [String] {
+    let characters = Array(source)
+    var names: [String] = []
+    var seen: Set<String> = []
+    func record(_ name: String) {
+        if seen.insert(name).inserted { names.append(name) }
+    }
+    var index = 0
+    while index < characters.count {
+        let character = characters[index]
+        let next: Character? = index + 1 < characters.count
+            ? characters[index + 1] : nil
+        if character == "\\", next == "*" {
+            while index < characters.count, characters[index] != "\n" {
+                index += 1
+            }
+        } else if character == "/", next == "/" {
+            while index < characters.count, characters[index] != "\n" {
+                index += 1
+            }
+        } else if (character == "(" && next == "*")
+                    || (character == "/" && next == "*") {
+            let closer: Character = character == "(" ? ")" : "/"
+            var depth = 1
+            index += 2
+            while index < characters.count, depth > 0 {
+                if characters[index] == character,
+                   index + 1 < characters.count,
+                   characters[index + 1] == "*" {
+                    depth += 1
+                    index += 2
+                } else if characters[index] == "*",
+                          index + 1 < characters.count,
+                          characters[index + 1] == closer {
+                    depth -= 1
+                    index += 2
+                } else {
+                    index += 1
+                }
+            }
+        } else if character == "\"" {
+            index += 1
+            var literal = ""
+            while index < characters.count, characters[index] != "\"" {
+                if characters[index] == "\\",
+                   index + 1 < characters.count {
+                    let escaped = characters[index + 1]
+                    switch escaped {
+                    case "n": literal.append("\n")
+                    case "t": literal.append("\t")
+                    case "r": literal.append("\r")
+                    default: literal.append(escaped)
+                    }
+                    index += 2
+                } else {
+                    literal.append(characters[index])
+                    index += 1
+                }
+            }
+            index += 1
+            record(literal)
+        } else if character.isLetter || character == "_" {
+            var name = ""
+            while index < characters.count,
+                  characters[index].isLetter
+                    || characters[index].isNumber
+                    || characters[index] == "_" {
+                name.append(characters[index])
+                index += 1
+            }
+            record(name)
+        } else {
+            index += 1
+        }
+    }
+    return names
 }
 
 /// A state as a TLA+ record value, fields in variable order.
@@ -897,7 +1009,8 @@ func bagCombine(
                 // Checked 32-bit subtraction. TLC wraps here;
                 // that is a flagged TLC bug we do not reproduce.
                 let difference = totals[index].count - count
-                guard difference >= Int(Int32.min) else {
+                guard difference >= Int(Int32.min),
+                      difference <= Int(Int32.max) else {
                     throw TLAError.evaluation(
                         message: "Overflow when computing (-) of bags")
                 }

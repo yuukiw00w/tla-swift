@@ -616,9 +616,9 @@ counts in the regular test run; the full models are opt-in
 tla-ts's wider conformance corpus (not vendored; the harness in
 [Conformance/run_corpus.py](Conformance/run_corpus.py) takes an
 external checkout), a 900-test batch over expressions / standard /
-checker currently matches the declared outcome on 893 tests
-(99.2%, no skips), and the full eligible corpus of 3280 tests
-on 3244 (98.9%);
+checker currently matches the declared outcome on 895 tests
+(99.4%, no skips), and the full eligible corpus of 3280 tests
+on 3263 (99.5%);
 the ranked gaps are recorded in
 [Conformance/README.md](Conformance/README.md).
 
