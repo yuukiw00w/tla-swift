@@ -249,7 +249,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
     } catch {
         fail("cannot read \(proveFilePath): \(error.localizedDescription)")
     }
-    let proof: ProofResult
+    let attempt: ProofAttempt
     do {
         if proveFilePath.hasSuffix(".tla") {
             let siblingConfig =
@@ -262,14 +262,14 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 config = try String(
                     contentsOfFile: effectiveConfig, encoding: .utf8)
             }
-            proof = try proveTLA(
+            attempt = try proveTLAWithSuggestions(
                 source: proveSource, config: config,
                 invariants: proveInvariants.isEmpty
                     ? nil : proveInvariants,
                 lemmas: proveLemmas,
                 modules: siblingFiles(beside: proveFilePath))
         } else if proveFilePath.hasSuffix(".swift") {
-            proof = try prove(
+            attempt = try proveWithSuggestions(
                 source: proveSource,
                 moduleName: moduleName(
                     fromFileName:
@@ -291,7 +291,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             : state.map { "\($0.name) = \($0.value)" }
                 .joined(separator: ", ")
     }
-    switch proof {
+    switch attempt.result {
     case .proved(let invariants, let obligations):
         print("Prove: \(invariants.joined(separator: ", ")) proved "
             + "by induction (\(obligations) obligations: Init => Inv "
@@ -312,6 +312,16 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             print("  (the before state satisfies the invariant but "
                 + "need not be reachable; strengthen the induction "
                 + "hypothesis with --lemma, or fix the model)")
+            if !attempt.suggestedLemmas.isEmpty {
+                let flags = attempt.suggestedLemmas
+                    .map { "--lemma \($0)" }
+                    .joined(separator: " ")
+                print("  Strengthening candidate: \(flags) "
+                    + "(conjoining "
+                    + (attempt.suggestedLemmas.count == 1
+                        ? "it" : "them")
+                    + " proves the invariant; rerun with \(flags))")
+            }
         }
         exit(1)
     case .undecided(let reason, let obligation):

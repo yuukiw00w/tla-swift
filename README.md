@@ -186,16 +186,33 @@ By default the hypothesis is the conjunction of all invariants;
 it a checked invariant. Adding the strengthening fact as another
 invariant works too, since all invariants are conjoined.
 
+When a step refutes the induction, `prove` also searches the
+model's Bool computed properties (and unselected invariants)
+for a strengthening conjunction that proves — singles first,
+then pairs — and prints it as a ready-to-rerun
+`Strengthening candidate: --lemma NAME` line. The library
+shape is `proveWithSuggestions(...)` (and the TLA+/DSL
+variants), returning a `ProofAttempt` whose `suggestedLemmas`
+is non-empty only when the conjoined proof actually succeeds.
+
 The step search is exact for the linear integer fragment: each
 action path, parameter combination, and disjunctive branch of
 `Inv /\ guards /\ ~Inv'` becomes linear integer constraints
-(dictionary entries such as `balances[.alice]` are variables;
-Bool/enum variables are enumerated), decided by Fourier–Motzkin
+(dictionary entries such as `balances[.alice]` are variables,
+as are array lengths and set cardinalities — `queue.count`,
+`Len(queue)`, `Cardinality(active)` — with append/tail shifting
+them exactly and insert/remove bounding them; dictionary
+totals written as entry sums, quantified facts over finite
+domains such as `\A a \in DOMAIN balances`, and division or
+remainder by a constant are in the fragment, and a square
+gets a tangent-bundle lower bound; Bool/enum variables are
+enumerated), decided by Fourier–Motzkin
 elimination. A feasible branch yields a witness state that is
 verified by exact evaluation before it is reported, so a
 refutation is always a real step. Outside the fragment —
-nonlinear conjuncts the witness does not satisfy, relevant
-array/set/string variables, evaluation traps, branch explosions —
+nonlinear conjuncts the witness does not satisfy (a square's
+upper bound, say), relevant string variables, evaluation
+traps, branch explosions —
 the answer is `undecided` (exit 3) with a reason, never a guessed
 proof. Crash-freedom is not part of the obligation, and the
 checker's search pruning (`@constraint`, `@actionConstraint`,

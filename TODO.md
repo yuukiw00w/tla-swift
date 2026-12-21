@@ -1491,3 +1491,38 @@ then implement smallest-first:
       models, masked by the coarse slice-27 comparison. Fixed;
       Slice38Tests pins our verdicts for all 23 models in both
       modes
+
+## Thirty-ninth slice: wider prover fragment, strengthening suggestions
+
+- [x] Fragment widened, soundness unchanged (infeasibility of
+      the enlarged system is a proof; witnesses still verify
+      exactly): array length / set cardinality as nonnegative
+      abstract variables (`count`, `Len`, `Cardinality`,
+      `isEmpty`, `first != nil`), append/tail exact shifts,
+      insert/remove and union/intersect/difference cardinality
+      bounds, relational collection and dictionary equalities
+      read length- and entry-wise, dictionary totals as entry
+      sums, quantified facts over enumerable domains
+      (`\A a \in DOMAIN balances`), division/remainder by a
+      constant (flooring and truncating sign cases), and a
+      limited nonlinear reading (square tangent bundle proves
+      lower bounds; upper bounds and general products stay
+      undecided). Witnesses reconstruct arrays/sets of the
+      witnessed length/cardinality
+- [x] Strengthening suggestions: on a step refutation, Bool
+      computed properties and unselected invariants are tried
+      conjoined with the hypothesis (singles, then pairs,
+      candidates capped at twelve); only a conjunction that
+      actually proves is suggested. `proveWithSuggestions` /
+      `proveTLAWithSuggestions` / DSL variant return
+      `ProofAttempt`; the CLI prints a rerunnable
+      `Strengthening candidate: --lemma NAME` line
+- [x] Examples and tests (Slice39Tests, 12 tests, plus an
+      ExampleTests entry): queue length invariant refuted
+      alone with `totalBounded` suggested and proved with it
+      (`Examples/prove-queue.swift`), unguarded queue refuted
+      with a concrete 2 -> 3 queue, set cardinality and
+      dictionary-sum conservation proved, division proved,
+      square lower bound proved / upper bound undecided,
+      suggestion hit / pair / clean miss, quantified
+      dictionary invariant and TLA+ Len/Cardinality proved

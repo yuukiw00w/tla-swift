@@ -1690,7 +1690,28 @@ constraints: operator calls are inlined, assignments are
 substituted into `Inv'` (relational paths prime the variables
 and add assignment/UNCHANGED equalities), dictionary entries
 with literal keys are scalar variables, and Bool/enum variables
-are enumerated exactly. Fourier–Motzkin elimination decides
+are enumerated exactly. The fragment also carries abstract
+length/cardinality variables for arrays and sets (`queue.count`,
+`Len(queue)`, `Cardinality(active)`, `isEmpty`, `first != nil`):
+nonnegative, shifted exactly by append/tail, bounded between
+the old cardinality and one more or less by insert/remove and
+by the usual union/intersection/difference bounds, with
+relational collection equalities (`queue' = Append(queue, 1)`)
+and dictionary equalities (`balances' = [balances EXCEPT ...]`)
+read entry- and length-wise. Dictionary totals written as entry
+sums (a computed property the expansion inlines) and quantified
+facts over enumerable domains (`\A a \in DOMAIN balances`,
+enum `allCases`, set literals, constant ranges) enter the same
+way. Division and remainder by a constant go through fresh
+quotient/remainder variables with the operator's remainder
+range (flooring for `\div`, truncating sign cases for Swift
+`/`). Nonlinear terms are deliberately limited: a square gets
+its tangent bundle (`p >= 2a*x - a^2`, sound by `(x - a)^2 >= 0`),
+which proves lower bounds but never upper ones, and a product
+of two lengths is merely nonnegative; the rest stays undecided.
+Witnesses reconstruct arrays and sets of the witnessed
+length/cardinality (capped; beyond the cap exact verification
+fails and the branch is undecided). Fourier–Motzkin elimination decides
 the system; rational infeasibility is integer infeasibility,
 so an infeasible branch is proved. A feasible branch gives a
 witness by back-substitution, reported only after exact
@@ -1714,4 +1735,18 @@ refuting step might be pruned there). Exit codes: 0 proved,
 1 refuted, 3 undecided, 2 error. Examples:
 `bank-transfer-dict-guarded.swift` proves `noOverdraft`,
 `bank-transfer-accounts.swift` is refuted in one step, and
-`prove-strengthening.swift` needs `--lemma inSync`.
+`prove-strengthening.swift` needs `--lemma inSync`, and
+`prove-queue.swift` needs `--lemma totalBounded`.
+
+On a step refutation the prover searches for that strengthening
+itself: Bool computed properties and unselected invariants are
+tried conjoined with the hypothesis, singles first and then
+pairs (candidates capped at twelve), and a candidate is
+suggested only when the conjoined proof succeeds, initial
+obligation included. `proveWithSuggestions` /
+`proveTLAWithSuggestions` / the DSL variant return a
+`ProofAttempt` (`result` plus `suggestedLemmas`); the CLI
+prints the candidate as a rerunnable `--lemma` line. An
+initial-state refutation is never suggested around (no lemma
+repairs a false invariant), and a candidate that merely
+restates the invariant proves nothing new.

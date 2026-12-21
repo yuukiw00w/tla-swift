@@ -278,6 +278,21 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(result == .noViolationExhausted(exploredStates: 156))
 }
 
+@Test func proveQueueExampleSuggestsTheTotalLemma() throws {
+    let source = try exampleSource("prove-queue.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveQueue")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas == ["totalBounded"])
+    let strengthened = try prove(
+        source: source, moduleName: "ProveQueue",
+        lemmas: attempt.suggestedLemmas)
+    #expect(strengthened.isProved)
+}
+
 @Test func proveStrengtheningExampleNeedsTheLemma() throws {
     let source = try exampleSource("prove-strengthening.swift")
     let checked = try check(

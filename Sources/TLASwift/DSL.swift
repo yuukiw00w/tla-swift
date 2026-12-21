@@ -2022,3 +2022,24 @@ public func prove(
             invariants: invariants, lemmas: lemmas)
     }
 }
+
+/// `prove` for a DSL model, plus the strengthening search of
+/// `proveWithSuggestions`.
+public func proveWithSuggestions(
+    _ model: TLAModel,
+    moduleName: String,
+    invariants: [String]? = nil,
+    lemmas: [String] = [],
+    files: [String: String] = [:]
+) throws(TLAError) -> ProofAttempt {
+    try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        return try proveModelWithSuggestions(
+            model.analyzed(
+                moduleName: moduleName, files: files,
+                checkAbstract: false, maxStates: 100_000),
+            invariants: invariants, lemmas: lemmas)
+    }
+}

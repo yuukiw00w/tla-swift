@@ -11,7 +11,12 @@
 /// only show the invariant is not inductive and needs
 /// strengthening -- and a proof needs no state bound.
 ///
-/// The step search is exact for the linear integer fragment:
+/// The step search is exact for the linear integer fragment,
+/// widened with abstract length/cardinality variables for
+/// arrays and sets (append/tail shift them exactly, insert/
+/// remove bound them), dictionary-entry sums, division and
+/// remainder by a constant, and a tangent-bundle lower bound
+/// for squares (nonlinear upper bounds stay undecided):
 /// each action path, parameter combination, and disjunctive
 /// branch of `Inv /\ guards /\ ~Inv'` becomes a system of
 /// linear integer constraints, decided by Fourier-Motzkin
@@ -89,6 +94,21 @@ public enum ProofResult: Equatable, Sendable {
     }
 }
 
+/// A proof attempt plus, when the induction was refuted by a
+/// step, strengthening lemmas found by search: Bool computed
+/// properties (or unselected invariants) whose conjunction
+/// with the hypothesis proves. Empty when nothing was found
+/// or the attempt was not refuted by a step.
+public struct ProofAttempt: Equatable, Sendable {
+    public let result: ProofResult
+    public let suggestedLemmas: [String]
+
+    public init(result: ProofResult, suggestedLemmas: [String]) {
+        self.result = result
+        self.suggestedLemmas = suggestedLemmas
+    }
+}
+
 /// Proves the invariants of a Swift model by induction.
 ///
 /// By default every invariant is proved together: the
@@ -118,6 +138,32 @@ public func prove(
     }
 }
 
+/// `prove`, plus a search for strengthening lemmas when the
+/// induction is refuted by a step: each Bool computed
+/// property (and unselected invariant) is tried conjoined
+/// with the hypothesis, then pairs when no single candidate
+/// proves. A suggestion is only reported when the conjoined
+/// proof actually succeeds, lemma included in the initial
+/// obligation.
+public func proveWithSuggestions(
+    source: String,
+    moduleName: String,
+    invariants: [String]? = nil,
+    lemmas: [String] = [],
+    files: [String: String] = [:]
+) throws(TLAError) -> ProofAttempt {
+    try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        let model = try parseAndAnalyze(
+            source: source, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        return try proveModelWithSuggestions(
+            model, invariants: invariants, lemmas: lemmas)
+    }
+}
+
 /// Proves the invariants of a TLA+ module (its `.cfg`
 /// INVARIANTs, or the inferred ones without a `.cfg`) by
 /// induction, with the same result shape as `prove`.
@@ -143,6 +189,79 @@ public func proveTLA(
         return try proveModel(
             model, invariants: invariants, lemmas: lemmas)
     }
+}
+
+/// `proveTLA`, plus the strengthening search of
+/// `proveWithSuggestions`.
+public func proveTLAWithSuggestions(
+    source: String,
+    config: String? = nil,
+    invariants: [String]? = nil,
+    lemmas: [String] = [],
+    modules: [String: String] = [:]
+) throws(TLAError) -> ProofAttempt {
+    try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        let parsedConfig: TLAConfig?
+        if let config {
+            parsedConfig = try parseTLAConfig(source: config)
+        } else {
+            parsedConfig = nil
+        }
+        TLCRuntime.shared.reset()
+        let (_, model) = try lowerTLAModule(
+            source: source, config: parsedConfig, modules: modules)
+        return try proveModelWithSuggestions(
+            model, invariants: invariants, lemmas: lemmas)
+    }
+}
+
+/// Runs the proof, and on a step refutation searches Bool
+/// computed properties and unselected invariants for a
+/// strengthening conjunction that proves. Singles first,
+/// then pairs; the search is capped so a model with many
+/// computed properties stays responsive.
+func proveModelWithSuggestions(
+    _ model: AnalyzedModel,
+    invariants selected: [String]?,
+    lemmas: [String]
+) throws(TLAError) -> ProofAttempt {
+    let result = try proveModel(
+        model, invariants: selected, lemmas: lemmas)
+    guard case .refuted(let counterexample) = result,
+          case .step = counterexample.obligation
+    else {
+        return ProofAttempt(result: result, suggestedLemmas: [])
+    }
+    let alreadyUsed = Set(
+        (selected ?? model.invariants.map(\.name)) + lemmas)
+    let candidates = model.operators.filter { op in
+        op.parameters.isEmpty
+            && op.returnType == .bool
+            && (op.kind == .computed || op.kind == .invariant)
+            && !alreadyUsed.contains(op.name)
+    }.map(\.name)
+    let capped = Array(candidates.prefix(12))
+    func proves(_ extra: [String]) -> Bool {
+        (try? proveModel(
+            model, invariants: selected, lemmas: lemmas + extra))?
+            .isProved == true
+    }
+    for candidate in capped where proves([candidate]) {
+        return ProofAttempt(
+            result: result, suggestedLemmas: [candidate])
+    }
+    for first in capped.indices {
+        for second in capped.indices where second > first {
+            let pair = [capped[first], capped[second]]
+            if proves(pair) {
+                return ProofAttempt(
+                    result: result, suggestedLemmas: pair)
+            }
+        }
+    }
+    return ProofAttempt(result: result, suggestedLemmas: [])
 }
 
 // MARK: - Obligation driver
@@ -1211,10 +1330,43 @@ private func solveLinear(
 /// Where a proof variable lives in a concrete state, for
 /// witness reconstruction.
 private struct ProofVariable {
+    enum Kind {
+        /// An integer state variable or dictionary entry.
+        case integer
+        /// The length of an array variable (or of a dictionary
+        /// entry holding an array).
+        case length
+        /// The cardinality of a set variable (or entry).
+        case cardinality
+        /// A fresh variable defined only by side constraints
+        /// (a quotient, a square, an insert's cardinality):
+        /// nothing to reconstruct, exact evaluation decides.
+        case abstract
+    }
+
     let stateName: String
     /// The dictionary key, for an entry variable.
     let dictionaryKey: Value?
     let after: Bool
+    var kind: Kind = .integer
+}
+
+/// A linear form plus the side constraints that define its
+/// abstract variables, as alternatives (division's sign
+/// cases). Every alternative enlarges the constraint system
+/// only by facts that hold of the real value, so
+/// infeasibility stays a proof.
+private typealias LinearResult = (
+    form: LinearForm,
+    variables: [String: ProofVariable],
+    side: [[LinearConstraint]]
+)
+
+private func crossSide(
+    _ left: [[LinearConstraint]], _ right: [[LinearConstraint]]
+) -> [[LinearConstraint]]? {
+    guard left.count * right.count <= 64 else { return nil }
+    return left.flatMap { l in right.map { l + $0 } }
 }
 
 extension Prover {
@@ -1222,14 +1374,32 @@ extension Prover {
     /// its dictionary entries.
     func proofKey(
         stateName: String, dictionaryKey: Value? = nil,
-        after: Bool = false
+        after: Bool = false, kind: ProofVariable.Kind = .integer
     ) -> String {
         var key = stateName
         if let dictionaryKey {
             key += "\u{1}\(dictionaryKey)"
         }
+        switch kind {
+        case .integer: break
+        case .length: key += "\u{3}len"
+        case .cardinality: key += "\u{3}card"
+        case .abstract: key += "\u{3}abs"
+        }
         if after { key += "\u{2}" }
         return key
+    }
+
+    /// A fresh abstract variable defined by side constraints,
+    /// keyed structurally so the same subexpression in the
+    /// hypothesis and the guard shares one variable.
+    func freshVariable(
+        _ tag: String, _ expression: Expr, after: Bool
+    ) -> (key: String, variables: [String: ProofVariable]) {
+        let key = "\(tag)\u{3}\(expression.kind)\u{3}\(after)"
+        return (key, [key: ProofVariable(
+            stateName: "", dictionaryKey: nil, after: after,
+            kind: .abstract)])
     }
 
     func isIntegerVariable(_ name: String) -> Bool {
@@ -1258,18 +1428,32 @@ extension Prover {
         return false
     }
 
+    /// Combines two linear results under `sign`, crossing
+    /// their side alternatives.
+    func combined(
+        _ left: LinearResult, _ right: LinearResult, sign: Int
+    ) -> LinearResult? {
+        guard let form = left.form.adding(right.form, sign: sign),
+              let side = crossSide(left.side, right.side)
+        else { return nil }
+        return (
+            form,
+            left.variables.merging(right.variables) { first, _ in first },
+            side)
+    }
+
     /// The linear form of an expression, when it is in the
     /// fragment. `after` reads primed (after-state) variables.
     func linearForm(
         _ expression: Expr, after: Bool = false
-    ) -> (form: LinearForm, variables: [String: ProofVariable])? {
+    ) -> LinearResult? {
         switch expression.kind {
         case .literal(.int(let value)):
-            return (LinearForm(constant: value), [:])
+            return (LinearForm(constant: value), [:], [[]])
         case .identifier(let name):
             if let constant = model.constantValues[name],
                case .int(let value) = constant {
-                return (LinearForm(constant: value), [:])
+                return (LinearForm(constant: value), [:], [[]])
             }
             guard variableIndexByName[name] != nil,
                   isIntegerVariable(name)
@@ -1278,32 +1462,23 @@ extension Prover {
             return (
                 LinearForm(coefficients: [key: 1]),
                 [key: ProofVariable(
-                    stateName: name, dictionaryKey: nil, after: after)]
-            )
+                    stateName: name, dictionaryKey: nil, after: after)],
+                [[]])
         case .unary(.negate, let inner):
             guard let inner = linearForm(inner, after: after),
                   let scaled = inner.form.scaled(by: -1)
             else { return nil }
-            return (scaled, inner.variables)
-        case .binary(.add, let left, let right),
-             .binary(.subtract, let left, let right):
-            let sign: Int
-            if case .binary(.add, _, _) = expression.kind {
-                sign = 1
-            } else {
-                sign = -1
-            }
+            return (scaled, inner.variables, inner.side)
+        case .binary(.add, let left, let right):
             guard let leftForm = linearForm(left, after: after),
-                  let rightForm = linearForm(right, after: after),
-                  let sum = leftForm.form.adding(
-                      rightForm.form, sign: sign)
+                  let rightForm = linearForm(right, after: after)
             else { return nil }
-            return (
-                sum,
-                leftForm.variables.merging(rightForm.variables) {
-                    first, _ in first
-                }
-            )
+            return combined(leftForm, rightForm, sign: 1)
+        case .binary(.subtract, let left, let right):
+            guard let leftForm = linearForm(left, after: after),
+                  let rightForm = linearForm(right, after: after)
+            else { return nil }
+            return combined(leftForm, rightForm, sign: -1)
         case .binary(.multiply, let left, let right):
             guard let leftForm = linearForm(left, after: after),
                   let rightForm = linearForm(right, after: after)
@@ -1312,15 +1487,39 @@ extension Prover {
                 guard let scaled = rightForm.form.scaled(
                     by: leftForm.form.constant)
                 else { return nil }
-                return (scaled, rightForm.variables)
+                return (scaled, rightForm.variables, rightForm.side)
             }
             if rightForm.form.isConstant {
                 guard let scaled = leftForm.form.scaled(
                     by: rightForm.form.constant)
                 else { return nil }
-                return (scaled, leftForm.variables)
+                return (scaled, leftForm.variables, leftForm.side)
             }
-            return nil
+            return nonlinearProduct(
+                expression, leftForm, rightForm, after: after)
+        case .binary(.power, let base, let exponent):
+            guard let exponentForm = linearForm(exponent, after: after),
+                  exponentForm.form.isConstant
+            else { return nil }
+            switch exponentForm.form.constant {
+            case 0:
+                return (LinearForm(constant: 1), [:], [[]])
+            case 1:
+                return linearForm(base, after: after)
+            case 2:
+                guard let baseForm = linearForm(base, after: after)
+                else { return nil }
+                return nonlinearProduct(
+                    expression, baseForm, baseForm, after: after)
+            default:
+                return nil
+            }
+        case .binary(.divide, let left, let right),
+             .binary(.remainder, let left, let right),
+             .binary(.tlaDivide, let left, let right),
+             .binary(.tlaRemainder, let left, let right):
+            return divisionForm(expression, left: left, right: right,
+                                after: after)
         case .prime(let inner):
             return linearForm(inner, after: true)
         case .label(_, let body):
@@ -1328,6 +1527,508 @@ extension Prover {
         case .index(let base, let key), .tlaIndex(let base, let key):
             return dictionaryEntryForm(
                 base: base, key: key, after: after)
+        case .member(let base, "count"):
+            return lengthForm(base, after: after)
+        case .functionCall(let name, let arguments)
+            where (name == "Len" || name == "Cardinality")
+                && arguments.count == 1:
+            return lengthForm(arguments[0].value, after: after)
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            // A conditional whose branches agree linearly is
+            // that form, whichever way the condition goes.
+            guard let thenForm = linearForm(thenExpr, after: after),
+                  let elseForm = linearForm(elseExpr, after: after),
+                  thenForm.form.coefficients
+                      == elseForm.form.coefficients,
+                  thenForm.form.constant == elseForm.form.constant,
+                  let side = crossSide(thenForm.side, elseForm.side)
+            else { return nil }
+            _ = condition
+            return (
+                thenForm.form,
+                thenForm.variables.merging(elseForm.variables) {
+                    first, _ in first
+                },
+                side)
+        default:
+            return nil
+        }
+    }
+
+    /// Division and remainder by a nonzero constant, through
+    /// fresh quotient/remainder variables with
+    /// `x = d*q + r` and the remainder range of the operator:
+    /// flooring for `\div` / `%`, truncating (sign cases) for
+    /// Swift's `/` / `%`.
+    func divisionForm(
+        _ expression: Expr, left: Expr, right: Expr, after: Bool
+    ) -> LinearResult? {
+        guard let dividend = linearForm(left, after: after),
+              let divisor = linearForm(right, after: after),
+              divisor.form.isConstant, divisor.form.constant != 0
+        else { return nil }
+        let d = divisor.form.constant
+        let (quotientKey, quotientVariables) = freshVariable(
+            "quotient", expression, after: after)
+        let (remainderKey, remainderVariables) = freshVariable(
+            "remainder", expression, after: after)
+        // x - d*q - r = 0, as two inequalities.
+        var equation = dividend.form.coefficients
+        equation[quotientKey] = -d
+        equation[remainderKey] = -1
+        let equationConstraints = [
+            LinearConstraint(
+                coefficients: equation, rhs: -dividend.form.constant),
+            LinearConstraint(
+                coefficients: equation.mapValues { -$0 },
+                rhs: dividend.form.constant),
+        ]
+        func remainderRange(_ low: Int, _ high: Int)
+            -> [LinearConstraint] {
+            [
+                LinearConstraint(
+                    coefficients: [remainderKey: 1], rhs: high),
+                LinearConstraint(
+                    coefficients: [remainderKey: -1], rhs: -low),
+            ]
+        }
+        let magnitude = abs(d)
+        let ranges: [[LinearConstraint]]
+        switch expression.kind {
+        case .binary(.tlaDivide, _, _), .binary(.tlaRemainder, _, _):
+            ranges = [d > 0
+                ? remainderRange(0, d - 1)
+                : remainderRange(d + 1, 0)]
+        default:
+            // Truncating: the remainder takes the dividend's
+            // sign (or is zero).
+            let nonnegative = LinearConstraint(
+                coefficients: dividend.form.coefficients
+                    .mapValues { -$0 },
+                rhs: dividend.form.constant)
+            let negative = LinearConstraint(
+                coefficients: dividend.form.coefficients,
+                rhs: -1 - dividend.form.constant)
+            ranges = [
+                [nonnegative] + remainderRange(0, magnitude - 1),
+                [negative] + remainderRange(-(magnitude - 1), 0),
+            ]
+        }
+        guard let side = crossSide(
+            dividend.side,
+            ranges.map { equationConstraints + $0 })
+        else { return nil }
+        let variables = dividend.variables
+            .merging(quotientVariables) { first, _ in first }
+            .merging(remainderVariables) { first, _ in first }
+        let isRemainder: Bool
+        switch expression.kind {
+        case .binary(.remainder, _, _),
+             .binary(.tlaRemainder, _, _):
+            isRemainder = true
+        default:
+            isRemainder = false
+        }
+        return (
+            LinearForm(coefficients: [
+                isRemainder ? remainderKey : quotientKey: 1]),
+            variables, side)
+    }
+
+    /// The limited nonlinear fragment: a square gets its
+    /// tangent bundle (`p >= 2a*x - a^2` for small integers
+    /// and half-integers `a`, all sound by `(x - a)^2 >= 0`),
+    /// which proves lower bounds but never upper ones; a
+    /// product of two length/cardinality variables is merely
+    /// nonnegative. Everything else stays outside.
+    func nonlinearProduct(
+        _ expression: Expr,
+        _ left: LinearResult, _ right: LinearResult,
+        after: Bool
+    ) -> LinearResult? {
+        let (productKey, productVariables) = freshVariable(
+            "product", expression, after: after)
+        var tangents: [LinearConstraint] = [
+            LinearConstraint(coefficients: [productKey: -1], rhs: 0)
+        ]
+        if left.form.coefficients == right.form.coefficients,
+           left.form.constant == right.form.constant {
+            // -p + 2a*coeffs <= a^2 - 2a*constant
+            for a in -3...3 where a != 0 {
+                var coefficients = left.form.coefficients
+                    .mapValues { 2 * a * $0 }
+                coefficients[productKey] = -1
+                tangents.append(LinearConstraint(
+                    coefficients: coefficients,
+                    rhs: a * a - 2 * a * left.form.constant))
+            }
+            // -4p + 4m*coeffs <= m^2 - 4m*constant, m odd.
+            for m in [-5, -3, -1, 1, 3, 5] {
+                var coefficients = left.form.coefficients
+                    .mapValues { 4 * m * $0 }
+                coefficients[productKey] = -4
+                tangents.append(LinearConstraint(
+                    coefficients: coefficients,
+                    rhs: m * m - 4 * m * left.form.constant))
+            }
+        } else {
+            func isNonnegativeAbstract(_ result: LinearResult) -> Bool {
+                guard result.form.constant == 0,
+                      result.form.coefficients.count == 1,
+                      let (key, coefficient) = result.form
+                          .coefficients.first,
+                      coefficient == 1,
+                      let variable = result.variables[key]
+                else { return false }
+                return variable.kind == .length
+                    || variable.kind == .cardinality
+            }
+            guard isNonnegativeAbstract(left),
+                  isNonnegativeAbstract(right)
+            else { return nil }
+        }
+        guard let crossed = crossSide(left.side, right.side),
+              let side = crossSide(crossed, [tangents])
+        else { return nil }
+        return (
+            LinearForm(coefficients: [productKey: 1]),
+            left.variables
+                .merging(right.variables) { first, _ in first }
+                .merging(productVariables) { first, _ in first },
+            side)
+    }
+
+    /// The length/cardinality of a collection expression as a
+    /// linear form. A state variable's length is a
+    /// nonnegative abstract variable; append and tail shift
+    /// it exactly (tail of an empty sequence traps, and the
+    /// hypothetical length -1 only enlarges the system);
+    /// insert and remove bound the new cardinality between
+    /// the old and one more or less, since membership is not
+    /// linear. Union/intersection/difference get their
+    /// cardinality bounds the same way.
+    func lengthForm(
+        _ expression: Expr, after: Bool
+    ) -> LinearResult? {
+        switch expression.kind {
+        case .identifier(let name):
+            if let constant = model.constantValues[name] {
+                switch constant {
+                case .array(let elements):
+                    return (
+                        LinearForm(constant: elements.count), [:], [[]])
+                case .set(let elements):
+                    return (
+                        LinearForm(constant: elements.count), [:], [[]])
+                case .dictionary(let entries):
+                    return (
+                        LinearForm(constant: entries.count), [:], [[]])
+                default:
+                    return nil
+                }
+            }
+            guard variableIndexByName[name] != nil else { return nil }
+            let kind: ProofVariable.Kind
+            var upperBound: Int?
+            switch model.variableTypes[name] {
+            case .array:
+                kind = .length
+            case .set(let element):
+                kind = .cardinality
+                switch element {
+                case .bool, .enumeration, .optional(.bool),
+                     .optional(.enumeration):
+                    upperBound = element.domain.count
+                default:
+                    break
+                }
+            case .dictionary(_, _, let keys):
+                return (LinearForm(constant: keys.count), [:], [[]])
+            case .int:
+                // The TLA+ frontend types every variable Int as
+                // a placeholder; the initial value says what
+                // collection it really holds. A Swift Int
+                // variable never reaches here (`.count` on it
+                // is rejected in analysis), so the fallback
+                // length is a hypothetical enlargement only.
+                if let index = variableIndexByName[name],
+                   index < model.initialValues.count {
+                    switch model.initialValues[index] {
+                    case .set:
+                        kind = .cardinality
+                    case .dictionary(let entries):
+                        return (
+                            LinearForm(constant: entries.count),
+                            [:], [[]])
+                    default:
+                        kind = .length
+                    }
+                } else {
+                    kind = .length
+                }
+            case nil:
+                // An untyped TLA+ variable read through Len /
+                // Cardinality: the length is still a
+                // nonnegative integer when it evaluates.
+                kind = .length
+            default:
+                return nil
+            }
+            let key = proofKey(stateName: name, after: after, kind: kind)
+            var side = [LinearConstraint(
+                coefficients: [key: -1], rhs: 0)]
+            if let upperBound {
+                side.append(LinearConstraint(
+                    coefficients: [key: 1], rhs: upperBound))
+            }
+            return (
+                LinearForm(coefficients: [key: 1]),
+                [key: ProofVariable(
+                    stateName: name, dictionaryKey: nil,
+                    after: after, kind: kind)],
+                [side])
+        case .prime(let inner):
+            return lengthForm(inner, after: true)
+        case .label(_, let body):
+            return lengthForm(body, after: after)
+        case .member(let base, "count"):
+            return lengthForm(base, after: after)
+        case .arrayLiteral(let elements):
+            return (LinearForm(constant: elements.count), [:], [[]])
+        case .setLiteral(let elements):
+            // Exact when every element is a distinct literal;
+            // otherwise bounded between the distinct literals
+            // and the element count (`{u}` is exactly one).
+            var seen: [Value] = []
+            var allLiteral = true
+            for element in elements {
+                if case .literal(let value) = element.kind {
+                    if !seen.contains(value) { seen.append(value) }
+                } else {
+                    allLiteral = false
+                }
+            }
+            if allLiteral {
+                return (LinearForm(constant: seen.count), [:], [[]])
+            }
+            if elements.count == 1 {
+                return (LinearForm(constant: 1), [:], [[]])
+            }
+            let (freshKey, freshVariables) = freshVariable(
+                "setLiteralCardinality", expression, after: after)
+            return (
+                LinearForm(coefficients: [freshKey: 1]),
+                freshVariables,
+                [[
+                    LinearConstraint(
+                        coefficients: [freshKey: 1],
+                        rhs: elements.count),
+                    LinearConstraint(
+                        coefficients: [freshKey: -1],
+                        rhs: -seen.count),
+                ]])
+        case .dictionaryLiteral(let entries):
+            var seen: [Value] = []
+            for entry in entries {
+                guard case .literal(let key) = entry.key.kind,
+                      !seen.contains(key)
+                else { return nil }
+                seen.append(key)
+            }
+            return (LinearForm(constant: seen.count), [:], [[]])
+        case .functionCall("Append", let arguments)
+            where arguments.count == 2:
+            guard let baseForm = lengthForm(
+                arguments[0].value, after: after)
+            else { return nil }
+            var form = baseForm.form
+            form.constant += 1
+            return (form, baseForm.variables, baseForm.side)
+        case .functionCall("Tail", let arguments)
+            where arguments.count == 1:
+            guard let baseForm = lengthForm(
+                arguments[0].value, after: after)
+            else { return nil }
+            var form = baseForm.form
+            form.constant -= 1
+            return (form, baseForm.variables, baseForm.side)
+        case .append(let base, _):
+            guard let baseForm = lengthForm(base, after: after)
+            else { return nil }
+            var form = baseForm.form
+            form.constant += 1
+            return (form, baseForm.variables, baseForm.side)
+        case .tail(let base):
+            guard let baseForm = lengthForm(base, after: after)
+            else { return nil }
+            var form = baseForm.form
+            form.constant -= 1
+            return (form, baseForm.variables, baseForm.side)
+        case .setInsert(let base, _), .setRemove(let base, _):
+            guard let baseForm = lengthForm(base, after: after)
+            else { return nil }
+            let isInsert: Bool
+            if case .setInsert = expression.kind {
+                isInsert = true
+            } else {
+                isInsert = false
+            }
+            let (freshKey, freshVariables) = freshVariable(
+                isInsert ? "insertCardinality" : "removeCardinality",
+                expression, after: after)
+            // old <= new <= old + 1 (insert), or
+            // old - 1 <= new <= old (remove); new >= 0.
+            var rise = baseForm.form.coefficients.mapValues { -$0 }
+            rise[freshKey] = 1
+            var fall = baseForm.form.coefficients
+            fall[freshKey] = -1
+            let bounds = [
+                LinearConstraint(
+                    coefficients: rise,
+                    rhs: (isInsert ? 1 : 0) + baseForm.form.constant),
+                LinearConstraint(
+                    coefficients: fall,
+                    rhs: (isInsert ? 0 : 1) - baseForm.form.constant),
+                LinearConstraint(
+                    coefficients: [freshKey: -1], rhs: 0),
+            ]
+            guard let side = crossSide(baseForm.side, [bounds])
+            else { return nil }
+            return (
+                LinearForm(coefficients: [freshKey: 1]),
+                baseForm.variables.merging(freshVariables) {
+                    first, _ in first
+                },
+                side)
+        case .dictionaryUpdate(let base, _, _),
+             .arrayUpdate(let base, _, _),
+             .except(let base, _):
+            return lengthForm(base, after: after)
+        case .binary(.concat, let left, let right):
+            guard let leftForm = lengthForm(left, after: after),
+                  let rightForm = lengthForm(right, after: after)
+            else { return nil }
+            return combined(leftForm, rightForm, sign: 1)
+        case .binary(.union, let left, let right),
+             .binary(.intersect, let left, let right),
+             .binary(.setMinus, let left, let right):
+            guard let leftForm = lengthForm(left, after: after),
+                  let rightForm = lengthForm(right, after: after)
+            else { return nil }
+            let (freshKey, freshVariables) = freshVariable(
+                "setCardinality", expression, after: after)
+            // Bounds in terms of the operand cardinalities:
+            // union max(a,b) <= f <= a+b; intersect
+            // 0 <= f <= min(a,b); difference a-b <= f <= a.
+            func bound(
+                _ form: LinearForm, freshCoefficient: Int,
+                adjustment: Int
+            ) -> LinearConstraint {
+                var coefficients = form.coefficients
+                coefficients[freshKey] = freshCoefficient
+                return LinearConstraint(
+                    coefficients: coefficients,
+                    rhs: adjustment - form.constant)
+            }
+            let bounds: [LinearConstraint]
+            switch expression.kind {
+            case .binary(.union, _, _):
+                guard let sum = combined(leftForm, rightForm, sign: 1)
+                else { return nil }
+                bounds = [
+                    bound(leftForm.form, freshCoefficient: -1,
+                          adjustment: 0),
+                    bound(rightForm.form, freshCoefficient: -1,
+                          adjustment: 0),
+                    bound(sum.form, freshCoefficient: 1, adjustment: 0),
+                ]
+            case .binary(.intersect, _, _):
+                bounds = [
+                    LinearConstraint(
+                        coefficients: [freshKey: -1], rhs: 0),
+                    bound(leftForm.form, freshCoefficient: 1,
+                          adjustment: 0),
+                    bound(rightForm.form, freshCoefficient: 1,
+                          adjustment: 0),
+                ]
+            default:
+                guard let difference = combined(
+                    leftForm, rightForm, sign: -1)
+                else { return nil }
+                bounds = [
+                    bound(difference.form, freshCoefficient: -1,
+                          adjustment: 0),
+                    bound(leftForm.form, freshCoefficient: 1,
+                          adjustment: 0),
+                    LinearConstraint(
+                        coefficients: [freshKey: -1], rhs: 0),
+                ]
+            }
+            guard let crossed = crossSide(leftForm.side, rightForm.side),
+                  let side = crossSide(crossed, [bounds])
+            else { return nil }
+            return (
+                LinearForm(coefficients: [freshKey: 1]),
+                leftForm.variables
+                    .merging(rightForm.variables) { first, _ in first }
+                    .merging(freshVariables) { first, _ in first },
+                side)
+        case .binary(.range, let low, let high):
+            guard let lowForm = linearForm(low, after: after),
+                  lowForm.form.isConstant,
+                  let highForm = linearForm(high, after: after),
+                  highForm.form.isConstant
+            else { return nil }
+            return (
+                LinearForm(constant: max(
+                    0, highForm.form.constant
+                        - lowForm.form.constant + 1)),
+                [:], [[]])
+        case .index(let base, let key), .tlaIndex(let base, let key):
+            // The length of a collection stored in a dictionary
+            // entry, through updates like dictionary entries.
+            guard case .literal(let keyValue) = key.kind else {
+                return nil
+            }
+            switch base.kind {
+            case .identifier(let name):
+                guard case .dictionary(_, let valueType, _) =
+                        model.variableTypes[name]
+                else { return nil }
+                let kind: ProofVariable.Kind
+                switch valueType {
+                case .array: kind = .length
+                case .set: kind = .cardinality
+                default: return nil
+                }
+                let proofKey = proofKey(
+                    stateName: name, dictionaryKey: keyValue,
+                    after: after, kind: kind)
+                return (
+                    LinearForm(coefficients: [proofKey: 1]),
+                    [proofKey: ProofVariable(
+                        stateName: name, dictionaryKey: keyValue,
+                        after: after, kind: kind)],
+                    [[LinearConstraint(
+                        coefficients: [proofKey: -1], rhs: 0)]])
+            case .prime(let inner):
+                return lengthForm(
+                    Expr(.index(base: inner, key: key),
+                         line: expression.line),
+                    after: true)
+            case .dictionaryUpdate(let innerBase, let updateKey, let value):
+                guard case .literal(let updateKeyValue) = updateKey.kind
+                else { return nil }
+                if updateKeyValue == keyValue {
+                    return lengthForm(value, after: after)
+                }
+                return lengthForm(
+                    Expr(.index(base: innerBase, key: key),
+                         line: expression.line),
+                    after: after)
+            default:
+                return nil
+            }
         default:
             return nil
         }
@@ -1335,24 +2036,34 @@ extension Prover {
 
     /// `balances[.alice]` as a proof variable, through
     /// dictionary updates and literals (the shape an invariant
-    /// takes after an assignment is substituted into it).
+    /// takes after an assignment is substituted into it). A
+    /// dictionary total written as the sum of its entries --
+    /// typically a computed property the expansion inlines --
+    /// is then just the sum of entry variables.
     func dictionaryEntryForm(
         base: Expr, key: Expr, after: Bool
-    ) -> (form: LinearForm, variables: [String: ProofVariable])? {
+    ) -> LinearResult? {
         guard case .literal(let keyValue) = key.kind else {
             return nil
         }
         switch base.kind {
         case .identifier(let name):
-            guard isDictionaryVariable(name) else { return nil }
+            // Typed dictionaries, and untyped TLA+ variables
+            // (whose initial value is a dictionary, or which
+            // are simply read as one: a non-dictionary traps,
+            // and the hypothetical entry only enlarges).
+            guard isDictionaryVariable(name)
+                    || model.variableTypes[name] == nil
+                    || model.variableTypes[name] == .int
+            else { return nil }
             let proofKey = proofKey(
                 stateName: name, dictionaryKey: keyValue, after: after)
             return (
                 LinearForm(coefficients: [proofKey: 1]),
                 [proofKey: ProofVariable(
                     stateName: name, dictionaryKey: keyValue,
-                    after: after)]
-            )
+                    after: after)],
+                [[]])
         case .prime(let inner):
             return dictionaryEntryForm(
                 base: inner, key: key, after: true)
@@ -1403,10 +2114,20 @@ extension Prover {
             return extractConstraints(body)
         case .unary(.not, let inner):
             return extractNegated(inner)
+        case .member(let base, "isEmpty"):
+            return lengthComparison(
+                base: base, op: .equal, value: 0)
+        case .quantified(let isUniversal, let binders, let body):
+            return quantifiedConstraints(
+                isUniversal: isUniversal, binders: binders, body: body)
         case .binary(let op, let left, let right):
             switch op {
             case .less, .lessOrEqual, .greater, .greaterOrEqual,
                  .equal, .notEqual:
+                if let empty = emptyComparison(
+                    op: op, left: left, right: right) {
+                    return empty
+                }
                 return comparisonConstraints(
                     op: op, left: left, right: right)
             case .membership, .notMembership:
@@ -1421,11 +2142,263 @@ extension Prover {
         }
     }
 
+    /// `queue.isEmpty`, `queue.isEmpty == false`, and kin as
+    /// length constraints.
+    func emptyComparison(
+        op: BinaryOperator, left: Expr, right: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        func emptyBase(_ expr: Expr) -> Expr? {
+            if case .member(let base, "isEmpty") = expr.kind {
+                return base
+            }
+            return nil
+        }
+        // `queue.first != nil` / `== nil`: the guard-let shape.
+        func firstBase(_ expr: Expr) -> Expr? {
+            if case .member(let base, "first") = expr.kind {
+                return base
+            }
+            return nil
+        }
+        func isNil(_ expr: Expr) -> Bool {
+            if case .nilLiteral = expr.kind { return true }
+            if case .literal(.optional(nil)) = expr.kind { return true }
+            return false
+        }
+        if op == .equal || op == .notEqual {
+            let foundBase = firstBase(left) ?? firstBase(right)
+            let other = firstBase(left) != nil ? right : left
+            if let foundBase, isNil(other) {
+                return op == .equal
+                    ? lengthComparison(
+                        base: foundBase, op: .equal, value: 0)
+                    : lengthComparison(
+                        base: foundBase, op: .greaterOrEqual, value: 1)
+            }
+        }
+        func boolLiteral(_ expr: Expr) -> Bool? {
+            if case .literal(.bool(let value)) = expr.kind {
+                return value
+            }
+            return nil
+        }
+        let base: Expr
+        let literal: Bool
+        if let found = emptyBase(left), let value = boolLiteral(right) {
+            base = found
+            literal = value
+        } else if let found = emptyBase(right),
+                  let value = boolLiteral(left) {
+            base = found
+            literal = value
+        } else {
+            return nil
+        }
+        let isEmpty = (op == .equal) == literal
+        guard op == .equal || op == .notEqual else { return nil }
+        return isEmpty
+            ? lengthComparison(base: base, op: .equal, value: 0)
+            : lengthComparison(base: base, op: .greaterOrEqual, value: 1)
+    }
+
+    func lengthComparison(
+        base: Expr, op: BinaryOperator, value: Int
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard let form = lengthForm(base, after: false) else {
+            return [([], [:])]
+        }
+        let literal = Expr(.literal(.int(value)), line: base.line)
+        let count = Expr(
+            .member(base: base, name: "count"), line: base.line)
+        _ = form
+        return comparisonConstraints(op: op, left: count, right: literal)
+    }
+
+    /// A quantified leaf over a finite domain the prover can
+    /// enumerate -- an enum's cases, a dictionary's keys
+    /// (`\A a \in DOMAIN balances`), a set literal, a constant
+    /// range: universal instances conjoin, existential
+    /// instances split. This is how dictionary-wide facts
+    /// (`balances[a] >= 0` for every account) enter the
+    /// fragment.
+    func quantifiedConstraints(
+        isUniversal: Bool, binders: [TLABinder], body: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard binders.count == 1, binders[0].tupleNames == nil,
+              let domain = finiteDomain(of: binders[0].domain),
+              domain.count <= 64
+        else { return [([], [:])] }
+        var perInstance: [[(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )]] = []
+        for value in domain {
+            let literal = Expr(.literal(value), line: body.line)
+            guard let instance = substituting(
+                body, replacementFreeNames: [],
+                replace: { $0 == binders[0].name ? literal : nil })
+            else { return [([], [:])] }
+            // The instance may itself be a conjunction or a
+            // nested quantifier; go through DNF when it is a
+            // plain boolean combination, else extract it as a
+            // leaf (nested quantifiers recurse there).
+            if let branches = dnf(instance, negated: false) {
+                var alternatives: [(
+                    constraints: [LinearConstraint],
+                    variables: [String: ProofVariable]
+                )] = []
+                for branch in branches {
+                    var combined: [(
+                        constraints: [LinearConstraint],
+                        variables: [String: ProofVariable]
+                    )] = [([], [:])]
+                    for conjunct in branch {
+                        let extracted = extractConstraints(conjunct)
+                        combined = combined.flatMap { existing in
+                            extracted.map { option in
+                                (
+                                    existing.constraints
+                                        + option.constraints,
+                                    existing.variables.merging(
+                                        option.variables) {
+                                            first, _ in first
+                                        })
+                            }
+                        }
+                        if combined.count > 256 {
+                            return [([], [:])]
+                        }
+                    }
+                    alternatives += combined
+                }
+                perInstance.append(alternatives)
+            } else {
+                perInstance.append(extractConstraints(instance))
+            }
+        }
+        if isUniversal {
+            var combined: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )] = [([], [:])]
+            for alternatives in perInstance {
+                combined = combined.flatMap { existing in
+                    alternatives.map { option in
+                        (
+                            existing.constraints + option.constraints,
+                            existing.variables.merging(option.variables) {
+                                first, _ in first
+                            })
+                    }
+                }
+                if combined.count > 256 { return [([], [:])] }
+            }
+            return combined
+        }
+        return perInstance.flatMap { $0 }
+    }
+
+    /// The values of a finite binder domain, when the prover
+    /// can enumerate it exactly.
+    func finiteDomain(of domain: Expr) -> [Value]? {
+        switch domain.kind {
+        case .memberAccess(let typeName, "allCases"):
+            guard let typeName,
+                  let decl = model.enums.first(
+                      where: { $0.name == typeName })
+            else { return nil }
+            return decl.cases.map {
+                .enumeration(typeName: typeName, caseName: $0)
+            }
+        case .identifier(let name):
+            if let decl = model.enums.first(where: { $0.name == name }) {
+                return decl.cases.map {
+                    .enumeration(typeName: name, caseName: $0)
+                }
+            }
+            if let constant = model.constantValues[name],
+               case .set(let elements) = constant {
+                return elements
+            }
+            return nil
+        case .unary(.domain, let base):
+            return finiteDomain(
+                of: Expr(
+                    .functionCall(
+                        name: "DOMAIN",
+                        arguments: [CallArgument(
+                            label: nil, value: base)]),
+                    line: domain.line))
+        case .functionCall("DOMAIN", let arguments)
+            where arguments.count == 1:
+            let domainBase: Expr
+            if case .prime(let inner) = arguments[0].value.kind {
+                domainBase = inner
+            } else {
+                domainBase = arguments[0].value
+            }
+            // After assignment substitution the domain may
+            // read `DOMAIN [balances EXCEPT ...]`.
+            if let keys = dictionaryKeys(of: domainBase) {
+                return keys
+            }
+            guard case .identifier(let name) = domainBase.kind
+            else { return nil }
+            if case .dictionary(_, _, let keys) =
+                model.variableTypes[name] {
+                return keys
+            }
+            if let index = variableIndexByName[name],
+               index < model.initialValues.count,
+               case .dictionary(let entries) =
+                   model.initialValues[index] {
+                return entries.map(\.key)
+            }
+            return nil
+        case .setLiteral(let elements):
+            var values: [Value] = []
+            for element in elements {
+                guard case .literal(let value) = element.kind
+                else { return nil }
+                if !values.contains(value) { values.append(value) }
+            }
+            return values
+        case .binary(.range, let low, let high):
+            guard let lowForm = linearForm(low),
+                  lowForm.form.isConstant,
+                  let highForm = linearForm(high),
+                  highForm.form.isConstant,
+                  highForm.form.constant - lowForm.form.constant < 64
+            else { return nil }
+            guard lowForm.form.constant <= highForm.form.constant
+            else { return [] }
+            return (lowForm.form.constant...highForm.form.constant)
+                .map(Value.int)
+        case .label(_, let body):
+            return finiteDomain(of: body)
+        default:
+            return nil
+        }
+    }
+
     func extractNegated(
         _ inner: Expr
     ) -> [(constraints: [LinearConstraint],
            variables: [String: ProofVariable])] {
         switch inner.kind {
+        case .member(let base, "isEmpty"):
+            return lengthComparison(
+                base: base, op: .greaterOrEqual, value: 1)
+        case .quantified(let isUniversal, let binders, let body):
+            // ~(forall) is exists-not; ~(exists) is forall-not.
+            let negatedBody = Expr(
+                .unary(.not, body), line: body.line)
+            return quantifiedConstraints(
+                isUniversal: !isUniversal, binders: binders,
+                body: negatedBody)
         case .binary(let op, let left, let right):
             let flipped: BinaryOperator?
             switch op {
@@ -1444,6 +2417,10 @@ extension Prover {
             default: flipped = nil
             }
             guard let flipped else { return [([], [:])] }
+            if let empty = emptyComparison(
+                op: flipped, left: left, right: right) {
+                return empty
+            }
             return comparisonConstraints(
                 op: flipped, left: left, right: right)
         case .label(_, let body):
@@ -1457,10 +2434,29 @@ extension Prover {
         op: BinaryOperator, left: Expr, right: Expr
     ) -> [(constraints: [LinearConstraint],
            variables: [String: ProofVariable])] {
+        // A relational step constraint between collections
+        // (`queue' = Append(queue, 1)`, `UNCHANGED active`)
+        // links their lengths/cardinalities; a dictionary
+        // equality (`balances' = [balances EXCEPT ...]`)
+        // links every entry.
+        if op == .equal || op == .notEqual,
+           linearForm(left) == nil || linearForm(right) == nil {
+            if let entries = dictionaryEqualityConstraints(
+                op: op, left: left, right: right) {
+                return entries
+            }
+            if let leftLength = lengthForm(left, after: false),
+               let rightLength = lengthForm(right, after: false) {
+                return formComparisonConstraints(
+                    op: op, leftForm: leftLength,
+                    rightForm: rightLength)
+            }
+        }
         guard let leftForm = linearForm(left),
               let rightForm = linearForm(right),
               let difference = leftForm.form.adding(
-                  rightForm.form, sign: -1)
+                  rightForm.form, sign: -1),
+              let side = crossSide(leftForm.side, rightForm.side)
         else { return [([], [:])] }
         let variables = leftForm.variables.merging(
             rightForm.variables) { first, _ in first }
@@ -1470,41 +2466,41 @@ extension Prover {
                 coefficients: difference.coefficients,
                 rhs: -difference.constant + adjustment)
         }
+        func withSide(
+            _ constraints: [LinearConstraint]
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            side.map { (constraints + $0, variables) }
+        }
         switch op {
         case .less:
-            return [([constraint(-1)], variables)]
+            return withSide([constraint(-1)])
         case .lessOrEqual:
-            return [([constraint(0)], variables)]
+            return withSide([constraint(0)])
         case .greater:
             guard let negated = difference.scaled(by: -1) else {
                 return [([], [:])]
             }
-            return [(
-                [LinearConstraint(
-                    coefficients: negated.coefficients,
-                    rhs: -negated.constant - 1)],
-                variables)]
+            return withSide([LinearConstraint(
+                coefficients: negated.coefficients,
+                rhs: -negated.constant - 1)])
         case .greaterOrEqual:
             guard let negated = difference.scaled(by: -1) else {
                 return [([], [:])]
             }
-            return [(
-                [LinearConstraint(
-                    coefficients: negated.coefficients,
-                    rhs: -negated.constant)],
-                variables)]
+            return withSide([LinearConstraint(
+                coefficients: negated.coefficients,
+                rhs: -negated.constant)])
         case .equal:
             guard let negated = difference.scaled(by: -1) else {
                 return [([], [:])]
             }
-            return [(
-                [
-                    constraint(0),
-                    LinearConstraint(
-                        coefficients: negated.coefficients,
-                        rhs: -negated.constant),
-                ],
-                variables)]
+            return withSide([
+                constraint(0),
+                LinearConstraint(
+                    coefficients: negated.coefficients,
+                    rhs: -negated.constant),
+            ])
         case .notEqual:
             // difference < 0  or  difference > 0
             let less = comparisonConstraints(
@@ -1517,11 +2513,188 @@ extension Prover {
         }
     }
 
+
+    /// Comparison constraints from precomputed linear forms
+    /// (the length/cardinality reading of a collection
+    /// equality).
+    func formComparisonConstraints(
+        op: BinaryOperator,
+        leftForm: LinearResult, rightForm: LinearResult
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard let difference = leftForm.form.adding(
+                rightForm.form, sign: -1),
+              let side = crossSide(leftForm.side, rightForm.side)
+        else { return [([], [:])] }
+        let variables = leftForm.variables.merging(
+            rightForm.variables) { first, _ in first }
+        func constraint(_ adjustment: Int) -> LinearConstraint {
+            LinearConstraint(
+                coefficients: difference.coefficients,
+                rhs: -difference.constant + adjustment)
+        }
+        func withSide(
+            _ constraints: [LinearConstraint]
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            side.map { (constraints + $0, variables) }
+        }
+        switch op {
+        case .less:
+            return withSide([constraint(-1)])
+        case .lessOrEqual:
+            return withSide([constraint(0)])
+        case .greater:
+            guard let negated = difference.scaled(by: -1) else {
+                return [([], [:])]
+            }
+            return withSide([LinearConstraint(
+                coefficients: negated.coefficients,
+                rhs: -negated.constant - 1)])
+        case .greaterOrEqual:
+            guard let negated = difference.scaled(by: -1) else {
+                return [([], [:])]
+            }
+            return withSide([LinearConstraint(
+                coefficients: negated.coefficients,
+                rhs: -negated.constant)])
+        case .equal:
+            guard let negated = difference.scaled(by: -1) else {
+                return [([], [:])]
+            }
+            return withSide([
+                constraint(0),
+                LinearConstraint(
+                    coefficients: negated.coefficients,
+                    rhs: -negated.constant),
+            ])
+        case .notEqual:
+            return formComparisonConstraints(
+                op: .less, leftForm: leftForm, rightForm: rightForm)
+                + formComparisonConstraints(
+                    op: .greater, leftForm: leftForm,
+                    rightForm: rightForm)
+        default:
+            return [([], [:])]
+        }
+    }
+
+    /// Entry-wise constraints from a dictionary equality, or
+    /// nil when the shape is not a dictionary equality over
+    /// known keys. Disequality splits per entry.
+    func dictionaryEqualityConstraints(
+        op: BinaryOperator, left: Expr, right: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        guard let leftKeys = dictionaryKeys(of: left),
+              let rightKeys = dictionaryKeys(of: right)
+        else { return nil }
+        let allKeys = leftKeys + rightKeys.filter {
+            !leftKeys.contains($0)
+        }
+        guard !allKeys.isEmpty, allKeys.count <= 64 else { return nil }
+        var perEntry: [[(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )]] = []
+        for key in allKeys {
+            let literal = Expr(.literal(key), line: left.line)
+            let leftEntry = Expr(
+                .index(base: left, key: literal), line: left.line)
+            let rightEntry = Expr(
+                .index(base: right, key: literal), line: right.line)
+            guard let leftForm = linearForm(leftEntry),
+                  let rightForm = linearForm(rightEntry)
+            else { return nil }
+            perEntry.append(formComparisonConstraints(
+                op: op, leftForm: leftForm, rightForm: rightForm))
+        }
+        if op == .notEqual {
+            return perEntry.flatMap { $0 }
+        }
+        var combined: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [([], [:])]
+        for alternatives in perEntry {
+            combined = combined.flatMap { existing in
+                alternatives.map { option in
+                    (
+                        existing.constraints + option.constraints,
+                        existing.variables.merging(option.variables) {
+                            first, _ in first
+                        })
+                }
+            }
+            if combined.count > 256 { return nil }
+        }
+        return combined
+    }
+
+
+    /// The known keys of a dictionary expression: typed key
+    /// domain, initial value, or through EXCEPT/update and
+    /// literals.
+    func dictionaryKeys(of expr: Expr) -> [Value]? {
+        switch expr.kind {
+        case .identifier(let name):
+            if case .dictionary(_, _, let keys) =
+                model.variableTypes[name] {
+                return keys
+            }
+            if let index = variableIndexByName[name],
+               index < model.initialValues.count,
+               case .dictionary(let entries) =
+                   model.initialValues[index] {
+                return entries.map(\.key)
+            }
+            return nil
+        case .prime(let inner):
+            return dictionaryKeys(of: inner)
+        case .except(let base, let updates):
+            var result = dictionaryKeys(of: base) ?? []
+            for update in updates {
+                if update.path.count == 1,
+                   case .key(let key) = update.path[0],
+                   case .literal(let value) = key.kind,
+                   !result.contains(value) {
+                    result.append(value)
+                }
+            }
+            return result.isEmpty ? nil : result
+        case .dictionaryUpdate(let base, let key, _):
+            var result = dictionaryKeys(of: base) ?? []
+            if case .literal(let value) = key.kind,
+               !result.contains(value) {
+                result.append(value)
+            }
+            return result.isEmpty ? nil : result
+        case .dictionaryLiteral(let entries):
+            var result: [Value] = []
+            for entry in entries {
+                guard case .literal(let value) = entry.key.kind
+                else { return nil }
+                if !result.contains(value) { result.append(value) }
+            }
+            return result
+        default:
+            return nil
+        }
+    }
+
     func membershipConstraints(
         negated: Bool, left: Expr, right: Expr
     ) -> [(constraints: [LinearConstraint],
            variables: [String: ProofVariable])] {
         guard let form = linearForm(left) else { return [([], [:])] }
+        func withSide(
+            _ alternatives: [[LinearConstraint]]
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            guard let crossed = crossSide(form.side, alternatives)
+            else { return [([], [:])] }
+            return crossed.map { ($0, form.variables) }
+        }
         switch right.kind {
         case .binary(.range, let low, let high):
             guard let lowForm = linearForm(low),
@@ -1533,31 +2706,25 @@ extension Prover {
             let highValue = highForm.form.constant
             if negated {
                 // form < low  or  form > high
-                return [
-                    ([
-                        LinearConstraint(
-                            coefficients: form.form.coefficients,
-                            rhs: lowValue - 1 - form.form.constant),
-                    ], form.variables),
-                    ([
-                        LinearConstraint(
-                            coefficients: form.form.coefficients
-                                .mapValues { -$0 },
-                            rhs: form.form.constant - highValue - 1),
-                    ], form.variables),
-                ]
-            }
-            return [(
-                [
-                    LinearConstraint(
+                return withSide([
+                    [LinearConstraint(
                         coefficients: form.form.coefficients,
-                        rhs: highValue - form.form.constant),
-                    LinearConstraint(
+                        rhs: lowValue - 1 - form.form.constant)],
+                    [LinearConstraint(
                         coefficients: form.form.coefficients
                             .mapValues { -$0 },
-                        rhs: form.form.constant - lowValue),
-                ],
-                form.variables)]
+                        rhs: form.form.constant - highValue - 1)],
+                ])
+            }
+            return withSide([[
+                LinearConstraint(
+                    coefficients: form.form.coefficients,
+                    rhs: highValue - form.form.constant),
+                LinearConstraint(
+                    coefficients: form.form.coefficients
+                        .mapValues { -$0 },
+                    rhs: form.form.constant - lowValue),
+            ]])
         case .setLiteral(let elements):
             var values: [Int] = []
             for element in elements {
@@ -1571,45 +2738,37 @@ extension Prover {
                 // singleton, else drop the constraint.
                 guard values.count == 1 else { return [([], [:])] }
                 let value = values[0]
-                return [
-                    ([
-                        LinearConstraint(
-                            coefficients: form.form.coefficients,
-                            rhs: value - 1 - form.form.constant),
-                    ], form.variables),
-                    ([
-                        LinearConstraint(
-                            coefficients: form.form.coefficients
-                                .mapValues { -$0 },
-                            rhs: form.form.constant - value - 1),
-                    ], form.variables),
+                return withSide([
+                    [LinearConstraint(
+                        coefficients: form.form.coefficients,
+                        rhs: value - 1 - form.form.constant)],
+                    [LinearConstraint(
+                        coefficients: form.form.coefficients
+                            .mapValues { -$0 },
+                        rhs: form.form.constant - value - 1)],
+                ])
+            }
+            return withSide(values.map { value in
+                [
+                    LinearConstraint(
+                        coefficients: form.form.coefficients,
+                        rhs: value - form.form.constant),
+                    LinearConstraint(
+                        coefficients: form.form.coefficients
+                            .mapValues { -$0 },
+                        rhs: form.form.constant - value),
                 ]
-            }
-            return values.map { value in
-                (
-                    [
-                        LinearConstraint(
-                            coefficients: form.form.coefficients,
-                            rhs: value - form.form.constant),
-                        LinearConstraint(
-                            coefficients: form.form.coefficients
-                                .mapValues { -$0 },
-                            rhs: form.form.constant - value),
-                    ],
-                    form.variables)
-            }
+            })
         case .identifier(let name)
             where ["Nat", "Int"].contains(name) && !negated:
             // An integer variable is in Int; Nat adds form >= 0.
             if name == "Nat" {
-                return [(
-                    [LinearConstraint(
-                        coefficients: form.form.coefficients
-                            .mapValues { -$0 },
-                        rhs: form.form.constant)],
-                    form.variables)]
+                return withSide([[LinearConstraint(
+                    coefficients: form.form.coefficients
+                        .mapValues { -$0 },
+                    rhs: form.form.constant)]])
             }
-            return [([], [:])]
+            return withSide([[]])
         default:
             return [([], [:])]
         }
@@ -2039,9 +3198,67 @@ extension Prover {
         for (key, value) in witness {
             guard let proofVariable = proofVariables[key],
                   proofVariable.after == after,
+                  proofVariable.kind != .abstract,
                   let index = variableIndexByName[
                       proofVariable.stateName]
             else { continue }
+            // The concrete value this proof variable stands
+            // for: the integer itself, an array of the
+            // witnessed length, or a set of the witnessed
+            // cardinality. Lengths are capped; a witness
+            // beyond the cap simply fails exact verification
+            // and the branch is undecided.
+            let concrete: Value
+            switch proofVariable.kind {
+            case .integer, .abstract:
+                concrete = .int(value)
+            case .length:
+                let elementType: ValueType?
+                if proofVariable.dictionaryKey != nil {
+                    if case .dictionary(_, .array(let element), _) =
+                        model.variableTypes[proofVariable.stateName] {
+                        elementType = element
+                    } else {
+                        elementType = nil
+                    }
+                } else if case .array(let element) =
+                    model.variableTypes[proofVariable.stateName] {
+                    elementType = element
+                } else {
+                    elementType = nil
+                }
+                let existing: [Value]
+                if proofVariable.dictionaryKey == nil,
+                   case .array(let elements) = state[index] {
+                    existing = elements
+                } else {
+                    existing = []
+                }
+                let count = min(max(value, 0), 4096)
+                concrete = .array((0..<count).map { position in
+                    existing.isEmpty
+                        ? defaultElement(of: elementType)
+                        : existing[position % existing.count]
+                })
+            case .cardinality:
+                let elementType: ValueType?
+                if proofVariable.dictionaryKey != nil {
+                    if case .dictionary(_, .set(let element), _) =
+                        model.variableTypes[proofVariable.stateName] {
+                        elementType = element
+                    } else {
+                        elementType = nil
+                    }
+                } else if case .set(let element) =
+                    model.variableTypes[proofVariable.stateName] {
+                    elementType = element
+                } else {
+                    elementType = nil
+                }
+                let count = min(max(value, 0), 4096)
+                concrete = .set(canonicalSetElements(
+                    distinctElements(count: count, of: elementType)))
+            }
             if let dictionaryKey = proofVariable.dictionaryKey {
                 var entries: [DictionaryEntry] = []
                 if case .dictionary(let existing) = state[index] {
@@ -2050,14 +3267,14 @@ extension Prover {
                 if let entryIndex = entries.firstIndex(
                     where: { $0.key == dictionaryKey }) {
                     entries[entryIndex] = DictionaryEntry(
-                        key: dictionaryKey, value: .int(value))
+                        key: dictionaryKey, value: concrete)
                 } else {
                     entries.append(DictionaryEntry(
-                        key: dictionaryKey, value: .int(value)))
+                        key: dictionaryKey, value: concrete))
                 }
                 state[index] = .dictionary(entries)
             } else {
-                state[index] = .int(value)
+                state[index] = concrete
             }
         }
         for (name, value) in finiteValues {
@@ -2066,5 +3283,49 @@ extension Prover {
             }
         }
         return state
+    }
+}
+
+/// A filler element of a type, for reconstructing an array
+/// of a witnessed length.
+private func defaultElement(of type: ValueType?) -> Value {
+    switch type {
+    case .bool:
+        return .bool(true)
+    case .string:
+        return .string("")
+    case .enumeration(let name, let cases):
+        return .enumeration(
+            typeName: name, caseName: cases.first ?? "")
+    case .optional:
+        return .optional(nil)
+    case .array:
+        return .array([])
+    case .set:
+        return .set([])
+    case .dictionary(_, _, let keys):
+        return .dictionary(keys.map {
+            DictionaryEntry(key: $0, value: .int(0))
+        })
+    case .int, nil:
+        return .int(0)
+    }
+}
+
+/// Distinct elements of a type, for reconstructing a set of
+/// a witnessed cardinality. Finite element types run out;
+/// the shorter set then fails exact verification.
+private func distinctElements(count: Int, of type: ValueType?) -> [Value] {
+    switch type {
+    case .bool, .enumeration, .optional(.bool),
+         .optional(.enumeration):
+        return Array((type?.domain ?? []).prefix(count))
+    case .string:
+        return (0..<count).map { .string("e\($0)") }
+    case .optional:
+        return [.optional(nil)]
+            + (0..<max(count - 1, 0)).map { .optional(.int($0)) }
+    default:
+        return (0..<count).map(Value.int)
     }
 }
