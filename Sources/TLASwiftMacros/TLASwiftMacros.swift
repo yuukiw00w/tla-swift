@@ -298,10 +298,10 @@ struct ModelMembers {
 
     mutating func collectVariable(_ decl: VariableDeclSyntax) throws {
         let tags = try Tags(decl.attributes)
-        if tags.variant != nil {
+        if tags.variant != nil || !tags.via.isEmpty {
             throw ModelDiagnostic(
                 node: Syntax(decl),
-                message: "@Variant goes on a temporal "
+                message: "@Variant/@Via go on a temporal "
                     + "predicate method, beside @Eventually "
                     + "or @LeadsTo, not on a property")
         }
@@ -448,7 +448,7 @@ struct ModelMembers {
             guard tags.predicateKind == nil, !tags.invariant,
                   !tags.fair, !tags.strongFair, !tags.view,
                   !tags.action, tags.bounds.isEmpty,
-                  tags.variant == nil
+                  tags.variant == nil, tags.via.isEmpty
             else {
                 throw ModelDiagnostic(
                     node: Syntax(decl),
@@ -524,7 +524,8 @@ struct ModelMembers {
            !parameters.isEmpty || returnType != "Bool",
            !tags.action, !tags.invariant, tags.predicateKind == nil,
            !tags.fair, !tags.strongFair, !tags.view,
-           tags.bounds.isEmpty, tags.variant == nil {
+           tags.bounds.isEmpty, tags.variant == nil,
+           tags.via.isEmpty {
             guard parameters.count <= 4 else {
                 throw ModelDiagnostic(
                     node: Syntax(decl),
@@ -629,17 +630,40 @@ struct ModelMembers {
                     )
                 }
             }
+            var viaArgument = ""
+            if !tags.via.isEmpty {
+                switch tags.predicateKind {
+                case .eventually, .alwaysEventually,
+                     .eventuallyAlways, .leadsTo:
+                    let terms = try tags.via.map {
+                        try translateExpr($0, context: context)
+                    }
+                    viaArgument = ", via: ["
+                        + terms.joined(separator: ", ") + "]"
+                case .constraint, nil:
+                    throw ModelDiagnostic(
+                        node: Syntax(decl),
+                        message: "@Via on '\(name)' must "
+                            + "accompany @Eventually, "
+                            + "@AlwaysEventually, "
+                            + "@EventuallyAlways, or @LeadsTo; "
+                            + "it names an intermediate "
+                            + "predicate for that property's "
+                            + "proof chain"
+                    )
+                }
+            }
             let component: String
             switch tags.predicateKind {
             case .eventually:
-                component = "TLASwift.Eventually(\"\(name)\", \(term)\(variantArgument), line: \(line))"
+                component = "TLASwift.Eventually(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
             case .alwaysEventually:
-                component = "TLASwift.AlwaysEventually(\"\(name)\", \(term)\(variantArgument), line: \(line))"
+                component = "TLASwift.AlwaysEventually(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
             case .eventuallyAlways:
-                component = "TLASwift.EventuallyAlways(\"\(name)\", \(term)\(variantArgument), line: \(line))"
+                component = "TLASwift.EventuallyAlways(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
             case .leadsTo(let target):
                 component = "TLASwift.LeadsTo(\"\(name)\", \(term), "
-                    + "to: \"\(target)\"\(variantArgument), line: \(line))"
+                    + "to: \"\(target)\"\(variantArgument)\(viaArgument), line: \(line))"
             case .constraint:
                 component = "TLASwift.Constraint(\"\(name)\", \(term), line: \(line))"
             case nil:
@@ -649,13 +673,13 @@ struct ModelMembers {
             return
         }
 
-        if tags.variant != nil {
+        if tags.variant != nil || !tags.via.isEmpty {
             throw ModelDiagnostic(
                 node: Syntax(decl),
-                message: "@Variant on '\(name)' must accompany "
-                    + "@Eventually, @AlwaysEventually, "
-                    + "@EventuallyAlways, or @LeadsTo on a "
-                    + "Bool predicate")
+                message: "@Variant/@Via on '\(name)' must "
+                    + "accompany @Eventually, "
+                    + "@AlwaysEventually, @EventuallyAlways, "
+                    + "or @LeadsTo on a Bool predicate")
         }
         guard isMutating || tags.action else {
             throw ModelDiagnostic(
@@ -810,6 +834,9 @@ struct Tags {
     /// syntax, parsed out of its string spelling and
     /// translated with the predicate's context.
     var variant: ExprSyntax?
+    /// `@Via("a == 0")`, repeatable in chain order: the
+    /// intermediate predicates' syntax, as `variant`.
+    var via: [ExprSyntax] = []
 
     init(_ attributes: AttributeListSyntax) throws {
         for element in attributes {
@@ -875,6 +902,22 @@ struct Tags {
                 }
                 variant = try Self.parseVariantExpression(
                     text, node: Syntax(attribute))
+            case "Via":
+                guard case .argumentList(let arguments)
+                        = attribute.arguments,
+                      arguments.count == 1,
+                      let first = arguments.first,
+                      let text = stringLiteral(first.expression)
+                else {
+                    throw ModelDiagnostic(
+                        node: Syntax(attribute),
+                        message: "@Via takes one intermediate "
+                            + "predicate as a string, as "
+                            + "@Via(\"a == 0\")"
+                    )
+                }
+                via.append(try Self.parseVariantExpression(
+                    text, node: Syntax(attribute)))
             case "Bounded":
                 guard case .argumentList(let arguments) = attribute.arguments,
                       arguments.count == 2,

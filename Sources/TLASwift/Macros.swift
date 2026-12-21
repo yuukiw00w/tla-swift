@@ -117,6 +117,18 @@ public macro LeadsTo(_ target: String) =
 public macro Variant(_ expression: String) =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
+/// An intermediate predicate for temporal proof (`@via`),
+/// beside `@Eventually` / `@AlwaysEventually` /
+/// `@EventuallyAlways` / `@LeadsTo`:
+/// `@Via("aliceBalance == 0")`. Repeat it to name a chain,
+/// in order. Spelled as a string for the same reason as
+/// `@Variant`; the generated DSL term is type-checked as
+/// usual. The prover tries the named chain before its
+/// automatic candidates; the checker ignores it.
+@attached(peer)
+public macro Via(_ expression: String) =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
 /// A state constraint on a `-> Bool` method (`@constraint`):
 /// states where it is false are cut from the search.
 @attached(peer)

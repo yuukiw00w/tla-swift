@@ -1350,13 +1350,18 @@ public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E
 
 private func predicateComponent(
     name: String, predicate: Term<Bool>, tags: [DeclTag], line: Int,
-    variant: Term<Int>? = nil
+    variant: Term<Int>? = nil, via: [Term<Bool>] = []
 ) -> ModelComponent {
     var tags = tags
     if let variant {
         tags.append(DeclTag(
             name: "variant", argument: nil, line: line,
             expression: variant.expr))
+    }
+    for intermediate in via {
+        tags.append(DeclTag(
+            name: "via", argument: nil, line: line,
+            expression: intermediate.expr))
     }
     let decl = FunctionDecl(
         name: name, parameters: [], returnAnnotation: .named("Bool"),
@@ -1366,7 +1371,9 @@ private func predicateComponent(
     )
     return ModelComponent(
         kind: .predicate(decl),
-        refs: mergedRefs([predicate.refs, variant?.refs ?? []]))
+        refs: mergedRefs(
+            [predicate.refs, variant?.refs ?? []]
+                + via.map(\.refs)))
 }
 
 /// An invariant: checked in every reachable state.
@@ -1390,58 +1397,69 @@ public func Constraint(
 
 /// `<>P`: the predicate eventually holds on every fair execution. `variant` is a ranking term for temporal
 /// proof (`@variant`), tried before the automatic
-/// candidates; the checker ignores it.
+/// candidates, and `via` names intermediate predicates
+/// for the proof chain (`@via`), in chain order; the
+/// checker ignores both.
 public func Eventually(
     _ name: String, _ predicate: Term<Bool>,
-    variant: Term<Int>? = nil, line: Int = #line
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "eventually", argument: nil, line: line)],
-        line: line, variant: variant
+        line: line, variant: variant, via: via
     )
 }
 
 /// `[]<>P`: the predicate holds infinitely often. `variant` is a ranking term for temporal
 /// proof (`@variant`), tried before the automatic
-/// candidates; the checker ignores it.
+/// candidates, and `via` names intermediate predicates
+/// for the proof chain (`@via`), in chain order; the
+/// checker ignores both.
 public func AlwaysEventually(
     _ name: String, _ predicate: Term<Bool>,
-    variant: Term<Int>? = nil, line: Int = #line
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "alwaysEventually", argument: nil, line: line)],
-        line: line, variant: variant
+        line: line, variant: variant, via: via
     )
 }
 
 /// `<>[]P`: the predicate eventually holds forever. `variant` is a ranking term for temporal
 /// proof (`@variant`), tried before the automatic
-/// candidates; the checker ignores it.
+/// candidates, and `via` names intermediate predicates
+/// for the proof chain (`@via`), in chain order; the
+/// checker ignores both.
 public func EventuallyAlways(
     _ name: String, _ predicate: Term<Bool>,
-    variant: Term<Int>? = nil, line: Int = #line
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "eventuallyAlways", argument: nil, line: line)],
-        line: line, variant: variant
+        line: line, variant: variant, via: via
     )
 }
 
 /// `P ~> Q`: whenever the predicate holds, the named predicate
 /// eventually holds. The target is another predicate's name, as
 /// `@leadsTo` spells it in the source frontend. `variant` is
-/// a ranking term for temporal proof, as on `Eventually`.
+/// a ranking term and `via` names intermediate predicates
+/// for temporal proof, as on `Eventually`.
 public func LeadsTo(
     _ name: String, _ predicate: Term<Bool>, to target: String,
-    variant: Term<Int>? = nil, line: Int = #line
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "leadsTo", argument: target, line: line)],
-        line: line, variant: variant
+        line: line, variant: variant, via: via
     )
 }
 
@@ -2068,12 +2086,14 @@ public func proveWithSuggestions(
 /// Proves a DSL model's temporal properties by WF1/SF1/
 /// variant obligations, with the same result shape as the
 /// source frontend's `proveTemporal`. A `variant:` term
-/// overrides any ranking the components carry.
+/// overrides any ranking the components carry, and `via:`
+/// terms override their intermediate predicates.
 public func proveTemporal(
     _ model: TLAModel,
     moduleName: String,
     properties: [String]? = nil,
     variant: Term<Int>? = nil,
+    via: [Term<Bool>] = [],
     files: [String: String] = [:],
     smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
@@ -2082,11 +2102,12 @@ public func proveTemporal(
         TLCRuntime.shared.runLock.lock()
         defer { TLCRuntime.shared.runLock.unlock() }
         TLCRuntime.shared.reset()
-        let effective = variant.map {
-            TLAModel(components: model.components + [
-                ModelComponent(kind: .declare, refs: $0.refs),
+        let extraRefs = (variant?.refs ?? [])
+            + via.flatMap(\.refs)
+        let effective = extraRefs.isEmpty ? model
+            : TLAModel(components: model.components + [
+                ModelComponent(kind: .declare, refs: extraRefs),
             ])
-        } ?? model
         return try proveTemporalModel(
             effective.analyzed(
                 moduleName: moduleName, files: files,
@@ -2095,6 +2116,11 @@ public func proveTemporal(
             variantOverride: variant.map {
                 (name: renderVariantExpression($0.expr),
                  expression: $0.expr)
+            },
+            viaOverride: via.isEmpty ? nil : via.map {
+                ViaPredicate(
+                    name: renderVariantExpression($0.expr),
+                    expression: $0.expr)
             })
     }
 }

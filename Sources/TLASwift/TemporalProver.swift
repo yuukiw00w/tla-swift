@@ -63,10 +63,14 @@
 /// This is deliberately far from TLAPM/PTL: there is no
 /// temporal logic calculus, no proof script language for
 /// liveness steps, and the intermediate predicates are
-/// searched from a fixed candidate set. Variants are too,
-/// unless the user supplies one (`@variant`, the API
-/// `variant:` argument, a DSL term, `@Variant`), which is
-/// then tried before every automatic candidate. What is
+/// searched from a fixed candidate set, unless the user
+/// supplies intermediates (`@via`, the API `via:`
+/// argument, DSL terms, `@Via`): the named chain is tried
+/// first, in order, and the predicates then head the
+/// candidate list. Variants are searched too, unless the
+/// user supplies one (`@variant`, the API `variant:`
+/// argument, a DSL term, `@Variant`), which is then tried
+/// before every automatic candidate. What is
 /// proved is proved for every
 /// behavior of the unpruned model, with no state bound;
 /// what is not, is reported unproven or refuted, never
@@ -115,12 +119,16 @@ public struct TemporalProofResult: Equatable, Sendable {
 /// frontend's expression syntax (`"a + b"`), tried before
 /// the automatic variant candidates for every selected
 /// property and overriding any `@variant` tag; a ranking
-/// that names nothing or is not an integer throws.
+/// that names nothing or is not an integer throws. `via`
+/// names intermediate predicates for the leads-to chain,
+/// in chain order, overriding any `@via` tags; each must
+/// be a Bool state predicate.
 public func proveTemporal(
     source: String,
     moduleName: String,
     properties: [String]? = nil,
     variant: String? = nil,
+    via: [String] = [],
     files: [String: String] = [:],
     smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
@@ -134,21 +142,27 @@ public func proveTemporal(
         let override = try variant.map { text throws(TLAError) in
             try resolveAPIVariant(text, model: model, tla: false)
         }
+        let viaOverride = try via.map { text throws(TLAError) in
+            try resolveAPIVia(text, model: model, tla: false)
+        }
         return try proveTemporalModel(
             model, properties: properties, smt: smt,
-            variantOverride: override)
+            variantOverride: override,
+            viaOverride: via.isEmpty ? nil : viaOverride)
     }
 }
 
 /// Proves the temporal properties of a TLA+ module (its
 /// `.cfg` PROPERTYs) by the same obligations, under the
 /// fairness conjuncts of its Spec. `variant` is a ranking
-/// expression in TLA+ syntax, as `proveTemporal`'s.
+/// expression in TLA+ syntax, as `proveTemporal`'s, and
+/// `via` names intermediate predicates in TLA+ syntax.
 public func proveTemporalTLA(
     source: String,
     config: String? = nil,
     properties: [String]? = nil,
     variant: String? = nil,
+    via: [String] = [],
     modules: [String: String] = [:],
     smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
@@ -167,9 +181,13 @@ public func proveTemporalTLA(
         let override = try variant.map { text throws(TLAError) in
             try resolveAPIVariant(text, model: model, tla: true)
         }
+        let viaOverride = try via.map { text throws(TLAError) in
+            try resolveAPIVia(text, model: model, tla: true)
+        }
         return try proveTemporalModel(
             model, properties: properties, smt: smt,
-            variantOverride: override)
+            variantOverride: override,
+            viaOverride: via.isEmpty ? nil : viaOverride)
     }
 }
 
@@ -221,6 +239,54 @@ func resolveAPIVariant(
     return (text, resolved)
 }
 
+/// Parses and type-checks an API-supplied intermediate
+/// predicate against the model, as `resolveAPIVariant`
+/// does for rankings. Unknown names and non-Bool
+/// predicates throw, as a `@via` tag's do in analysis.
+func resolveAPIVia(
+    _ text: String, model: AnalyzedModel, tla: Bool
+) throws(TLAError) -> ViaPredicate {
+    let parsed: Expr
+    if tla {
+        var parser = try TLAParser(source: text)
+        parsed = try parser.parseExpr(minPrecedence: 0, bullet: nil)
+        guard parser.current.kind == .end else {
+            throw TLAError.parse(
+                line: parser.current.line,
+                message: "unexpected '\(parser.current.text)' "
+                    + "after the intermediate predicate '\(text)'")
+        }
+    } else {
+        parsed = try parseStandaloneExpression(text, line: 1)
+    }
+    var types = model.variableTypes
+    for (name, type) in model.constantTypes {
+        types[name] = type
+    }
+    var signatures: [String: OperatorSignature] = [:]
+    for op in model.allOperators {
+        signatures[op.name] = op.signature
+        if op.parameters.isEmpty {
+            types[op.name] = op.returnType
+        }
+    }
+    let enums = Dictionary(
+        uniqueKeysWithValues: model.enums.map { ($0.name, $0) })
+    let resolved = try resolveEnumLiterals(
+        parsed, expected: .bool, types: types, enums: enums,
+        operators: signatures)
+    let type = try inferType(
+        of: resolved, types: types, enums: enums,
+        operators: signatures)
+    guard type == .bool else {
+        throw TLAError.semantic(
+            line: nil,
+            message: "intermediate predicate '\(text)' must "
+                + "be a Bool state predicate")
+    }
+    return ViaPredicate(name: text, expression: resolved)
+}
+
 // MARK: - Engine
 
 /// A proved leads-to: the method, for reporting, and the
@@ -245,7 +311,8 @@ func proveTemporalModel(
     _ model: AnalyzedModel,
     properties selected: [String]?,
     smt: SMTBackendOptions?,
-    variantOverride: (name: String, expression: Expr)? = nil
+    variantOverride: (name: String, expression: Expr)? = nil,
+    viaOverride: [ViaPredicate]? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
     let chosen: [AnalyzedTemporalProperty]
     if let selected {
@@ -264,6 +331,7 @@ func proveTemporalModel(
     }
     var engine = TemporalProver(model: model, smt: smt)
     engine.variantOverride = variantOverride
+    engine.viaOverride = viaOverride
     return chosen.map { engine.prove($0) }
 }
 
@@ -289,6 +357,13 @@ struct TemporalProver {
     /// `@variant`. Tried before the automatic candidates.
     var userVariant: (name: String, expression: Expr)?
     var variantOverride: (name: String, expression: Expr)?
+    /// The intermediate predicates for the property being
+    /// proved: the API override when given, else the
+    /// property's own `@via` tags, in chain order. Tried
+    /// as an ordered chain first, then ahead of the
+    /// automatic candidates.
+    var userIntermediates: [ViaPredicate] = []
+    var viaOverride: [ViaPredicate]?
 
     init(model: AnalyzedModel, smt: SMTBackendOptions?) {
         self.model = model
@@ -330,6 +405,7 @@ struct TemporalProver {
         userVariant = variantOverride ?? property.variantName.map {
             (name: $0, expression: property.variantExpression!)
         }
+        userIntermediates = viaOverride ?? property.viaPredicates
         edgeCache = [:]
         let operatorsByName = model.operatorsByName
         func predicate(_ name: String) -> Expr? {
@@ -406,7 +482,8 @@ struct TemporalProver {
                     + "as one predicate")
         }
         var reasons: [String] = []
-        for candidate in predicateCandidates(target: target) {
+        for candidate in userIntermediateNodes()
+            + predicateCandidates(target: target) {
             // R => Q, and R preserved by every step.
             guard proveImplication(
                 model,
@@ -469,6 +546,18 @@ struct TemporalProver {
                     + "the source does (no fairness needed)",
                 fairActions: [], obligations: 1))
         }
+        // User intermediates must be state predicates, as
+        // the source and target must; a named predicate
+        // that is not one is reported, not silently dropped.
+        let intermediates = userIntermediateNodes()
+        for intermediate in intermediates
+        where containsPrime(intermediate.expr)
+            || containsTemporalOperator(intermediate.expr)
+            || firstImpureName(in: intermediate.expr) != nil {
+            return .unproven(
+                reason: "\(intermediate.name) is not a state "
+                    + "predicate")
+        }
         if fairInstances.isEmpty {
             // Without fairness nothing else is provable:
             // stuttering forever is a legal behavior.
@@ -478,12 +567,57 @@ struct TemporalProver {
                     + "so only a target that already holds "
                     + "could be proved")
         }
-        // Nodes: the source, the candidates, each candidate
-        // disjoined with the target, and the target.
+        // The named chain first, in the order given: each
+        // leg by implication or one WF1/SF1/variant edge.
+        // Only when a leg does not discharge does the
+        // candidate search below run, with the named
+        // predicates heading its nodes.
+        if allowSF1, !intermediates.isEmpty {
+            let chain = [("source", source)] + intermediates
+                + [("target", target)]
+            var legs: [LeadsToProof] = []
+            var chainProved = true
+            for index in chain.indices.dropLast() {
+                switch proveChainLeg(
+                    from: chain[index], to: chain[index + 1],
+                    allowSF1: allowSF1)
+                {
+                case .proved(let proof):
+                    legs.append(proof)
+                case .unproven:
+                    chainProved = false
+                }
+                if !chainProved { break }
+            }
+            if chainProved {
+                var proof = LeadsToProof(
+                    method: legs.enumerated().map { index, leg in
+                        "\(chain[index].0) ~> "
+                            + "\(chain[index + 1].0) "
+                            + "by \(leg.method)"
+                    }.joined(separator: "; "),
+                    fairActions: legs.reduce(into: Set<String>()) {
+                        $0.formUnion($1.fairActions)
+                    },
+                    obligations: legs.reduce(0) {
+                        $0 + $1.obligations
+                    })
+                proof.strongFairActions = legs.reduce(
+                    into: Set<String>()
+                ) { $0.formUnion($1.strongFairActions) }
+                return .proved(proof)
+            }
+        }
+        // Nodes: the source, the user intermediates, the
+        // candidates, each disjoined with the target, and
+        // the target. User intermediates come first, so
+        // the breadth-first search reaches them ahead of
+        // every automatic candidate.
         var nodes: [(name: String, expr: Expr)] = [
             ("source", source), ("target", target),
         ]
-        for candidate in predicateCandidates(target: target) {
+        for candidate in intermediates
+            + predicateCandidates(target: target) {
             nodes.append(candidate)
             nodes.append((
                 name: "\(candidate.name) or target",
@@ -571,6 +705,38 @@ struct TemporalProver {
             reason: closestReason
                 ?? "no chain of WF1/variant steps reaches the "
                     + "target through the candidate predicates")
+    }
+
+    /// The user intermediates as chain nodes, operators
+    /// expanded, named for the proof report.
+    func userIntermediateNodes() -> [(name: String, expr: Expr)] {
+        let operatorsByName = model.operatorsByName
+        return userIntermediates.map { intermediate in
+            (
+                name: "user intermediate `\(intermediate.name)`",
+                expr: expandOperators(
+                    intermediate.expression,
+                    operators: operatorsByName))
+        }
+    }
+
+    /// One leg of a named chain: already implied, or one
+    /// WF1/SF1/variant edge.
+    mutating func proveChainLeg(
+        from: (name: String, expr: Expr),
+        to: (name: String, expr: Expr),
+        allowSF1: Bool
+    ) -> LeadsToOutcome {
+        if proveImplication(
+            model,
+            assumptions: invariantHypothesis + [from.expr],
+            goal: to.expr, smt: smt).isProvedOutcome {
+            return .proved(LeadsToProof(
+                method: "it already holds wherever the "
+                    + "source does",
+                fairActions: [], obligations: 1))
+        }
+        return proveEdge(from: from, to: to, allowSF1: allowSF1)
     }
 
     func chainProof(
@@ -853,7 +1019,9 @@ struct TemporalProver {
         func prepared(_ expression: Expr) -> Expr? {
             let expanded = expandOperators(
                 expression, operators: operatorsByName)
-            if containsTrappingOperation(expanded) { return nil }
+            if containsTrappingOperation(expanded, model: model) {
+                return nil
+            }
             return substituting(
                 expanded, replacementFreeNames: [],
                 replace: { name in
@@ -1329,18 +1497,49 @@ extension ImplicationOutcome {
 
 /// Whether an expression can trap when evaluated, so that
 /// writing it into an ENABLED predicate would not mean
-/// enabledness.
-func containsTrappingOperation(_ expression: Expr) -> Bool {
+/// enabledness. A subscript into a model dictionary at a
+/// key of its total domain cannot trap: the dictionary
+/// holds every key by construction.
+func containsTrappingOperation(
+    _ expression: Expr, model: AnalyzedModel
+) -> Bool {
     switch expression.kind {
     case .binary(.divide, _, _), .binary(.remainder, _, _),
          .binary(.tlaDivide, _, _), .binary(.tlaRemainder, _, _),
-         .index, .tlaIndex, .unwrap, .trap, .choose:
+         .tlaIndex, .unwrap, .trap, .choose:
+        return true
+    case .index(let base, let key):
+        // A dictionary variable, or one updated in place
+        // (sequential subscript assignments fold into
+        // updates of the same total dictionary).
+        func dictionaryKeys(of base: Expr) -> [Value]? {
+            switch base.kind {
+            case .identifier(let name):
+                if case .dictionary(_, _, let keys) =
+                    model.variableTypes[name]
+                    ?? model.constantTypes[name] {
+                    return keys
+                }
+                return nil
+            case .dictionaryUpdate(let inner, _, _):
+                return dictionaryKeys(of: inner)
+            default:
+                return nil
+            }
+        }
+        if let keys = dictionaryKeys(of: base),
+           case .literal(let value) = key.kind,
+           keys.contains(value) {
+            return expressionChildren(of: base).contains {
+                containsTrappingOperation($0, model: model)
+            } || containsTrappingOperation(key, model: model)
+        }
         return true
     case .member(_, let name) where name == "first":
         return true
     default:
         return expressionChildren(of: expression).contains {
-            containsTrappingOperation($0)
+            containsTrappingOperation($0, model: model)
         }
     }
 }

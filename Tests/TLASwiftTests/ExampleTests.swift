@@ -325,6 +325,19 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(method.contains("3 * a + b"))
 }
 
+@Test func proveViaExampleUsesTheUserIntermediate() throws {
+    let source = try exampleSource("prove-via.swift")
+    let results = try proveTemporal(
+        source: source, moduleName: "ProveVia")
+    #expect(results.count == 1)
+    guard case .proved(let method) = results.first?.status else {
+        Issue.record("expected proved, got \(results)")
+        return
+    }
+    #expect(method.contains("user intermediate"))
+    #expect(method.contains("aliceBalance == 0"))
+}
+
 @Test func proveStrongFairExampleUsesSF1() throws {
     let source = try exampleSource("flap-strong-fair.swift")
     let results = try proveTemporal(

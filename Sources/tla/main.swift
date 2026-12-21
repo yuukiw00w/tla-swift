@@ -85,7 +85,9 @@ are proved by WF1/SF1/variant obligations under the
 fairness tags, chained through intermediate predicates;
 --variant EXPR (or an @variant tag beside the temporal
 tag) supplies the ranking tried before the automatic
-candidates. What the obligations cannot discharge is
+candidates, and --via EXPR (repeatable, or @via tags)
+names intermediate predicates for the chain, in order,
+tried before the automatic candidates. What the obligations cannot discharge is
 unproven unless the finite checker refutes it or
 exhausts the graph.
 
@@ -225,6 +227,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
     var proveInvariants: [String] = []
     var proveLemmas: [String] = []
     var proveVariant: String?
+    var proveVia: [String] = []
     var proveSMT: SMTBackendOptions?
     while !proveArguments.isEmpty {
         let argument = proveArguments.removeFirst()
@@ -247,6 +250,8 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             proveLemmas.append(nextProveValue("--lemma"))
         case "--variant":
             proveVariant = nextProveValue("--variant")
+        case "--via":
+            proveVia.append(nextProveValue("--via"))
         case "--smt":
             proveSMT = proveSMT ?? SMTBackendOptions()
         case "--smt-timeout":
@@ -268,6 +273,9 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             } else if argument.hasPrefix("--variant=") {
                 proveVariant = String(
                     argument.dropFirst("--variant=".count))
+            } else if argument.hasPrefix("--via=") {
+                proveVia.append(
+                    String(argument.dropFirst("--via=".count)))
             } else if argument.hasPrefix("--smt=") {
                 proveSMT = SMTBackendOptions(
                     executablePath: String(
@@ -368,6 +376,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 temporalResults = try proveTemporalTLA(
                     source: proveSource, config: config,
                     variant: proveVariant,
+                    via: proveVia,
                     modules: siblingFiles(beside: proveFilePath),
                     smt: proveSMT)
             }
@@ -389,6 +398,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                         fromFileName: (proveFilePath as NSString)
                             .lastPathComponent),
                     variant: proveVariant,
+                    via: proveVia,
                     files: siblingFiles(beside: proveFilePath),
                     smt: proveSMT)
             }

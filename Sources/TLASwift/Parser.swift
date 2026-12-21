@@ -91,7 +91,7 @@ struct Parser {
     private static let supportedTags: Set<String> = [
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
         "fair", "strongFair", "constraint", "always", "actionConstraint",
-        "view", "symmetric", "refines", "variant",
+        "view", "symmetric", "refines", "variant", "via",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
@@ -144,7 +144,7 @@ struct Parser {
                             + "@eventually, @alwaysEventually, @eventuallyAlways, "
                             + "@leadsTo, @fair, @strongFair, @constraint, "
                             + "@always, @actionConstraint, @view, "
-                            + "@symmetric, @refines, and @variant"
+                            + "@symmetric, @refines, @variant, and @via"
                     )
                 }
                 if name == "refines" {
@@ -174,16 +174,22 @@ struct Parser {
                         )
                     }
                     tags.append(DeclTag(name: name, argument: String(parts[0]), line: tagLine))
-                } else if name == "variant" {
-                    // `@variant a + b`: a ranking expression for
-                    // temporal proof, the rest of the line,
-                    // parsed and type-checked in analysis.
+                } else if name == "variant" || name == "via" {
+                    // `@variant a + b` / `@via a == 0`: a
+                    // ranking or intermediate-predicate
+                    // expression for temporal proof, the rest
+                    // of the line, parsed and type-checked in
+                    // analysis. `@via` may repeat, in chain
+                    // order.
                     guard !argumentText.isEmpty else {
                         throw TLAError.semantic(
                             line: tagLine,
-                            message: "@variant must give a ranking "
+                            message: "@\(name) must give an "
                                 + "expression, e.g. "
-                                + "'/// @variant a + b' above a "
+                                + "'/// @\(name) "
+                                + (name == "via"
+                                    ? "a == 0' above a "
+                                    : "a + b' above a ")
                                 + "temporal predicate"
                         )
                     }

@@ -187,6 +187,13 @@ enum TemporalKind: Equatable, Sendable {
     case leadsTo
 }
 
+/// A user-supplied intermediate predicate for a temporal
+/// proof chain (`@via` and its spellings).
+struct ViaPredicate: Equatable, Sendable {
+    let name: String
+    let expression: Expr
+}
+
 struct AnalyzedTemporalProperty: Equatable, Sendable {
     let name: String
     let kind: TemporalKind
@@ -199,6 +206,12 @@ struct AnalyzedTemporalProperty: Equatable, Sendable {
     /// checker and code generation ignore it.
     var variantName: String? = nil
     var variantExpression: Expr? = nil
+    /// User-supplied intermediate predicates for the
+    /// leads-to proof chain (`@via` and its DSL/macro
+    /// spellings), in chain order: Bool state expressions
+    /// the prover tries ahead of its automatic candidates.
+    /// Proof-only, as the variant is.
+    var viaPredicates: [ViaPredicate] = []
 
     /// The TLA+ definition name for the property itself, distinct from
     /// the predicate operator of the same base name.
@@ -594,6 +607,20 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     + "property's proof and means nothing alone"
             )
         }
+        if let viaTag = tags.first(where: { $0.name == "via" }),
+           !tags.contains(where: {
+               temporalTagNames.contains($0.name)
+           }) {
+            throw TLAError.semantic(
+                line: viaTag.line,
+                message: "@via on '\(name)' must accompany a "
+                    + "temporal tag (@eventually, "
+                    + "@alwaysEventually, @eventuallyAlways, or "
+                    + "@leadsTo); it names an intermediate "
+                    + "predicate for that property's proof chain "
+                    + "and means nothing alone"
+            )
+        }
         if tags.contains(where: { $0.name == "constraint" }),
            tags.contains(where: { temporalTagNames.contains($0.name) }) {
             throw TLAError.semantic(
@@ -652,11 +679,12 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                         + "without parameters; '\(function.name)' is an action"
                 )
             }
-            if tag.name == "variant" {
+            if tag.name == "variant" || tag.name == "via" {
                 throw TLAError.semantic(
                     line: tag.line,
-                    message: "@variant can only annotate a temporal "
-                        + "predicate, beside its temporal tag; "
+                    message: "@\(tag.name) can only annotate a "
+                        + "temporal predicate, beside its "
+                        + "temporal tag; "
                         + "'\(function.name)' is an action"
                 )
             }
@@ -1163,8 +1191,53 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         }
         return (displayName, resolved)
     }
+    // `@via` intermediates beside a temporal tag, in tag
+    // order: parsed or carried as terms, resolved and
+    // type-checked as Bool state predicates here, as the
+    // variant is.
+    func resolveVia(
+        _ tags: [DeclTag], name: String
+    ) throws(TLAError) -> [ViaPredicate] {
+        try tags.filter { $0.name == "via" }.map {
+            tag throws(TLAError) in
+            let parsed: Expr
+            let displayName: String
+            if let expression = tag.expression {
+                parsed = expression
+                displayName = tag.argument
+                    ?? renderVariantExpression(expression)
+            } else if let argument = tag.argument {
+                parsed = try parseStandaloneExpression(
+                    argument, line: tag.line)
+                displayName = argument
+            } else {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@via on '\(name)' must give an "
+                        + "intermediate predicate, e.g. "
+                        + "'/// @via a == 0'")
+            }
+            let resolved = try resolveEnumLiterals(
+                parsed, expected: .bool, types: stateTypes,
+                enums: enums, operators: signatures)
+            let type = try inferType(
+                of: resolved, types: stateTypes, enums: enums,
+                operators: signatures)
+            guard type == .bool else {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@via on '\(name)' must name a "
+                        + "Bool state predicate; "
+                        + "'\(displayName)' is not one")
+            }
+            return ViaPredicate(
+                name: displayName, expression: resolved)
+        }
+    }
     for declaration in taggedDeclarations {
         let variant = try resolveVariant(
+            declaration.tags, name: declaration.name)
+        let via = try resolveVia(
             declaration.tags, name: declaration.name)
         func temporalProperty(
             _ kind: TemporalKind, targetName: String?,
@@ -1175,6 +1248,7 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                 targetName: targetName, line: line)
             property.variantName = variant?.name
             property.variantExpression = variant?.expression
+            property.viaPredicates = via
             return property
         }
         for tag in declaration.tags {
