@@ -633,6 +633,10 @@ struct TemporalProver {
     struct ImplicationKey: Hashable {
         let assumptions: [Expr]
         let goal: Expr
+        /// A provedOnly outcome may be unproven where the
+        /// full search refutes, so the two never share a
+        /// cache entry.
+        let provedOnly: Bool
     }
 
     struct StepKey: Hashable {
@@ -653,6 +657,7 @@ struct TemporalProver {
         let instances: [Instance]?
         let includeStuttering: Bool
         let bindings: [Binding]
+        let provedOnly: Bool
     }
 
     struct EnabledKey: Hashable {
@@ -682,7 +687,8 @@ struct TemporalProver {
         var names: [String] = []
         if !model.invariants.isEmpty, !model.assumeOnly,
            (try? proveModel(
-               model, invariants: nil, lemmas: [], smt: smt
+               model, invariants: nil, lemmas: [], smt: smt,
+               provedOnly: true
            ))?.isProved == true {
             hypothesis = model.invariants.map(\.expression)
             names = model.invariants.map(\.name)
@@ -709,14 +715,22 @@ struct TemporalProver {
 
     // MARK: Obligation caches
 
+    /// Every caller but the enabledness obligation reads
+    /// only provedness, so obligations stop at the first
+    /// undecided branch (`provedOnly`); the enabledness
+    /// caller passes false where its reason text reports
+    /// the counterexample state.
     mutating func proveImplicationCached(
-        assumptions: [Expr], goal: Expr
+        assumptions: [Expr], goal: Expr,
+        provedOnly: Bool = true
     ) -> ImplicationOutcome {
         let key = ImplicationKey(
-            assumptions: assumptions, goal: goal)
+            assumptions: assumptions, goal: goal,
+            provedOnly: provedOnly)
         if let cached = implicationCache[key] { return cached }
         let outcome = proveImplication(
-            model, assumptions: assumptions, goal: goal)
+            model, assumptions: assumptions, goal: goal,
+            provedOnly: provedOnly)
         implicationCache[key] = outcome
         return outcome
     }
@@ -740,13 +754,17 @@ struct TemporalProver {
             includeStuttering: includeStuttering,
             bindings: bindings.map {
                 StepKey.Binding(name: $0.name, before: $0.before)
-            })
+            },
+            provedOnly: true)
         if let cached = stepCache[key] { return cached }
+        // Step callers read only provedness (and, for
+        // preservation, a refutation found before any
+        // undecided branch), so the search stops early.
         let outcome = proveStepImplication(
             model, assumptions: assumptions, goal: goal,
             goalName: goalName, instances: instances,
             includeStuttering: includeStuttering,
-            bindings: bindings)
+            bindings: bindings, provedOnly: true)
         stepCache[key] = outcome
         return outcome
     }
@@ -1188,11 +1206,14 @@ struct TemporalProver {
             // Enabled until the target: WF1's obligation.
             // Strong fairness does not need it (SF1 below),
             // so a failure here only closes the weak rules.
-            let enabledAlways = proveImplicationCached(
-                assumptions: pendingAssumptions,
-                goal: enabled)
+            // The weak path reports the counterexample
+            // state, so it asks for the full outcome; the
+            // SF1 path reads only provedness.
             let canUseSF1 = allowSF1
                 && instance.fairness == .strong
+            let enabledAlways = proveImplicationCached(
+                assumptions: pendingAssumptions,
+                goal: enabled, provedOnly: canUseSF1)
             if !enabledAlways.isProvedOutcome && !canUseSF1 {
                 reasons.append(
                     "\(call) is not provably enabled while "
@@ -1249,7 +1270,25 @@ struct TemporalProver {
             // non-increasing ranges over every action and
             // is the expensive half to prove; all three are
             // still required, so the outcome is unchanged.
-            for variant in variantCandidates() {
+            // Two refutations close the whole loop before
+            // it starts: a refuted preservation step (a
+            // step leaving both predicates) refutes every
+            // variant's non-increasing step with the same
+            // witness, and a failed SF1 enabledness premise
+            // with enabledness unproved leaves no rule a
+            // variant could discharge the edge by.
+            let preservationRefuted: Bool
+            if case .refuted = preservation {
+                preservationRefuted = true
+            } else {
+                preservationRefuted = false
+            }
+            for variant in preservationRefuted
+                ? [] : variantCandidates() {
+                if !enabledAlways.isProvedOutcome,
+                   case .unproven = premiseOutcome {
+                    break
+                }
                 // Candidate pruning: a ranking the pending
                 // assumptions already force below zero can
                 // never discharge the bounded obligation

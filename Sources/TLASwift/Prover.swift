@@ -261,9 +261,12 @@ func proveModelWithSuggestions(
     }.map(\.name)
     let capped = Array(candidates.prefix(12))
     func proves(_ extra: [String]) -> Bool {
+        // Only provedness is read, so the search may stop
+        // at the first undecided branch instead of looking
+        // for a refutation it would discard.
         (try? proveModel(
             model, invariants: selected, lemmas: lemmas + extra,
-            smt: smt))?
+            smt: smt, provedOnly: true))?
             .isProved == true
     }
     for candidate in capped where proves([candidate]) {
@@ -297,7 +300,8 @@ func proveModel(
     _ model: AnalyzedModel,
     invariants selected: [String]?,
     lemmas: [String],
-    smt: SMTBackendOptions? = nil
+    smt: SMTBackendOptions? = nil,
+    provedOnly: Bool = false
 ) throws(TLAError) -> ProofResult {
     let operatorsByName = model.operatorsByName
     var predicates: [ProofPredicate] = []
@@ -342,7 +346,8 @@ func proveModel(
     }
 
     var prover = Prover(
-        model: model, predicates: predicates, smt: smt)
+        model: model, predicates: predicates, smt: smt,
+        provedOnly: provedOnly)
     return prover.run()
 }
 
@@ -355,7 +360,8 @@ func provePredicateExprs(
     _ model: AnalyzedModel,
     predicates: [(name: String, expression: Expr)],
     includeInitial: Bool = true,
-    smt: SMTBackendOptions? = nil
+    smt: SMTBackendOptions? = nil,
+    provedOnly: Bool = false
 ) -> ProofResult {
     let operatorsByName = model.operatorsByName
     let expanded = predicates.map {
@@ -375,7 +381,8 @@ func provePredicateExprs(
     }
     var prover = Prover(
         model: model, predicates: expanded,
-        includeInitial: includeInitial, smt: smt)
+        includeInitial: includeInitial, smt: smt,
+        provedOnly: provedOnly)
     return prover.run()
 }
 
@@ -1046,7 +1053,8 @@ func proveImplication(
     assumptions: [Expr],
     goal: Expr,
     extraIntegerNames: Set<String> = [],
-    smt: SMTBackendOptions? = nil
+    smt: SMTBackendOptions? = nil,
+    provedOnly: Bool = false
 ) -> ImplicationOutcome {
     let operatorsByName = model.operatorsByName
     let expandedAssumptions = assumptions.map {
@@ -1131,7 +1139,8 @@ func proveImplication(
     }
     var prover = Prover(
         model: model, predicates: [],
-        extraIntegerNames: extraIntegerNames, smt: smt)
+        extraIntegerNames: extraIntegerNames, smt: smt,
+        provedOnly: provedOnly)
     var unprovenReason: String?
     for branch in branches {
         switch prover.implicationBranch(
@@ -1145,6 +1154,12 @@ func proveImplication(
         case .refutedState(let state):
             return .refutedState(state)
         case .unproven(let reason):
+            // A provedOnly caller reads nothing but
+            // provedness: the remaining branches could
+            // only upgrade this to a refutation, so stop.
+            if provedOnly {
+                return .unproven(reason: reason)
+            }
             if unprovenReason == nil {
                 unprovenReason = reason
             }
@@ -1193,7 +1208,8 @@ func proveStepImplication(
         = nil,
     includeStuttering: Bool = true,
     bindings: [(name: String, before: Expr)] = [],
-    smt: SMTBackendOptions? = nil
+    smt: SMTBackendOptions? = nil,
+    provedOnly: Bool = false
 ) -> StepOutcome {
     let operatorsByName = model.operatorsByName
     var expandedAssumptions = assumptions.map {
@@ -1234,7 +1250,7 @@ func proveStepImplication(
             model, assumptions: expandedAssumptions,
             goal: expandedGoal,
             extraIntegerNames: Set(bindings.map(\.name)),
-            smt: smt)
+            smt: smt, provedOnly: provedOnly)
         {
         case .proved:
             break
@@ -1267,6 +1283,7 @@ func proveStepImplication(
         },
         extraIntegerNames: Set(bindings.map(\.name)),
         includeInitial: false, smt: smt,
+        provedOnly: provedOnly,
         stepGoal: ProofPredicate(
             name: goalName, expanded: expandedGoal),
         stepGoalBindings: expandedBindings)
@@ -1865,6 +1882,14 @@ private struct Prover {
     /// The SMT backend fallback for branches the linear
     /// fragment cannot decide, when configured.
     let smt: SMTBackendOptions?
+    /// The caller reads only whether the obligation
+    /// proved (the temporal search, lemma suggestions).
+    /// Once a branch or action is undecided the outcome
+    /// cannot become proved, and the remaining search --
+    /// which could only upgrade unproven to refuted --
+    /// is skipped. A refutation found before any
+    /// undecided branch is still returned as one.
+    let provedOnly: Bool
     /// A step goal distinct from the before predicates, for
     /// temporal proof obligations (`proveStepImplication`):
     /// the before predicates are the assumptions, and this
@@ -1913,6 +1938,7 @@ private struct Prover {
         extraIntegerNames: Set<String> = [],
         includeInitial: Bool = true,
         smt: SMTBackendOptions? = nil,
+        provedOnly: Bool = false,
         stepGoal: ProofPredicate? = nil,
         stepGoalBindings: [(name: String, before: Expr)] = []
     ) {
@@ -1921,6 +1947,7 @@ private struct Prover {
         self.extraIntegerNames = extraIntegerNames
         self.includeInitial = includeInitial
         self.smt = smt
+        self.provedOnly = provedOnly
         self.stepGoal = stepGoal
         self.stepGoalBindings = stepGoalBindings
         operators = model.operatorTable
@@ -1944,6 +1971,12 @@ private struct Prover {
             case .holds:
                 continue
             case .fails(let name):
+                if provedOnly {
+                    return .undecided(
+                        reason: "invariant '\(name)' fails in "
+                            + "an initial state",
+                        obligation: "Init")
+                }
                 return .refuted(ProofCounterexample(
                     obligation: .initial, invariant: name,
                     before: variableValues(initial), after: nil))
@@ -1959,6 +1992,11 @@ private struct Prover {
         for action in model.actions {
             if let counterexample = stepCounterexample(for: action) {
                 return .refuted(counterexample)
+            }
+            if provedOnly, let undecided {
+                return .undecided(
+                    reason: undecided.reason,
+                    obligation: undecided.obligation)
             }
         }
         if let undecided {
@@ -2060,6 +2098,9 @@ private struct Prover {
                 {
                     return .refuted(counterexample)
                 }
+                if provedOnly, let undecided {
+                    return .unproven(reason: undecided.reason)
+                }
             }
         } else {
             for action in actions {
@@ -2067,6 +2108,9 @@ private struct Prover {
                     for: action)
                 {
                     return .refuted(counterexample)
+                }
+                if provedOnly, let undecided {
+                    return .unproven(reason: undecided.reason)
                 }
             }
         }
@@ -2856,6 +2900,14 @@ private func solveLinear(
     let magnitudeCap = 1_000_000_000_000
     var system = constraints
     for index in system.indices { system[index].normalize() }
+    // A constant contradiction is infeasible however the
+    // remaining variables eliminate; do not spend the
+    // rounds on it.
+    for constraint in system
+    where constraint.coefficients.isEmpty
+        && constraint.rhs < 0 {
+        return .infeasible
+    }
     // One stage per eliminated variable, for back-substitution:
     // the system as it was before eliminating that variable.
     var stages: [(variable: String, system: [LinearConstraint])] = []
@@ -2938,6 +2990,10 @@ private func solveLinear(
                         "linear elimination coefficients grew too large")
                 }
                 combined.normalize()
+                if combined.coefficients.isEmpty
+                    && combined.rhs < 0 {
+                    return .infeasible
+                }
                 next.append(combined)
                 if next.count > constraintCap {
                     return .undecided(
@@ -4675,6 +4731,9 @@ extension Prover {
                 {
                     return counterexample
                 }
+                if provedOnly, undecided != nil {
+                    return nil
+                }
             }
         }
         return nil
@@ -4875,6 +4934,9 @@ extension Prover {
                         {
                             return counterexample
                         }
+                        if provedOnly, undecided != nil {
+                            return nil
+                        }
                     }
                 }
             }
@@ -4983,6 +5045,12 @@ extension Prover {
                 }
                 branchProved = false
             }
+            // Without an SMT fallback the branch is
+            // decided not-proved; the remaining
+            // alternatives could only refute it.
+            if provedOnly, smt == nil, !branchProved {
+                return nil
+            }
         }
         if branchProved {
             return nil
@@ -5068,6 +5136,10 @@ extension Prover {
                         + "exactly, so the obligation is neither "
                         + "proved nor refuted"
                 }
+            }
+            if provedOnly, smt == nil,
+               let unprovenReason {
+                return .unproven(reason: unprovenReason)
             }
         }
         guard let unprovenReason else {
