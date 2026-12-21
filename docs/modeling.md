@@ -2318,3 +2318,21 @@ engine has no exhaustion fallback. Slice49Tests
 (14 tests) pin the annotations, the API/CLI override,
 structured staging, DEFINE naming, and the malformed
 cases.
+
+## Fiftieth slice: temporal proof search speed
+
+The temporal chain search's cost was repetition, not
+search size: identical obligations re-asked per fair
+instance, per SF1 premise, and per sibling property;
+variant obligations asked expensive-first; branch
+alternatives built by copying constraint arrays through
+a product; DNF and constraint extraction recomputed per
+action, path, and branch combination; and
+Fourier-Motzkin variable selection recounting
+occurrences inside its comparison. Obligation outcomes
+are now cached per engine by exact statement, the
+decreasing step is asked before the non-increasing one,
+duplicate conjuncts extract once, and the shared work
+is computed once. No outcome changes: the same
+properties prove, stay unproven with the same reason,
+or refute, by the same methods.

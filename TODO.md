@@ -1798,3 +1798,34 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained for 2026-12-22; bundle-sync and run
       the full suite there when permitted)
+
+## Fiftieth slice: temporal proof search speed
+
+- [x] The unproven temporal search dominated the suite
+      (Slice46-49 alone 7m41s of debug time; one
+      two-counter model ~200 s through `tla prove`).
+      Obligation outcomes are cached per engine by their
+      exact statement (`Expr` is now Hashable; the edge
+      cache keys structurally instead of by string dump),
+      variant obligations are asked cheapest-first
+      (decreasing over the one fair instance before
+      non-increasing over every action), duplicate
+      conjuncts are extracted once and the common
+      single-alternative branch is built without product
+      copying, constraint extraction and the invariant
+      DNF branches are shared across actions/paths, the
+      negated-goal DNF is hoisted out of the branch
+      loops, predicate candidates and ENABLED
+      expressions are computed once per engine, and
+      Fourier-Motzkin variable selection counts
+      occurrences once per round instead of recounting
+      inside the comparison. Outcomes are unchanged:
+      proved/unproven/refuted, reasons, and method
+      strings all stand (Slice50Tests, 3 tests)
+- [x] VM full suite 683 tests pass in 2m45s wall
+      (test run 157.9 s; ~9 min before), the
+      two-counter model 200 s -> 22 s, corpus 900
+      batch 895/900 (99.4%) unchanged
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
