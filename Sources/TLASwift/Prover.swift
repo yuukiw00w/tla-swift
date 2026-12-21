@@ -33,9 +33,11 @@
 /// enlarges it: infeasibility of the enlarged system is still
 /// a proof, and a witness still has to verify exactly.
 ///
-/// This is deliberately far from TLAPM: no proof syntax
-/// (`THEOREM` / `PROOF` steps), no temporal reasoning, no
-/// backends (SMT, Isabelle, Zenon), no library lemmas. It
+/// This is deliberately far from TLAPM: THEOREM/PROOF syntax
+/// is parsed and decomposed into obligations for this prover
+/// (ProofSyntax.swift), but there is no temporal reasoning
+/// beyond invariant induction, no backends (SMT, Isabelle,
+/// Zenon), and no library lemmas. It
 /// proves safety invariants of the analysed model only, and
 /// without the checker's search pruning: `@constraint` /
 /// `@actionConstraint` / VIEW / SYMMETRY assumptions are not
@@ -326,6 +328,170 @@ func proveModel(
     return prover.run()
 }
 
+/// Proves predicate expressions (not necessarily named
+/// invariants) by induction over the model's Init/Next, for
+/// the THEOREM/PROOF obligation engine. `includeInitial`
+/// false discharges only the step obligation
+/// `Inv /\ Next => Inv'`.
+func provePredicateExprs(
+    _ model: AnalyzedModel,
+    predicates: [(name: String, expression: Expr)],
+    includeInitial: Bool = true
+) -> ProofResult {
+    let operatorsByName = model.operatorsByName
+    let expanded = predicates.map {
+        ProofPredicate(
+            name: $0.name,
+            expanded: expandOperators(
+                $0.expression, operators: operatorsByName))
+    }
+    guard !expanded.isEmpty else {
+        return .undecided(
+            reason: "no predicate to prove", obligation: nil)
+    }
+    if model.assumeOnly {
+        return .undecided(
+            reason: "an ASSUME-only module has no state graph",
+            obligation: nil)
+    }
+    var prover = Prover(
+        model: model, predicates: expanded,
+        includeInitial: includeInitial)
+    return prover.run()
+}
+
+/// The outcome of a state-predicate implication
+/// `assumptions => goal` over the linear fragment.
+enum ImplicationOutcome {
+    case proved
+    /// A verified state satisfying the assumptions and
+    /// falsifying the goal.
+    case refutedState([VariableValue])
+    case unproven(reason: String)
+}
+
+/// Decides `assumptions => goal` by searching for a
+/// counterexample state: every disjunctive branch of
+/// `assumptions /\ ~goal` becomes linear constraints;
+/// infeasibility of every branch is a proof (conjuncts
+/// outside the fragment are dropped, which only enlarges the
+/// system), and a feasible witness is reported only after
+/// exact verification. `extraIntegerNames` are names the
+/// proof introduced (`NEW CONSTANT n`, PICK/TAKE binders)
+/// treated as integer variables.
+func proveImplication(
+    _ model: AnalyzedModel,
+    assumptions: [Expr],
+    goal: Expr,
+    extraIntegerNames: Set<String> = []
+) -> ImplicationOutcome {
+    let operatorsByName = model.operatorsByName
+    let expandedAssumptions = assumptions.map {
+        expandOperators($0, operators: operatorsByName)
+    }
+    let expandedGoal = expandOperators(
+        goal, operators: operatorsByName)
+    for expression in expandedAssumptions + [expandedGoal] {
+        if let impure = firstImpureName(in: expression) {
+            return .unproven(
+                reason: "the statement reads the TLC runtime "
+                    + "('\(impure)'), whose value depends on the "
+                    + "search, not the state")
+        }
+        if containsTemporalOperator(expression) {
+            return .unproven(
+                reason: "temporal statement: only "
+                    + "`Spec => []Inv` is discharged (by "
+                    + "induction); other temporal obligations "
+                    + "are outside the prover fragment")
+        }
+        if containsPrime(expression) {
+            return .unproven(
+                reason: "primed variables outside an "
+                    + "`Inv /\\ Next => Inv'` step obligation "
+                    + "are outside the prover fragment")
+        }
+    }
+    var branches: [[Expr]] = [[]]
+    for assumption in expandedAssumptions {
+        guard let dnfBranches = dnf(assumption, negated: false)
+        else {
+            return .unproven(
+                reason: "an assumption has too many disjunctive "
+                    + "branches")
+        }
+        branches = branches.flatMap { existing in
+            dnfBranches.map { existing + $0 }
+        }
+        if branches.count > 256 {
+            return .unproven(
+                reason: "the assumptions have too many "
+                    + "disjunctive branches")
+        }
+    }
+    guard let negatedBranches = dnf(expandedGoal, negated: true)
+    else {
+        return .unproven(
+            reason: "the negated goal has too many disjunctive "
+                + "branches")
+    }
+    branches = branches.flatMap { existing in
+        negatedBranches.map { existing + $0 }
+    }
+    if branches.count > 256 {
+        return .unproven(
+            reason: "the obligation has too many disjunctive "
+                + "branches")
+    }
+    var prover = Prover(
+        model: model, predicates: [],
+        extraIntegerNames: extraIntegerNames)
+    var unprovenReason: String?
+    for branch in branches {
+        switch prover.implicationBranch(
+            conjuncts: branch,
+            assumptions: expandedAssumptions,
+            goal: expandedGoal,
+            extraIntegerNames: extraIntegerNames)
+        {
+        case .proved:
+            continue
+        case .refutedState(let state):
+            return .refutedState(state)
+        case .unproven(let reason):
+            if unprovenReason == nil {
+                unprovenReason = reason
+            }
+        }
+    }
+    if let unprovenReason {
+        return .unproven(reason: unprovenReason)
+    }
+    return .proved
+}
+
+/// Whether an expression contains a temporal operator
+/// (`[]`, `<>`, `~>`, `[A]_vars`, `<<A>>_vars`, fairness).
+func containsTemporalOperator(_ expression: Expr) -> Bool {
+    switch expression.kind {
+    case .always, .eventually, .leadsTo, .actionBox,
+         .actionDiamond, .fairness:
+        return true
+    default:
+        return expressionChildren(of: expression).contains {
+            containsTemporalOperator($0)
+        }
+    }
+}
+
+/// Whether an expression reads a primed variable.
+func containsPrime(_ expression: Expr) -> Bool {
+    if case .prime = expression.kind { return true }
+    return expressionChildren(of: expression).contains {
+        containsPrime($0)
+    }
+}
+
 private struct Prover {
     let model: AnalyzedModel
     let predicates: [ProofPredicate]
@@ -333,10 +499,23 @@ private struct Prover {
     let variableNames: [String]
     let variableIndexByName: [String: Int]
     var undecided: (reason: String, obligation: String?)?
+    /// Proof-introduced names (`NEW CONSTANT n`, PICK/TAKE
+    /// binders) treated as integer variables by the linear
+    /// fragment, for THEOREM/PROOF obligations.
+    let extraIntegerNames: Set<String>
+    /// Whether `run` discharges the initial obligation too;
+    /// a proof step `Inv /\ Next => Inv'` needs only the step.
+    let includeInitial: Bool
 
-    init(model: AnalyzedModel, predicates: [ProofPredicate]) {
+    init(
+        model: AnalyzedModel, predicates: [ProofPredicate],
+        extraIntegerNames: Set<String> = [],
+        includeInitial: Bool = true
+    ) {
         self.model = model
         self.predicates = predicates
+        self.extraIntegerNames = extraIntegerNames
+        self.includeInitial = includeInitial
         operators = model.operatorTable
         variableNames = model.variables.map(\.name)
         variableIndexByName = Dictionary(
@@ -353,7 +532,7 @@ private struct Prover {
                 obligation: nil)
         }
         // Init => Inv, over every initial state.
-        for initial in model.initialStates {
+        for initial in includeInitial ? model.initialStates : [] {
             switch evaluatePredicates(in: initial) {
             case .holds:
                 continue
@@ -382,7 +561,7 @@ private struct Prover {
         }
         return .proved(
             invariants: predicates.map(\.name),
-            obligations: 1 + model.actions.count)
+            obligations: (includeInitial ? 1 : 0) + model.actions.count)
     }
 
     mutating func recordUndecided(_ reason: String, obligation: String?) {
@@ -464,7 +643,7 @@ private func firstImpureName(in expression: Expr) -> String? {
 
 /// Free identifier names in an expression (binder names are
 /// not free in their bodies; domains are read outside).
-private func freeIdentifiers(
+func freeIdentifiers(
     _ expression: Expr, bound: Set<String> = []
 ) -> Set<String> {
     switch expression.kind {
@@ -519,7 +698,7 @@ private func freeIdentifiers(
 /// `replace`. Returns nil when a binder would capture a name
 /// a replacement mentions (the caller treats that as
 /// undecided rather than renaming).
-private func substituting(
+func substituting(
     _ expression: Expr,
     bound: Set<String> = [],
     replacementFreeNames: Set<String>,
@@ -875,7 +1054,7 @@ private func substituting(
 /// referenced invariants) so state variables appear directly.
 /// Recursion and operator parameters stop the inlining; what
 /// remains unexpanded is simply outside the linear fragment.
-private func expandOperators(
+func expandOperators(
     _ expression: Expr,
     operators: [String: AnalyzedOperator],
     depth: Int = 0
@@ -1455,8 +1634,9 @@ extension Prover {
                case .int(let value) = constant {
                 return (LinearForm(constant: value), [:], [[]])
             }
-            guard variableIndexByName[name] != nil,
-                  isIntegerVariable(name)
+            guard variableIndexByName[name] != nil
+                    && isIntegerVariable(name)
+                    || extraIntegerNames.contains(name)
             else { return nil }
             let key = proofKey(stateName: name, after: after)
             return (
@@ -3060,6 +3240,144 @@ extension Prover {
                     return counterexample
                 }
             }
+        }
+        return nil
+    }
+
+    /// One disjunctive branch of `assumptions /\ ~goal` for a
+    /// THEOREM/PROOF obligation: infeasible in every
+    /// extraction alternative is a proof; a feasible witness
+    /// is a refutation only after exact verification
+    /// (assumptions hold, goal fails) in a concrete state.
+    mutating func implicationBranch(
+        conjuncts: [Expr],
+        assumptions: [Expr],
+        goal: Expr,
+        extraIntegerNames: Set<String>
+    ) -> ImplicationOutcome {
+        var alternatives: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [([], [:])]
+        for conjunct in conjuncts {
+            let extracted = extractConstraints(conjunct)
+            var next: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )] = []
+            for existing in alternatives {
+                for option in extracted {
+                    next.append((
+                        existing.constraints + option.constraints,
+                        existing.variables.merging(option.variables) {
+                            first, _ in first
+                        }))
+                }
+            }
+            alternatives = next
+            if alternatives.count > 256 {
+                return .unproven(
+                    reason: "the obligation constraints split into "
+                        + "too many alternatives")
+            }
+        }
+        var unprovenReason: String?
+        for alternative in alternatives {
+            let variables = alternative.variables.keys.sorted()
+            switch solveLinear(alternative.constraints, variables: variables) {
+            case .infeasible:
+                continue
+            case .undecided(let reason):
+                if unprovenReason == nil {
+                    unprovenReason = reason
+                }
+            case .witness(let witness):
+                if let state = verifyImplicationWitness(
+                    witness: witness,
+                    proofVariables: alternative.variables,
+                    conjuncts: conjuncts,
+                    assumptions: assumptions,
+                    goal: goal,
+                    extraIntegerNames: extraIntegerNames)
+                {
+                    return .refutedState(state)
+                }
+                if unprovenReason == nil {
+                    unprovenReason = "outside the linear fragment: "
+                        + "a constraint witness did not verify "
+                        + "exactly, so the obligation is neither "
+                        + "proved nor refuted"
+                }
+            }
+        }
+        if let unprovenReason {
+            return .unproven(reason: unprovenReason)
+        }
+        return .proved
+    }
+
+    /// Exact verification of an implication witness: build
+    /// concrete states (finite variables enumerated, the rest
+    /// from the witness or initial values) and check the
+    /// assumptions hold and the goal fails in one of them.
+    mutating func verifyImplicationWitness(
+        witness: [String: Int],
+        proofVariables: [String: ProofVariable],
+        conjuncts: [Expr],
+        assumptions: [Expr],
+        goal: Expr,
+        extraIntegerNames: Set<String>
+    ) -> [VariableValue]? {
+        let finiteVariables = relevantFiniteVariables(in: conjuncts)
+        var combinations: [[String: Value]] = [[:]]
+        for finite in finiteVariables {
+            combinations = combinations.flatMap { existing in
+                finite.domain.map { value in
+                    var next = existing
+                    next[finite.name] = value
+                    return next
+                }
+            }
+            if combinations.count > 4096 { return nil }
+        }
+        for finiteValues in combinations {
+            let state = concreteState(
+                witness: witness,
+                proofVariables: proofVariables,
+                finiteValues: finiteValues,
+                after: false)
+            var environment = environment(for: state, model: model)
+            for name in extraIntegerNames {
+                let key = proofKey(stateName: name)
+                environment.set(
+                    .int(witness[key] ?? 0),
+                    forID: NameInterner.id(for: name))
+            }
+            func holds(_ expression: Expr) -> Bool? {
+                let operators = self.operators
+                do throws(TLAError) {
+                    let value = try evaluate(
+                        expression, environment: environment,
+                        operators: operators,
+                        variables: variableNames)
+                    guard case .bool(let result) = value else {
+                        return nil
+                    }
+                    return result
+                } catch {
+                    return nil
+                }
+            }
+            guard assumptions.allSatisfy({ holds($0) == true }),
+                  holds(goal) == false
+            else { continue }
+            var values = variableValues(state)
+            for name in extraIntegerNames.sorted() {
+                let key = proofKey(stateName: name)
+                values.append(VariableValue(
+                    name: name, value: .int(witness[key] ?? 0)))
+            }
+            return values
         }
         return nil
     }

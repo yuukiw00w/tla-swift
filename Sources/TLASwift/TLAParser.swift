@@ -22,6 +22,10 @@ struct TLAModule {
     var variables: [String] = []
     var definitions: [Definition] = []
     var assumptions: [Expr] = []
+    /// THEOREM/LEMMA/PROPOSITION/COROLLARY declarations with
+    /// their proofs, in declaration order. The checker ignores
+    /// them (as TLC does); `proveTheoremsTLA` discharges them.
+    var theorems: [TLATheorem] = []
     /// `RECURSIVE F(_, _)` declarations, checked against the
     /// definition's arity at lowering (SANY rejects a mismatch).
     var recursiveDeclarations: [(name: String, arity: Int, line: Int)] = []
@@ -380,10 +384,12 @@ private struct TLALexer {
     }
 }
 
-private let tlaKeywords: Set<String> = [
+let tlaKeywords: Set<String> = [
     "MODULE", "EXTENDS", "CONSTANTS", "CONSTANT", "VARIABLES", "VARIABLE",
     "ASSUME", "AXIOM", "THEOREM", "LEMMA", "COROLLARY", "PROPOSITION",
-    "PROOF", "INSTANCE", "LOCAL", "RECURSIVE", "LET", "IN", "IF", "THEN",
+    "PROOF", "OBVIOUS", "OMITTED", "BY", "QED", "SUFFICES", "HAVE",
+    "PICK", "TAKE", "WITNESS", "DEFINE", "NEW", "PROVE", "ONLY", "DEF",
+    "INSTANCE", "LOCAL", "RECURSIVE", "LET", "IN", "IF", "THEN",
     "ELSE", "CASE", "OTHER", "CHOOSE", "EXCEPT", "UNCHANGED", "ENABLED",
     "DOMAIN", "SUBSET", "UNION", "TRUE", "FALSE", "LAMBDA", "WITH",
 ]
@@ -552,10 +558,12 @@ struct TLAParser {
             }
             if isKeyword("THEOREM") || isKeyword("LEMMA")
                 || isKeyword("COROLLARY") || isKeyword("PROPOSITION") {
+                module.theorems.append(try parseTheorem())
+                continue
+            }
+            if isKeyword("PROOF") {
                 throw error(
-                    "theorems and proofs are not supported yet "
-                        + "(the TLAPM equivalent is a later slice)"
-                )
+                    "PROOF without a preceding THEOREM or proof step")
             }
             var isLocal = false
             if isKeyword("LOCAL") {
@@ -849,6 +857,11 @@ struct TLAParser {
             // this item; the list parser consumes it.
             if (symbol == "/\\" || symbol == "\\/"), current.isFirstOnLine,
                let bullet, current.column <= bullet {
+                break
+            }
+            // A proof step `<1>2.` ends the preceding step's
+            // statement; the `<` is not a less-than here.
+            if symbol == "<", isProofStepStart(at: 0) {
                 break
             }
             let line = current.line

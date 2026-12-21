@@ -64,7 +64,11 @@ the induction hypothesis; --invariant selects a subset and
 searching for a counterexample step over every state satisfying
 the invariant, reachable or not. It is exact for the linear
 integer fragment and reports undecided (exit 3) outside it,
-never a guessed proof.
+never a guessed proof. On a .tla module with THEOREM/PROOF
+declarations, prove instead decomposes each proof into
+obligations (Spec => []Inv by induction, state-predicate
+steps by the linear fragment) and reports each as proved,
+refuted (exit 1), or unproven (exit 3; OMITTED included).
 
 lint statically reports model smells decidable without exploring
 the state space: nothing checked (no invariant or property),
@@ -261,6 +265,52 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             if let effectiveConfig {
                 config = try String(
                     contentsOfFile: effectiveConfig, encoding: .utf8)
+            }
+            // A module with THEOREM/PROOF declarations:
+            // decompose each proof into obligations and
+            // discharge what the prover can. Exit 0 when
+            // every obligation is proved, 1 when one is
+            // refuted, 3 when some stay unproven (OMITTED
+            // included -- never counted as proved).
+            if proveInvariants.isEmpty, proveLemmas.isEmpty {
+                let theorems = try proveTheoremsTLA(
+                    source: proveSource, config: config,
+                    modules: siblingFiles(beside: proveFilePath))
+                if !theorems.isEmpty {
+                    var exitCode: Int32 = 0
+                    for theorem in theorems {
+                        print("Prove: \(theorem.kind) "
+                            + "\(theorem.name) (line "
+                            + "\(theorem.line)): "
+                            + "\(theorem.obligations.count) "
+                            + "obligations")
+                        for obligation in theorem.obligations {
+                            switch obligation.status {
+                            case .proved:
+                                print("  \(obligation.name): proved")
+                            case .unproven(let reason):
+                                print("  \(obligation.name): "
+                                    + "unproven: \(reason)")
+                                if exitCode == 0 { exitCode = 3 }
+                            case .refuted(let counterexample):
+                                print("  \(obligation.name): "
+                                    + "refuted: invariant "
+                                    + "\"\(counterexample.invariant)\" "
+                                    + "breaks")
+                                exitCode = 1
+                            case .refutedState(let state):
+                                let rendered = state.map {
+                                    "\($0.name) = \($0.value)"
+                                }.joined(separator: ", ")
+                                print("  \(obligation.name): "
+                                    + "refuted by state "
+                                    + "\(rendered)")
+                                exitCode = 1
+                            }
+                        }
+                    }
+                    exit(exitCode)
+                }
             }
             attempt = try proveTLAWithSuggestions(
                 source: proveSource, config: config,

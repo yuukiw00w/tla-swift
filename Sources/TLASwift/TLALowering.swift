@@ -2042,7 +2042,11 @@ struct TLALowering {
             }
             guard let initDefinition = definitions["Init"],
                   let nextDefinition = definitions["Next"] else {
-                if !module.assumptions.isEmpty {
+                if !module.assumptions.isEmpty
+                    || !module.theorems.isEmpty {
+                    // ASSUME-only and THEOREM-only modules have
+                    // no state graph; theorems are discharged
+                    // by `proveTheoremsTLA`, not the checker.
                     assumeOnly = true
                     hasNextRelation = false
                     return (trueExpr, falseExpr)

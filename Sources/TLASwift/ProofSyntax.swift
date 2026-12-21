@@ -1,0 +1,1129 @@
+/// THEOREM/PROOF proof syntax: the TLAPM surface, scoped to
+/// what the existing prover can discharge.
+///
+/// The parser accepts `THEOREM` / `LEMMA` / `PROPOSITION` /
+/// `COROLLARY` declarations (named or bare), `ASSUME ... PROVE
+/// ...` statements, and structured proofs: `PROOF OBVIOUS`,
+/// `PROOF OMITTED`, `PROOF BY [ONLY] facts [DEF defs]`, and
+/// step proofs (`<1>1. ... <1> QED`) whose steps may carry
+/// nested proofs and the TLAPM step forms `SUFFICES`, `CASE`,
+/// `HAVE`, `PICK`, `TAKE`, `WITNESS`, and `DEFINE`.
+///
+/// `proveTheoremsTLA` decomposes each proof into obligations
+/// and discharges what it can with the existing prover:
+/// `Spec => []Inv` by induction (`Init => Inv` and
+/// `Inv /\ Next => Inv'`), state-predicate implications by
+/// the linear fragment, and a QED step from the steps before
+/// it. Everything else -- `OMITTED`, liveness, a `BY` naming
+/// a backend or an unknown fact, a step form outside the
+/// fragment -- is reported as an unproven obligation with a
+/// reason, never as proved. This is deliberately far from
+/// TLAPM: no SMT/Isabelle/Zenon/PTL backends, no library
+/// lemmas, no temporal reasoning beyond invariant induction,
+/// and no proof checking of the step structure beyond the
+/// obligations each step generates.
+
+/// One obligation generated from a theorem proof.
+public struct TheoremObligation: Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        case proved
+        /// Not discharged; the reason says why (OMITTED,
+        /// outside the fragment, unknown BY fact, ...).
+        case unproven(reason: String)
+        /// Refuted by a verified counterexample step or
+        /// initial state (induction obligations).
+        case refuted(ProofCounterexample)
+        /// Refuted by a verified state satisfying the
+        /// assumptions and falsifying the goal.
+        case refutedState([VariableValue])
+    }
+
+    /// Where the obligation came from: the theorem name, or
+    /// `Theorem <1>2` for a proof step.
+    public let name: String
+    public let line: Int
+    public let status: Status
+
+    public init(name: String, line: Int, status: Status) {
+        self.name = name
+        self.line = line
+        self.status = status
+    }
+
+    public var isProved: Bool { status == .proved }
+}
+
+/// The outcome of attempting one theorem's proof.
+public struct TheoremProofResult: Equatable, Sendable {
+    /// `THEOREM`, `LEMMA`, `PROPOSITION`, or `COROLLARY`.
+    public let kind: String
+    /// The declared name, or a positional name
+    /// (`theorem at line N`) for a bare theorem.
+    public let name: String
+    public let line: Int
+    public let obligations: [TheoremObligation]
+
+    public init(
+        kind: String, name: String, line: Int,
+        obligations: [TheoremObligation]
+    ) {
+        self.kind = kind
+        self.name = name
+        self.line = line
+        self.obligations = obligations
+    }
+
+    /// Proved only when every obligation was discharged;
+    /// an OMITTED or otherwise unproven obligation anywhere
+    /// in the proof keeps the theorem unproved.
+    public var isProved: Bool {
+        !obligations.isEmpty && obligations.allSatisfy(\.isProved)
+    }
+
+    public var isRefuted: Bool {
+        obligations.contains {
+            switch $0.status {
+            case .refuted, .refutedState: return true
+            case .proved, .unproven: return false
+            }
+        }
+    }
+}
+
+/// Attempts every theorem in a TLA+ module, decomposing each
+/// proof into obligations. Returns an empty array when the
+/// module declares no theorems. The checker ignores theorems
+/// (as TLC does); this is the `tla prove` path for them.
+public func proveTheoremsTLA(
+    source: String,
+    config: String? = nil,
+    modules: [String: String] = [:]
+) throws(TLAError) -> [TheoremProofResult] {
+    try runWithLargeStack { () throws(TLAError) -> [TheoremProofResult] in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        let parsedConfig: TLAConfig?
+        if let config {
+            parsedConfig = try parseTLAConfig(source: config)
+        } else {
+            parsedConfig = nil
+        }
+        TLCRuntime.shared.reset()
+        let (module, model) = try lowerTLAModule(
+            source: source, config: parsedConfig, modules: modules)
+        var engine = TheoremEngine(model: model)
+        return module.theorems.map { engine.prove($0) }
+    }
+}
+
+// MARK: - Parsed proof syntax
+
+struct TLATheorem {
+    let kind: String
+    let name: String?
+    let statement: TLAProofStatement
+    let proof: TLAProof?
+    let line: Int
+}
+
+/// A theorem or step statement. `goal` is the asserted
+/// expression (the PROVE part for ASSUME/PROVE); the form
+/// records how the step introduces it.
+struct TLAProofStatement {
+    enum Form {
+        case plain
+        case assumeProve
+        case suffices
+        case caseStep
+        case have
+        case pick(binders: [TLABinder])
+        case take(binders: [TLABinder])
+        case witness([Expr])
+        case define([(name: String, parameters: [String], body: Expr)])
+        case qed
+    }
+
+    let form: Form
+    /// ASSUME items (state predicates), for ASSUME/PROVE.
+    let assumptions: [Expr]
+    /// Names introduced by `NEW ...` in an ASSUME.
+    let newNames: [String]
+    let goal: Expr?
+    let line: Int
+}
+
+enum TLAProof {
+    case obvious(line: Int)
+    case omitted(line: Int)
+    /// `BY [ONLY] facts [DEF defs]`; facts are step
+    /// references (`<1>1`), definition/theorem names, or
+    /// backend invocations (`SMTT(...)`, kept verbatim).
+    case by(facts: [String], defs: [String], only: Bool, line: Int)
+    case steps([TLAProofStep])
+}
+
+struct TLAProofStep {
+    /// The `<n>` level; nil for the wildcard `<*>`.
+    let level: Int?
+    let label: String
+    let statement: TLAProofStatement
+    let proof: TLAProof?
+    let line: Int
+
+    var reference: String {
+        "<\(level.map(String.init) ?? "*")>\(label)"
+    }
+}
+
+// MARK: - Parsing
+
+extension TLAParser {
+    /// Whether the tokens at `offset` start a proof step
+    /// `<1>2.` / `<*>QED` / `<2>foo.`.
+    func isProofStepStart(at offset: Int) -> Bool {
+        guard isSymbol("<", at: offset) else { return false }
+        var index = offset + 1
+        if case .number = peek(index).kind {
+            index += 1
+        } else if isSymbol("*", at: index) {
+            index += 1
+        } else {
+            return false
+        }
+        guard isSymbol(">", at: index) else { return false }
+        index += 1
+        switch peek(index).kind {
+        case .number, .identifier:
+            return isSymbol(".", at: index + 1)
+                || peek(index).kind == .identifier("QED")
+        default:
+            return false
+        }
+    }
+
+    /// The level of the proof step at the cursor, when it is
+    /// a numbered level (`<2>...`); nil for `<*>` or no step.
+    func proofStepLevelAtCursor() -> Int? {
+        guard isSymbol("<"), case .number(let value) = peek(1).kind
+        else { return nil }
+        return value
+    }
+
+    mutating func parseTheorem() throws(TLAError) -> TLATheorem {
+        let kind = current.text
+        let line = current.line
+        advance()
+        var name: String?
+        if case .identifier(let candidate) = current.kind,
+           !tlaKeywords.contains(candidate),
+           isSymbol("==", at: 1) {
+            name = candidate
+            advance()
+            advance()
+        }
+        let statement = try parseProofStatement()
+        var proof: TLAProof?
+        if isKeyword("PROOF") {
+            proof = try parseProof()
+        }
+        return TLATheorem(
+            kind: kind, name: name, statement: statement,
+            proof: proof, line: line)
+    }
+
+    /// A theorem/step statement: ASSUME/PROVE, a step form
+    /// (SUFFICES/CASE/HAVE/PICK/TAKE/WITNESS/DEFINE), or a
+    /// plain asserted expression.
+    mutating func parseProofStatement() throws(TLAError) -> TLAProofStatement {
+        let line = current.line
+        if isKeyword("ASSUME") {
+            advance()
+            var assumptions: [Expr] = []
+            var newNames: [String] = []
+            while !isKeyword("PROVE") {
+                if isKeyword("NEW") {
+                    advance()
+                    if isKeyword("CONSTANT") || isKeyword("VARIABLE")
+                        || isKeyword("STATE") || isKeyword("ACTION")
+                        || isKeyword("TEMPORAL") {
+                        advance()
+                    }
+                    let introduced = try expectIdentifier().name
+                    newNames.append(introduced)
+                    if isSymbol("\\in") {
+                        advance()
+                        let domain = try parseExpr(
+                            minPrecedence: 5, bullet: nil)
+                        assumptions.append(Expr(
+                            .binary(
+                                .membership,
+                                Expr(
+                                    .identifier(introduced),
+                                    line: line),
+                                domain),
+                            line: line))
+                    }
+                } else {
+                    assumptions.append(
+                        try parseExpr(minPrecedence: 0, bullet: nil))
+                }
+                if isSymbol(",") {
+                    advance()
+                } else {
+                    break
+                }
+            }
+            try expectKeyword("PROVE")
+            let goal = try parseExpr(minPrecedence: 0, bullet: nil)
+            return TLAProofStatement(
+                form: .assumeProve, assumptions: assumptions,
+                newNames: newNames, goal: goal, line: line)
+        }
+        if isKeyword("SUFFICES") || isKeyword("CASE")
+            || isKeyword("HAVE") {
+            let keyword = current.text
+            advance()
+            let goal = try parseExpr(minPrecedence: 0, bullet: nil)
+            let form: TLAProofStatement.Form =
+                keyword == "SUFFICES" ? .suffices
+                : keyword == "CASE" ? .caseStep : .have
+            return TLAProofStatement(
+                form: form, assumptions: [], newNames: [],
+                goal: goal, line: line)
+        }
+        if isKeyword("PICK") {
+            advance()
+            let binders = try parseBinders()
+            try expectSymbol(":")
+            let goal = try parseExpr(minPrecedence: 0, bullet: nil)
+            return TLAProofStatement(
+                form: .pick(binders: binders), assumptions: [],
+                newNames: binders.flatMap(\.boundNames),
+                goal: goal, line: line)
+        }
+        if isKeyword("TAKE") {
+            advance()
+            let binders = try parseBinders()
+            return TLAProofStatement(
+                form: .take(binders: binders), assumptions: [],
+                newNames: binders.flatMap(\.boundNames),
+                goal: nil, line: line)
+        }
+        if isKeyword("WITNESS") {
+            advance()
+            var witnesses = [try parseExpr(minPrecedence: 0, bullet: nil)]
+            while isSymbol(",") {
+                advance()
+                witnesses.append(
+                    try parseExpr(minPrecedence: 0, bullet: nil))
+            }
+            return TLAProofStatement(
+                form: .witness(witnesses), assumptions: [],
+                newNames: [], goal: nil, line: line)
+        }
+        if isKeyword("DEFINE") {
+            advance()
+            var definitions: [(String, [String], Expr)] = []
+            while true {
+                let name = try expectIdentifier().name
+                var parameters: [String] = []
+                if isSymbol("(") {
+                    advance()
+                    while !isSymbol(")") {
+                        parameters.append(
+                            try expectIdentifier().name)
+                        if isSymbol(",") { advance() }
+                    }
+                    advance()
+                }
+                try expectSymbol("==")
+                let body = try parseExpr(minPrecedence: 0, bullet: nil)
+                definitions.append((name, parameters, body))
+                guard isSymbol(",") else { break }
+                advance()
+            }
+            return TLAProofStatement(
+                form: .define(definitions), assumptions: [],
+                newNames: [], goal: nil, line: line)
+        }
+        let goal = try parseExpr(minPrecedence: 0, bullet: nil)
+        return TLAProofStatement(
+            form: .plain, assumptions: [], newNames: [],
+            goal: goal, line: line)
+    }
+
+    /// After the PROOF keyword: OBVIOUS, OMITTED, BY ..., or
+    /// a sequence of steps.
+    mutating func parseProof() throws(TLAError) -> TLAProof {
+        let line = current.line
+        try expectKeyword("PROOF")
+        if isKeyword("OBVIOUS") {
+            advance()
+            return .obvious(line: line)
+        }
+        if isKeyword("OMITTED") {
+            advance()
+            return .omitted(line: line)
+        }
+        if isKeyword("BY") {
+            advance()
+            var only = false
+            if isKeyword("ONLY") {
+                advance()
+                only = true
+            }
+            var facts: [String] = []
+            var defs: [String] = []
+            if !isKeyword("DEF") {
+                facts.append(try parseProofFact())
+                while isSymbol(",") {
+                    advance()
+                    facts.append(try parseProofFact())
+                }
+            }
+            if isKeyword("DEF") {
+                advance()
+                defs.append(try parseProofFact())
+                while isSymbol(",") {
+                    advance()
+                    defs.append(try parseProofFact())
+                }
+            }
+            guard !facts.isEmpty || !defs.isEmpty else {
+                throw error(
+                    "PROOF BY needs at least one fact or DEF name",
+                    at: peek(0))
+            }
+            return .by(facts: facts, defs: defs, only: only, line: line)
+        }
+        if isProofStepStart(at: 0) {
+            return .steps(try parseProofSteps())
+        }
+        throw error(
+            "expected OBVIOUS, OMITTED, BY, or proof steps "
+                + "after PROOF, found '\(current.text)'")
+    }
+
+    /// One BY fact: a step reference `<1>1`, a name (possibly
+    /// qualified `M!Op`), or a backend invocation `SMTT(...)`
+    /// kept verbatim so the obligation can report it.
+    mutating func parseProofFact() throws(TLAError) -> String {
+        if isProofStepStart(at: 0) || isSymbol("<") {
+            // `<1>1` without the trailing period of a step.
+            let line = current.line
+            advance()
+            let level: String
+            if case .number(let value) = current.kind {
+                level = String(value)
+                advance()
+            } else if isSymbol("*") {
+                level = "*"
+                advance()
+            } else {
+                throw error(
+                    "expected a step level in BY fact", at: peek(0))
+            }
+            try expectSymbol(">")
+            let label: String
+            switch current.kind {
+            case .number(let value):
+                label = String(value)
+                advance()
+            case .identifier(let name):
+                label = name
+                advance()
+            default:
+                throw error(
+                    "expected a step label in BY fact", at: peek(0))
+            }
+            _ = line
+            return "<\(level)>\(label)"
+        }
+        let name = try expectIdentifier().name
+        var fact = name
+        if isSymbol("!") {
+            advance()
+            fact += "!" + (try expectIdentifier().name)
+        }
+        if isSymbol("(") {
+            // Backend invocation arguments: kept verbatim,
+            // balanced parentheses.
+            var depth = 0
+            var text = ""
+            while current.kind != .end {
+                if isSymbol("(") { depth += 1 }
+                if isSymbol(")") { depth -= 1 }
+                text += current.text
+                advance()
+                if depth == 0 { break }
+            }
+            guard depth == 0 else {
+                throw error("unterminated '(' in BY fact")
+            }
+            fact += text
+        }
+        return fact
+    }
+
+    /// A sequence of steps at one level, ending with QED.
+    /// Steps after QED, duplicate labels, and mixed levels
+    /// are parse errors, as in SANY.
+    mutating func parseProofSteps() throws(TLAError) -> [TLAProofStep] {
+        var steps: [TLAProofStep] = []
+        var level: Int?
+        var labels: Set<String> = []
+        var sawQED = false
+        while isProofStepStart(at: 0) {
+            // A step at another level belongs to an enclosing
+            // proof (this sequence was nested under a step).
+            if let level, let nextLevel = proofStepLevelAtCursor(),
+               nextLevel != level {
+                break
+            }
+            if sawQED {
+                throw error("proof steps after the QED step")
+            }
+            let line = current.line
+            advance() // <
+            let stepLevel: Int?
+            if case .number(let value) = current.kind {
+                stepLevel = value
+                advance()
+            } else {
+                try expectSymbol("*")
+                stepLevel = nil
+            }
+            try expectSymbol(">")
+            let label: String
+            switch current.kind {
+            case .number(let value):
+                label = String(value)
+                advance()
+            case .identifier(let name):
+                label = name
+                advance()
+            default:
+                throw error("expected a step label", at: peek(0))
+            }
+            if let stepLevel {
+                if let level, level != stepLevel {
+                    throw error(
+                        "proof step level <\(stepLevel)> inside "
+                            + "a <\(level)> proof; nest it under "
+                            + "the step it proves")
+                }
+                level = stepLevel
+            }
+            guard labels.insert(label).inserted else {
+                throw error("duplicate proof step label '\(label)'")
+            }
+            let isQED = label == "QED"
+            if isSymbol(".") {
+                advance()
+            } else if !isQED {
+                throw error(
+                    "expected '.' after proof step label "
+                        + "'\(label)'")
+            }
+            let statement: TLAProofStatement
+            if isQED {
+                sawQED = true
+                statement = TLAProofStatement(
+                    form: .qed, assumptions: [], newNames: [],
+                    goal: nil, line: line)
+            } else {
+                statement = try parseProofStatement()
+            }
+            var proof: TLAProof?
+            if isKeyword("PROOF") {
+                proof = try parseProof()
+            }
+            steps.append(TLAProofStep(
+                level: stepLevel, label: label,
+                statement: statement, proof: proof, line: line))
+        }
+        guard !steps.isEmpty else {
+            throw error("expected proof steps after PROOF")
+        }
+        return steps
+    }
+}
+
+// MARK: - Obligation engine
+
+/// What a proof context knows: facts established by earlier
+/// steps and ASSUME items, names the proof introduced, and
+/// local DEFINEs. Obligations are discharged against it.
+private struct ProofContext {
+    var facts: [Expr] = []
+    var extraNames: Set<String> = []
+    /// Step references (`<1>1`) to the statement they
+    /// established, for BY facts and QED recognition.
+    var stepStatements: [String: TLAProofStatement] = [:]
+    /// Step references whose obligation was discharged.
+    var provedSteps: Set<String> = []
+    /// Local DEFINEs: name to body (parameterless only;
+    /// parameterised defines stay unexpanded).
+    var definitions: [String: Expr] = [:]
+}
+
+private struct TheoremEngine {
+    let model: AnalyzedModel
+    /// Statements of theorems proved earlier in the module,
+    /// by name, usable as BY facts.
+    var provedTheorems: [String: Expr] = [:]
+
+    mutating func prove(_ theorem: TLATheorem) -> TheoremProofResult {
+        let name = theorem.name
+            ?? "theorem at line \(theorem.line)"
+        var context = ProofContext()
+        context.extraNames.formUnion(theorem.statement.newNames)
+        context.facts += theorem.statement.assumptions
+        let goal = theorem.statement.goal
+        var obligations: [TheoremObligation] = []
+        discharge(
+            goal: goal, proof: theorem.proof, context: &context,
+            name: name, line: theorem.line, into: &obligations)
+        let result = TheoremProofResult(
+            kind: theorem.kind, name: name, line: theorem.line,
+            obligations: obligations)
+        if result.isProved, let declared = theorem.name,
+           let goal {
+            provedTheorems[declared] = goal
+        }
+        return result
+    }
+
+    /// Discharges one goal under one proof (or none),
+    /// appending obligations. A structured proof's steps
+    /// become obligations of their own; the QED step closes
+    /// the goal from the steps before it.
+    mutating func discharge(
+        goal: Expr?,
+        proof: TLAProof?,
+        context: inout ProofContext,
+        name: String,
+        line: Int,
+        into obligations: inout [TheoremObligation]
+    ) {
+        guard let proof else {
+            obligations.append(obligation(
+                goal: goal, context: context, name: name,
+                line: line, byFacts: nil))
+            return
+        }
+        switch proof {
+        case .omitted(let proofLine):
+            obligations.append(TheoremObligation(
+                name: name, line: proofLine,
+                status: .unproven(
+                    reason: "proof OMITTED: the obligation is "
+                        + "reported, not discharged")))
+        case .obvious:
+            obligations.append(obligation(
+                goal: goal, context: context, name: name,
+                line: line, byFacts: nil))
+        case .by(let facts, let defs, _, _):
+            obligations.append(obligation(
+                goal: goal, context: context, name: name,
+                line: line, byFacts: (facts, defs)))
+        case .steps(let steps):
+            dischargeSteps(
+                steps, goal: goal, context: &context,
+                name: name, into: &obligations)
+        }
+    }
+
+    mutating func dischargeSteps(
+        _ steps: [TLAProofStep],
+        goal: Expr?,
+        context: inout ProofContext,
+        name: String,
+        into obligations: inout [TheoremObligation]
+    ) {
+        var currentGoal = goal
+        var sawQED = false
+        for step in steps {
+            let stepName = "\(name) \(step.reference)"
+            switch step.statement.form {
+            case .qed:
+                sawQED = true
+                let before = obligations.count
+                discharge(
+                    goal: currentGoal, proof: step.proof,
+                    context: &context, name: stepName,
+                    line: step.line, into: &obligations)
+                if obligations[before...].allSatisfy(\.isProved) {
+                    context.provedSteps.insert(step.reference)
+                }
+            case .suffices:
+                // SUFFICES P: P must imply the goal, and P
+                // becomes the goal of the remaining steps.
+                let before = obligations.count
+                if let suffices = step.statement.goal,
+                   let currentGoal {
+                    let implication = Expr(
+                        .binary(.implies, suffices, currentGoal),
+                        line: step.line)
+                    discharge(
+                        goal: implication, proof: step.proof,
+                        context: &context, name: stepName,
+                        line: step.line, into: &obligations)
+                } else {
+                    obligations.append(TheoremObligation(
+                        name: stepName, line: step.line,
+                        status: .unproven(
+                            reason: "SUFFICES without a goal")))
+                }
+                if obligations[before...].allSatisfy(\.isProved) {
+                    context.provedSteps.insert(step.reference)
+                }
+                currentGoal = step.statement.goal
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .caseStep:
+                // CASE P: the goal under the extra assumption
+                // P; P does not leak into the outer context.
+                var caseContext = context
+                if let assumption = step.statement.goal {
+                    caseContext.facts.append(assumption)
+                }
+                let before = obligations.count
+                discharge(
+                    goal: currentGoal, proof: step.proof,
+                    context: &caseContext, name: stepName,
+                    line: step.line, into: &obligations)
+                if obligations[before...].allSatisfy(\.isProved) {
+                    context.provedSteps.insert(step.reference)
+                }
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .define(let definitions):
+                for definition in definitions
+                where definition.parameters.isEmpty {
+                    context.definitions[definition.name] =
+                        definition.body
+                }
+                obligations.append(TheoremObligation(
+                    name: stepName, line: step.line,
+                    status: .proved))
+                context.provedSteps.insert(step.reference)
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .take(let binders):
+                // TAKE introduces universally quantified
+                // names; sound only against a quantified or
+                // ASSUME/PROVE goal, which the remaining
+                // steps then prove for those names.
+                context.extraNames.formUnion(
+                    binders.flatMap(\.boundNames))
+                for binder in binders {
+                    for boundName in binder.boundNames {
+                        context.facts.append(Expr(
+                            .binary(
+                                .membership,
+                                Expr(
+                                    .identifier(boundName),
+                                    line: step.line),
+                                binder.domain),
+                            line: step.line))
+                    }
+                }
+                obligations.append(TheoremObligation(
+                    name: stepName, line: step.line,
+                    status: .proved))
+                context.provedSteps.insert(step.reference)
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .pick, .witness:
+                obligations.append(TheoremObligation(
+                    name: stepName, line: step.line,
+                    status: .unproven(
+                        reason: "PICK/WITNESS steps are outside "
+                            + "the prover fragment")))
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .plain, .have, .assumeProve:
+                var stepContext = context
+                stepContext.extraNames.formUnion(
+                    step.statement.newNames)
+                stepContext.facts += step.statement.assumptions
+                let before = obligations.count
+                discharge(
+                    goal: step.statement.goal, proof: step.proof,
+                    context: &stepContext, name: stepName,
+                    line: step.line, into: &obligations)
+                context.stepStatements[step.reference] =
+                    step.statement
+                if obligations[before...].allSatisfy(\.isProved),
+                   let established = step.statement.goal {
+                    context.provedSteps.insert(step.reference)
+                    context.facts.append(established)
+                    context.extraNames.formUnion(
+                        step.statement.newNames)
+                }
+            }
+        }
+        if !sawQED {
+            obligations.append(TheoremObligation(
+                name: name, line: steps.last?.line ?? 0,
+                status: .unproven(
+                    reason: "structured proof has no QED step")))
+        }
+    }
+
+    /// One leaf obligation: a goal under a context, with
+    /// optional BY facts/defs restricting or extending what
+    /// may be used.
+    mutating func obligation(
+        goal: Expr?,
+        context: ProofContext,
+        name: String,
+        line: Int,
+        byFacts: (facts: [String], defs: [String])?
+    ) -> TheoremObligation {
+        func unproven(_ reason: String) -> TheoremObligation {
+            TheoremObligation(
+                name: name, line: line,
+                status: .unproven(reason: reason))
+        }
+        guard let goal else {
+            return unproven("no goal to discharge")
+        }
+        var facts = context.facts
+        if let byFacts {
+            for fact in byFacts.facts {
+                if fact.hasPrefix("<") {
+                    guard context.provedSteps.contains(fact) else {
+                        return unproven(
+                            "BY \(fact): that step was not "
+                                + "discharged")
+                    }
+                } else if let statement = provedTheorems[fact] {
+                    facts.append(statement)
+                } else if model.operatorsByName[fact] != nil
+                    || context.definitions[fact] != nil {
+                    // A definition name: unfolding is already
+                    // how the prover reads operators.
+                    continue
+                } else if fact.contains("(") {
+                    return unproven(
+                        "BY \(fact): proof backends are not "
+                            + "available; the obligation was "
+                            + "attempted with the built-in prover "
+                            + "only")
+                } else {
+                    return unproven(
+                        "BY \(fact): unknown fact (not a proved "
+                            + "step, theorem, or definition)")
+                }
+            }
+            for definition in byFacts.defs {
+                guard model.operatorsByName[definition] != nil
+                    || context.definitions[definition] != nil
+                else {
+                    return unproven(
+                        "BY DEF \(definition): unknown definition")
+                }
+            }
+        }
+        let substitutedGoal = substitutingDefinitions(
+            goal, definitions: context.definitions)
+        let substitutedFacts = facts.map {
+            substitutingDefinitions(
+                $0, definitions: context.definitions)
+        }
+        return dischargeGoal(
+            substitutedGoal, facts: substitutedFacts,
+            context: context, name: name, line: line)
+    }
+
+    /// Substitutes parameterless local DEFINEs into an
+    /// expression (one pass; definitions may use earlier
+    /// ones because they were recorded in order).
+    func substitutingDefinitions(
+        _ expression: Expr, definitions: [String: Expr]
+    ) -> Expr {
+        guard !definitions.isEmpty else { return expression }
+        return substituting(
+            expression,
+            replacementFreeNames: Set(
+                definitions.values.flatMap {
+                    freeIdentifiers($0)
+                }),
+            replace: { definitions[$0] }) ?? expression
+    }
+
+    /// Classifies and discharges a leaf goal: invariant
+    /// induction for `Spec => []Inv` and step-preservation
+    /// shapes, linear implication otherwise.
+    mutating func dischargeGoal(
+        _ goal: Expr,
+        facts: [Expr],
+        context: ProofContext,
+        name: String,
+        line: Int
+    ) -> TheoremObligation {
+        func obligation(_ status: TheoremObligation.Status)
+            -> TheoremObligation {
+            TheoremObligation(name: name, line: line, status: status)
+        }
+        // A goal already established by an earlier step.
+        if facts.contains(where: { exprsEqual($0, goal) }) {
+            return obligation(.proved)
+        }
+        // A conjunction goal splits into its conjuncts.
+        if case .binary(.and, let left, let right) = goal.kind {
+            let leftObligation = dischargeGoal(
+                left, facts: facts, context: context,
+                name: name, line: line)
+            if !leftObligation.isProved {
+                return leftObligation
+            }
+            return dischargeGoal(
+                right, facts: facts, context: context,
+                name: name, line: line)
+        }
+        // Nested implication `A => (Spec => []Inv)` (the
+        // SUFFICES shape) flattens to `(A /\ Spec) => []Inv`.
+        if case .binary(.implies, let outer, let inner) = goal.kind,
+           case .binary(.implies, let antecedent, let consequent)
+            = inner.kind,
+           case .always = consequent.kind {
+            let flattened = Expr(
+                .binary(
+                    .implies,
+                    Expr(
+                        .binary(.and, outer, antecedent),
+                        line: goal.line),
+                    consequent),
+                line: goal.line)
+            return dischargeGoal(
+                flattened, facts: facts, context: context,
+                name: name, line: line)
+        }
+        // `Spec => []Inv`: induction, when the antecedent
+        // unfolds to Init /\ [][Next]_vars (fairness conjuncts
+        // allowed; they only strengthen the antecedent). A
+        // SUFFICES antecedent carrying discharged Init and
+        // preservation facts closes it without induction.
+        if case .binary(.implies, let antecedent, let consequent)
+            = goal.kind,
+           case .always(let invariant) = consequent.kind {
+            let antecedentParts = conjunctionParts(antecedent)
+            if (antecedentParts + facts).contains(where: {
+                isInitialStep($0, invariant: invariant)
+            }), (antecedentParts + facts).contains(where: {
+                isPreservationStep($0, invariant: invariant)
+            }) {
+                return obligation(.proved)
+            }
+            guard antecedentCoversSpec(antecedent) else {
+                return obligation(.unproven(
+                    reason: "temporal invariant theorem whose "
+                        + "antecedent does not unfold to "
+                        + "Init /\\ [][Next]_vars; induction "
+                        + "does not apply"))
+            }
+            return inductionObligation(
+                invariant: invariant, includeInitial: true,
+                name: name, line: line)
+        }
+        // `Inv /\ [Next]_vars => Inv'` (or `Inv /\ Next`):
+        // the step half of induction.
+        if case .binary(.implies, let antecedent, let consequent)
+            = goal.kind,
+           case .prime(let invariant) = consequent.kind,
+           antecedentIsStep(antecedent, invariant: invariant) {
+            return inductionObligation(
+                invariant: invariant, includeInitial: false,
+                name: name, line: line)
+        }
+        // QED of an invariant proof: the goal follows from
+        // discharged Init=>Inv and Inv/\Next=>Inv' steps,
+        // which are among the context facts.
+        if case .binary(.implies, _, let consequent) = goal.kind,
+           case .always(let invariant) = consequent.kind,
+           facts.contains(where: {
+               isInitialStep($0, invariant: invariant)
+           }),
+           facts.contains(where: {
+               isPreservationStep($0, invariant: invariant)
+           }) {
+            return obligation(.proved)
+        }
+        switch proveImplication(
+            model, assumptions: facts, goal: goal,
+            extraIntegerNames: context.extraNames)
+        {
+        case .proved:
+            return obligation(.proved)
+        case .refutedState(let state):
+            return obligation(.refutedState(state))
+        case .unproven(let reason):
+            return obligation(.unproven(reason: reason))
+        }
+    }
+
+    mutating func inductionObligation(
+        invariant: Expr,
+        includeInitial: Bool,
+        name: String,
+        line: Int
+    ) -> TheoremObligation {
+        let invariantName: String
+        if case .identifier(let identifier) = invariant.kind {
+            invariantName = identifier
+        } else {
+            invariantName = "invariant"
+        }
+        switch provePredicateExprs(
+            model,
+            predicates: [(name: invariantName, expression: invariant)],
+            includeInitial: includeInitial)
+        {
+        case .proved:
+            return TheoremObligation(
+                name: name, line: line, status: .proved)
+        case .refuted(let counterexample):
+            return TheoremObligation(
+                name: name, line: line,
+                status: .refuted(counterexample))
+        case .undecided(let reason, _):
+            return TheoremObligation(
+                name: name, line: line,
+                status: .unproven(reason: reason))
+        }
+    }
+
+    /// Whether an antecedent unfolds (through definitions)
+    /// to a conjunction containing `[][Next]_...` and a
+    /// state-predicate conjunct (the Init part). Fairness
+    /// and other temporal conjuncts only strengthen it.
+    func antecedentCoversSpec(_ antecedent: Expr) -> Bool {
+        let expanded = expandOperators(
+            antecedent, operators: model.operatorsByName)
+        let conjuncts = conjunctionParts(expanded)
+        let hasNext = conjuncts.contains { conjunct in
+            if case .actionBox(let body, _, let isAlways)
+                = conjunct.kind, isAlways {
+                if case .identifier(let nextName) = body.kind {
+                    return nextName == "Next"
+                }
+                return true
+            }
+            return false
+        }
+        let hasInit = conjuncts.contains {
+            !containsTemporalOperator($0)
+        }
+        return hasNext && hasInit
+    }
+
+    /// Whether an antecedent is `Inv /\ [Next]_vars` or
+    /// `Inv /\ Next` for the same invariant expression.
+    func antecedentIsStep(
+        _ antecedent: Expr, invariant: Expr
+    ) -> Bool {
+        let conjuncts = conjunctionParts(antecedent)
+        let hasInvariant = conjuncts.contains {
+            exprsEqual($0, invariant)
+        }
+        let hasNext = conjuncts.contains { conjunct in
+            switch conjunct.kind {
+            case .actionBox(let body, _, _):
+                if case .identifier(let nextName) = body.kind {
+                    return nextName == "Next"
+                }
+                return true
+            case .identifier(let nextName):
+                return nextName == "Next"
+            default:
+                return false
+            }
+        }
+        return hasInvariant && hasNext
+    }
+
+    func isInitialStep(_ fact: Expr, invariant: Expr) -> Bool {
+        guard case .binary(.implies, let antecedent, let consequent)
+            = fact.kind
+        else { return false }
+        return exprsEqual(consequent, invariant)
+            && !containsTemporalOperator(antecedent)
+            && !containsPrime(antecedent)
+    }
+
+    func isPreservationStep(
+        _ fact: Expr, invariant: Expr
+    ) -> Bool {
+        guard case .binary(.implies, let antecedent, let consequent)
+            = fact.kind,
+              case .prime(let primed) = consequent.kind
+        else { return false }
+        return exprsEqual(primed, invariant)
+            && antecedentIsStep(antecedent, invariant: invariant)
+    }
+
+    /// Structural expression equality ignoring line numbers:
+    /// the same assertion written on two proof lines is the
+    /// same fact.
+    func exprsEqual(_ left: Expr, _ right: Expr) -> Bool {
+        switch (left.kind, right.kind) {
+        case (.literal(let a), .literal(let b)):
+            return a == b
+        case (.identifier(let a), .identifier(let b)):
+            return a == b
+        case (.unary(let a, let x), .unary(let b, let y)):
+            return a == b && exprsEqual(x, y)
+        case (.binary(let a, let x1, let x2),
+              .binary(let b, let y1, let y2)):
+            return a == b && exprsEqual(x1, y1)
+                && exprsEqual(x2, y2)
+        case (.prime(let x), .prime(let y)),
+             (.always(let x), .always(let y)),
+             (.eventually(let x), .eventually(let y)),
+             (.unchanged(let x), .unchanged(let y)),
+             (.enabled(let x), .enabled(let y)):
+            return exprsEqual(x, y)
+        case (.leadsTo(let x1, let x2), .leadsTo(let y1, let y2)):
+            return exprsEqual(x1, y1) && exprsEqual(x2, y2)
+        case (.actionBox(let x1, let x2, let a),
+              .actionBox(let y1, let y2, let b)):
+            return a == b && exprsEqual(x1, y1)
+                && exprsEqual(x2, y2)
+        case (.actionDiamond(let x1, let x2),
+              .actionDiamond(let y1, let y2)):
+            return exprsEqual(x1, y1) && exprsEqual(x2, y2)
+        case (.functionCall(let a, let xs),
+              .functionCall(let b, let ys)):
+            return a == b && xs.count == ys.count
+                && zip(xs, ys).allSatisfy {
+                    $0.label == $1.label
+                        && exprsEqual($0.value, $1.value)
+                }
+        case (.index(let x1, let x2), .index(let y1, let y2)),
+             (.tlaIndex(let x1, let x2), .tlaIndex(let y1, let y2)):
+            return exprsEqual(x1, y1) && exprsEqual(x2, y2)
+        case (.member(let x, let a), .member(let y, let b)):
+            return a == b && exprsEqual(x, y)
+        case (.conditional(let c1, let t1, let e1),
+              .conditional(let c2, let t2, let e2)):
+            return exprsEqual(c1, c2) && exprsEqual(t1, t2)
+                && exprsEqual(e1, e2)
+        case (.label(_, let x), _):
+            return exprsEqual(x, right)
+        case (_, .label(_, let y)):
+            return exprsEqual(left, y)
+        default:
+            return false
+        }
+    }
+
+    func conjunctionParts(_ expression: Expr) -> [Expr] {
+        if case .binary(.and, let left, let right) = expression.kind {
+            return conjunctionParts(left) + conjunctionParts(right)
+        }
+        return [expression]
+    }
+}
