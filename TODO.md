@@ -1862,3 +1862,34 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-second slice: early termination of refuted obligations
+
+- [x] The temporal search reads only whether an
+      obligation proved, so obligations now stop at the
+      first undecided branch, alternative, path, or
+      action (`provedOnly`): the remaining search could
+      only upgrade unproven to refuted, which no caller
+      reads. The enabledness obligation keeps the full
+      search where its reason reports the counterexample
+      state, cache entries separate the two modes, and a
+      refutation found before any undecided branch is
+      still returned as one. An edge whose preservation
+      step is refuted skips its variant loop (the same
+      witness refutes every non-increasing step), an SF1
+      edge whose enabledness premise already failed
+      stops trying variants no rule could discharge by,
+      and Fourier-Motzkin returns infeasible as soon as
+      a constant contradiction appears. Lemma-suggestion
+      and invariant-hypothesis attempts, which also read
+      only provedness, take the same path. Outcomes,
+      reasons, and method strings are unchanged
+      (Slice52Tests, 5 tests)
+- [x] VM full suite 693 tests pass, test run 93.1 s ->
+      68.4 s (wall 1m49.7s -> 1m29.3s including the
+      incremental build), the two-counter model
+      5.4 s -> 2.3 s through `tla prove`, corpus 900
+      batch 895/900 (99.4%) unchanged
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

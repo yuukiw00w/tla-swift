@@ -2360,3 +2360,27 @@ exactly ones the linear fragment would also decide, so
 no outcome, reason, or method string changes; an
 identical nonlinear conjunct, which the fragment drops
 and leaves unproven, is not taken either.
+
+## Fifty-second slice: early termination of refuted obligations
+
+An obligation the temporal search asks is read only
+for provedness, so once a branch, alternative, path,
+or action leaves it undecided, the rest of the search
+-- which could only upgrade unproven to refuted --
+is skipped (`provedOnly` in the obligation drivers).
+The one caller that reports a counterexample state
+(the weak-fairness enabledness reason) keeps the full
+search, and the obligation caches key the two modes
+apart. At the edge level, a refuted preservation step
+(a step leaving both the source and the target)
+refutes every variant's non-increasing step with the
+same witness, so the variant loop does not run; an
+SF1 edge whose enabledness premise has already failed
+likewise stops, since no remaining variant could
+discharge it. Fourier-Motzkin returns infeasible the
+moment a constant contradiction is derived instead of
+eliminating the remaining variables. No outcome,
+reason, or method string changes: a refutation found
+before any undecided branch is still returned as one,
+and the full obligations behind `tla prove` and
+THEOREM/PROOF still refute exactly as before.
