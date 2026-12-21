@@ -151,7 +151,7 @@ indirect enum ValueType: Equatable, Sendable {
     }
 }
 
-enum BinaryOperator: Equatable, Sendable {
+enum BinaryOperator: Equatable, Hashable, Sendable {
     case add, subtract, multiply, divide, remainder
     case less, lessOrEqual, greater, greaterOrEqual
     case equal, notEqual
@@ -234,7 +234,7 @@ enum BinaryOperator: Equatable, Sendable {
     }
 }
 
-enum UnaryOperator: Equatable, Sendable {
+enum UnaryOperator: Equatable, Hashable, Sendable {
     case not
     case negate
     // TLA+ prefix operators: `DOMAIN f`, `SUBSET S`, `UNION S`.
@@ -243,8 +243,8 @@ enum UnaryOperator: Equatable, Sendable {
     case unionSet
 }
 
-struct Expr: Equatable, Sendable {
-    enum Kind: Equatable, Sendable {
+struct Expr: Equatable, Hashable, Sendable {
+    enum Kind: Equatable, Hashable, Sendable {
         case literal(Value)
         case identifier(String)
         /// `.alice` (typeName nil) or `Account.alice`. Resolved to an enum
@@ -378,14 +378,14 @@ struct Expr: Equatable, Sendable {
     }
 }
 
-struct CallArgument: Equatable, Sendable {
+struct CallArgument: Equatable, Hashable, Sendable {
     let label: String?
     let value: Expr
 }
 
 /// One `x \in S` binder in a TLA+ quantifier, set builder, or
 /// function constructor.
-struct TLABinder: Equatable, Sendable {
+struct TLABinder: Equatable, Hashable, Sendable {
     let name: String
     /// The interned id of `name`, for environment writes
     /// without hashing (see Interning.swift).
@@ -410,13 +410,13 @@ struct TLABinder: Equatable, Sendable {
     }
 }
 
-struct TLARecordField: Equatable, Sendable {
+struct TLARecordField: Equatable, Hashable, Sendable {
     let name: String
     let domain: Expr
 }
 
-struct TLAExceptUpdate: Equatable, Sendable {
-    enum Component: Equatable, Sendable {
+struct TLAExceptUpdate: Equatable, Hashable, Sendable {
+    enum Component: Equatable, Hashable, Sendable {
         case key(Expr)
         case field(String)
     }
@@ -425,7 +425,7 @@ struct TLAExceptUpdate: Equatable, Sendable {
     let value: Expr
 }
 
-struct TLALetBinding: Equatable, Sendable {
+struct TLALetBinding: Equatable, Hashable, Sendable {
     let name: String
     let parameters: [String]
     let value: Expr
@@ -434,7 +434,7 @@ struct TLALetBinding: Equatable, Sendable {
     var operatorParameters: [String: Int] = [:]
 }
 
-struct DictionaryLiteralEntry: Equatable, Sendable {
+struct DictionaryLiteralEntry: Equatable, Hashable, Sendable {
     let key: Expr
     let value: Expr
 }

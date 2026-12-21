@@ -607,7 +607,58 @@ struct TemporalProver {
         action: AnalyzedAction, arguments: [Value],
         fairness: Fairness
     )]
-    var edgeCache: [String: LeadsToOutcome] = [:]
+    var edgeCache: [EdgeKey: LeadsToOutcome] = [:]
+    /// Obligation outcomes by their exact statement. The
+    /// chain search asks the same implication/step
+    /// obligations many times over (once per fair instance
+    /// for the instance-independent halves of an edge,
+    /// again from SF1 premises and sibling properties);
+    /// an obligation's outcome depends only on the model
+    /// and the SMT options, both fixed for this engine, so
+    /// the caches live as long as the engine does. The
+    /// edge cache above is the one reset per property: an
+    /// edge outcome also depends on the user variant and
+    /// intermediates in scope.
+    var implicationCache: [ImplicationKey: ImplicationOutcome] = [:]
+    var stepCache: [StepKey: StepOutcome] = [:]
+    var predicateCandidateCache: [(name: String, expr: Expr)]?
+    var enabledCache: [EnabledKey: Expr?] = [:]
+
+    struct EdgeKey: Hashable {
+        let allowSF1: Bool
+        let from: Expr
+        let to: Expr
+    }
+
+    struct ImplicationKey: Hashable {
+        let assumptions: [Expr]
+        let goal: Expr
+    }
+
+    struct StepKey: Hashable {
+        struct Instance: Hashable {
+            let action: String
+            let arguments: [Value]
+        }
+
+        struct Binding: Hashable {
+            let name: String
+            let before: Expr
+        }
+
+        let assumptions: [Expr]
+        let goal: Expr
+        let goalName: String
+        /// Nil is every action; a list is those instances.
+        let instances: [Instance]?
+        let includeStuttering: Bool
+        let bindings: [Binding]
+    }
+
+    struct EnabledKey: Hashable {
+        let action: String
+        let arguments: [Value]
+    }
     /// The ranking for the property being proved: the API
     /// override when given, else the property's own
     /// `@variant`. Tried before the automatic candidates.
@@ -654,6 +705,50 @@ struct TemporalProver {
             }
         }
         fairInstances = instances
+    }
+
+    // MARK: Obligation caches
+
+    mutating func proveImplicationCached(
+        assumptions: [Expr], goal: Expr
+    ) -> ImplicationOutcome {
+        let key = ImplicationKey(
+            assumptions: assumptions, goal: goal)
+        if let cached = implicationCache[key] { return cached }
+        let outcome = proveImplication(
+            model, assumptions: assumptions, goal: goal)
+        implicationCache[key] = outcome
+        return outcome
+    }
+
+    mutating func proveStepCached(
+        assumptions: [Expr],
+        goal: Expr,
+        goalName: String,
+        instances: [(action: AnalyzedAction, arguments: [Value])]?
+            = nil,
+        includeStuttering: Bool = true,
+        bindings: [(name: String, before: Expr)] = []
+    ) -> StepOutcome {
+        let key = StepKey(
+            assumptions: assumptions, goal: goal,
+            goalName: goalName,
+            instances: instances?.map {
+                StepKey.Instance(
+                    action: $0.action.name, arguments: $0.arguments)
+            },
+            includeStuttering: includeStuttering,
+            bindings: bindings.map {
+                StepKey.Binding(name: $0.name, before: $0.before)
+            })
+        if let cached = stepCache[key] { return cached }
+        let outcome = proveStepImplication(
+            model, assumptions: assumptions, goal: goal,
+            goalName: goalName, instances: instances,
+            includeStuttering: includeStuttering,
+            bindings: bindings)
+        stepCache[key] = outcome
+        return outcome
     }
 
     // MARK: Property dispatch
@@ -744,16 +839,14 @@ struct TemporalProver {
         for candidate in userIntermediateNodes()
             + predicateCandidates(target: target) {
             // R => Q, and R preserved by every step.
-            guard proveImplication(
-                model,
+            guard proveImplicationCached(
                 assumptions: invariantHypothesis + [candidate.expr],
-                goal: target, smt: smt).isProvedOutcome
+                goal: target).isProvedOutcome
             else { continue }
-            guard proveStepImplication(
-                model,
+            guard proveStepCached(
                 assumptions: invariantHypothesis + [candidate.expr],
                 goal: candidate.expr,
-                goalName: candidate.name, smt: smt).isProved
+                goalName: candidate.name).isProved
             else { continue }
             switch proveLeadsTo(from: initial, to: candidate.expr) {
             case .proved(let proof):
@@ -796,10 +889,9 @@ struct TemporalProver {
         }
         // A target that already holds wherever the source
         // does needs no fairness at all.
-        if proveImplication(
-            model,
+        if proveImplicationCached(
             assumptions: invariantHypothesis + [source],
-            goal: target, smt: smt).isProvedOutcome {
+            goal: target).isProvedOutcome {
             return .proved(LeadsToProof(
                 method: "the target already holds wherever "
                     + "the source does (no fairness needed)",
@@ -915,10 +1007,9 @@ struct TemporalProver {
         var frontier = [0]
         var visited: Set<Int> = [0]
         for index in unique.indices where index != 0 {
-            let impliedOutcome = proveImplication(
-                model,
+            let impliedOutcome = proveImplicationCached(
                 assumptions: invariantHypothesis + [source],
-                goal: unique[index].expr, smt: smt)
+                goal: unique[index].expr)
             if impliedOutcome.isProvedOutcome {
                 parent[index] = (0, LeadsToProof(
                     method: "it already holds wherever the "
@@ -1013,10 +1104,9 @@ struct TemporalProver {
         to: (name: String, expr: Expr),
         allowSF1: Bool
     ) -> LeadsToOutcome {
-        if proveImplication(
-            model,
+        if proveImplicationCached(
             assumptions: invariantHypothesis + [from.expr],
-            goal: to.expr, smt: smt).isProvedOutcome {
+            goal: to.expr).isProvedOutcome {
             return .proved(LeadsToProof(
                 method: "it already holds wherever the "
                     + "source does",
@@ -1062,7 +1152,8 @@ struct TemporalProver {
         to: (name: String, expr: Expr),
         allowSF1: Bool
     ) -> LeadsToOutcome {
-        let key = "\(allowSF1) \(from.expr) => \(to.expr)"
+        let key = EdgeKey(
+            allowSF1: allowSF1, from: from.expr, to: to.expr)
         if let cached = edgeCache[key] { return cached }
         let outcome = proveEdgeUncached(
             from: from, to: to, allowSF1: allowSF1)
@@ -1097,9 +1188,9 @@ struct TemporalProver {
             // Enabled until the target: WF1's obligation.
             // Strong fairness does not need it (SF1 below),
             // so a failure here only closes the weak rules.
-            let enabledAlways = proveImplication(
-                model, assumptions: pendingAssumptions,
-                goal: enabled, smt: smt)
+            let enabledAlways = proveImplicationCached(
+                assumptions: pendingAssumptions,
+                goal: enabled)
             let canUseSF1 = allowSF1
                 && instance.fairness == .strong
             if !enabledAlways.isProvedOutcome && !canUseSF1 {
@@ -1114,18 +1205,18 @@ struct TemporalProver {
             // (see `sf1Proof`) and once per instance.
             var premiseOutcome: LeadsToOutcome?
             // Preservation, and the fair step reaches.
-            let preservation = proveStepImplication(
-                model, assumptions: pendingAssumptions,
+            let preservation = proveStepCached(
+                assumptions: pendingAssumptions,
                 goal: Expr(
                     .binary(.or, to.expr, from.expr),
                     line: to.expr.line),
-                goalName: "\(to.name) or \(from.name)", smt: smt)
+                goalName: "\(to.name) or \(from.name)")
             if preservation.isProved {
-                let fairStep = proveStepImplication(
-                    model, assumptions: pendingAssumptions,
+                let fairStep = proveStepCached(
+                    assumptions: pendingAssumptions,
                     goal: to.expr, goalName: to.name,
                     instances: [(instance.action, instance.arguments)],
-                    includeStuttering: false, smt: smt)
+                    includeStuttering: false)
                 if fairStep.isProved {
                     if enabledAlways.isProvedOutcome {
                         return .proved(LeadsToProof(
@@ -1151,23 +1242,44 @@ struct TemporalProver {
             }
             // Variant: bounded, non-increasing, and the fair
             // step decreases it or reaches the target. A
-            // user-supplied ranking is tried first.
+            // user-supplied ranking is tried first. The
+            // obligations are asked cheapest-first: the
+            // decreasing step ranges over the one fair
+            // instance and refutes most candidates, while
+            // non-increasing ranges over every action and
+            // is the expensive half to prove; all three are
+            // still required, so the outcome is unchanged.
             for variant in variantCandidates() {
-                let bounded = proveImplication(
-                    model, assumptions: pendingAssumptions,
+                let bounded = proveImplicationCached(
+                    assumptions: pendingAssumptions,
                     goal: Expr(
                         .binary(
                             .greaterOrEqual, variant.expr,
                             Expr(.literal(.int(0)), line: 0)),
-                        line: variant.expr.line),
-                    smt: smt)
+                        line: variant.expr.line))
                 guard bounded.isProvedOutcome else { continue }
                 let binding = (
                     name: "__variantBefore", before: variant.expr)
                 let boundName = Expr(
                     .identifier(binding.name), line: 0)
-                let nonIncreasing = proveStepImplication(
-                    model, assumptions: pendingAssumptions,
+                let decreasing = proveStepCached(
+                    assumptions: pendingAssumptions,
+                    goal: Expr(
+                        .binary(
+                            .or, to.expr,
+                            Expr(
+                                .binary(
+                                    .less, variant.expr, boundName),
+                                line: 0)),
+                        line: 0),
+                    goalName: "\(to.name) or variant "
+                        + "\(variant.name) decreasing",
+                    instances: [(instance.action, instance.arguments)],
+                    includeStuttering: false,
+                    bindings: [binding])
+                guard decreasing.isProved else { continue }
+                let nonIncreasing = proveStepCached(
+                    assumptions: pendingAssumptions,
                     goal: Expr(
                         .binary(
                             .or, to.expr,
@@ -1183,24 +1295,8 @@ struct TemporalProver {
                         line: 0),
                     goalName: "\(to.name) or \(from.name) with "
                         + "variant \(variant.name) not increasing",
-                    bindings: [binding], smt: smt)
-                guard nonIncreasing.isProved else { continue }
-                let decreasing = proveStepImplication(
-                    model, assumptions: pendingAssumptions,
-                    goal: Expr(
-                        .binary(
-                            .or, to.expr,
-                            Expr(
-                                .binary(
-                                    .less, variant.expr, boundName),
-                                line: 0)),
-                        line: 0),
-                    goalName: "\(to.name) or variant "
-                        + "\(variant.name) decreasing",
-                    instances: [(instance.action, instance.arguments)],
-                    includeStuttering: false,
-                    bindings: [binding], smt: smt)
-                if decreasing.isProved {
+                    bindings: [binding])
+                if nonIncreasing.isProved {
                     if enabledAlways.isProvedOutcome {
                         return .proved(LeadsToProof(
                             method: "variant \(variant.name) with "
@@ -1295,7 +1391,19 @@ struct TemporalProver {
     /// variable. Nil for relational paths and for guards or
     /// assignments that can trap, where the written form
     /// would not mean enabledness.
-    func enabledExpression(
+    mutating func enabledExpression(
+        action: AnalyzedAction, arguments: [Value]
+    ) -> Expr? {
+        let key = EnabledKey(
+            action: action.name, arguments: arguments)
+        if let cached = enabledCache[key] { return cached }
+        let expression = enabledExpressionUncached(
+            action: action, arguments: arguments)
+        enabledCache[key] = expression
+        return expression
+    }
+
+    func enabledExpressionUncached(
         action: AnalyzedAction, arguments: [Value]
     ) -> Expr? {
         let operatorsByName = model.operatorsByName
@@ -1472,8 +1580,21 @@ struct TemporalProver {
     /// variable/literal equalities (and disequalities) for
     /// literals the model compares variables against.
 
-    func predicateCandidates(
+    mutating func predicateCandidates(
         target: Expr
+    ) -> [(name: String, expr: Expr)] {
+        // The candidate set is drawn from the model alone
+        // (the target is not consulted), so it is computed
+        // once per engine however many searches ask.
+        if let predicateCandidateCache {
+            return predicateCandidateCache
+        }
+        let candidates = predicateCandidatesUncached()
+        predicateCandidateCache = candidates
+        return candidates
+    }
+
+    func predicateCandidatesUncached(
     ) -> [(name: String, expr: Expr)] {
         let operatorsByName = model.operatorsByName
         var candidates: [(String, Expr)] = []

@@ -1262,6 +1262,32 @@ private struct Prover {
     /// the goal is then evaluated with the name bound to the
     /// expression's before-state value.
     let stepGoalBindings: [(name: String, before: Expr)]
+    /// Constraint extraction by conjunct, and the DNF
+    /// branches of the before predicates: both are pure
+    /// functions of this prover's fixed model and
+    /// predicates, and the branch loops ask for them once
+    /// per action, path, and branch combination.
+    var constraintExtractionCache: [Expr: [(
+        constraints: [LinearConstraint],
+        variables: [String: ProofVariable]
+    )]] = [:]
+    var invariantBranchCache: (
+        branches: [[Expr]], failure: String?
+    )?
+
+    mutating func extractedConstraints(
+        _ leaf: Expr
+    ) -> [(
+        constraints: [LinearConstraint],
+        variables: [String: ProofVariable]
+    )] {
+        if let cached = constraintExtractionCache[leaf] {
+            return cached
+        }
+        let extracted = extractConstraints(leaf)
+        constraintExtractionCache[leaf] = extracted
+        return extracted
+    }
 
     init(
         model: AnalyzedModel, predicates: [ProofPredicate],
@@ -2143,23 +2169,29 @@ private struct LinearConstraint {
     /// Divides through by the gcd, keeping coefficients small
     /// across elimination rounds.
     mutating func normalize() {
-        coefficients = coefficients.filter { $0.value != 0 }
-        var divisor = abs(rhs)
+        // One pass for the zero check and the coefficient
+        // gcd; the common already-normalised constraint
+        // allocates nothing.
+        var coefficientGCD = 0
+        var hasZero = false
         for coefficient in coefficients.values {
-            divisor = gcd(divisor, abs(coefficient))
+            if coefficient == 0 {
+                hasZero = true
+            } else {
+                coefficientGCD = gcd(
+                    coefficientGCD, abs(coefficient))
+            }
         }
-        if divisor > 1 {
-            // Only divide when it is exact for every term;
-            // rhs may not share the coefficients' gcd.
-            let coefficientGCD = coefficients.values.reduce(0) {
-                gcd($0, abs($1))
+        if hasZero {
+            coefficients = coefficients.filter { $0.value != 0 }
+        }
+        // Only divide when it is exact for every term;
+        // rhs may not share the coefficients' gcd.
+        if coefficientGCD > 1, rhs % coefficientGCD == 0 {
+            coefficients = coefficients.mapValues {
+                $0 / coefficientGCD
             }
-            if coefficientGCD > 1, rhs % coefficientGCD == 0 {
-                coefficients = coefficients.mapValues {
-                    $0 / coefficientGCD
-                }
-                rhs /= coefficientGCD
-            }
+            rhs /= coefficientGCD
         }
     }
 }
@@ -2209,12 +2241,28 @@ private func solveLinear(
     // the system as it was before eliminating that variable.
     var stages: [(variable: String, system: [LinearConstraint])] = []
     // Eliminate sparsely-occurring variables first.
+    // Occurrence counts are taken once per round:
+    // recounting inside the comparison made selection
+    // quadratic in the variables, each count a pass over
+    // the system with a dictionary lookup per constraint.
+    // Ties keep the earliest variable, as `min(by:)` did.
     var remaining = variables
     while !remaining.isEmpty {
-        let variable = remaining.min { left, right in
-            system.count { $0.coefficients[left] != nil }
-                < system.count { $0.coefficients[right] != nil }
-        }!
+        var occurrenceCounts: [String: Int] = [:]
+        for constraint in system {
+            for name in constraint.coefficients.keys {
+                occurrenceCounts[name, default: 0] += 1
+            }
+        }
+        var variable = remaining[0]
+        var variableCount = occurrenceCounts[variable] ?? 0
+        for candidate in remaining.dropFirst() {
+            let count = occurrenceCounts[candidate] ?? 0
+            if count < variableCount {
+                variable = candidate
+                variableCount = count
+            }
+        }
         remaining.removeAll { $0 == variable }
         stages.append((variable, system))
         var positive: [LinearConstraint] = []
@@ -3965,28 +4013,34 @@ extension Prover {
         onlyArguments: [[Value]]? = nil
     ) -> ProofCounterexample? {
         let operatorsByName = model.operatorsByName
-        // Invariant branches are shared across paths and
-        // parameter combinations.
-        var invariantBranches: [[Expr]] = [[]]
-        for predicate in predicates {
-            guard let branches = dnf(predicate.expanded, negated: false)
-            else {
-                recordUndecided(
-                    "invariant '\(predicate.name)' has too many "
-                        + "disjunctive branches",
-                    obligation: action.name)
-                return nil
+        // Invariant branches are shared across paths,
+        // parameter combinations, and actions.
+        if invariantBranchCache == nil {
+            var branches: [[Expr]] = [[]]
+            var failure: String?
+            for predicate in predicates {
+                guard let predicateBranches = dnf(
+                    predicate.expanded, negated: false)
+                else {
+                    failure = "invariant '\(predicate.name)' has "
+                        + "too many disjunctive branches"
+                    break
+                }
+                branches = branches.flatMap { existing in
+                    predicateBranches.map { existing + $0 }
+                }
+                if branches.count > 256 {
+                    failure = "the invariant conjunction has too "
+                        + "many disjunctive branches"
+                    break
+                }
             }
-            invariantBranches = invariantBranches.flatMap { existing in
-                branches.map { existing + $0 }
-            }
-            if invariantBranches.count > 256 {
-                recordUndecided(
-                    "the invariant conjunction has too many "
-                        + "disjunctive branches",
-                    obligation: action.name)
-                return nil
-            }
+            invariantBranchCache = (branches, failure)
+        }
+        let invariantBranches = invariantBranchCache!.branches
+        if let failure = invariantBranchCache!.failure {
+            recordUndecided(failure, obligation: action.name)
+            return nil
         }
         for arguments in onlyArguments
             ?? argumentCombinations(action.parameters) {
@@ -4161,12 +4215,18 @@ extension Prover {
             }
         }
 
+        // The negated goal branches depend only on the
+        // after predicates; computing them inside the
+        // branch loops repeated the same DNF per
+        // combination. A failure is still reported at the
+        // point the loop first reaches it.
+        let negatedBranchSets = afterPredicates.map {
+            dnf($0, negated: true)
+        }
         for invariantBranch in invariantBranches {
             for guardBranch in guardBranches {
-                for afterPredicate in afterPredicates {
-                    guard let negatedBranches = dnf(
-                        afterPredicate, negated: true)
-                    else {
+                for negatedBranches in negatedBranchSets {
+                    guard let negatedBranches else {
                         recordUndecided(
                             "the negated invariant has too many "
                                 + "disjunctive branches",
@@ -4189,6 +4249,62 @@ extension Prover {
         return nil
     }
 
+    /// The extraction alternatives of one branch's
+    /// conjuncts, or nil past the product cap. Duplicate
+    /// conjuncts (an assumption repeated as a guard, say)
+    /// are extracted once: they constrain nothing twice,
+    /// and a splitting extraction would otherwise multiply
+    /// the alternatives for no information. The common
+    /// all-single-alternative branch is built directly
+    /// instead of by repeated product copying.
+    mutating func branchAlternatives(
+        conjuncts: [Expr]
+    ) -> [(
+        constraints: [LinearConstraint],
+        variables: [String: ProofVariable]
+    )]? {
+        var seen: Set<Expr> = []
+        var unique: [Expr] = []
+        for conjunct in conjuncts
+        where seen.insert(conjunct).inserted {
+            unique.append(conjunct)
+        }
+        let extracted = unique.map { extractedConstraints($0) }
+        if extracted.allSatisfy({ $0.count == 1 }) {
+            var constraints: [LinearConstraint] = []
+            var variables: [String: ProofVariable] = [:]
+            for option in extracted {
+                constraints += option[0].constraints
+                variables.merge(option[0].variables) {
+                    first, _ in first
+                }
+            }
+            return [(constraints, variables)]
+        }
+        var alternatives: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [([], [:])]
+        for options in extracted {
+            var next: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )] = []
+            for existing in alternatives {
+                for option in options {
+                    next.append((
+                        existing.constraints + option.constraints,
+                        existing.variables.merging(option.variables) {
+                            first, _ in first
+                        }))
+                }
+            }
+            alternatives = next
+            if alternatives.count > 256 { return nil }
+        }
+        return alternatives
+    }
+
     /// One disjunctive branch of `Inv /\ guards /\ ~Inv'`:
     /// extract constraints, eliminate, and verify any witness
     /// exactly.
@@ -4199,33 +4315,14 @@ extension Prover {
     ) -> ProofCounterexample? {
         // Extraction alternatives multiply branches
         // (disequalities, set membership); cap the product.
-        var alternatives: [(
-            constraints: [LinearConstraint],
-            variables: [String: ProofVariable]
-        )] = [([], [:])]
-        for conjunct in conjuncts {
-            let extracted = extractConstraints(conjunct)
-            var next: [(
-                constraints: [LinearConstraint],
-                variables: [String: ProofVariable]
-            )] = []
-            for existing in alternatives {
-                for option in extracted {
-                    next.append((
-                        existing.constraints + option.constraints,
-                        existing.variables.merging(option.variables) {
-                            first, _ in first
-                        }))
-                }
-            }
-            alternatives = next
-            if alternatives.count > 256 {
-                recordUndecided(
-                    "the step constraints of '\(action.name)' split "
-                        + "into too many alternatives",
-                    obligation: action.name)
-                return nil
-            }
+        guard let alternatives = branchAlternatives(
+            conjuncts: conjuncts)
+        else {
+            recordUndecided(
+                "the step constraints of '\(action.name)' split "
+                    + "into too many alternatives",
+                obligation: action.name)
+            return nil
         }
         let undecidedBefore = undecided
         var branchProved = true
@@ -4296,31 +4393,12 @@ extension Prover {
         goal: Expr,
         extraIntegerNames: Set<String>
     ) -> ImplicationOutcome {
-        var alternatives: [(
-            constraints: [LinearConstraint],
-            variables: [String: ProofVariable]
-        )] = [([], [:])]
-        for conjunct in conjuncts {
-            let extracted = extractConstraints(conjunct)
-            var next: [(
-                constraints: [LinearConstraint],
-                variables: [String: ProofVariable]
-            )] = []
-            for existing in alternatives {
-                for option in extracted {
-                    next.append((
-                        existing.constraints + option.constraints,
-                        existing.variables.merging(option.variables) {
-                            first, _ in first
-                        }))
-                }
-            }
-            alternatives = next
-            if alternatives.count > 256 {
-                return .unproven(
-                    reason: "the obligation constraints split into "
-                        + "too many alternatives")
-            }
+        guard let alternatives = branchAlternatives(
+            conjuncts: conjuncts)
+        else {
+            return .unproven(
+                reason: "the obligation constraints split into "
+                    + "too many alternatives")
         }
         var unprovenReason: String?
         for alternative in alternatives {
