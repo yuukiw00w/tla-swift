@@ -723,6 +723,10 @@ then implement smallest-first:
 
 ## Prover (TLAPM equivalent)
 
+- [x] Inductive invariant proving, minimal form (thirty-fifth
+      slice, below): `Init => Inv` and `Inv /\ Next => Inv'`
+      over the linear integer fragment, with strengthening
+      lemmas; `tla prove` CLI and `prove` API
 - [ ] Proof syntax parsing (`THEOREM`, `PROOF`, steps, `OBVIOUS`, `OMITTED`)
 - [ ] Obligation generation and backends (decide: port, or shell out is
       explicitly not acceptable for parity with tla-ts rules)
@@ -730,7 +734,7 @@ then implement smallest-first:
 
 ## CLI, API, errors
 
-- [ ] `prove` API alongside `compile` / `check`
+- [x] `prove` API alongside `compile` / `check` (thirty-fifth slice)
 - [ ] CLI options parity: output formats (human / JSON),
       config file discovery, watch mode (`-workers` landed in
       the twenty-eighth slice)
@@ -1388,3 +1392,25 @@ then implement smallest-first:
       the source frontend. The old macro helper diagnostic test
       became a recursion diagnostic test (helpers landed;
       expectation corrected, not weakened)
+
+## Thirty-fifth slice: inductive invariant proving
+
+- [x] `prove` / `proveTLA` / DSL `prove` API and `tla prove`
+      CLI (`--invariant` subset selection, `--lemma`
+      strengthening, exit 0 proved / 1 refuted / 3 undecided /
+      2 error): discharge `Init => Inv` and
+      `Inv /\ Next => Inv'` by counterexample-step search over
+      every state satisfying the hypothesis (reachable or not),
+      exact for the linear integer fragment via Fourier-Motzkin
+      elimination, witnesses verified by exact evaluation,
+      everything outside the fragment `undecided` with a reason
+- [x] Examples and tests (Slice35Tests, 11 tests, plus an
+      ExampleTests entry): guarded scalar and dictionary bank
+      proved, unguarded bank refuted with a step, checker-passes
+      but induction-needs-strengthening (`prove-strengthening.swift`,
+      proved with `--lemma inSync`), initial-state refutation,
+      nonlinear invariant undecided, no-invariant undecided,
+      unknown lemma throws, invariant subset selection, TLA+
+      module and DSL models proved
+- [ ] TLAPM proper remains open above: proof syntax, temporal
+      proving, backends, library lemmas

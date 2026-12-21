@@ -569,7 +569,7 @@ func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
 /// parallel search refuses it and the serial search runs exactly
 /// as before. The scan is deliberately conservative — a user
 /// operator shadowing one of these names also falls back.
-private let impureNames: Set<String> = [
+let impureNames: Set<String> = [
     "PrintT", "Print", "TLCGet", "TLCSet", "TLCGetOrDefault",
     "TLCGetAndSet", "TLCCache", "PickSuccessor", "Trace",
     "CounterExample", "ToTrace", "_Counts", "_PrintCounts",

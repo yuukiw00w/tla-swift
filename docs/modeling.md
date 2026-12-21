@@ -1664,3 +1664,54 @@ implicit enum cases is likewise diagnosed. Remaining diagnostics
 by design: `while` loops, value-binding switch patterns,
 `where` clauses, helpers over four parameters, actions over
 eight, and nested types.
+
+## Thirty-fifth slice: inductive invariant proving
+
+`tla prove` / `prove(...)` is the minimal TLAPM analogue. The
+original's TLAPM surface is proof syntax (`THEOREM`/`PROOF`
+steps), obligation generation, and backends (SMT, Isabelle,
+Zenon, PTL) over the whole TLA+ language; none of that is
+attempted. What lands is the safety core: discharge
+`Init => Inv` and `Inv /\ Next => Inv'` for the analysed
+model's invariants, where the induction hypothesis is the
+conjunction of the selected invariants plus any named lemmas
+(Bool computed properties conjoined for the proof only).
+Strengthening is therefore spelled either as another invariant
+(all are conjoined by default) or as `--lemma NAME`.
+
+The step obligation is a counterexample search over every state
+satisfying the hypothesis, not just reachable ones, so a
+refutation may be an unreachable state (the invariant is true
+but not inductive) and a proof needs no state bound. Each
+action path and parameter combination (parameters keep their
+exact bounded domains) and each disjunctive branch of
+`Inv /\ guards /\ ~Inv'` becomes a system of linear integer
+constraints: operator calls are inlined, assignments are
+substituted into `Inv'` (relational paths prime the variables
+and add assignment/UNCHANGED equalities), dictionary entries
+with literal keys are scalar variables, and Bool/enum variables
+are enumerated exactly. Fourier–Motzkin elimination decides
+the system; rational infeasibility is integer infeasibility,
+so an infeasible branch is proved. A feasible branch gives a
+witness by back-substitution, reported only after exact
+verification (hypothesis holds before, the action really steps,
+the hypothesis breaks after), so refutations are always real
+steps. Conjuncts outside the fragment are dropped from the
+system, which only enlarges it: infeasibility stays a proof,
+and a witness the dropped conjuncts reject is `undecided`,
+never a proof. The same goes for relevant array/set/string
+variables (fixed at their initial value in a witness),
+evaluation traps during verification (crash-freedom is not
+part of the obligation), branch/constraint caps, and models
+that read the TLC runtime.
+
+Deliberate scope limits, all reported rather than hidden:
+no proof syntax or temporal/liveness proving, no backends, no
+library lemmas, and no use of the checker's pruning
+(`@constraint`, `@actionConstraint`, VIEW, SYMMETRY are not
+assumed, so a proof implies the checker invariant while a
+refuting step might be pruned there). Exit codes: 0 proved,
+1 refuted, 3 undecided, 2 error. Examples:
+`bank-transfer-dict-guarded.swift` proves `noOverdraft`,
+`bank-transfer-accounts.swift` is refuted in one step, and
+`prove-strengthening.swift` needs `--lemma inSync`.

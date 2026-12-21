@@ -277,3 +277,22 @@ private func exampleSource(_ name: String) throws -> String {
         files: files)
     #expect(result == .noViolationExhausted(exploredStates: 156))
 }
+
+@Test func proveStrengtheningExampleNeedsTheLemma() throws {
+    let source = try exampleSource("prove-strengthening.swift")
+    let checked = try check(
+        source: source, moduleName: "ProveStrengthening", maxStates: 100)
+    #expect(checked == .noViolationExhausted(exploredStates: 4))
+    let alone = try prove(source: source, moduleName: "ProveStrengthening")
+    guard case .refuted = alone else {
+        Issue.record("expected refuted without the lemma, got \(alone)")
+        return
+    }
+    let strengthened = try prove(
+        source: source, moduleName: "ProveStrengthening",
+        lemmas: ["inSync"])
+    guard case .proved = strengthened else {
+        Issue.record("expected proved with the lemma, got \(strengthened)")
+        return
+    }
+}

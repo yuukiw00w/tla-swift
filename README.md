@@ -103,21 +103,26 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 ```shell
 swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
 swift run tla lint [-config FILE] <file.swift|file.tla>
+swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+                    <file.swift|file.tla>
 swift run tla --help
 ```
 
 | Exit code | Meaning |
 |---|---|
 | 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound (a temporal property left undecided by the bound says so) |
-| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed. For `lint`, at least one warning was printed |
+| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes (a trap such as an out-of-bounds subscript); a counterexample trace is printed. For `lint`, at least one warning was printed. For `prove`, an induction obligation was refuted by a counterexample step |
 | 2 | Usage, file, parse, or semantic error |
+| 3 | `prove` could not decide (outside the linear fragment) |
 
 The checker is **bounded**: it explores at most `--max-states` distinct
 states (default 10000). If the bound cuts the search off, the output says so
 explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
-Unlike tla-ts, there is no TLAPM reimplementation yet, so proofs are
-not supported. Temporal properties and liveness are checked over the
+Unlike tla-ts, there is no TLAPM reimplementation; `tla prove`
+discharges safety invariants by induction over the linear integer
+fragment instead (see "Prove" below), which is a small subset of
+what TLAPM does. Temporal properties and liveness are checked over the
 explored state graph (see below). A `.tla` module can also be checked
 directly (see "TLA+ input" below).
 
@@ -159,6 +164,50 @@ points are `lint(source:moduleName:)` and
 purpose — that is the example's point — and
 `Examples/view-nonce.swift` trips `unused-variable` for the
 nonce the view projects away.
+
+### Prove
+
+`tla prove <file>` proves invariants by induction instead of
+exploring reachable states: it discharges `Init => Inv` and
+`Inv /\ Next => Inv'` by searching for a counterexample step
+over *every* state satisfying the invariant, reachable or not.
+A proof therefore needs no state bound, and a refutation is not
+necessarily a reachable violation — it may only show the
+invariant is not inductive and needs strengthening.
+`Examples/prove-strengthening.swift` is the shape: the checker
+passes it (`x` and `y` move together, so `x <= 3` reachable),
+`prove` refutes `small` alone (`x = 3, y = 0` steps to `x = 4`),
+and `prove --lemma inSync` proves it with the lemma `x == y`
+conjoined to the induction hypothesis.
+
+By default the hypothesis is the conjunction of all invariants;
+`--invariant NAME` (repeatable) selects a subset, and
+`--lemma NAME` conjoins a Bool computed property without making
+it a checked invariant. Adding the strengthening fact as another
+invariant works too, since all invariants are conjoined.
+
+The step search is exact for the linear integer fragment: each
+action path, parameter combination, and disjunctive branch of
+`Inv /\ guards /\ ~Inv'` becomes linear integer constraints
+(dictionary entries such as `balances[.alice]` are variables;
+Bool/enum variables are enumerated), decided by Fourier–Motzkin
+elimination. A feasible branch yields a witness state that is
+verified by exact evaluation before it is reported, so a
+refutation is always a real step. Outside the fragment —
+nonlinear conjuncts the witness does not satisfy, relevant
+array/set/string variables, evaluation traps, branch explosions —
+the answer is `undecided` (exit 3) with a reason, never a guessed
+proof. Crash-freedom is not part of the obligation, and the
+checker's search pruning (`@constraint`, `@actionConstraint`,
+VIEW, SYMMETRY) is not assumed, so a proof here implies the
+invariant in the checker while a refuting step might be one the
+checker prunes. There is no proof syntax, no temporal reasoning,
+and no SMT/Isabelle backend: this is the minimal TLAPM analogue,
+not a TLAPM reimplementation. The library entry points are
+`prove(source:moduleName:invariants:lemmas:)`,
+`proveTLA(source:config:...)`, and `prove(_:moduleName:...)` for
+DSL models, returning `ProofResult`
+(`proved` / `refuted` / `undecided`).
 
 ## Temporal properties
 

@@ -2000,3 +2000,25 @@ public func check(
         )
     }
 }
+
+/// Proves a DSL model's invariants by induction, with the
+/// same obligations and result shape as the source
+/// frontend's `prove`.
+public func prove(
+    _ model: TLAModel,
+    moduleName: String,
+    invariants: [String]? = nil,
+    lemmas: [String] = [],
+    files: [String: String] = [:]
+) throws(TLAError) -> ProofResult {
+    try runWithLargeStack { () throws(TLAError) -> ProofResult in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        return try proveModel(
+            model.analyzed(
+                moduleName: moduleName, files: files,
+                checkAbstract: false, maxStates: 100_000),
+            invariants: invariants, lemmas: lemmas)
+    }
+}

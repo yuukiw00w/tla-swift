@@ -10,6 +10,8 @@ import Darwin
 let usage = """
 usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
        tla lint [-config FILE] <file.swift|file.tla>
+       tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+                 <file.swift|file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
 temporal properties (doc-comment tags such as /// @eventually).
@@ -54,6 +56,15 @@ exit codes:
      such as an out-of-bounds subscript); a trace is printed.
      For lint, at least one warning was printed
   2  usage, file, parse, or semantic error
+
+prove discharges the induction obligations Init => Inv and
+Inv /\\ Next => Inv' for the invariants (their conjunction is
+the induction hypothesis; --invariant selects a subset and
+--lemma conjoins a Bool computed property as strengthening),
+searching for a counterexample step over every state satisfying
+the invariant, reachable or not. It is exact for the linear
+integer fragment and reports undecided (exit 3) outside it,
+never a guessed proof.
 
 lint statically reports model smells decidable without exploring
 the state space: nothing checked (no invariant or property),
@@ -178,6 +189,136 @@ if CommandLine.arguments.dropFirst().first == "lint" {
             + diagnostic.message)
     }
     exit(1)
+}
+
+
+// `tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+// <file>`: inductive invariant proving. Exit 0 proved, 1
+// refuted with a counterexample step, 3 undecided, 2 error.
+if CommandLine.arguments.dropFirst().first == "prove" {
+    var proveArguments = Array(CommandLine.arguments.dropFirst(2))
+    var proveConfigPath: String?
+    var proveFilePath: String?
+    var proveInvariants: [String] = []
+    var proveLemmas: [String] = []
+    while !proveArguments.isEmpty {
+        let argument = proveArguments.removeFirst()
+        func nextProveValue(_ flag: String) -> String {
+            guard let value = proveArguments.first else {
+                fail("\(flag) requires a value")
+            }
+            proveArguments.removeFirst()
+            return value
+        }
+        switch argument {
+        case "-h", "--help":
+            print(usage)
+            exit(0)
+        case "-config":
+            proveConfigPath = nextProveValue("-config")
+        case "--invariant":
+            proveInvariants.append(nextProveValue("--invariant"))
+        case "--lemma":
+            proveLemmas.append(nextProveValue("--lemma"))
+        default:
+            if argument.hasPrefix("--invariant=") {
+                proveInvariants.append(
+                    String(argument.dropFirst("--invariant=".count)))
+            } else if argument.hasPrefix("--lemma=") {
+                proveLemmas.append(
+                    String(argument.dropFirst("--lemma=".count)))
+            } else if argument.hasPrefix("-") {
+                FileHandle.standardError.write(Data("\(usage)\n".utf8))
+                fail("unknown prove option '\(argument)'")
+            } else if proveFilePath == nil {
+                proveFilePath = argument
+            } else {
+                FileHandle.standardError.write(Data("\(usage)\n".utf8))
+                fail("prove expects exactly one file")
+            }
+        }
+    }
+    guard let proveFilePath else {
+        FileHandle.standardError.write(Data("\(usage)\n".utf8))
+        exit(2)
+    }
+    let proveSource: String
+    do {
+        proveSource = try String(
+            contentsOfFile: proveFilePath, encoding: .utf8)
+    } catch {
+        fail("cannot read \(proveFilePath): \(error.localizedDescription)")
+    }
+    let proof: ProofResult
+    do {
+        if proveFilePath.hasSuffix(".tla") {
+            let siblingConfig =
+                String(proveFilePath.dropLast(".tla".count)) + ".cfg"
+            let effectiveConfig = proveConfigPath
+                ?? (FileManager.default.fileExists(atPath: siblingConfig)
+                    ? siblingConfig : nil)
+            var config: String?
+            if let effectiveConfig {
+                config = try String(
+                    contentsOfFile: effectiveConfig, encoding: .utf8)
+            }
+            proof = try proveTLA(
+                source: proveSource, config: config,
+                invariants: proveInvariants.isEmpty
+                    ? nil : proveInvariants,
+                lemmas: proveLemmas,
+                modules: siblingFiles(beside: proveFilePath))
+        } else if proveFilePath.hasSuffix(".swift") {
+            proof = try prove(
+                source: proveSource,
+                moduleName: moduleName(
+                    fromFileName:
+                        (proveFilePath as NSString).lastPathComponent),
+                invariants: proveInvariants.isEmpty
+                    ? nil : proveInvariants,
+                lemmas: proveLemmas,
+                files: siblingFiles(beside: proveFilePath))
+        } else {
+            fail("expected a .swift model or a .tla module, "
+                + "got \((proveFilePath as NSString).lastPathComponent)")
+        }
+    } catch {
+        fail("\(proveFilePath): \(error)")
+    }
+    func printState(_ state: [VariableValue]) -> String {
+        state.isEmpty
+            ? "(no state)"
+            : state.map { "\($0.name) = \($0.value)" }
+                .joined(separator: ", ")
+    }
+    switch proof {
+    case .proved(let invariants, let obligations):
+        print("Prove: \(invariants.joined(separator: ", ")) proved "
+            + "by induction (\(obligations) obligations: Init => Inv "
+            + "and Inv /\\ Next => Inv' for each action; no state bound)")
+        exit(0)
+    case .refuted(let counterexample):
+        switch counterexample.obligation {
+        case .initial:
+            print("Prove: invariant \"\(counterexample.invariant)\" "
+                + "fails in an initial state")
+            print("  Init: \(printState(counterexample.before))")
+        case .step(let action):
+            print("Prove: invariant \"\(counterexample.invariant)\" "
+                + "is not inductive; a step breaks it")
+            print("  Before: \(printState(counterexample.before))")
+            print("  \(action): "
+                + printState(counterexample.after ?? []))
+            print("  (the before state satisfies the invariant but "
+                + "need not be reachable; strengthen the induction "
+                + "hypothesis with --lemma, or fix the model)")
+        }
+        exit(1)
+    case .undecided(let reason, let obligation):
+        let whereabouts = obligation.map { " (obligation: \($0))" } ?? ""
+        print("Prove: undecided\(whereabouts): \(reason)")
+        exit(3)
+    }
 }
 
 var filePath: String?
