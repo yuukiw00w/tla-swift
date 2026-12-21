@@ -207,6 +207,148 @@ private enum SolverRun {
     case failed(String)
 }
 
+/// How to launch the solver process: the executable to
+/// spawn, its arguments, and an explicit environment when
+/// one is needed (nil inherits the caller's).
+struct SolverLaunchPlan: Equatable {
+    var executable: String
+    var arguments: [String]
+    var environment: [String: String]?
+}
+
+/// Decides how to launch the solver at `executable`, or
+/// nil when it cannot be launched at all.
+///
+/// A real solver binary launches directly with the
+/// inherited environment, exactly as before. A shell
+/// script -- a `.sh` file, or a file whose shebang names
+/// a shell -- launches through that shell instead, with
+/// the standard directories guaranteed on `PATH`.
+///
+/// The script path exists because direct script launching
+/// proved environment-sensitive: on macOS the
+/// fake-solver tests (shebang scripts written to a
+/// temporary directory, spawned via
+/// `Process.executableURL`) failed while the identical
+/// scripts passed on Linux. Whether the cause is the
+/// execute bit not surviving the temporary directory, a
+/// restricted test-runner environment, or `PATH`
+/// resolution for the commands the script calls, routing
+/// through the interpreter with an explicit `PATH`
+/// removes all three dependencies: a readable script
+/// runs even without its execute bit, and the commands
+/// it calls resolve the same way on every platform. A
+/// script whose shebang names a non-shell interpreter
+/// (for example a Python wrapper) still launches
+/// directly, so its interpreter is honored.
+func solverLaunchPlan(
+    executable: String,
+    arguments: [String],
+    environment: [String: String] =
+        ProcessInfo.processInfo.environment
+) -> SolverLaunchPlan? {
+    if let shell = shellInterpreter(forScriptAt: executable) {
+        return SolverLaunchPlan(
+            executable: shell.path,
+            arguments: shell.options + [executable] + arguments,
+            environment: environmentWithStandardPath(environment))
+    }
+    guard FileManager.default.isExecutableFile(
+        atPath: executable)
+    else { return nil }
+    return SolverLaunchPlan(
+        executable: executable, arguments: arguments,
+        environment: nil)
+}
+
+/// The shell to run the file at `path` through, when the
+/// file is a shell script: a `.sh` file (with or without
+/// a shebang), or a file whose shebang names a shell
+/// (`#!/bin/sh`, `#!/usr/bin/env bash`, ...). Shebang
+/// options (`#!/bin/sh -e`) are carried over. Nil for
+/// binaries and non-shell scripts, which launch
+/// directly.
+private func shellInterpreter(
+    forScriptAt path: String
+) -> (path: String, options: [String])? {
+    let shells: Set<String> = ["sh", "bash", "dash", "ksh", "zsh"]
+    guard let handle = FileHandle(forReadingAtPath: path)
+    else { return nil }
+    defer { try? handle.close() }
+    let head = handle.readData(ofLength: 256)
+    let text = String(decoding: head, as: UTF8.self)
+    if text.hasPrefix("#!") {
+        let firstLine = text
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .first.map(String.init) ?? ""
+        let tokens = firstLine.dropFirst(2)
+            .split(whereSeparator: {
+                $0 == " " || $0 == "\t" || $0 == "\r"
+            })
+            .map(String.init)
+        guard let interpreter = tokens.first else { return nil }
+        let interpreterName =
+            (interpreter as NSString).lastPathComponent
+        if shells.contains(interpreterName) {
+            // An absolute interpreter path is used as-is;
+            // a bare name falls back to /bin/sh, which
+            // exists on both macOS and Linux.
+            return (
+                interpreter.hasPrefix("/")
+                    ? interpreter : "/bin/sh",
+                Array(tokens.dropFirst()))
+        }
+        if interpreterName == "env",
+           tokens.count > 1,
+           shells.contains(
+               (tokens[1] as NSString).lastPathComponent) {
+            // `#!/usr/bin/env bash`: resolve the shell
+            // against the standard directories rather
+            // than trusting the caller's PATH.
+            let name =
+                (tokens[1] as NSString).lastPathComponent
+            let options = Array(tokens.dropFirst(2))
+            for directory in ["/bin", "/usr/bin"] {
+                let candidate = directory + "/" + name
+                if FileManager.default.isExecutableFile(
+                    atPath: candidate) {
+                    return (candidate, options)
+                }
+            }
+            return ("/bin/sh", options)
+        }
+        // A non-shell interpreter (python3, ...): launch
+        // directly so the shebang is honored.
+        return nil
+    }
+    if (path as NSString).pathExtension.lowercased() == "sh" {
+        return ("/bin/sh", [])
+    }
+    return nil
+}
+
+/// The caller's environment with the standard command
+/// directories guaranteed on `PATH`, so a solver script
+/// finds `cat` and friends even when the hosting process
+/// (a test runner, a GUI app) was started with a minimal
+/// or empty `PATH`. Existing entries keep their order
+/// and priority.
+private func environmentWithStandardPath(
+    _ environment: [String: String]
+) -> [String: String] {
+    var result = environment
+    var directories = (environment["PATH"] ?? "")
+        .split(separator: ":").map(String.init)
+        .filter { !$0.isEmpty }
+    for directory in ["/usr/local/bin", "/usr/bin", "/bin",
+                      "/usr/sbin", "/sbin"]
+    where !directories.contains(directory) {
+        directories.append(directory)
+    }
+    result["PATH"] = directories.joined(separator: ":")
+    return result
+}
+
 /// Runs the solver with the script on stdin, enforcing the
 /// timeout. Arguments follow the solver's own SMT-LIB
 /// stdin convention, by executable name; an unknown name
@@ -214,13 +356,6 @@ private enum SolverRun {
 private func runSolver(
     executable: String, script: String, timeoutSeconds: Double
 ) -> SolverRun {
-    guard FileManager.default.isExecutableFile(
-        atPath: executable)
-    else {
-        return .failed(
-            "SMT solver not found or not executable: "
-                + executable)
-    }
     let name = (executable as NSString).lastPathComponent
     let arguments: [String]
     switch name {
@@ -231,9 +366,19 @@ private func runSolver(
     default:
         arguments = []
     }
+    guard let plan = solverLaunchPlan(
+        executable: executable, arguments: arguments)
+    else {
+        return .failed(
+            "SMT solver not found or not executable: "
+                + executable)
+    }
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = arguments
+    process.executableURL = URL(fileURLWithPath: plan.executable)
+    process.arguments = plan.arguments
+    if let environment = plan.environment {
+        process.environment = environment
+    }
     let stdin = Pipe()
     let stdout = Pipe()
     process.standardInput = stdin

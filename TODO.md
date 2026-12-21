@@ -1679,3 +1679,19 @@ then implement smallest-first:
       `BY SMTT(...)` steps (discovering a solver even
       without the flag). Examples/prove-smt.tla,
       Examples/prove-nonlinear.swift
+
+## Forty-fifth slice: robust solver-script launching
+
+- [x] Shell-script solvers launch through their shell
+      interpreter with the standard directories
+      guaranteed on PATH (Slice45Tests, 6 tests): the
+      fake-solver scripts failed on macOS when spawned
+      directly from a temporary directory while passing
+      on Linux, so the launch no longer depends on the
+      execute bit, test-runner restrictions, or PATH
+      resolution. Real solver binaries and non-shell
+      shebang scripts launch directly, unchanged; a
+      wrapper named z3 still receives z3's arguments
+- [ ] macOS verification of this slice (Mac unreachable
+      at slice time; bundle-sync and run the full suite
+      there when it returns)

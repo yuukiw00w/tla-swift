@@ -1998,3 +1998,25 @@ makes. Examples: `Examples/prove-smt.tla`
 `BY SMTT`) and `Examples/prove-nonlinear.swift`
 (`y >= x * x` preserved by `x += 1, y += 2 * x + 1`:
 undecided without `--smt`, proved with it).
+
+## Forty-fifth slice: robust solver-script launching
+
+The fake-solver tests failed on macOS while the identical
+shebang scripts, written to a temporary directory and
+spawned directly through `Process.executableURL`, passed
+on Linux. Direct script launching depends on too much of
+the hosting environment: the execute bit surviving the
+temporary directory, the test runner's restrictions, and
+`PATH` resolution for the commands the script calls. The
+backend now decides a launch plan
+(`solverLaunchPlan` in `Sources/TLASwift/SMTBackend.swift`):
+a shell script -- a `.sh` file, or a file whose shebang
+names a shell, options included -- runs through that
+shell with the standard directories guaranteed on `PATH`,
+so a readable script runs even without its execute bit.
+A real solver binary (z3/cvc5) and a script whose
+shebang names a non-shell interpreter launch directly
+with the inherited environment, exactly as before; a
+wrapper script named `z3` still receives z3's stdin
+arguments. Slice45Tests pin the plan and the
+non-executable-script behavior.
