@@ -2241,7 +2241,80 @@ also taught `enabledExpression` that a subscript into a
 model dictionary at a key of its total domain (including
 through in-place updates from sequential subscript
 assignments) cannot trap, so `ENABLED <<settle>>` is
-writable. THEOREM temporal obligations take no supplied
-intermediates yet. Slice48Tests (9 tests) pin every
+writable. Slice48Tests (9 tests) pin every
 spelling, the ordered chain, and the wrong-intermediate
 case.
+
+## Forty-ninth slice: hints for THEOREM temporal obligations
+
+THEOREM temporal obligations (`Spec => P ~> Q` and kin)
+now take the same supplied rankings and intermediates as
+`.cfg` PROPERTY obligations, spelled where the proof
+stands. A `\* @variant EXPR` or repeatable `\* @via EXPR`
+annotation in the comment block immediately above a
+THEOREM applies to that theorem's temporal obligations;
+the same annotation above one proof step applies to that
+step's subtree and overrides the theorem's (the nearest
+variant wins; the nearest non-empty via list wins). An
+annotation may name a module operator or a local `DEFINE`
+(the define is substituted before resolution, so `BY DEF`
+and the annotation agree on the name). The
+`variant:`/`via:` arguments of `proveTheoremsTLA` -- and
+so `tla prove --variant/--via`, which previously stopped
+at the PROPERTY path -- apply to every theorem and
+override annotations, mirroring how the API overrides
+source tags. A malformed annotation (unknown name,
+non-integer ranking, non-Bool intermediate) is an
+unproven obligation naming the annotation, never a
+silent drop; a malformed API hint throws. Hints are
+proof-only: the checker and code generation ignore them,
+as TLC ignores the theorems themselves.
+
+A structured proof may also stage explicitly: steps
+`Spec => P ~> Stage` and `Spec => Stage ~> Q` close
+`Spec => P ~> Q` at QED by leads-to transitivity over
+the discharged steps (likewise `<>Q` from a discharged
+`Spec => <>R` plus `R ~> Q` legs, and `[]<>Q` from
+`Spec => []<>R`); the legs share the antecedent, so the
+fairness they rely on is the fairness the antecedent
+assumes. At least one leg must be consumed -- a step
+restating the goal does not close it by itself.
+
+Discharging the record-field bank and the conditional
+drain taught the fragment four things. Record selection
+`balances.alice` linearises as the dictionary entry it
+reads (the same proof key as `balances["alice"]`), an
+EXCEPT field update (`!.alice = @ - 1`) linearises with
+`@` substituted by the old entry, and a literal
+dictionary value (the initial predicate's spelling of a
+record-valued variable) contributes its entries as
+constraints. A conditional in a linear form case-splits:
+a fresh variable stands for the conditional, with side
+alternatives tying it to each branch under the
+condition's constraints, so two conditionals on the same
+condition (the drain's `a'` and `b'`) stay correlated
+and the mixed alternatives are infeasible; a condition
+outside the fragment weakens to "one of the branches",
+which stays sound. And an assignment that changes its
+variable in every state (a non-zero offset, conditional
+offsets non-zero on every branch, an EXCEPT `@` offset)
+drops the change conjunct from `ENABLED <<A>>`, which
+otherwise puts the enabledness predicate outside the
+fragment. Candidate selection now reads expression shape
+rather than declared type -- a TLA+ definition carries a
+placeholder return type, so `Inv == ...` was invisible as
+a staging predicate and `AliceBalance == balances.alice`
+as a ranking; predicate-shaped operators are intermediate
+candidates, non-predicate-shaped ones variant candidates,
+pruned to rankings the fragment can read. The search
+also tries the goal edge from every frontier node before
+spending a level's other edges, and invariant-shaped
+candidates head the node list. Examples/
+prove-theorem-variant.tla (the drain, `@variant 3 * a +
+b`) and Examples/prove-theorem-via.tla (the bank, `@via
+balances.alice = 0`) are the shapes; deleting either
+annotation leaves its theorem unproven, as the theorem
+engine has no exhaustion fallback. Slice49Tests
+(14 tests) pin the annotations, the API/CLI override,
+structured staging, DEFINE naming, and the malformed
+cases.

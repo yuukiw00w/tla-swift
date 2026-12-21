@@ -1765,3 +1765,36 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac unreachable
       at slice time; bundle-sync and run the full suite
       there when it returns)
+
+## Forty-ninth slice: THEOREM temporal hints
+
+- [x] Intermediate predicates and variants for THEOREM
+      temporal obligations (Slice49Tests, 14 tests):
+      `\* @variant EXPR` / repeatable `\* @via EXPR`
+      annotations in the comment block above a THEOREM or
+      one proof step (step overrides theorem; an
+      annotation may name a module operator or a local
+      DEFINE), `variant:`/`via:` arguments of
+      `proveTheoremsTLA`, and `tla prove --variant/--via`
+      now reaching theorems and overriding annotations.
+      Structured proofs stage through intermediate
+      leads-to steps closed at QED by transitivity.
+      Malformed annotations are unproven obligations
+      naming the annotation. The drain proves with
+      `@variant 3 * a + b` and the record-field bank with
+      `@via balances.alice = 0`; without the annotation
+      each stays unproven (no exhaustion fallback in the
+      theorem engine). Examples/prove-theorem-variant.tla,
+      Examples/prove-theorem-via.tla. Fragment work it
+      needed: record selection and EXCEPT `@` updates
+      linearise as dictionary entries, literal dictionary
+      values contribute entry constraints, conditionals
+      in linear forms case-split with correlated side
+      alternatives, always-changing assignments drop the
+      ENABLED change conjunct, and candidate selection
+      reads expression shape (TLA+ definitions carry a
+      placeholder return type, hiding `Inv` and
+      `AliceBalance` from the candidate sets)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained for 2026-12-22; bundle-sync and run
+      the full suite there when permitted)

@@ -310,12 +310,27 @@ itself), and a QED step from the discharged steps before it.
 unproven obligations (exit 3), never as proved; a refuted
 obligation exits 1. A `BY SMTT(...)` step requests the SMT
 backend explicitly and discovers a solver even without
-`--smt` (other backends stay unproven).
-`Examples/prove-theorem.tla`, `Examples/prove-smt.tla`, and
-`Examples/prove-temporal.tla` are the shapes. The library
-entry point is
-`proveTheoremsTLA(source:config:modules:smt:)`, returning
-`[TheoremProofResult]` with per-obligation statuses. TLAPM
+`--smt` (other backends stay unproven). A temporal
+obligation takes the same supplied ranking and
+intermediates as a PROPERTY obligation: a `\* @variant
+EXPR` or repeatable `\* @via EXPR` annotation in the
+comment block above the THEOREM (or above one proof step,
+overriding the theorem's) names them where the proof
+stands -- an annotation may name a module operator or a
+local `DEFINE` -- and `tla prove --variant/--via` applies
+to theorems too, overriding annotations. A structured
+proof may instead stage through intermediate leads-to
+steps (`Spec => P ~> Stage`, `Spec => Stage ~> Q`)
+closed at QED by transitivity. A malformed annotation is
+an unproven obligation naming it, never a silent drop.
+`Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
+`Examples/prove-temporal.tla`,
+`Examples/prove-theorem-variant.tla`, and
+`Examples/prove-theorem-via.tla` are the shapes. The
+library entry point is
+`proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
+returning `[TheoremProofResult]` with per-obligation
+statuses. TLAPM
 proper — Isabelle/Zenon/PTL backends, library lemmas, a
 temporal proof script language — remains out of scope.
 
