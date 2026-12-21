@@ -74,7 +74,10 @@ def derive_cfg(tla: str) -> str:
     # Temporal predicate bases are referenced by <name>Property defs.
     bases = set()
     for body in re.findall(r"^\w+Property == (.+)$", after_spec, re.M):
-        bases.update(re.findall(r"(?:<>|\[\]<>|<>\\[\\]|~>)\s*(\w+)", body))
+        # Longest operators first: <>[]P must not match as <> then
+        # fail on the bracket, which would drop P from bases and
+        # misclassify the predicate as an invariant in the cfg.
+        bases.update(re.findall(r"(?:\[\]<>|<>\[\]|<>|~>)\s*(\w+)", body))
         bases.update(re.findall(r"(\w+)\s*~>", body))
     for name in defs:
         if name in marked:

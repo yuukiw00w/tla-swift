@@ -7,3 +7,4 @@
 
 # Generated website output (website/build_site.py).
 /website/dist/
+__pycache__/

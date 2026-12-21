@@ -1465,3 +1465,29 @@ then implement smallest-first:
       the solver-order deviation; no parser/semantic gaps left
       in the eligible corpus. README, website numbers (pinned
       by Slice36Tests), and Conformance/README updated
+
+## Thirty-eighth slice: liveness differential test vs real TLC
+
+- [x] `Conformance/verify_liveness_with_tlc.py`: verdict-category
+      comparison (ok / invariant / temporal / deadlock) against
+      real TLC on the generated TLA+ + derived cfg, for the 18
+      new models in `Conformance/liveness/` plus the temporal
+      Examples (job/flap/signal and fair variants), each in
+      default mode and with deadlock checking on both sides.
+      Coverage: @eventually, @alwaysEventually,
+      @eventuallyAlways, @leadsTo (incl. vacuous antecedent),
+      WF vs SF, vacuous fairness, per-argument-instance
+      fairness (enum and Int), terminal stuttering,
+      safety+liveness together, deadlock+temporal reporting
+      order
+- [x] Result: 46/46 comparisons agree (23 models x 2 modes),
+      state counts agree where both exhaust. No checker
+      semantics mismatch; fairness interpretation (per argument
+      instance) confirmed against TLC
+- [x] Finding (harness): `derive_cfg` dropped the predicate of
+      `<>[]P` (regex matched `<>` first and the bracket escape
+      was wrong), putting P in the cfg as an INVARIANT — TLC
+      reported invariant violations for signal/eventually-always
+      models, masked by the coarse slice-27 comparison. Fixed;
+      Slice38Tests pins our verdicts for all 23 models in both
+      modes

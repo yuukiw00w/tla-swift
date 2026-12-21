@@ -741,3 +741,25 @@ defects, both fixed: `@symmetric` cases printed as strings, which
 TLC rejects in a `SYMMETRY` set (they are model-value constants
 now), and `Examples/TwoPhaseCommit.cfg` missing
 `CHECK_DEADLOCK FALSE`.
+
+`verify_liveness_with_tlc.py` differential-tests liveness verdicts
+specifically, comparing the verdict category (ok / invariant /
+temporal / deadlock) rather than just ok-vs-violation: the 18
+models in `Conformance/liveness/` plus the temporal Examples
+(job, flap, signal and their fair variants), each in default mode
+and with deadlock checking on both sides — 23 models x 2 modes.
+The models cover `@eventually`, `@alwaysEventually`,
+`@eventuallyAlways`, `@leadsTo` (including a vacuous antecedent),
+weak vs strong fairness, fairness that becomes vacuous,
+per-argument-instance fairness (enum and Int parameters),
+stuttering in terminal states, and safety+liveness violated
+together. Result: 46/46 comparisons agree, including which
+violation is reported when deadlock and a temporal property (or
+an invariant) are both broken. The run found one defect, in the
+harness itself: `derive_cfg`'s property-base regex dropped the
+predicate of `<>[]P`, so P landed in the cfg as an INVARIANT and
+TLC reported an invariant violation for `signal.swift` and the
+eventually-always models — masked in the coarse comparison above,
+where any violation agreed with any violation. Fixed (longest
+operator first, `<>[]` spelled `<>\[\]`); our side of the
+comparison is pinned by Slice38Tests.
