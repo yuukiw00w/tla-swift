@@ -104,6 +104,19 @@ public macro EventuallyAlways() =
 public macro LeadsTo(_ target: String) =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
+/// A ranking expression for temporal proof (`@variant`),
+/// beside `@Eventually` / `@AlwaysEventually` /
+/// `@EventuallyAlways` / `@LeadsTo`: `@Variant("a + b")`.
+/// The expression is spelled as a string, as `@LeadsTo`
+/// spells its target, because a peer macro's argument is
+/// type-checked where it stands and state names are
+/// instance members there; the generated DSL term is
+/// type-checked as usual. The prover tries it before its
+/// automatic variant candidates; the checker ignores it.
+@attached(peer)
+public macro Variant(_ expression: String) =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
 /// A state constraint on a `-> Bool` method (`@constraint`):
 /// states where it is false are cut from the search.
 @attached(peer)

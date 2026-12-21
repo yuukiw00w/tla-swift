@@ -1349,15 +1349,24 @@ public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E
 }
 
 private func predicateComponent(
-    name: String, predicate: Term<Bool>, tags: [DeclTag], line: Int
+    name: String, predicate: Term<Bool>, tags: [DeclTag], line: Int,
+    variant: Term<Int>? = nil
 ) -> ModelComponent {
+    var tags = tags
+    if let variant {
+        tags.append(DeclTag(
+            name: "variant", argument: nil, line: line,
+            expression: variant.expr))
+    }
     let decl = FunctionDecl(
         name: name, parameters: [], returnAnnotation: .named("Bool"),
         isMutating: false, inStruct: false,
         body: [Stmt(.returnValue(predicate.expr), line: line)],
         line: line, tags: tags
     )
-    return ModelComponent(kind: .predicate(decl), refs: predicate.refs)
+    return ModelComponent(
+        kind: .predicate(decl),
+        refs: mergedRefs([predicate.refs, variant?.refs ?? []]))
 }
 
 /// An invariant: checked in every reachable state.
@@ -1379,50 +1388,60 @@ public func Constraint(
     )
 }
 
-/// `<>P`: the predicate eventually holds on every fair execution.
+/// `<>P`: the predicate eventually holds on every fair execution. `variant` is a ranking term for temporal
+/// proof (`@variant`), tried before the automatic
+/// candidates; the checker ignores it.
 public func Eventually(
-    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+    _ name: String, _ predicate: Term<Bool>,
+    variant: Term<Int>? = nil, line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "eventually", argument: nil, line: line)],
-        line: line
+        line: line, variant: variant
     )
 }
 
-/// `[]<>P`: the predicate holds infinitely often.
+/// `[]<>P`: the predicate holds infinitely often. `variant` is a ranking term for temporal
+/// proof (`@variant`), tried before the automatic
+/// candidates; the checker ignores it.
 public func AlwaysEventually(
-    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+    _ name: String, _ predicate: Term<Bool>,
+    variant: Term<Int>? = nil, line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "alwaysEventually", argument: nil, line: line)],
-        line: line
+        line: line, variant: variant
     )
 }
 
-/// `<>[]P`: the predicate eventually holds forever.
+/// `<>[]P`: the predicate eventually holds forever. `variant` is a ranking term for temporal
+/// proof (`@variant`), tried before the automatic
+/// candidates; the checker ignores it.
 public func EventuallyAlways(
-    _ name: String, _ predicate: Term<Bool>, line: Int = #line
+    _ name: String, _ predicate: Term<Bool>,
+    variant: Term<Int>? = nil, line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "eventuallyAlways", argument: nil, line: line)],
-        line: line
+        line: line, variant: variant
     )
 }
 
 /// `P ~> Q`: whenever the predicate holds, the named predicate
 /// eventually holds. The target is another predicate's name, as
-/// `@leadsTo` spells it in the source frontend.
+/// `@leadsTo` spells it in the source frontend. `variant` is
+/// a ranking term for temporal proof, as on `Eventually`.
 public func LeadsTo(
     _ name: String, _ predicate: Term<Bool>, to target: String,
-    line: Int = #line
+    variant: Term<Int>? = nil, line: Int = #line
 ) -> ModelComponent {
     predicateComponent(
         name: name, predicate: predicate,
         tags: [DeclTag(name: "leadsTo", argument: target, line: line)],
-        line: line
+        line: line, variant: variant
     )
 }
 
@@ -2043,5 +2062,39 @@ public func proveWithSuggestions(
                 moduleName: moduleName, files: files,
                 checkAbstract: false, maxStates: 100_000),
             invariants: invariants, lemmas: lemmas, smt: smt)
+    }
+}
+
+/// Proves a DSL model's temporal properties by WF1/SF1/
+/// variant obligations, with the same result shape as the
+/// source frontend's `proveTemporal`. A `variant:` term
+/// overrides any ranking the components carry.
+public func proveTemporal(
+    _ model: TLAModel,
+    moduleName: String,
+    properties: [String]? = nil,
+    variant: Term<Int>? = nil,
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
+) throws(TLAError) -> [TemporalProofResult] {
+    try runWithLargeStack {
+        () throws(TLAError) -> [TemporalProofResult] in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        let effective = variant.map {
+            TLAModel(components: model.components + [
+                ModelComponent(kind: .declare, refs: $0.refs),
+            ])
+        } ?? model
+        return try proveTemporalModel(
+            effective.analyzed(
+                moduleName: moduleName, files: files,
+                checkAbstract: false, maxStates: 100_000),
+            properties: properties, smt: smt,
+            variantOverride: variant.map {
+                (name: renderVariantExpression($0.expr),
+                 expression: $0.expr)
+            })
     }
 }

@@ -6,7 +6,7 @@ struct Parser {
         self.tokens = tokens
     }
 
-    private var current: Token {
+    var current: Token {
         tokens[min(index, tokens.count - 1)]
     }
 
@@ -91,7 +91,7 @@ struct Parser {
     private static let supportedTags: Set<String> = [
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
         "fair", "strongFair", "constraint", "always", "actionConstraint",
-        "view", "symmetric", "refines",
+        "view", "symmetric", "refines", "variant",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
@@ -144,7 +144,7 @@ struct Parser {
                             + "@eventually, @alwaysEventually, @eventuallyAlways, "
                             + "@leadsTo, @fair, @strongFair, @constraint, "
                             + "@always, @actionConstraint, @view, "
-                            + "@symmetric, and @refines"
+                            + "@symmetric, @refines, and @variant"
                     )
                 }
                 if name == "refines" {
@@ -174,6 +174,21 @@ struct Parser {
                         )
                     }
                     tags.append(DeclTag(name: name, argument: String(parts[0]), line: tagLine))
+                } else if name == "variant" {
+                    // `@variant a + b`: a ranking expression for
+                    // temporal proof, the rest of the line,
+                    // parsed and type-checked in analysis.
+                    guard !argumentText.isEmpty else {
+                        throw TLAError.semantic(
+                            line: tagLine,
+                            message: "@variant must give a ranking "
+                                + "expression, e.g. "
+                                + "'/// @variant a + b' above a "
+                                + "temporal predicate"
+                        )
+                    }
+                    tags.append(DeclTag(
+                        name: name, argument: argumentText, line: tagLine))
                 } else {
                     guard argumentText.isEmpty else {
                         throw TLAError.semantic(
@@ -1070,7 +1085,7 @@ struct Parser {
         return Stmt(.switchStmt(subject: subject, cases: cases), line: line)
     }
 
-    private mutating func parseExpression() throws(TLAError) -> Expr {
+    mutating func parseExpression() throws(TLAError) -> Expr {
         var left = try parseBinary(minimumPrecedence: 1)
         if isSymbol("??") {
             let line = current.line
@@ -1325,4 +1340,27 @@ struct Parser {
         try expectSymbol("]")
         return try parsePostfix(Expr(.arrayLiteral(elements), line: line))
     }
+}
+
+/// Parses one expression from tag or API text (`@variant
+/// a + b`, `proveTemporal(variant:)`), in the source
+/// frontend's expression syntax, reporting errors at the
+/// given line. Trailing tokens are an error, so a typo
+/// cannot silently truncate the expression.
+func parseStandaloneExpression(
+    _ text: String, line: Int
+) throws(TLAError) -> Expr {
+    var lexer = Lexer(
+        source: String(repeating: "\n", count: max(0, line - 1))
+            + text)
+    let tokens = try lexer.tokenize()
+    var parser = Parser(tokens: tokens)
+    let expression = try parser.parseExpression()
+    guard parser.current.kind == .endOfFile else {
+        throw TLAError.parse(
+            line: parser.current.line,
+            message: "unexpected \(parser.current.description) "
+                + "after the expression '\(text)'")
+    }
+    return expression
 }

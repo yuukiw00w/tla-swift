@@ -192,6 +192,13 @@ struct AnalyzedTemporalProperty: Equatable, Sendable {
     let kind: TemporalKind
     let targetName: String?
     let line: Int
+    /// A user-supplied ranking for temporal proof
+    /// (`@variant` and its DSL/macro spellings): an integer
+    /// state expression the prover tries before its
+    /// automatic variant candidates. Proof-only; the
+    /// checker and code generation ignore it.
+    var variantName: String? = nil
+    var variantExpression: Expr? = nil
 
     /// The TLA+ definition name for the property itself, distinct from
     /// the predicate operator of the same base name.
@@ -566,6 +573,27 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     + "pruned on transitions, not over states or runs"
             )
         }
+        let variantTags = tags.filter { $0.name == "variant" }
+        if variantTags.count > 1 {
+            throw TLAError.semantic(
+                line: variantTags[1].line,
+                message: "duplicate tag '@variant' on '\(name)'; "
+                    + "one ranking expression per temporal property"
+            )
+        }
+        if let variantTag = variantTags.first,
+           !tags.contains(where: {
+               temporalTagNames.contains($0.name)
+           }) {
+            throw TLAError.semantic(
+                line: variantTag.line,
+                message: "@variant on '\(name)' must accompany a "
+                    + "temporal tag (@eventually, "
+                    + "@alwaysEventually, @eventuallyAlways, or "
+                    + "@leadsTo); it ranks the states for that "
+                    + "property's proof and means nothing alone"
+            )
+        }
         if tags.contains(where: { $0.name == "constraint" }),
            tags.contains(where: { temporalTagNames.contains($0.name) }) {
             throw TLAError.semantic(
@@ -622,6 +650,14 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     line: tag.line,
                     message: "@\(tag.name) can only annotate a Bool predicate "
                         + "without parameters; '\(function.name)' is an action"
+                )
+            }
+            if tag.name == "variant" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@variant can only annotate a temporal "
+                        + "predicate, beside its temporal tag; "
+                        + "'\(function.name)' is an action"
                 )
             }
         }
@@ -1085,24 +1121,75 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     let taggedDeclarations: [(name: String, tags: [DeclTag])] =
         model.functions.map { ($0.name, $0.tags) }
         + model.computed.map { ($0.name, $0.tags) }
+    // A `@variant` ranking beside a temporal tag: parsed
+    // (source text) or carried as a term (DSL/macros),
+    // resolved and type-checked here so a ranking that
+    // names nothing or is not an integer is a semantic
+    // error, not a silent unproven property.
+    func resolveVariant(
+        _ tags: [DeclTag], name: String
+    ) throws(TLAError) -> (name: String, expression: Expr)? {
+        guard let tag = tags.first(where: { $0.name == "variant" })
+        else { return nil }
+        let parsed: Expr
+        let displayName: String
+        if let expression = tag.expression {
+            parsed = expression
+            displayName = tag.argument
+                ?? renderVariantExpression(expression)
+        } else if let argument = tag.argument {
+            parsed = try parseStandaloneExpression(
+                argument, line: tag.line)
+            displayName = argument
+        } else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "@variant on '\(name)' must give a "
+                    + "ranking expression, e.g. "
+                    + "'/// @variant a + b'")
+        }
+        let resolved = try resolveEnumLiterals(
+            parsed, expected: .int, types: stateTypes,
+            enums: enums, operators: signatures)
+        let type = try inferType(
+            of: resolved, types: stateTypes, enums: enums,
+            operators: signatures)
+        guard type == .int else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "@variant on '\(name)' must rank "
+                    + "states by an integer expression; "
+                    + "'\(displayName)' is not one")
+        }
+        return (displayName, resolved)
+    }
     for declaration in taggedDeclarations {
+        let variant = try resolveVariant(
+            declaration.tags, name: declaration.name)
+        func temporalProperty(
+            _ kind: TemporalKind, targetName: String?,
+            line: Int
+        ) -> AnalyzedTemporalProperty {
+            var property = AnalyzedTemporalProperty(
+                name: declaration.name, kind: kind,
+                targetName: targetName, line: line)
+            property.variantName = variant?.name
+            property.variantExpression = variant?.expression
+            return property
+        }
         for tag in declaration.tags {
             switch tag.name {
             case "eventually":
-                temporalProperties.append(AnalyzedTemporalProperty(
-                    name: declaration.name, kind: .eventually,
-                    targetName: nil, line: tag.line
-                ))
+                temporalProperties.append(temporalProperty(
+                    .eventually, targetName: nil, line: tag.line))
             case "alwaysEventually":
-                temporalProperties.append(AnalyzedTemporalProperty(
-                    name: declaration.name, kind: .alwaysEventually,
-                    targetName: nil, line: tag.line
-                ))
+                temporalProperties.append(temporalProperty(
+                    .alwaysEventually, targetName: nil,
+                    line: tag.line))
             case "eventuallyAlways":
-                temporalProperties.append(AnalyzedTemporalProperty(
-                    name: declaration.name, kind: .eventuallyAlways,
-                    targetName: nil, line: tag.line
-                ))
+                temporalProperties.append(temporalProperty(
+                    .eventuallyAlways, targetName: nil,
+                    line: tag.line))
             case "leadsTo":
                 guard let target = tag.argument else { continue }
                 guard target != declaration.name else {
@@ -1125,10 +1212,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                             + "property, an invariant, or a temporal predicate)"
                     )
                 }
-                temporalProperties.append(AnalyzedTemporalProperty(
-                    name: declaration.name, kind: .leadsTo,
-                    targetName: target, line: tag.line
-                ))
+                temporalProperties.append(temporalProperty(
+                    .leadsTo, targetName: target, line: tag.line))
             case "view":
                 viewNames.append((declaration.name, tag.line))
             case "constraint":
@@ -9712,5 +9797,60 @@ func normalized(_ value: Value, as type: ValueType) -> Value {
         }
     case .int, .bool, .string, .enumeration:
         return value
+    }
+}
+
+/// A ranking expression as the user wrote it, for proof
+/// reporting: the DSL and macros frontends carry the term,
+/// not its text, so the common shapes are rendered back.
+/// Anything else renders as a placeholder; the name is
+/// display only and never feeds the proof.
+func renderVariantExpression(_ expression: Expr) -> String {
+    switch expression.kind {
+    case .literal(let value):
+        return "\(value)"
+    case .identifier(let name):
+        return name
+    case .memberAccess(let typeName, let caseName):
+        return typeName.map { "\($0).\(caseName)" } ?? ".\(caseName)"
+    case .unary(let op, let inner):
+        let symbol: String
+        switch op {
+        case .negate: symbol = "-"
+        case .not: symbol = "!"
+        default: symbol = ""
+        }
+        return symbol + renderVariantExpression(inner)
+    case .binary(let op, let left, let right):
+        let symbol: String
+        switch op {
+        case .add: symbol = "+"
+        case .subtract: symbol = "-"
+        case .multiply: symbol = "*"
+        case .divide, .tlaDivide: symbol = "/"
+        case .remainder, .tlaRemainder: symbol = "%"
+        default: symbol = "?"
+        }
+        return "\(renderVariantExpression(left)) \(symbol) "
+            + renderVariantExpression(right)
+    case .member(let base, let name):
+        return "\(renderVariantExpression(base)).\(name)"
+    case .index(let base, let key):
+        return "\(renderVariantExpression(base))"
+            + "[\(renderVariantExpression(key))]"
+    case .conditional(let condition, let then, let otherwise):
+        return "\(renderVariantExpression(condition)) ? "
+            + "\(renderVariantExpression(then)) : "
+            + renderVariantExpression(otherwise)
+    case .functionCall(let name, let arguments):
+        let rendered = arguments.map {
+            renderVariantExpression($0.value)
+        }.joined(separator: ", ")
+        return "\(name)(\(rendered))"
+    case .coalesce(let left, let right):
+        return "\(renderVariantExpression(left)) ?? "
+            + renderVariantExpression(right)
+    default:
+        return "variant"
     }
 }

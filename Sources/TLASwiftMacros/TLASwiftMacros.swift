@@ -14,6 +14,7 @@
 // offending syntax, never a silent misreading.
 
 import SwiftCompilerPlugin
+import SwiftParser
 import SwiftDiagnostics
 import SwiftSyntax
 import SwiftSyntaxMacros
@@ -297,6 +298,13 @@ struct ModelMembers {
 
     mutating func collectVariable(_ decl: VariableDeclSyntax) throws {
         let tags = try Tags(decl.attributes)
+        if tags.variant != nil {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@Variant goes on a temporal "
+                    + "predicate method, beside @Eventually "
+                    + "or @LeadsTo, not on a property")
+        }
         if decl.modifiers.contains(where: {
             ["static", "class", "lazy"].contains($0.name.text)
         }) {
@@ -439,7 +447,8 @@ struct ModelMembers {
             }
             guard tags.predicateKind == nil, !tags.invariant,
                   !tags.fair, !tags.strongFair, !tags.view,
-                  !tags.action, tags.bounds.isEmpty
+                  !tags.action, tags.bounds.isEmpty,
+                  tags.variant == nil
             else {
                 throw ModelDiagnostic(
                     node: Syntax(decl),
@@ -515,7 +524,7 @@ struct ModelMembers {
            !parameters.isEmpty || returnType != "Bool",
            !tags.action, !tags.invariant, tags.predicateKind == nil,
            !tags.fair, !tags.strongFair, !tags.view,
-           tags.bounds.isEmpty {
+           tags.bounds.isEmpty, tags.variant == nil {
             guard parameters.count <= 4 else {
                 throw ModelDiagnostic(
                     node: Syntax(decl),
@@ -600,17 +609,37 @@ struct ModelMembers {
                 )
             }
             let term = try predicateTerm(body.statements, context: context)
+            var variantArgument = ""
+            if let variant = tags.variant {
+                switch tags.predicateKind {
+                case .eventually, .alwaysEventually,
+                     .eventuallyAlways, .leadsTo:
+                    variantArgument = ", variant: "
+                        + (try translateExpr(
+                            variant, context: context))
+                case .constraint, nil:
+                    throw ModelDiagnostic(
+                        node: Syntax(decl),
+                        message: "@Variant on '\(name)' must "
+                            + "accompany @Eventually, "
+                            + "@AlwaysEventually, "
+                            + "@EventuallyAlways, or @LeadsTo; "
+                            + "it ranks states for that "
+                            + "property's proof"
+                    )
+                }
+            }
             let component: String
             switch tags.predicateKind {
             case .eventually:
-                component = "TLASwift.Eventually(\"\(name)\", \(term), line: \(line))"
+                component = "TLASwift.Eventually(\"\(name)\", \(term)\(variantArgument), line: \(line))"
             case .alwaysEventually:
-                component = "TLASwift.AlwaysEventually(\"\(name)\", \(term), line: \(line))"
+                component = "TLASwift.AlwaysEventually(\"\(name)\", \(term)\(variantArgument), line: \(line))"
             case .eventuallyAlways:
-                component = "TLASwift.EventuallyAlways(\"\(name)\", \(term), line: \(line))"
+                component = "TLASwift.EventuallyAlways(\"\(name)\", \(term)\(variantArgument), line: \(line))"
             case .leadsTo(let target):
                 component = "TLASwift.LeadsTo(\"\(name)\", \(term), "
-                    + "to: \"\(target)\", line: \(line))"
+                    + "to: \"\(target)\"\(variantArgument), line: \(line))"
             case .constraint:
                 component = "TLASwift.Constraint(\"\(name)\", \(term), line: \(line))"
             case nil:
@@ -620,6 +649,14 @@ struct ModelMembers {
             return
         }
 
+        if tags.variant != nil {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@Variant on '\(name)' must accompany "
+                    + "@Eventually, @AlwaysEventually, "
+                    + "@EventuallyAlways, or @LeadsTo on a "
+                    + "Bool predicate")
+        }
         guard isMutating || tags.action else {
             throw ModelDiagnostic(
                 node: Syntax(decl),
@@ -769,6 +806,10 @@ struct Tags {
     var refines: (target: String, spec: String?)?
     /// `@Bounded("amount", 1...2)`: parameter name to domain text.
     var bounds: [String: String] = [:]
+    /// `@Variant("a + b")`: the ranking expression's
+    /// syntax, parsed out of its string spelling and
+    /// translated with the predicate's context.
+    var variant: ExprSyntax?
 
     init(_ attributes: AttributeListSyntax) throws {
         for element in attributes {
@@ -818,6 +859,22 @@ struct Tags {
                     spec = stringLiteral(second.expression)
                 }
                 refines = (target: target, spec: spec)
+            case "Variant":
+                guard case .argumentList(let arguments)
+                        = attribute.arguments,
+                      arguments.count == 1,
+                      let first = arguments.first,
+                      let text = stringLiteral(first.expression)
+                else {
+                    throw ModelDiagnostic(
+                        node: Syntax(attribute),
+                        message: "@Variant takes one ranking "
+                            + "expression as a string, as "
+                            + "@Variant(\"a + b\")"
+                    )
+                }
+                variant = try Self.parseVariantExpression(
+                    text, node: Syntax(attribute))
             case "Bounded":
                 guard case .argumentList(let arguments) = attribute.arguments,
                       arguments.count == 2,
@@ -837,6 +894,29 @@ struct Tags {
                 continue
             }
         }
+    }
+}
+
+extension Tags {
+    /// Parses a `@Variant` ranking out of its string
+    /// spelling. The generated DSL term is type-checked
+    /// by the compiler; a ranking that does not parse as
+    /// one expression is a diagnostic here.
+    static func parseVariantExpression(
+        _ text: String, node: Syntax
+    ) throws -> ExprSyntax {
+        let tree = Parser.parse(source: text)
+        guard !tree.hasError,
+              tree.statements.count == 1,
+              let statement = tree.statements.first,
+              case .expr(let expression) = statement.item
+        else {
+            throw ModelDiagnostic(
+                node: node,
+                message: "@Variant ranking '\(text)' is not "
+                    + "one expression, as @Variant(\"a + b\")")
+        }
+        return expression
     }
 }
 

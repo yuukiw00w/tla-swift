@@ -32,6 +32,11 @@ let package = Package(
             dependencies: [
                 .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
                 .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+                // Parses the @Variant ranking expression out
+                // of its string spelling (a peer macro's
+                // argument is type-checked in place, where
+                // state names are instance members).
+                .product(name: "SwiftParser", package: "swift-syntax"),
             ],
             swiftSettings: swiftSettings
         ),

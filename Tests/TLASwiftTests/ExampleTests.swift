@@ -311,3 +311,28 @@ private func exampleSource(_ name: String) throws -> String {
         return
     }
 }
+
+@Test func proveVariantExampleUsesTheUserVariant() throws {
+    let source = try exampleSource("prove-variant.swift")
+    let results = try proveTemporal(
+        source: source, moduleName: "ProveVariant")
+    #expect(results.count == 1)
+    guard case .proved(let method) = results.first?.status else {
+        Issue.record("expected proved, got \(results)")
+        return
+    }
+    #expect(method.contains("user variant"))
+    #expect(method.contains("3 * a + b"))
+}
+
+@Test func proveStrongFairExampleUsesSF1() throws {
+    let source = try exampleSource("flap-strong-fair.swift")
+    let results = try proveTemporal(
+        source: source, moduleName: "FlapStrongFair")
+    #expect(results.count == 1)
+    guard case .proved(let method) = results.first?.status else {
+        Issue.record("expected proved, got \(results)")
+        return
+    }
+    #expect(method.contains("SF1"))
+}

@@ -586,6 +586,10 @@ private struct TheoremEngine {
     /// The temporal proof engine, built on first use: its
     /// invariant hypothesis is proved once per module.
     var temporalEngine: TemporalProver?
+    /// The antecedent fairness the cached engine was built
+    /// with, as a signature; a theorem assuming different
+    /// fairness gets a fresh engine.
+    var temporalEngineFairness: String?
 
     mutating func prove(_ theorem: TLATheorem) -> TheoremProofResult {
         let name = theorem.name
@@ -968,9 +972,34 @@ private struct TheoremEngine {
                         + "Init /\\ [][Next]_vars; the temporal "
                         + "proof rules do not apply"))
             }
-            if temporalEngine == nil {
+            // The engine proves with the fairness the
+            // antecedent assumes, not the module's: two
+            // specs in one module may assume WF and SF on
+            // the same action, and borrowing the stronger
+            // one would prove the weaker theorem.
+            let assumedFairness = fairnessNames(in: antecedent)
+            let fairnessKey = assumedFairness.names.sorted()
+                .map {
+                    assumedFairness.strongNames.contains($0)
+                        ? "SF \($0)" : "WF \($0)"
+                }
+                .joined(separator: ",")
+            if temporalEngine == nil
+                || temporalEngineFairness != fairnessKey {
+                var theoremModel = model
+                for index in theoremModel.actions.indices {
+                    let actionName =
+                        theoremModel.actions[index].name
+                    theoremModel.actions[index].fairness =
+                        assumedFairness.strongNames
+                            .contains(actionName)
+                        ? .strong
+                        : assumedFairness.names.contains(actionName)
+                            ? .weak : nil
+                }
                 temporalEngine = TemporalProver(
-                    model: model, smt: smt)
+                    model: theoremModel, smt: smt)
+                temporalEngineFairness = fairnessKey
             }
             guard var engine = temporalEngine else {
                 return obligation(.unproven(
@@ -1028,9 +1057,20 @@ private struct TheoremEngine {
             case .proved(let proof):
                 let assumed = fairnessNames(in: antecedent)
                 let missing = proof.fairActions
-                    .subtracting(assumed)
-                if missing.isEmpty {
+                    .subtracting(assumed.names)
+                let missingStrong = proof.strongFairActions
+                    .subtracting(assumed.strongNames)
+                if missing.isEmpty && missingStrong.isEmpty {
                     return obligation(.proved)
+                }
+                if !missingStrong.isEmpty {
+                    return obligation(.unproven(
+                        reason: "the proof needs strong "
+                            + "fairness on "
+                            + missingStrong.sorted()
+                                .joined(separator: ", ")
+                            + " (SF1), which the antecedent "
+                            + "does not assume"))
                 }
                 return obligation(.unproven(
                     reason: "the proof needs fairness on "
@@ -1132,27 +1172,38 @@ private struct TheoremEngine {
     }
 
     /// The action names a fairness conjunct assumes, in the
-    /// expanded antecedent: `WF_vars(Start)` and kin.
+    /// expanded antecedent: `WF_vars(Start)` and kin, with
+    /// the strongly fair ones apart -- an SF1 proof is not
+    /// covered by weak fairness on the same action.
     /// Fairness on `Next` as a whole names no single action
     /// and does not count: it does not guarantee any one
     /// action is ever taken.
-    func fairnessNames(in antecedent: Expr) -> Set<String> {
+    func fairnessNames(
+        in antecedent: Expr
+    ) -> (names: Set<String>, strongNames: Set<String>) {
         let expanded = expandOperators(
             antecedent, operators: model.operatorsByName)
         var names: Set<String> = []
+        var strongNames: Set<String> = []
         for conjunct in conjunctionParts(expanded) {
-            if case .fairness(_, _, let action) = conjunct.kind {
+            if case .fairness(let isStrong, _, let action)
+                = conjunct.kind {
+                let name: String
                 switch action.kind {
-                case .identifier(let name):
-                    names.insert(name)
-                case .functionCall(let name, _):
-                    names.insert(name)
+                case .identifier(let identifier):
+                    name = identifier
+                case .functionCall(let functionName, _):
+                    name = functionName
                 default:
                     continue
                 }
+                names.insert(name)
+                if isStrong {
+                    strongNames.insert(name)
+                }
             }
         }
-        return names
+        return (names, strongNames)
     }
 
     func antecedentCoversSpec(_ antecedent: Expr) -> Bool {

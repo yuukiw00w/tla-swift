@@ -10,7 +10,7 @@ import Darwin
 let usage = """
 usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
        tla lint [-config FILE] <file.swift|file.tla>
-       tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+       tla prove [-config FILE] [--invariant NAME] [--lemma NAME] [--variant EXPR]
                  [--smt[=PATH]] [--smt-timeout SECONDS]
                  <file.swift|file.tla>
 
@@ -81,10 +81,13 @@ temporal proof obligations) and reports each as proved,
 refuted (exit 1), or unproven (exit 3; OMITTED included).
 Temporal properties (@leadsTo / @eventually /
 @alwaysEventually / @eventuallyAlways, or .cfg PROPERTYs)
-are proved by WF1/variant obligations under the fairness
-tags, chained through intermediate predicates; what the
-obligations cannot discharge is unproven unless the finite
-checker refutes it or exhausts the graph.
+are proved by WF1/SF1/variant obligations under the
+fairness tags, chained through intermediate predicates;
+--variant EXPR (or an @variant tag beside the temporal
+tag) supplies the ranking tried before the automatic
+candidates. What the obligations cannot discharge is
+unproven unless the finite checker refutes it or
+exhausts the graph.
 
 lint statically reports model smells decidable without exploring
 the state space: nothing checked (no invariant or property),
@@ -221,6 +224,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
     var proveFilePath: String?
     var proveInvariants: [String] = []
     var proveLemmas: [String] = []
+    var proveVariant: String?
     var proveSMT: SMTBackendOptions?
     while !proveArguments.isEmpty {
         let argument = proveArguments.removeFirst()
@@ -241,6 +245,8 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             proveInvariants.append(nextProveValue("--invariant"))
         case "--lemma":
             proveLemmas.append(nextProveValue("--lemma"))
+        case "--variant":
+            proveVariant = nextProveValue("--variant")
         case "--smt":
             proveSMT = proveSMT ?? SMTBackendOptions()
         case "--smt-timeout":
@@ -259,6 +265,9 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             } else if argument.hasPrefix("--lemma=") {
                 proveLemmas.append(
                     String(argument.dropFirst("--lemma=".count)))
+            } else if argument.hasPrefix("--variant=") {
+                proveVariant = String(
+                    argument.dropFirst("--variant=".count))
             } else if argument.hasPrefix("--smt=") {
                 proveSMT = SMTBackendOptions(
                     executablePath: String(
@@ -358,6 +367,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             if proveInvariants.isEmpty {
                 temporalResults = try proveTemporalTLA(
                     source: proveSource, config: config,
+                    variant: proveVariant,
                     modules: siblingFiles(beside: proveFilePath),
                     smt: proveSMT)
             }
@@ -378,6 +388,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                     moduleName: moduleName(
                         fromFileName: (proveFilePath as NSString)
                             .lastPathComponent),
+                    variant: proveVariant,
                     files: siblingFiles(beside: proveFilePath),
                     smt: proveSMT)
             }

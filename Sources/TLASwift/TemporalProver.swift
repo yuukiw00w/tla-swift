@@ -2,9 +2,10 @@
 /// repetitions, discharged by proof obligations rather than
 /// by exploring the state graph.
 ///
-/// The rules are Lamport's WF1 and its well-founded
-/// generalisation. To prove `R ~> S` under weak fairness on
-/// one action instance `A`:
+/// The rules are Lamport's WF1, its well-founded
+/// generalisation, and SF1 for strong fairness. To prove
+/// `R ~> S` under weak fairness on one action instance
+/// `A`:
 ///
 ///     Inv /\ R /\ ~S => ENABLED <<A>>_vars
 ///     Inv /\ R /\ ~S /\ [Next]_vars => S' \/ R'
@@ -21,6 +22,21 @@
 /// invariant proving, with the same exact-verification
 /// discipline: an obligation the fragment cannot decide is
 /// unproven, never guessed.
+///
+/// Under strong fairness SF(A) the enabledness obligation
+/// weakens (SF1): `A` need not stay enabled, only be
+/// enabled infinitely often while `S` has not held, which
+/// the prover takes as a further leads-to obligation
+/// `R /\ ~S ~> ENABLED <<A>>_vars \/ S`, discharged by
+/// the same WF1/variant chain (strong fairness itself is
+/// not reused inside that premise, so the search cannot
+/// circle). Preservation and the fair step (or the
+/// variant obligations) are unchanged: if `S` never held,
+/// `R` would hold forever, `A` would be enabled
+/// infinitely often, and strong fairness would force `A`
+/// steps the variant cannot afford. Weak fairness proves
+/// no such thing: an action that keeps being switched
+/// off may never run.
 ///
 /// A single WF1/variant step rarely spans a whole property,
 /// so the prover searches for a chain
@@ -46,10 +62,12 @@
 ///
 /// This is deliberately far from TLAPM/PTL: there is no
 /// temporal logic calculus, no proof script language for
-/// liveness steps, and the intermediate predicates and
-/// variants are searched from a fixed candidate set rather
-/// than supplied by the user. Strong fairness is used only
-/// as weak fairness. What is proved is proved for every
+/// liveness steps, and the intermediate predicates are
+/// searched from a fixed candidate set. Variants are too,
+/// unless the user supplies one (`@variant`, the API
+/// `variant:` argument, a DSL term, `@Variant`), which is
+/// then tried before every automatic candidate. What is
+/// proved is proved for every
 /// behavior of the unpruned model, with no state bound;
 /// what is not, is reported unproven or refuted, never
 /// proved.
@@ -93,10 +111,16 @@ public struct TemporalProofResult: Equatable, Sendable {
 /// of a Swift model by the obligations above, under the
 /// fairness tags on its actions. `properties` selects a
 /// subset by predicate name; unknown names throw.
+/// `variant` is a ranking expression in the source
+/// frontend's expression syntax (`"a + b"`), tried before
+/// the automatic variant candidates for every selected
+/// property and overriding any `@variant` tag; a ranking
+/// that names nothing or is not an integer throws.
 public func proveTemporal(
     source: String,
     moduleName: String,
     properties: [String]? = nil,
+    variant: String? = nil,
     files: [String: String] = [:],
     smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
@@ -107,18 +131,24 @@ public func proveTemporal(
         let model = try parseAndAnalyze(
             source: source, moduleName: moduleName, files: files,
             checkAbstract: false, maxStates: 100_000)
+        let override = try variant.map { text throws(TLAError) in
+            try resolveAPIVariant(text, model: model, tla: false)
+        }
         return try proveTemporalModel(
-            model, properties: properties, smt: smt)
+            model, properties: properties, smt: smt,
+            variantOverride: override)
     }
 }
 
 /// Proves the temporal properties of a TLA+ module (its
 /// `.cfg` PROPERTYs) by the same obligations, under the
-/// fairness conjuncts of its Spec.
+/// fairness conjuncts of its Spec. `variant` is a ranking
+/// expression in TLA+ syntax, as `proveTemporal`'s.
 public func proveTemporalTLA(
     source: String,
     config: String? = nil,
     properties: [String]? = nil,
+    variant: String? = nil,
     modules: [String: String] = [:],
     smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
@@ -134,9 +164,61 @@ public func proveTemporalTLA(
         TLCRuntime.shared.reset()
         let (_, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
+        let override = try variant.map { text throws(TLAError) in
+            try resolveAPIVariant(text, model: model, tla: true)
+        }
         return try proveTemporalModel(
-            model, properties: properties, smt: smt)
+            model, properties: properties, smt: smt,
+            variantOverride: override)
     }
+}
+
+/// Parses and type-checks an API-supplied ranking
+/// expression against the model, in the frontend's own
+/// syntax. Unknown names and non-integer rankings throw,
+/// as a `@variant` tag's do in analysis.
+func resolveAPIVariant(
+    _ text: String, model: AnalyzedModel, tla: Bool
+) throws(TLAError) -> (name: String, expression: Expr) {
+    let parsed: Expr
+    if tla {
+        var parser = try TLAParser(source: text)
+        parsed = try parser.parseExpr(minPrecedence: 0, bullet: nil)
+        guard parser.current.kind == .end else {
+            throw TLAError.parse(
+                line: parser.current.line,
+                message: "unexpected '\(parser.current.text)' "
+                    + "after the variant expression '\(text)'")
+        }
+    } else {
+        parsed = try parseStandaloneExpression(text, line: 1)
+    }
+    var types = model.variableTypes
+    for (name, type) in model.constantTypes {
+        types[name] = type
+    }
+    var signatures: [String: OperatorSignature] = [:]
+    for op in model.allOperators {
+        signatures[op.name] = op.signature
+        if op.parameters.isEmpty {
+            types[op.name] = op.returnType
+        }
+    }
+    let enums = Dictionary(
+        uniqueKeysWithValues: model.enums.map { ($0.name, $0) })
+    let resolved = try resolveEnumLiterals(
+        parsed, expected: .int, types: types, enums: enums,
+        operators: signatures)
+    let type = try inferType(
+        of: resolved, types: types, enums: enums,
+        operators: signatures)
+    guard type == .int else {
+        throw TLAError.semantic(
+            line: nil,
+            message: "variant '\(text)' must rank states by "
+                + "an integer expression")
+    }
+    return (text, resolved)
 }
 
 // MARK: - Engine
@@ -148,6 +230,10 @@ struct LeadsToProof {
     let method: String
     let fairActions: Set<String>
     let obligations: Int
+    /// Actions the proof needs *strong* fairness on (SF1):
+    /// a THEOREM antecedent assuming only WF on one of
+    /// these does not cover the proof.
+    var strongFairActions: Set<String> = []
 }
 
 enum LeadsToOutcome {
@@ -158,7 +244,8 @@ enum LeadsToOutcome {
 func proveTemporalModel(
     _ model: AnalyzedModel,
     properties selected: [String]?,
-    smt: SMTBackendOptions?
+    smt: SMTBackendOptions?,
+    variantOverride: (name: String, expression: Expr)? = nil
 ) throws(TLAError) -> [TemporalProofResult] {
     let chosen: [AnalyzedTemporalProperty]
     if let selected {
@@ -176,6 +263,7 @@ func proveTemporalModel(
         chosen = model.temporalProperties
     }
     var engine = TemporalProver(model: model, smt: smt)
+    engine.variantOverride = variantOverride
     return chosen.map { engine.prove($0) }
 }
 
@@ -191,8 +279,16 @@ struct TemporalProver {
     /// WF1 needs continuously enabled, so a parameterized
     /// fair action contributes one candidate per argument
     /// combination.
-    let fairInstances: [(action: AnalyzedAction, arguments: [Value])]
+    let fairInstances: [(
+        action: AnalyzedAction, arguments: [Value],
+        fairness: Fairness
+    )]
     var edgeCache: [String: LeadsToOutcome] = [:]
+    /// The ranking for the property being proved: the API
+    /// override when given, else the property's own
+    /// `@variant`. Tried before the automatic candidates.
+    var userVariant: (name: String, expression: Expr)?
+    var variantOverride: (name: String, expression: Expr)?
 
     init(model: AnalyzedModel, smt: SMTBackendOptions?) {
         self.model = model
@@ -208,14 +304,19 @@ struct TemporalProver {
         }
         invariantHypothesis = hypothesis
         invariantNames = names
-        var instances: [(AnalyzedAction, [Value])] = []
-        for action in model.actions where action.fairness != nil {
+        var instances: [(
+            AnalyzedAction, [Value], Fairness
+        )] = []
+        for action in model.actions {
+            guard let fairness = action.fairness else { continue }
             let combinations = argumentCombinations(action.parameters)
             // A fairness assumption over a wide parameter
             // domain is not one designated instance; cap the
             // candidates rather than guess.
             if combinations.count <= 64 {
-                instances += combinations.map { (action, $0) }
+                instances += combinations.map {
+                    (action, $0, fairness)
+                }
             }
         }
         fairInstances = instances
@@ -226,6 +327,10 @@ struct TemporalProver {
     mutating func prove(
         _ property: AnalyzedTemporalProperty
     ) -> TemporalProofResult {
+        userVariant = variantOverride ?? property.variantName.map {
+            (name: $0, expression: property.variantExpression!)
+        }
+        edgeCache = [:]
         let operatorsByName = model.operatorsByName
         func predicate(_ name: String) -> Expr? {
             operatorsByName[name].map {
@@ -316,12 +421,14 @@ struct TemporalProver {
             else { continue }
             switch proveLeadsTo(from: initial, to: candidate.expr) {
             case .proved(let proof):
-                return .proved(LeadsToProof(
+                var combined = LeadsToProof(
                     method: proof.method
                         + "; then \(candidate.name) is preserved "
                         + "by every step and implies the target",
                     fairActions: proof.fairActions,
-                    obligations: proof.obligations + 2))
+                    obligations: proof.obligations + 2)
+                combined.strongFairActions = proof.strongFairActions
+                return .proved(combined)
             case .unproven(let reason):
                 reasons.append(reason)
             }
@@ -334,10 +441,14 @@ struct TemporalProver {
 
     // MARK: Leads-to search
 
-    /// Proves `source ~> target` by a chain of WF1/variant
-    /// steps through candidate predicates.
+    /// Proves `source ~> target` by a chain of WF1/SF1/
+    /// variant steps through candidate predicates.
+    /// `allowSF1` is off inside an SF1 enabledness premise,
+    /// so that search cannot circle back through strong
+    /// fairness.
     mutating func proveLeadsTo(
-        from source: Expr, to target: Expr
+        from source: Expr, to target: Expr,
+        allowSF1: Bool = true
     ) -> LeadsToOutcome {
         for predicate in [source, target]
         where containsPrime(predicate)
@@ -347,19 +458,20 @@ struct TemporalProver {
                 reason: "the leads-to predicates must be "
                     + "state predicates")
         }
+        // A target that already holds wherever the source
+        // does needs no fairness at all.
+        if proveImplication(
+            model,
+            assumptions: invariantHypothesis + [source],
+            goal: target, smt: smt).isProvedOutcome {
+            return .proved(LeadsToProof(
+                method: "the target already holds wherever "
+                    + "the source does (no fairness needed)",
+                fairActions: [], obligations: 1))
+        }
         if fairInstances.isEmpty {
-            // Without fairness only a target that already
-            // holds wherever the source does is provable:
+            // Without fairness nothing else is provable:
             // stuttering forever is a legal behavior.
-            if proveImplication(
-                model,
-                assumptions: invariantHypothesis + [source],
-                goal: target, smt: smt).isProvedOutcome {
-                return .proved(LeadsToProof(
-                    method: "the target already holds wherever "
-                        + "the source does (no fairness needed)",
-                    fairActions: [], obligations: 1))
-            }
             return .unproven(
                 reason: "temporal proof needs a fair action: "
                     + "stuttering forever is a legal behavior, "
@@ -394,10 +506,31 @@ struct TemporalProver {
             return .unproven(reason: "internal: target lost")
         }
         // Breadth-first over proved edges, so the chain (and
-        // its obligation count) is the shortest found.
+        // its obligation count) is the shortest found. A
+        // node the source already implies is reached at
+        // once, with no fairness spent.
         var parent: [Int: (from: Int, proof: LeadsToProof)] = [:]
         var frontier = [0]
         var visited: Set<Int> = [0]
+        for index in unique.indices where index != 0 {
+            let impliedOutcome = proveImplication(
+                model,
+                assumptions: invariantHypothesis + [source],
+                goal: unique[index].expr, smt: smt)
+            if impliedOutcome.isProvedOutcome {
+                parent[index] = (0, LeadsToProof(
+                    method: "it already holds wherever the "
+                        + "source does",
+                    fairActions: [], obligations: 1))
+                if index == goalIndex {
+                    return .proved(chainProof(
+                        parent: parent, goal: goalIndex,
+                        nodes: unique))
+                }
+                visited.insert(index)
+                frontier.append(index)
+            }
+        }
         var closestReason: String?
         while !frontier.isEmpty {
             var next: [Int] = []
@@ -405,7 +538,8 @@ struct TemporalProver {
                 for to in unique.indices
                 where to != from && !visited.contains(to) {
                     switch proveEdge(
-                        from: unique[from], to: unique[to])
+                        from: unique[from], to: unique[to],
+                        allowSF1: allowSF1)
                     {
                     case .proved(let proof):
                         parent[to] = (from, proof)
@@ -417,7 +551,15 @@ struct TemporalProver {
                         visited.insert(to)
                         next.append(to)
                     case .unproven(let reason):
-                        if closestReason == nil {
+                        // An SF1 premise failure is the
+                        // closest obligation when strong
+                        // fairness was in play; a generic
+                        // enabledness failure from an earlier
+                        // edge would bury it.
+                        if closestReason == nil
+                            || (reason.contains("SF1")
+                                && !(closestReason?.contains("SF1")
+                                    ?? false)) {
                             closestReason = reason
                         }
                     }
@@ -447,30 +589,39 @@ struct TemporalProver {
             "\(nodes[step.from].name) ~> \(nodes[step.to].name) "
                 + "by \(step.proof.method)"
         }.joined(separator: "; ")
-        return LeadsToProof(
+        var proof = LeadsToProof(
             method: method,
             fairActions: steps.reduce(into: Set<String>()) {
                 $0.formUnion($1.proof.fairActions)
             },
             obligations: steps.reduce(0) { $0 + $1.proof.obligations })
+        proof.strongFairActions = steps.reduce(
+            into: Set<String>()
+        ) { $0.formUnion($1.proof.strongFairActions) }
+        return proof
     }
 
     /// One chain edge `R ~> S`: WF1 with each fair instance,
-    /// then a variant with each fair instance.
+    /// a variant with each fair instance, and SF1 where the
+    /// instance is strongly fair and enabledness does not
+    /// hold throughout.
     mutating func proveEdge(
         from: (name: String, expr: Expr),
-        to: (name: String, expr: Expr)
+        to: (name: String, expr: Expr),
+        allowSF1: Bool
     ) -> LeadsToOutcome {
-        let key = "\(from.expr) => \(to.expr)"
+        let key = "\(allowSF1) \(from.expr) => \(to.expr)"
         if let cached = edgeCache[key] { return cached }
-        let outcome = proveEdgeUncached(from: from, to: to)
+        let outcome = proveEdgeUncached(
+            from: from, to: to, allowSF1: allowSF1)
         edgeCache[key] = outcome
         return outcome
     }
 
     mutating func proveEdgeUncached(
         from: (name: String, expr: Expr),
-        to: (name: String, expr: Expr)
+        to: (name: String, expr: Expr),
+        allowSF1: Bool
     ) -> LeadsToOutcome {
         let notTarget = Expr(
             .unary(.not, to.expr), line: to.expr.line)
@@ -481,7 +632,6 @@ struct TemporalProver {
         for instance in fairInstances {
             let call = instance.action.callDescription(
                 arguments: instance.arguments)
-            // Enabled until the target.
             guard let enabled = enabledExpression(
                 action: instance.action,
                 arguments: instance.arguments)
@@ -492,18 +642,26 @@ struct TemporalProver {
                         + "trapping action)")
                 continue
             }
-            let enabledOutcome = proveImplication(
+            // Enabled until the target: WF1's obligation.
+            // Strong fairness does not need it (SF1 below),
+            // so a failure here only closes the weak rules.
+            let enabledAlways = proveImplication(
                 model, assumptions: pendingAssumptions,
                 goal: enabled, smt: smt)
-            guard enabledOutcome.isProvedOutcome else {
+            let canUseSF1 = allowSF1
+                && instance.fairness == .strong
+            if !enabledAlways.isProvedOutcome && !canUseSF1 {
                 reasons.append(
                     "\(call) is not provably enabled while "
                         + "\(from.name) holds and \(to.name) "
                         + "does not: "
-                        + enabledOutcome.reasonText)
+                        + enabledAlways.reasonText)
                 continue
             }
-            // WF1: preservation, and the fair step reaches.
+            // The SF1 enabledness premise, proved lazily
+            // (see `sf1Proof`) and once per instance.
+            var premiseOutcome: LeadsToOutcome?
+            // Preservation, and the fair step reaches.
             let preservation = proveStepImplication(
                 model, assumptions: pendingAssumptions,
                 goal: Expr(
@@ -514,20 +672,34 @@ struct TemporalProver {
                 let fairStep = proveStepImplication(
                     model, assumptions: pendingAssumptions,
                     goal: to.expr, goalName: to.name,
-                    instances: [instance],
+                    instances: [(instance.action, instance.arguments)],
                     includeStuttering: false, smt: smt)
                 if fairStep.isProved {
-                    return .proved(LeadsToProof(
-                        method: "WF1 with fair \(call)",
-                        fairActions: [instance.action.name],
-                        obligations: 3))
+                    if enabledAlways.isProvedOutcome {
+                        return .proved(LeadsToProof(
+                            method: "WF1 with fair \(call)",
+                            fairActions: [instance.action.name],
+                            obligations: 3))
+                    }
+                    if let proof = sf1Proof(
+                        instance: instance, enabled: enabled,
+                        from: from, to: to, notTarget: notTarget,
+                        method: "preserved until the target, "
+                            + "and the fair step reaches it",
+                        obligations: 2,
+                        premiseOutcome: &premiseOutcome)
+                    {
+                        return .proved(proof)
+                    }
+                } else {
+                    reasons.append(
+                        "a \(call) step does not provably reach "
+                            + "\(to.name)")
                 }
-                reasons.append(
-                    "a \(call) step does not provably reach "
-                        + "\(to.name)")
             }
             // Variant: bounded, non-increasing, and the fair
-            // step decreases it or reaches the target.
+            // step decreases it or reaches the target. A
+            // user-supplied ranking is tried first.
             for variant in variantCandidates() {
                 let bounded = proveImplication(
                     model, assumptions: pendingAssumptions,
@@ -573,25 +745,97 @@ struct TemporalProver {
                         line: 0),
                     goalName: "\(to.name) or variant "
                         + "\(variant.name) decreasing",
-                    instances: [instance],
+                    instances: [(instance.action, instance.arguments)],
                     includeStuttering: false,
                     bindings: [binding], smt: smt)
                 if decreasing.isProved {
-                    return .proved(LeadsToProof(
-                        method: "variant \(variant.name) with "
-                            + "fair \(call)",
-                        fairActions: [instance.action.name],
-                        obligations: 4))
+                    if enabledAlways.isProvedOutcome {
+                        return .proved(LeadsToProof(
+                            method: "variant \(variant.name) with "
+                                + "fair \(call)",
+                            fairActions: [instance.action.name],
+                            obligations: 4))
+                    }
+                    if let proof = sf1Proof(
+                        instance: instance, enabled: enabled,
+                        from: from, to: to, notTarget: notTarget,
+                        method: "variant \(variant.name) "
+                            + "decreases under the fair step",
+                        obligations: 3,
+                        premiseOutcome: &premiseOutcome)
+                    {
+                        return .proved(proof)
+                    }
                 }
             }
-            reasons.append(
-                "no variant candidate decreases under \(call) "
-                    + "while \(from.name) holds")
+            if canUseSF1, !enabledAlways.isProvedOutcome,
+               case .unproven(let reason) = premiseOutcome {
+                reasons.append(
+                    "SF1 with \(call) needs the action enabled "
+                        + "infinitely often while \(from.name) "
+                        + "holds and \(to.name) does not, which "
+                        + "the obligations do not prove: "
+                        + reason)
+            } else {
+                reasons.append(
+                    "no variant candidate decreases under \(call) "
+                        + "while \(from.name) holds")
+            }
         }
         return .unproven(
             reason: reasons.first
                 ?? "no fair action discharges \(from.name) ~> "
                     + "\(to.name)")
+    }
+
+    /// SF1's enabledness premise for one strongly fair
+    /// instance: while the target has not held, the action
+    /// is enabled again eventually (`R /\ ~S ~> ENABLED
+    /// <<A>> \/ S`), so under strong fairness it cannot
+    /// be starved by being switched off. The premise
+    /// search uses only the weak rules, so it cannot circle
+    /// back through strong fairness. Nil when the premise
+    /// does not prove; the outcome is cached in
+    /// `premiseOutcome` across the WF1 and variant forms.
+    mutating func sf1Proof(
+        instance: (
+            action: AnalyzedAction, arguments: [Value],
+            fairness: Fairness
+        ),
+        enabled: Expr,
+        from: (name: String, expr: Expr),
+        to: (name: String, expr: Expr),
+        notTarget: Expr,
+        method: String,
+        obligations: Int,
+        premiseOutcome: inout LeadsToOutcome?
+    ) -> LeadsToProof? {
+        guard instance.fairness == .strong else { return nil }
+        if premiseOutcome == nil {
+            let pending = Expr(
+                .binary(.and, from.expr, notTarget),
+                line: from.expr.line)
+            let enabledOrTarget = Expr(
+                .binary(.or, enabled, to.expr),
+                line: to.expr.line)
+            premiseOutcome = proveLeadsTo(
+                from: pending, to: enabledOrTarget,
+                allowSF1: false)
+        }
+        guard case .proved(let premise) = premiseOutcome
+        else { return nil }
+        let call = instance.action.callDescription(
+            arguments: instance.arguments)
+        var proof = LeadsToProof(
+            method: "SF1 with strong-fair \(call) "
+                + "(\(method); enabled infinitely "
+                + "often: \(premise.method))",
+            fairActions: premise.fairActions
+                .union([instance.action.name]),
+            obligations: obligations + premise.obligations)
+        proof.strongFairActions = premise.strongFairActions
+            .union([instance.action.name])
+        return proof
     }
 
     /// `ENABLED <<A(arguments)>>_vars` as a state predicate:
@@ -631,6 +875,14 @@ struct TemporalProver {
             for assignment in path.assignments {
                 guard let value = prepared(assignment.value)
                 else { return nil }
+                // An unchanged assignment never changes the
+                // state; its `x # x` change term would only
+                // put the enabledness predicate outside the
+                // fragments that can decide it.
+                if case .identifier(let read) = value.kind,
+                   read == assignment.name {
+                    continue
+                }
                 changes.append(Expr(
                     .binary(
                         .notEqual,
@@ -768,7 +1020,16 @@ struct TemporalProver {
                         .binary(.notEqual, identifier, literal),
                         line: variable.line)))
             }
-            if model.variableTypes[variable.name] == .bool {
+            // A TLA+ variable has no declared type; one
+            // compared against Bool literals is read as a
+            // Bool all the same.
+            let comparedToBool = (literals[variable.name] ?? [])
+                .contains {
+                    if case .bool = $0 { return true }
+                    return false
+                }
+            if model.variableTypes[variable.name] == .bool
+                || comparedToBool {
                 candidates.append((
                     variable.name,
                     Expr(.identifier(variable.name), line: variable.line)))
@@ -793,12 +1054,28 @@ struct TemporalProver {
         return Array(unique.prefix(32))
     }
 
-    /// Ranking candidates: integer variables and computed
-    /// properties and their negations, enum ordinals both
-    /// ways, Bool variables as 0/1, collection counts.
+    /// Ranking candidates: the user-supplied variant first,
+    /// then integer variables and computed properties and
+    /// their negations, enum ordinals both ways, Bool
+    /// variables as 0/1, collection counts, and indicators
+    /// of variable/literal equalities the model compares
+    /// against (a string state variable's progress toward
+    /// one of its values).
     func variantCandidates() -> [(name: String, expr: Expr)] {
         let operatorsByName = model.operatorsByName
         var candidates: [(String, Expr)] = []
+        if let userVariant {
+            let expanded = expandOperators(
+                userVariant.expression,
+                operators: operatorsByName)
+            if !containsPrime(expanded)
+                && !containsTemporalOperator(expanded)
+                && firstImpureName(in: expanded) == nil {
+                candidates.append((
+                    "user variant `\(userVariant.name)`",
+                    expanded))
+            }
+        }
         func add(_ name: String, _ expr: Expr) {
             candidates.append((name, expr))
             candidates.append((
@@ -839,6 +1116,31 @@ struct TemporalProver {
                         line: variable.line)
                 }
                 add("\(variable.name) ordinal", ordinal)
+                var reversed = Expr(
+                    .literal(.int(0)), line: 0)
+                for (index, caseName) in cases.enumerated().reversed()
+                where index < cases.count - 1 {
+                    reversed = Expr(
+                        .conditional(
+                            condition: Expr(
+                                .binary(
+                                    .equal, identifier,
+                                    Expr(
+                                        .literal(.enumeration(
+                                            typeName: typeName,
+                                            caseName: caseName)),
+                                        line: 0)),
+                                line: 0),
+                            then: Expr(
+                                .literal(
+                                    .int(cases.count - 1 - index)),
+                                line: 0),
+                            else: reversed),
+                        line: variable.line)
+                }
+                candidates.append((
+                    "\(variable.name) ordinal from last",
+                    reversed))
             case .array, .set:
                 add("\(variable.name).count", Expr(
                     .member(base: identifier, name: "count"),
@@ -858,6 +1160,62 @@ struct TemporalProver {
                 continue
             }
             add(op.name, expanded)
+        }
+        // Indicators of variable/literal equalities, for
+        // state variables with no ordinal of their own
+        // (a TLA+ string state, say): progress is reaching
+        // or leaving one compared value.
+        var comparedLiterals: [String: [Value]] = [:]
+        func collectComparisons(_ expression: Expr) {
+            if case .binary(let op, let left, let right)
+                = expression.kind,
+               op == .equal || op == .notEqual {
+                for (side, other) in [(left, right), (right, left)] {
+                    if case .identifier(let name) = side.kind,
+                       case .literal(let value) = other.kind,
+                       model.variableIndex(of: name) != nil,
+                       !(comparedLiterals[name]?.contains(value)
+                           ?? false) {
+                        comparedLiterals[name, default: []]
+                            .append(value)
+                    }
+                }
+            }
+            for child in expressionChildren(of: expression) {
+                collectComparisons(child)
+            }
+        }
+        for op in model.allOperators {
+            collectComparisons(op.expression)
+        }
+        for action in model.actions {
+            for path in action.paths {
+                path.guards.forEach(collectComparisons)
+                path.assignments.forEach {
+                    collectComparisons($0.value)
+                }
+            }
+        }
+        for variable in model.variables {
+            for value in comparedLiterals[variable.name] ?? [] {
+                let identifier = Expr(
+                    .identifier(variable.name),
+                    line: variable.line)
+                candidates.append((
+                    "\(variable.name) is \(value)",
+                    Expr(
+                        .conditional(
+                            condition: Expr(
+                                .binary(
+                                    .equal, identifier,
+                                    Expr(
+                                        .literal(value),
+                                        line: variable.line)),
+                                line: variable.line),
+                            then: Expr(.literal(.int(1)), line: 0),
+                            else: Expr(.literal(.int(0)), line: 0)),
+                        line: variable.line)))
+            }
         }
         var unique: [(String, Expr)] = []
         for candidate in candidates

@@ -672,6 +672,9 @@ private func finiteStates(
         } else if let literalDomain = literalEqualityDomain(
             of: variable.name, in: expressions) {
             domain = literalDomain
+        } else if let boolDomain = boolReadDomain(
+            of: variable.name, in: expressions) {
+            domain = boolDomain
         } else {
             return nil
         }
@@ -698,64 +701,136 @@ private func finiteStates(
 
 /// A finite domain for a variable read only in equality
 /// comparisons against literals (the TLA+ string-state
-/// shape: `status = "queued"`): the literals compared
-/// against, plus one sentinel standing for every other
-/// value. Equality is the only operation, so the sentinel
-/// behaves exactly as any unlisted value would. Nil when
-/// the variable is read any other way.
+/// shape: `status = "queued"`), in Bool position, or bare
+/// in value position (an assignment's `server' = server`):
+/// the literals compared against, plus one sentinel
+/// standing for every other value. Equality is the only
+/// operation that can tell values apart, a bare read only
+/// carries the value along, and the sentinel traps in
+/// Bool position just as an unlisted non-Bool value
+/// would, so the sentinel behaves exactly as any
+/// unlisted value would. Nil when the variable is read
+/// any other way (arithmetic, membership, a call
+/// argument, comparison against a non-literal), where an
+/// omitted value could behave differently.
 private func literalEqualityDomain(
     of name: String, in expressions: [Expr]
 ) -> [Value]? {
+    enum Context {
+        case bool, value, other
+    }
     var literals: [Value] = []
     var valid = true
-    func walk(_ expression: Expr, bound: Set<String>) {
+    func isName(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .identifier(let read):
+            return read == name
+        case .prime(let inner):
+            return isName(inner)
+        default:
+            return false
+        }
+    }
+    func collectBranchLiterals(_ expression: Expr) {
+        switch expression.kind {
+        case .literal(let value):
+            if !literals.contains(value) {
+                literals.append(value)
+            }
+        case .conditional(_, let then, let otherwise):
+            collectBranchLiterals(then)
+            collectBranchLiterals(otherwise)
+        default:
+            break
+        }
+    }
+    func walk(
+        _ expression: Expr, context: Context, bound: Set<String>
+    ) {
         guard valid else { return }
+        if isName(expression), !bound.contains(name) {
+            if context == .other { valid = false }
+            return
+        }
         switch expression.kind {
         case .binary(let op, let left, let right)
         where op == .equal || op == .notEqual:
-            for (side, other) in [(left, right), (right, left)] {
-                if case .identifier(let read) = side.kind,
-                   read == name, !bound.contains(name) {
-                    guard case .literal(let value) = other.kind
-                    else {
-                        valid = false
-                        return
-                    }
-                    if !literals.contains(value) {
-                        literals.append(value)
-                    }
+            for (side, other) in [(left, right), (right, left)]
+            where isName(side) && !bound.contains(name) {
+                // `x # IF x = "up" THEN "down" ELSE "up"`
+                // (an enabledness change term): the branch
+                // literals join the domain, and an unlisted
+                // value behaves as the sentinel through the
+                // conditional. `x = x` and `x # x` are
+                // decided for every value alike.
+                if isName(other) { return }
+                if case .conditional = other.kind {
+                    collectBranchLiterals(other)
+                    walk(other, context: .value, bound: bound)
                     return
                 }
+                guard case .literal(let value) = other.kind
+                else {
+                    valid = false
+                    return
+                }
+                if !literals.contains(value) {
+                    literals.append(value)
+                }
+                return
             }
-            walk(left, bound: bound)
-            walk(right, bound: bound)
-        case .identifier(let read) where read == name
-            && !bound.contains(name):
-            valid = false
+            walk(left, context: .value, bound: bound)
+            walk(right, context: .value, bound: bound)
+        case .binary(let op, let left, let right)
+        where op == .and || op == .or || op == .iff
+            || op == .implies:
+            walk(left, context: .bool, bound: bound)
+            walk(right, context: .bool, bound: bound)
+        case .unary(.not, let operand):
+            walk(operand, context: .bool, bound: bound)
+        case .conditional(let condition, let then, let otherwise):
+            walk(condition, context: .bool, bound: bound)
+            walk(then, context: context, bound: bound)
+            walk(otherwise, context: context, bound: bound)
+        case .prime(let inner):
+            walk(inner, context: context, bound: bound)
         case .quantified(_, let binders, let body),
              .functionConstructor(let binders, let body):
-            for binder in binders { walk(binder.domain, bound: bound) }
-            walk(body, bound: bound.union(
+            for binder in binders {
+                walk(binder.domain, context: .other, bound: bound)
+            }
+            walk(body, context: context, bound: bound.union(
                 binders.flatMap(\.boundNames)))
         case .setBuilder(let element, let binders, let predicate):
-            for binder in binders { walk(binder.domain, bound: bound) }
+            for binder in binders {
+                walk(binder.domain, context: .other, bound: bound)
+            }
             let inner = bound.union(binders.flatMap(\.boundNames))
-            walk(element, bound: inner)
-            if let predicate { walk(predicate, bound: inner) }
+            walk(element, context: .other, bound: inner)
+            if let predicate {
+                walk(predicate, context: .bool, bound: inner)
+            }
         case .choose(let binder, let body):
-            walk(binder.domain, bound: bound)
-            walk(body, bound: bound.union(binder.boundNames))
+            walk(binder.domain, context: .other, bound: bound)
+            walk(body, context: context, bound: bound.union(
+                binder.boundNames))
         default:
             for child in expressionChildren(of: expression) {
-                walk(child, bound: bound)
+                walk(child, context: .other, bound: bound)
             }
         }
     }
-    for expression in expressions { walk(expression, bound: []) }
-    guard valid else { return nil }
-    // The sentinel: a string no literal equals. Only string
-    // and untyped variables reach here with string literals;
-    // other literal kinds keep their own sentinel shape.
+    for expression in expressions {
+        walk(expression, context: .value, bound: [])
+    }
+    guard valid, !literals.isEmpty else { return nil }
+    // The sentinel stands for every unlisted value, so it
+    // must compare unequal to each literal without
+    // trapping: a fresh string for string literals, a
+    // fresh integer for integer literals, a fresh case
+    // for enum literals, and an untyped model value for
+    // Bool literals (which compares unequal to both).
+    // Mixed literal kinds have no such sentinel here.
     if literals.allSatisfy({
         if case .string = $0 { return true }
         return false
@@ -766,7 +841,153 @@ private func literalEqualityDomain(
         }
         return literals + [.string(sentinel)]
     }
+    if literals.allSatisfy({
+        if case .bool = $0 { return true }
+        return false
+    }) {
+        return literals + [.modelValue("\u{1}other")]
+    }
+    let intLiterals = literals.compactMap { value -> Int? in
+        if case .int(let number) = value { return number }
+        return nil
+    }
+    if intLiterals.count == literals.count,
+       let maximum = intLiterals.max(), maximum < Int.max {
+        return literals + [.int(maximum + 1)]
+    }
+    let enumLiterals = literals.compactMap {
+        value -> (typeName: String, caseName: String)? in
+        if case .enumeration(let typeName, let caseName) = value {
+            return (typeName, caseName)
+        }
+        return nil
+    }
+    if enumLiterals.count == literals.count,
+       let typeName = enumLiterals.first?.typeName,
+       enumLiterals.allSatisfy({ $0.typeName == typeName }) {
+        var sentinel = "\u{1}other"
+        while literals.contains(.enumeration(
+            typeName: typeName, caseName: sentinel)) {
+            sentinel += "\u{1}"
+        }
+        return literals + [.enumeration(
+            typeName: typeName, caseName: sentinel)]
+    }
     return nil
+}
+
+/// A finite domain for an untyped (TLA+) variable read
+/// as a Bool: compared against Bool literals, or standing
+/// where a Bool is required (`~isSent`, a connective
+/// operand, a conditional's condition), plus bare reads
+/// in value position (an assignment's `isSent' = isSent`).
+/// The domain is both Bool values and a sentinel model
+/// value for every other value: a non-Bool value traps
+/// exactly where the sentinel traps and compares unequal
+/// to both literals, so enumeration decides the same
+/// obligations. Any other read (arithmetic, comparison
+/// against a non-Bool literal or another variable,
+/// membership, a call argument) rejects the domain,
+/// because an omitted value could behave differently
+/// from the sentinel there.
+private func boolReadDomain(
+    of name: String, in expressions: [Expr]
+) -> [Value]? {
+    enum Context {
+        case bool, value, other
+    }
+    var valid = true
+    var evidence = false
+    func isName(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .identifier(let read):
+            return read == name
+        case .prime(let inner):
+            return isName(inner)
+        default:
+            return false
+        }
+    }
+    func walk(
+        _ expression: Expr, context: Context, bound: Bool
+    ) {
+        guard valid else { return }
+        if isName(expression), !bound {
+            switch context {
+            case .bool:
+                evidence = true
+            case .value:
+                break
+            case .other:
+                valid = false
+            }
+            return
+        }
+        switch expression.kind {
+        case .unary(.not, let operand):
+            walk(operand, context: .bool, bound: bound)
+        case .binary(let op, let left, let right)
+        where op == .and || op == .or || op == .iff
+            || op == .implies:
+            walk(left, context: .bool, bound: bound)
+            walk(right, context: .bool, bound: bound)
+        case .binary(let op, let left, let right)
+        where op == .equal || op == .notEqual:
+            for (side, other) in [(left, right), (right, left)]
+            where isName(side) && !bound {
+                guard case .literal(.bool) = other.kind else {
+                    valid = false
+                    return
+                }
+                evidence = true
+                return
+            }
+            walk(left, context: .value, bound: bound)
+            walk(right, context: .value, bound: bound)
+        case .conditional(let condition, let then, let otherwise):
+            walk(condition, context: .bool, bound: bound)
+            walk(then, context: context, bound: bound)
+            walk(otherwise, context: context, bound: bound)
+        case .prime(let inner):
+            walk(inner, context: context, bound: bound)
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            for binder in binders {
+                walk(binder.domain, context: .other, bound: bound)
+            }
+            walk(
+                body, context: context,
+                bound: bound || binders.contains {
+                    $0.boundNames.contains(name)
+                })
+        case .setBuilder(let element, let binders, let predicate):
+            for binder in binders {
+                walk(binder.domain, context: .other, bound: bound)
+            }
+            let inner = bound || binders.contains {
+                $0.boundNames.contains(name)
+            }
+            walk(element, context: .other, bound: inner)
+            if let predicate {
+                walk(predicate, context: .bool, bound: inner)
+            }
+        case .choose(let binder, let body):
+            walk(binder.domain, context: .other, bound: bound)
+            walk(
+                body, context: context,
+                bound: bound || binder.boundNames.contains(name))
+        default:
+            for child in expressionChildren(of: expression) {
+                walk(child, context: .other, bound: bound)
+            }
+        }
+    }
+    for expression in expressions {
+        walk(expression, context: .value, bound: false)
+    }
+    return valid && evidence
+        ? [.bool(true), .bool(false), .modelValue("\u{1}other")]
+        : nil
 }
 
 /// Evaluates a Bool expression in a state; nil on a trap

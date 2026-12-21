@@ -512,6 +512,12 @@ struct DeclTag: Equatable, Sendable {
     let name: String
     let argument: String?
     let line: Int
+    /// The `@variant` ranking expression, when the tag
+    /// carries one as a term rather than as source text:
+    /// the DSL and macros frontends build the expression
+    /// directly, the source frontend leaves the text in
+    /// `argument` for analysis to parse.
+    var expression: Expr? = nil
 }
 
 struct VariableDecl: Equatable, Sendable {
