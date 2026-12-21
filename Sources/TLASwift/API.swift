@@ -44,8 +44,10 @@ public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     case string(String)
     /// A case of a model `enum`, e.g. `Account.alice`. Printed Swift-like
     /// (`.alice`) in traces; in TLA+ it is the string `"alice"`, as tla-ts
-    /// prints a literal union.
-    case enumeration(typeName: String, caseName: String)
+    /// prints a literal union. The two-string payload is boxed: inline
+    /// it was the widest case and set `Value`'s stride to 40 bytes,
+    /// while every other payload fits in 16 bytes plus the tag.
+    indirect case enumeration(typeName: String, caseName: String)
     /// A dictionary: a total function over its key domain, entries in
     /// declaration order. Printed Swift-like: `[.alice: 5, .bob: -1]`.
     case dictionary([DictionaryEntry])

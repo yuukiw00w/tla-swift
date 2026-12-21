@@ -297,6 +297,36 @@ runs each side); state counts unchanged, peak RSS unchanged
 | Dining philosophers | 8.53 s | 8.08 s |
 | Bounded queue | 1.07 s | 0.58 s |
 
+The forty-first slice (2026-12-21) shrank `Value` itself. Its
+widest case was `.enumeration(typeName:caseName:)`: two inline
+`String`s made `MemoryLayout<Value>` 33 bytes with a 40-byte
+stride, and `DictionaryEntry` an 80-byte stride, so every value
+copy, array element, dictionary entry, environment entry, and
+state body paid for a payload most values do not have. Boxing
+just that case (`indirect case enumeration`) leaves the 16-byte
+string/array payloads widest: `Value` is now 17 bytes with a
+24-byte stride and `DictionaryEntry` 41 bytes with a 48-byte
+stride. The alternatives were worse trades: interned type/case
+ids or one encoded string reach the same 24-byte stride but
+change the public case shape (and interning adds a registry),
+while boxing every reference payload reaches a 16-byte stride
+only by allocating a box for each string, collection, and model
+value and adding its retain/release to every copy. Equality,
+hashing, canonical ordering, and the structural fingerprint are
+unchanged (Slice41Tests pins the layout, enumeration semantics,
+and workers=1/2 agreement). Same-session interleaved release
+A/B, single worker, wall time including startup and peak RSS
+(queue median of seven, philosophers median of three, commit
+median of two runs each side); state counts unchanged, the
+900-test corpus batch stayed at 895/900 (99.4%), and
+`-workers 1`/`-workers 2` agree on queue and philosophers:
+
+| Model | Before (ab37da8) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 61.44 s, ~91.8 MB | 54.74 s, ~78.7 MB |
+| Dining philosophers | 7.96 s, ~44.6 MB | 6.92 s, ~41.0 MB |
+| Bounded queue | 0.60 s, ~35.8 MB | 0.50 s, ~32.3 MB |
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

@@ -1802,3 +1802,42 @@ workers=1/2 agree on the queue. What remains is
 retain/release traffic around `Value` copies in evaluation
 proper; the next step would be a smaller `Value` or
 borrowing state bodies through successor generation.
+
+## Forty-first slice: smaller Value
+
+`Value` copies are the evaluator's remaining traffic, and the
+enum's stride was set by its widest case:
+`.enumeration(typeName:caseName:)` held two inline `String`s,
+so `Value` measured 33 bytes with a 40-byte stride and
+`DictionaryEntry` an 80-byte stride — every scalar, array
+element, environment entry, and state body paid for that width.
+The slice boxes only that payload (`indirect case
+enumeration`). The remaining widest payloads are the 16-byte
+`String`/array cases, so `Value` is 17 bytes with a 24-byte
+stride and `DictionaryEntry` 41 bytes with a 48-byte stride.
+
+The alternatives were rejected on trade-offs, not size alone.
+Interned type/case ids and a single encoded string also reach a
+24-byte stride, but both change the public case shape;
+interning additionally needs a process-wide registry and name
+lookups wherever ordering, hashing, or printing needs the
+strings. Boxing every reference payload (string, dictionary,
+array, set, model value) reaches a 16-byte stride, but only by
+allocating a box for each such value and adding that box's
+retain/release to every copy — the traffic this slice exists to
+cut. A hand-tagged unsafe representation could pack scalars
+further, at the cost of the public enum API and memory safety.
+
+Semantics are unchanged: construction and pattern matching keep
+their shape, and equality, hashing, canonical ordering, and the
+structural state fingerprint read the same two strings
+(Slice41Tests). Same-session interleaved release A/B, single
+worker (queue median of seven, philosophers median of three,
+commit median of two): queue 0.60 s -> 0.50 s, philosophers
+7.96 s -> 6.92 s, commit 61.44 s -> 54.74 s, with peak RSS
+down on all three (~35.8 -> ~32.3 MB, ~44.6 -> ~41.0 MB,
+~91.8 -> ~78.7 MB); state counts and the 900-test corpus batch
+(895/900) are unchanged, and workers=1/2 agree. What remains
+is evaluator retain/release around the reference payloads
+themselves; borrowing state bodies through successor
+generation is the next candidate.

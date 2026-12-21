@@ -1551,3 +1551,30 @@ then implement smallest-first:
       (44,044 / 128,889 / 282,251), peak RSS unchanged
       (~36 / ~44 / ~92 MB), corpus 900 batch 895/900
       (99.4%) unchanged, workers=1/2 agree on the queue
+
+## Forty-first slice: smaller Value
+
+- [x] Measured the layout: `.enumeration(typeName:caseName:)`
+      was the widest `Value` case (two inline `String`s), making
+      `Value` 33 bytes / 40-byte stride and `DictionaryEntry`
+      80-byte stride. Compared alternatives: interned ids or one
+      encoded string reach the same 24-byte stride but change
+      the public case shape (interning also adds a registry);
+      boxing every reference payload reaches 16-byte stride only
+      by allocating per string/collection/model value and adding
+      box retain/release to copies. Chose boxing only the
+      enumeration payload (`indirect case enumeration`), keeping
+      the public API and semantics: `Value` 17 bytes / 24-byte
+      stride, `DictionaryEntry` 41 bytes / 48-byte stride
+      (Slice41Tests, 3 tests: layout, enumeration
+      equality/hash/fingerprint, workers=1/2 agreement)
+- [x] Same-session interleaved release A/B, single worker,
+      wall time including startup and peak RSS (queue median of
+      seven, philosophers median of three, commit median of two
+      runs each side): queue 0.60 s / ~35.8 MB -> 0.50 s /
+      ~32.3 MB, philosophers 7.96 s / ~44.6 MB -> 6.92 s /
+      ~41.0 MB, commit 61.44 s / ~91.8 MB -> 54.74 s /
+      ~78.7 MB; state counts unchanged
+      (44,044 / 128,889 / 282,251), corpus 900 batch 895/900
+      (99.4%) unchanged, workers=1/2 agree on queue and
+      philosophers
