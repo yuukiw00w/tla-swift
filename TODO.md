@@ -1829,3 +1829,36 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-first slice: syntactic fast paths in the obligation solver
+
+- [x] Obligations settled by their own statement no
+      longer reach Fourier-Motzkin: a goal that is a
+      conjunct of the assumptions, follows from assumption
+      conjuncts by monotonicity of a linear comparison
+      (normalised primitive forms carry interval facts;
+      bounds from several conjuncts combine), or follows
+      by a case split on a disjunctive goal (the ENABLED
+      shape) is discharged syntactically, in state
+      implications and in step branches alike (an
+      unchanged variable, a guard's monotonicity, a
+      variant bound against its binding). Extracted
+      constraints that already contradict each other on
+      one normalised form are infeasible without
+      elimination. Variant candidates the pending
+      assumptions force below zero are pruned before the
+      bounded obligation is spent on them. Only
+      side-constraint-free linear comparisons are
+      recognised -- the shapes the linear fragment would
+      also decide -- so proved/unproven/refuted, reasons,
+      and method strings are unchanged; an identical
+      nonlinear conjunct is deliberately not taken
+      (Slice51Tests, 5 tests)
+- [x] VM full suite 688 tests pass in 1m40s wall
+      (test run 91.6 s; 2m43s / 154.1 s before), the
+      two-counter model 22.2 s -> 5.8 s through
+      `tla prove`, corpus 900 batch 895/900 (99.4%)
+      unchanged
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

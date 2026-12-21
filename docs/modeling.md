@@ -2336,3 +2336,27 @@ duplicate conjuncts extract once, and the shared work
 is computed once. No outcome changes: the same
 properties prove, stay unproven with the same reason,
 or refute, by the same methods.
+
+## Fifty-first slice: syntactic fast paths
+
+Many obligations the temporal search asks are settled
+by their own statement: the goal is a conjunct of the
+assumptions, or a weaker bound on the same linear form
+(monotonicity), or a disjunction one case split
+settles (the ENABLED shape `b > 0 \/ (b <= 0 /\ a > 0)`
+under `a > 0`). Those now discharge syntactically:
+assumption conjuncts that are side-constraint-free
+linear comparisons normalise to interval facts on
+primitive forms, and a goal is read against them
+(conjunction, disjunction with a bounded case split,
+implication, conditional). Step branches take the same
+path when the after-state predicate follows from the
+invariant/guard conjuncts, extracted constraints that
+contradict each other on one form are infeasible
+without elimination, and variant candidates the
+pending assumptions force below zero are pruned before
+their bounded obligation. The recognised shapes are
+exactly ones the linear fragment would also decide, so
+no outcome, reason, or method string changes; an
+identical nonlinear conjunct, which the fragment drops
+and leaves unproven, is not taken either.
