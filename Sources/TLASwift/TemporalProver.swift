@@ -198,45 +198,10 @@ public func proveTemporalTLA(
 func resolveAPIVariant(
     _ text: String, model: AnalyzedModel, tla: Bool
 ) throws(TLAError) -> (name: String, expression: Expr) {
-    let parsed: Expr
-    if tla {
-        var parser = try TLAParser(source: text)
-        parsed = try parser.parseExpr(minPrecedence: 0, bullet: nil)
-        guard parser.current.kind == .end else {
-            throw TLAError.parse(
-                line: parser.current.line,
-                message: "unexpected '\(parser.current.text)' "
-                    + "after the variant expression '\(text)'")
-        }
-    } else {
-        parsed = try parseStandaloneExpression(text, line: 1)
-    }
-    var types = model.variableTypes
-    for (name, type) in model.constantTypes {
-        types[name] = type
-    }
-    var signatures: [String: OperatorSignature] = [:]
-    for op in model.allOperators {
-        signatures[op.name] = op.signature
-        if op.parameters.isEmpty {
-            types[op.name] = op.returnType
-        }
-    }
-    let enums = Dictionary(
-        uniqueKeysWithValues: model.enums.map { ($0.name, $0) })
-    let resolved = try resolveEnumLiterals(
-        parsed, expected: .int, types: types, enums: enums,
-        operators: signatures)
-    let type = try inferType(
-        of: resolved, types: types, enums: enums,
-        operators: signatures)
-    guard type == .int else {
-        throw TLAError.semantic(
-            line: nil,
-            message: "variant '\(text)' must rank states by "
-                + "an integer expression")
-    }
-    return (text, resolved)
+    let parsed = try parseHintExpression(
+        text, tla: tla, what: "variant")
+    return try resolveVariantExpression(
+        parsed, name: text, model: model, tla: tla)
 }
 
 /// Parses and type-checks an API-supplied intermediate
@@ -246,19 +211,138 @@ func resolveAPIVariant(
 func resolveAPIVia(
     _ text: String, model: AnalyzedModel, tla: Bool
 ) throws(TLAError) -> ViaPredicate {
-    let parsed: Expr
+    let parsed = try parseHintExpression(
+        text, tla: tla, what: "intermediate predicate")
+    return try resolveViaExpression(
+        parsed, name: text, model: model, tla: tla)
+}
+
+/// Parses a variant/via expression text in the frontend's
+/// own syntax, rejecting trailing tokens.
+func parseHintExpression(
+    _ text: String, tla: Bool, what: String
+) throws(TLAError) -> Expr {
     if tla {
         var parser = try TLAParser(source: text)
-        parsed = try parser.parseExpr(minPrecedence: 0, bullet: nil)
+        let parsed = try parser.parseExpr(
+            minPrecedence: 0, bullet: nil)
         guard parser.current.kind == .end else {
             throw TLAError.parse(
                 line: parser.current.line,
                 message: "unexpected '\(parser.current.text)' "
-                    + "after the intermediate predicate '\(text)'")
+                    + "after the \(what) expression '\(text)'")
         }
-    } else {
-        parsed = try parseStandaloneExpression(text, line: 1)
+        return parsed
     }
+    return try parseStandaloneExpression(text, line: 1)
+}
+
+/// Whether an expanded operator body is predicate-shaped
+/// (a comparison, a logical combination, a quantified
+/// statement), as opposed to an arithmetic ranking. A
+/// TLA+ definition's declared return type is a
+/// placeholder, so candidate selection reads the shape:
+/// predicate-shaped operators are intermediate
+/// candidates, the rest are variant candidates.
+func isPredicateShapedExpression(_ expression: Expr) -> Bool {
+    switch expression.kind {
+    case .binary(let op, _, _):
+        switch op {
+        case .and, .or, .implies, .iff, .equal, .notEqual,
+             .less, .lessOrEqual, .greater, .greaterOrEqual,
+             .membership, .notMembership, .subsetEq,
+             .subBag:
+            return true
+        default:
+            return false
+        }
+    case .unary(.not, _), .quantified, .enabled,
+         .always, .eventually, .leadsTo:
+        return true
+    case .literal(.bool):
+        return true
+    case .conditional(_, let then, let otherwise):
+        return isPredicateShapedExpression(then)
+            && isPredicateShapedExpression(otherwise)
+    case .label(_, let body):
+        return isPredicateShapedExpression(body)
+    case .member(_, let name):
+        return name == "isEmpty"
+    case .call(_, let method, _):
+        return method == "contains"
+    default:
+        return false
+    }
+}
+
+/// Type-checks an already-parsed ranking expression
+/// against the model. The THEOREM path resolves
+/// `\* @variant` annotations this way, after substituting
+/// any local DEFINEs the annotation names.
+func resolveVariantExpression(
+    _ parsed: Expr, name: String, model: AnalyzedModel,
+    tla: Bool = false
+) throws(TLAError) -> (name: String, expression: Expr) {
+    let resolved = try resolveHintExpression(
+        tla ? normalizingRecordSelections(
+            parsed, variables: Set(model.variables.map(\.name)))
+            : parsed,
+        expected: .int, model: model)
+    let type = try inferHintType(resolved, model: model)
+    // A TLA+ hint may read a record field or function
+    // entry, which infers no type against the placeholder
+    // variable types; unknown is accepted and the
+    // obligations decide, a known wrong type is not.
+    guard type == .int
+            || (tla && type == nil
+                && !isPredicateShapedExpression(
+                    expandOperators(
+                        resolved,
+                        operators: model.operatorsByName)))
+    else {
+        throw TLAError.semantic(
+            line: nil,
+            message: "variant '\(name)' must rank states by "
+                + "an integer expression")
+    }
+    return (name, resolved)
+}
+
+/// Type-checks an already-parsed intermediate predicate
+/// against the model, as `resolveVariantExpression` does
+/// for rankings.
+func resolveViaExpression(
+    _ parsed: Expr, name: String, model: AnalyzedModel,
+    tla: Bool = false
+) throws(TLAError) -> ViaPredicate {
+    let resolved = try resolveHintExpression(
+        tla ? normalizingRecordSelections(
+            parsed, variables: Set(model.variables.map(\.name)))
+            : parsed,
+        expected: .bool, model: model)
+    let type = try inferHintType(resolved, model: model)
+    guard type == .bool
+            || (tla && type == nil
+                && isPredicateShapedExpression(
+                    expandOperators(
+                        resolved,
+                        operators: model.operatorsByName)))
+    else {
+        throw TLAError.semantic(
+            line: nil,
+            message: "intermediate predicate '\(name)' must "
+                + "be a Bool state predicate")
+    }
+    return ViaPredicate(name: name, expression: resolved)
+}
+
+private func hintTypes(
+    _ model: AnalyzedModel
+) -> (
+    types: [String: ValueType],
+    signatures: [String: OperatorSignature],
+    enums: [String: EnumDecl]
+) {
     var types = model.variableTypes
     for (name, type) in model.constantTypes {
         types[name] = type
@@ -272,19 +356,191 @@ func resolveAPIVia(
     }
     let enums = Dictionary(
         uniqueKeysWithValues: model.enums.map { ($0.name, $0) })
-    let resolved = try resolveEnumLiterals(
-        parsed, expected: .bool, types: types, enums: enums,
+    return (types, signatures, enums)
+}
+
+private func resolveHintExpression(
+    _ parsed: Expr, expected: ValueType, model: AnalyzedModel
+) throws(TLAError) -> Expr {
+    let (types, signatures, enums) = hintTypes(model)
+    return try resolveEnumLiterals(
+        parsed, expected: expected, types: types, enums: enums,
         operators: signatures)
-    let type = try inferType(
-        of: resolved, types: types, enums: enums,
+}
+
+private func inferHintType(
+    _ expression: Expr, model: AnalyzedModel
+) throws(TLAError) -> ValueType? {
+    let (types, signatures, enums) = hintTypes(model)
+    return try inferType(
+        of: expression, types: types, enums: enums,
         operators: signatures)
-    guard type == .bool else {
-        throw TLAError.semantic(
-            line: nil,
-            message: "intermediate predicate '\(text)' must "
-                + "be a Bool state predicate")
+}
+
+/// Record selections in a TLA+ hint (`balances.alice`)
+/// rewritten as function application (`balances["alice"]`),
+/// the form the prover's dictionary-entry linearisation
+/// reads. A hint predicate over a record field is the
+/// staging predicate this slice exists for; the module's
+/// own operators keep the selection form, whose TLC
+/// semantics differ for lazy functions, but a hint only
+/// ever names state the obligations already quantify over.
+func normalizingRecordSelections(
+    _ expression: Expr, variables: Set<String>
+) -> Expr {
+    func child(_ expr: Expr) -> Expr {
+        normalizingRecordSelections(expr, variables: variables)
     }
-    return ViaPredicate(name: text, expression: resolved)
+    // Only selections rooted at a state variable (or its
+    // prime) are rewritten: a record selection on any other
+    // value keeps TLC's domain-enumerating semantics.
+    func rootedAtVariable(_ expr: Expr) -> Bool {
+        switch expr.kind {
+        case .identifier(let name):
+            return variables.contains(name)
+        case .prime(let inner), .member(let inner, _),
+             .index(let inner, _), .tlaIndex(let inner, _):
+            return rootedAtVariable(inner)
+        default:
+            return false
+        }
+    }
+    func binders(_ binders: [TLABinder]) -> [TLABinder] {
+        binders.map {
+            TLABinder(
+                name: $0.name, domain: child($0.domain),
+                tupleNames: $0.tupleNames)
+        }
+    }
+    let kind: Expr.Kind
+    switch expression.kind {
+    case .member(let base, let name)
+    where !["count", "isEmpty", "first"].contains(name)
+        && rootedAtVariable(base):
+        kind = .tlaIndex(
+            base: child(base),
+            key: Expr(.literal(.string(name)), line: expression.line))
+    case .unary(let op, let inner):
+        kind = .unary(op, child(inner))
+    case .binary(let op, let left, let right):
+        kind = .binary(op, child(left), child(right))
+    case .dictionaryLiteral(let entries):
+        kind = .dictionaryLiteral(entries.map {
+            DictionaryLiteralEntry(
+                key: child($0.key), value: child($0.value))
+        })
+    case .index(let base, let key):
+        kind = .index(base: child(base), key: child(key))
+    case .tlaIndex(let base, let key):
+        kind = .tlaIndex(base: child(base), key: child(key))
+    case .dictionaryUpdate(let base, let key, let value):
+        kind = .dictionaryUpdate(
+            base: child(base), key: child(key), value: child(value))
+    case .coalesce(let left, let right):
+        kind = .coalesce(child(left), child(right))
+    case .unwrap(let inner):
+        kind = .unwrap(child(inner))
+    case .arrayLiteral(let elements):
+        kind = .arrayLiteral(elements.map(child))
+    case .setLiteral(let elements):
+        kind = .setLiteral(elements.map(child))
+    case .member(let base, let name):
+        kind = .member(base: child(base), name: name)
+    case .call(let base, let method, let arguments):
+        kind = .call(
+            base: child(base), method: method,
+            arguments: arguments.map(child))
+    case .append(let base, let element):
+        kind = .append(base: child(base), element: child(element))
+    case .tail(let base):
+        kind = .tail(base: child(base))
+    case .arrayUpdate(let base, let index, let value):
+        kind = .arrayUpdate(
+            base: child(base), index: child(index),
+            value: child(value))
+    case .setInsert(let base, let element):
+        kind = .setInsert(base: child(base), element: child(element))
+    case .setRemove(let base, let element):
+        kind = .setRemove(base: child(base), element: child(element))
+    case .conditional(let condition, let then, let otherwise):
+        kind = .conditional(
+            condition: child(condition), then: child(then),
+            else: child(otherwise))
+    case .functionCall(let name, let arguments):
+        kind = .functionCall(
+            name: name,
+            arguments: arguments.map {
+                CallArgument(label: $0.label, value: child($0.value))
+            })
+    case .quantified(let isUniversal, let bound, let body):
+        kind = .quantified(
+            isUniversal: isUniversal, binders: binders(bound),
+            body: child(body))
+    case .setBuilder(let element, let bound, let predicate):
+        kind = .setBuilder(
+            element: child(element), binders: binders(bound),
+            predicate: predicate.map(child))
+    case .functionConstructor(let bound, let body):
+        kind = .functionConstructor(
+            binders: binders(bound), body: child(body))
+    case .functionSet(let domain, let codomain):
+        kind = .functionSet(
+            domain: child(domain), codomain: child(codomain))
+    case .recordSet(let fields):
+        kind = .recordSet(fields: fields.map {
+            TLARecordField(name: $0.name, domain: child($0.domain))
+        })
+    case .except(let base, let updates):
+        kind = .except(
+            base: child(base),
+            updates: updates.map {
+                TLAExceptUpdate(path: $0.path, value: child($0.value))
+            })
+    case .choose(let binder, let body):
+        kind = .choose(
+            binder: binders([binder])[0], body: child(body))
+    case .letIn(let bindings, let body):
+        kind = .letIn(
+            bindings: bindings.map {
+                TLALetBinding(
+                    name: $0.name, parameters: $0.parameters,
+                    value: child($0.value),
+                    operatorParameters: $0.operatorParameters)
+            },
+            body: child(body))
+    case .prime(let inner):
+        kind = .prime(child(inner))
+    case .unchanged(let inner):
+        kind = .unchanged(child(inner))
+    case .always(let inner):
+        kind = .always(child(inner))
+    case .eventually(let inner):
+        kind = .eventually(child(inner))
+    case .leadsTo(let left, let right):
+        kind = .leadsTo(child(left), child(right))
+    case .actionBox(let body, let subscriptExpr, let isAlways):
+        kind = .actionBox(
+            body: child(body), subscript: child(subscriptExpr),
+            isAlways: isAlways)
+    case .actionDiamond(let body, let subscriptExpr):
+        kind = .actionDiamond(
+            body: child(body), subscript: child(subscriptExpr))
+    case .fairness(let isStrong, let subscriptExpr, let action):
+        kind = .fairness(
+            isStrong: isStrong, subscript: child(subscriptExpr),
+            action: child(action))
+    case .enabled(let inner):
+        kind = .enabled(child(inner))
+    case .lambda(let parameters, let body):
+        kind = .lambda(parameters: parameters, body: child(body))
+    case .label(let name, let body):
+        kind = .label(name: name, body: child(body))
+    case .subexpression(let base, let selector):
+        kind = .subexpression(base: child(base), selector: selector)
+    case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
+        return expression
+    }
+    return Expr(kind, line: expression.line)
 }
 
 // MARK: - Engine
@@ -355,7 +611,10 @@ struct TemporalProver {
     /// The ranking for the property being proved: the API
     /// override when given, else the property's own
     /// `@variant`. Tried before the automatic candidates.
-    var userVariant: (name: String, expression: Expr)?
+    var userVariant: (name: String, expression: Expr)? {
+        didSet { variantCandidateCache = nil }
+    }
+    var variantCandidateCache: [(name: String, expr: Expr)]?
     var variantOverride: (name: String, expression: Expr)?
     /// The intermediate predicates for the property being
     /// proved: the API override when given, else the
@@ -616,8 +875,17 @@ struct TemporalProver {
         var nodes: [(name: String, expr: Expr)] = [
             ("source", source), ("target", target),
         ]
-        for candidate in intermediates
-            + predicateCandidates(target: target) {
+        // Invariant-shaped candidates head the automatic
+        // nodes: the staging predicate a proof chains
+        // through is usually the invariant, and reaching
+        // it early keeps the search from spending edges
+        // from literal comparisons first.
+        let automatic = predicateCandidates(target: target)
+        let invariantNames = Set(model.invariants.map(\.name))
+        let orderedAutomatic =
+            automatic.filter { invariantNames.contains($0.name) }
+            + automatic.filter { !invariantNames.contains($0.name) }
+        for candidate in intermediates + orderedAutomatic {
             nodes.append(candidate)
             nodes.append((
                 name: "\(candidate.name) or target",
@@ -667,10 +935,28 @@ struct TemporalProver {
         }
         var closestReason: String?
         while !frontier.isEmpty {
+            // The goal edge from every frontier node first:
+            // a chain reaching the goal at this level is
+            // shortest however the other edges fall, and
+            // trying it first avoids spending a full row of
+            // edges from nodes that cannot reach it.
+            if !visited.contains(goalIndex) {
+                for from in frontier where from != goalIndex {
+                    if case .proved(let proof) = proveEdge(
+                        from: unique[from], to: unique[goalIndex],
+                        allowSF1: allowSF1) {
+                        parent[goalIndex] = (from, proof)
+                        return .proved(chainProof(
+                            parent: parent, goal: goalIndex,
+                            nodes: unique))
+                    }
+                }
+            }
             var next: [Int] = []
             for from in frontier {
                 for to in unique.indices
-                where to != from && !visited.contains(to) {
+                where to != from && !visited.contains(to)
+                    && to != goalIndex {
                     switch proveEdge(
                         from: unique[from], to: unique[to],
                         allowSF1: allowSF1)
@@ -1040,6 +1326,7 @@ struct TemporalProver {
                 conjuncts.append(preparedGuard)
             }
             var changes: [Expr] = []
+            var definitelyChanges = false
             for assignment in path.assignments {
                 guard let value = prepared(assignment.value)
                 else { return nil }
@@ -1051,6 +1338,18 @@ struct TemporalProver {
                    read == assignment.name {
                     continue
                 }
+                // An assignment that changes its variable in
+                // every state (`b' = b + (IF ... THEN 2 ELSE
+                // -1)`, an EXCEPT entry `@ - 1`) makes the
+                // whole change conjunct true; spelling it
+                // out would put the enabledness predicate
+                // outside the fragments that can decide it,
+                // for no information.
+                if assignmentDefinitelyChanges(
+                    name: assignment.name, value: value) {
+                    definitelyChanges = true
+                    continue
+                }
                 changes.append(Expr(
                     .binary(
                         .notEqual,
@@ -1060,15 +1359,23 @@ struct TemporalProver {
                         value),
                     line: assignment.value.line))
             }
-            guard let changed = changes.reduce(nil as Expr?, {
-                partial, change in
-                partial.map {
-                    Expr(.binary(.or, $0, change), line: change.line)
-                } ?? change
-            }) else {
-                continue
+            if !definitelyChanges {
+                guard let changed = changes.reduce(nil as Expr?, {
+                    partial, change in
+                    partial.map {
+                        Expr(
+                            .binary(.or, $0, change),
+                            line: change.line)
+                    } ?? change
+                }) else {
+                    continue
+                }
+                conjuncts.append(changed)
             }
-            conjuncts.append(changed)
+            if conjuncts.isEmpty {
+                conjuncts.append(
+                    Expr(.literal(.bool(true)), line: 0))
+            }
             // No `true` seed: a literal conjunct's negation
             // is outside the linear fragment, which would
             // leave that branch undecided.
@@ -1085,35 +1392,119 @@ struct TemporalProver {
         }
     }
 
+
+    /// Whether an assignment value differs from the
+    /// variable's current value in every state: a nonzero
+    /// literal offset (possibly conditional, every branch
+    /// nonzero), or an EXCEPT/dictionary update moving one
+    /// entry by a nonzero literal. The value has already
+    /// been checked trap-free by `prepared`.
+    func assignmentDefinitelyChanges(
+        name: String, value: Expr
+    ) -> Bool {
+        func nonzeroLiteral(_ expr: Expr) -> Bool {
+            if case .literal(.int(let amount)) = expr.kind {
+                return amount != 0
+            }
+            if case .unary(.negate, let inner) = expr.kind {
+                return nonzeroLiteral(inner)
+            }
+            if case .conditional(_, let then, let otherwise)
+                = expr.kind {
+                return nonzeroLiteral(then)
+                    && nonzeroLiteral(otherwise)
+            }
+            return false
+        }
+        func offsetFrom(_ base: String, _ expr: Expr) -> Bool {
+            switch expr.kind {
+            case .binary(.add, let left, let right),
+                 .binary(.subtract, let left, let right):
+                if case .identifier(let read) = left.kind,
+                   read == base {
+                    return nonzeroLiteral(right)
+                }
+                if case .identifier(let read) = right.kind,
+                   read == base, case .binary(.add, _, _) = expr.kind {
+                    return nonzeroLiteral(left)
+                }
+                return false
+            case .conditional(_, let then, let otherwise):
+                return offsetFrom(base, then)
+                    && offsetFrom(base, otherwise)
+            default:
+                return false
+            }
+        }
+        switch value.kind {
+        case .except(let base, let updates):
+            guard case .identifier(let read) = base.kind,
+                  read == name else { return false }
+            return updates.contains { offsetFrom("@", $0.value) }
+        case .dictionaryUpdate(let base, _, let updated):
+            guard case .identifier(let read) = base.kind,
+                  read == name,
+                  case .binary(let op, let left, let right)
+                    = updated.kind,
+                  op == .add || op == .subtract,
+                  nonzeroLiteral(right)
+            else { return false }
+            // The updated entry's old value, read back from
+            // the base dictionary.
+            switch left.kind {
+            case .index(let inner, _), .tlaIndex(let inner, _),
+                 .member(let inner, _):
+                if case .identifier(let innerRead) = inner.kind {
+                    return innerRead == name
+                }
+                return false
+            default:
+                return false
+            }
+        default:
+            return offsetFrom(name, value)
+        }
+    }
+
     // MARK: Candidates
 
     /// Intermediate predicates: Bool operators, and
     /// variable/literal equalities (and disequalities) for
     /// literals the model compares variables against.
+
     func predicateCandidates(
         target: Expr
     ) -> [(name: String, expr: Expr)] {
         let operatorsByName = model.operatorsByName
         var candidates: [(String, Expr)] = []
         for op in model.allOperators
-        where op.parameters.isEmpty && op.returnType == .bool {
-            switch op.kind {
-            case .computed, .invariant, .temporal, .constraint:
-                let expanded = expandOperators(
-                    op.expression, operators: operatorsByName)
-                // A TLA+ definition like Next or Spec is not
-                // a state predicate: prime or temporal
-                // content would make the obligations mean
-                // something else, so it is not a candidate.
-                if containsPrime(expanded)
-                    || containsTemporalOperator(expanded)
-                    || firstImpureName(in: expanded) != nil {
-                    continue
-                }
-                candidates.append((op.name, expanded))
-            case .helper, .actionProperty, .actionConstraint, .view:
+        where op.parameters.isEmpty {
+            // Action properties/constraints and views are
+            // step or identity predicates, not staging
+            // predicates. Everything else parameterless and
+            // Bool is a candidate, helpers included: a TLA+
+            // definition (`Inv == ...`) carries the helper
+            // kind, and excluding it would hide exactly the
+            // invariant-shaped staging predicate a theorem
+            // proof chains through.
+            if op.kind == .actionProperty
+                || op.kind == .actionConstraint
+                || op.kind == .view {
                 continue
             }
+            let expanded = expandOperators(
+                op.expression, operators: operatorsByName)
+            // A TLA+ definition like Next or Spec is not
+            // a state predicate: prime or temporal
+            // content would make the obligations mean
+            // something else, so it is not a candidate.
+            if containsPrime(expanded)
+                || containsTemporalOperator(expanded)
+                || firstImpureName(in: expanded) != nil
+                || !isPredicateShapedExpression(expanded) {
+                continue
+            }
+            candidates.append((op.name, expanded))
         }
         // Literals compared against each variable anywhere
         // in operators, guards, and assignments, plus the
@@ -1229,7 +1620,10 @@ struct TemporalProver {
     /// of variable/literal equalities the model compares
     /// against (a string state variable's progress toward
     /// one of its values).
-    func variantCandidates() -> [(name: String, expr: Expr)] {
+    mutating func variantCandidates() -> [(name: String, expr: Expr)] {
+        if let variantCandidateCache {
+            return variantCandidateCache
+        }
         let operatorsByName = model.operatorsByName
         var candidates: [(String, Expr)] = []
         if let userVariant {
@@ -1245,6 +1639,13 @@ struct TemporalProver {
             }
         }
         func add(_ name: String, _ expr: Expr) {
+            // A ranking the linear fragment cannot read
+            // (a tuple definition, a record-valued variable
+            // under its placeholder type) would only spend
+            // obligations failing; skip it. The user variant
+            // above is exempt: it was asked for by name.
+            guard isLinearRanking(model: model, expression: expr)
+            else { return }
             candidates.append((name, expr))
             candidates.append((
                 "-\(name)",
@@ -1317,14 +1718,21 @@ struct TemporalProver {
                 continue
             }
         }
+        // Parameterless Int operators, helpers included: a
+        // TLA+ definition (`AliceBalance == balances.alice`)
+        // carries the helper kind, and is exactly the
+        // ranking a record-field model needs.
         for op in model.allOperators
-        where op.parameters.isEmpty && op.returnType == .int
-            && (op.kind == .computed || op.kind == .invariant) {
+        where op.parameters.isEmpty
+            && op.kind != .actionProperty
+            && op.kind != .actionConstraint
+            && op.kind != .view {
             let expanded = expandOperators(
                 op.expression, operators: operatorsByName)
             if containsPrime(expanded)
                 || containsTemporalOperator(expanded)
-                || firstImpureName(in: expanded) != nil {
+                || firstImpureName(in: expanded) != nil
+                || isPredicateShapedExpression(expanded) {
                 continue
             }
             add(op.name, expanded)
@@ -1390,6 +1798,7 @@ struct TemporalProver {
         where !unique.contains(where: { $0.1 == candidate.1 }) {
             unique.append(candidate)
         }
+        variantCandidateCache = unique
         return unique
     }
 

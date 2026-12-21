@@ -99,10 +99,20 @@ public struct TheoremProofResult: Equatable, Sendable {
 /// proof into obligations. Returns an empty array when the
 /// module declares no theorems. The checker ignores theorems
 /// (as TLC does); this is the `tla prove` path for them.
+/// `variant` is a ranking expression in TLA+ syntax and
+/// `via` names intermediate predicates in chain order, for
+/// the temporal obligations (`Spec => P ~> Q` and kin):
+/// they apply to every theorem and override any
+/// `\* @variant` / `\* @via` annotations in the module, as
+/// `proveTemporalTLA`'s arguments override `@variant` /
+/// `@via` tags. A ranking that names nothing or is not an
+/// integer, and a non-Bool intermediate, throw.
 public func proveTheoremsTLA(
     source: String,
     config: String? = nil,
     modules: [String: String] = [:],
+    variant: String? = nil,
+    via: [String] = [],
     smt: SMTBackendOptions? = nil
 ) throws(TLAError) -> [TheoremProofResult] {
     try runWithLargeStack { () throws(TLAError) -> [TheoremProofResult] in
@@ -118,6 +128,16 @@ public func proveTheoremsTLA(
         let (module, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
         var engine = TheoremEngine(model: model, smt: smt)
+        engine.variantOverride = try variant.map {
+            text throws(TLAError) in
+            try resolveAPIVariant(text, model: model, tla: true)
+        }
+        if !via.isEmpty {
+            engine.viaOverride = try via.map {
+                text throws(TLAError) in
+                try resolveAPIVia(text, model: model, tla: true)
+            }
+        }
         return module.theorems.map { engine.prove($0) }
     }
 }
@@ -130,6 +150,13 @@ struct TLATheorem {
     let statement: TLAProofStatement
     let proof: TLAProof?
     let line: Int
+    /// `\* @variant EXPR` in the comment block above the
+    /// theorem: the ranking for its temporal obligations.
+    var variantHint: String? = nil
+    /// `\* @via EXPR` annotations above the theorem, in
+    /// chain order: intermediate predicates for its
+    /// temporal obligations.
+    var viaHints: [String] = []
 }
 
 /// A theorem or step statement. `goal` is the asserted
@@ -175,6 +202,11 @@ struct TLAProofStep {
     let statement: TLAProofStatement
     let proof: TLAProof?
     let line: Int
+    /// `\* @variant` / `\* @via` annotations above the
+    /// step, applying to the temporal obligations of this
+    /// step (and its nested proof), over the theorem's.
+    var variantHint: String? = nil
+    var viaHints: [String] = []
 
     var reference: String {
         "<\(level.map(String.init) ?? "*")>\(label)"
@@ -232,9 +264,12 @@ extension TLAParser {
         if isKeyword("PROOF") {
             proof = try parseProof()
         }
+        let annotations = proofAnnotations(aboveLine: line)
         return TLATheorem(
             kind: kind, name: name, statement: statement,
-            proof: proof, line: line)
+            proof: proof, line: line,
+            variantHint: annotations.variant,
+            viaHints: annotations.via)
     }
 
     /// A theorem/step statement: ASSUME/PROVE, a step form
@@ -544,9 +579,12 @@ extension TLAParser {
             if isKeyword("PROOF") {
                 proof = try parseProof()
             }
+            let annotations = proofAnnotations(aboveLine: line)
             steps.append(TLAProofStep(
                 level: stepLevel, label: label,
-                statement: statement, proof: proof, line: line))
+                statement: statement, proof: proof, line: line,
+                variantHint: annotations.variant,
+                viaHints: annotations.via))
         }
         guard !steps.isEmpty else {
             throw error("expected proof steps after PROOF")
@@ -571,6 +609,15 @@ private struct ProofContext {
     /// Local DEFINEs: name to body (parameterless only;
     /// parameterised defines stay unexpanded).
     var definitions: [String: Expr] = [:]
+    /// The `@variant` annotation in scope for temporal
+    /// obligations: the theorem's, replaced by a step's
+    /// own annotation for that step's subtree. Raw text,
+    /// resolved against the model (and the DEFINEs in
+    /// scope, which an annotation may name) when a temporal
+    /// obligation is discharged.
+    var variantHint: String?
+    /// The `@via` annotations in scope, in chain order.
+    var viaHints: [String] = []
 }
 
 private struct TheoremEngine {
@@ -590,6 +637,12 @@ private struct TheoremEngine {
     /// with, as a signature; a theorem assuming different
     /// fairness gets a fresh engine.
     var temporalEngineFairness: String?
+    /// The API/CLI ranking and intermediates, applied to
+    /// every theorem's temporal obligations and overriding
+    /// `@variant` / `@via` annotations, as the API
+    /// arguments override source tags.
+    var variantOverride: (name: String, expression: Expr)?
+    var viaOverride: [ViaPredicate]?
 
     mutating func prove(_ theorem: TLATheorem) -> TheoremProofResult {
         let name = theorem.name
@@ -597,6 +650,8 @@ private struct TheoremEngine {
         var context = ProofContext()
         context.extraNames.formUnion(theorem.statement.newNames)
         context.facts += theorem.statement.assumptions
+        context.variantHint = theorem.variantHint
+        context.viaHints = theorem.viaHints
         let goal = theorem.statement.goal
         var obligations: [TheoremObligation] = []
         discharge(
@@ -663,6 +718,17 @@ private struct TheoremEngine {
         var sawQED = false
         for step in steps {
             let stepName = "\(name) \(step.reference)"
+            // A step's own @variant/@via annotations replace
+            // the enclosing scope's for this step's subtree
+            // (nested steps included), then restore.
+            let savedVariantHint = context.variantHint
+            let savedViaHints = context.viaHints
+            if let hint = step.variantHint {
+                context.variantHint = hint
+            }
+            if !step.viaHints.isEmpty {
+                context.viaHints = step.viaHints
+            }
             switch step.statement.form {
             case .qed:
                 sawQED = true
@@ -781,6 +847,8 @@ private struct TheoremEngine {
                         step.statement.newNames)
                 }
             }
+            context.variantHint = savedVariantHint
+            context.viaHints = savedViaHints
         }
         if !sawQED {
             obligations.append(TheoremObligation(
@@ -972,6 +1040,19 @@ private struct TheoremEngine {
                         + "Init /\\ [][Next]_vars; the temporal "
                         + "proof rules do not apply"))
             }
+            // A structured proof may stage through
+            // intermediate leads-to steps: discharged steps
+            // `Spec => P ~> R`, `Spec => R ~> Q` in the
+            // context close `Spec => P ~> Q` by transitivity
+            // (and the eventually forms through a first
+            // discharged `<>R` / `[]<>R` step). The legs
+            // were discharged under this same antecedent, so
+            // their fairness was already checked against it.
+            if temporalChainCloses(
+                antecedent: antecedent, consequent: consequent,
+                facts: facts) {
+                return obligation(.proved)
+            }
             // The engine proves with the fairness the
             // antecedent assumes, not the module's: two
             // specs in one module may assume WF and SF on
@@ -1005,6 +1086,54 @@ private struct TheoremEngine {
                 return obligation(.unproven(
                     reason: "temporal engine unavailable"))
             }
+            // The ranking and intermediates for this
+            // obligation: the API/CLI override when given,
+            // else the @variant/@via annotations in scope
+            // (the theorem's, or the step's own). An
+            // annotation may name a local DEFINE, substituted
+            // here as it is into the goal. A malformed
+            // annotation is this obligation unproven with
+            // the reason, never silently dropped. The cached
+            // engine is reset per obligation so one theorem's
+            // hints cannot leak into another's.
+            var annotationKind = "@variant"
+            do {
+                if let variantOverride {
+                    engine.userVariant = variantOverride
+                } else if let hint = context.variantHint {
+                    let parsed = try parseHintExpression(
+                        hint, tla: true, what: "variant")
+                    engine.userVariant = try resolveVariantExpression(
+                        substitutingDefinitions(
+                            parsed,
+                            definitions: context.definitions),
+                        name: hint, model: model, tla: true)
+                } else {
+                    engine.userVariant = nil
+                }
+                annotationKind = "@via"
+                if let viaOverride {
+                    engine.userIntermediates = viaOverride
+                } else {
+                    engine.userIntermediates = try context.viaHints
+                        .map { hint throws(TLAError) in
+                            let parsed = try parseHintExpression(
+                                hint, tla: true,
+                                what: "intermediate predicate")
+                            return try resolveViaExpression(
+                                substitutingDefinitions(
+                                    parsed,
+                                    definitions: context.definitions),
+                                name: hint, model: model, tla: true)
+                        }
+                }
+            } catch {
+                temporalEngine = engine
+                return obligation(.unproven(
+                    reason: "\(annotationKind) annotation: "
+                        + "\(error)"))
+            }
+            engine.edgeCache = [:]
             let outcome: LeadsToOutcome
             switch consequent.kind {
             case .eventually(let inner)
@@ -1269,6 +1398,79 @@ private struct TheoremEngine {
         else { return false }
         return exprsEqual(primed, invariant)
             && antecedentIsStep(antecedent, invariant: invariant)
+    }
+
+    /// Whether discharged context facts close a temporal
+    /// goal by leads-to transitivity: legs
+    /// `Spec => P ~> R`, `Spec => R ~> Q` (the goal's own
+    /// antecedent, structurally) chain to `Spec => P ~> Q`,
+    /// and a discharged `Spec => <>R` or `Spec => []<>R`
+    /// first leg chains to `Spec => <>Q` / `Spec => []<>Q`.
+    /// Only facts already in the context count, and those
+    /// are exactly the steps discharged so far (plus ASSUME
+    /// items, which the theorem may use as given).
+    func temporalChainCloses(
+        antecedent: Expr, consequent: Expr, facts: [Expr]
+    ) -> Bool {
+        var legs: [(source: Expr, target: Expr)] = []
+        var eventuallyFirst: [Expr] = []
+        var alwaysEventuallyFirst: [Expr] = []
+        for fact in facts {
+            guard case .binary(.implies, let factAntecedent, let body)
+                = fact.kind,
+                  exprsEqual(factAntecedent, antecedent)
+            else { continue }
+            switch body.kind {
+            case .leadsTo(let source, let target):
+                legs.append((source, target))
+            case .eventually(let target):
+                eventuallyFirst.append(target)
+            case .always(let inner):
+                if case .eventually(let target) = inner.kind {
+                    alwaysEventuallyFirst.append(target)
+                }
+            default:
+                continue
+            }
+        }
+        func chainReaches(from start: Expr, to goal: Expr) -> Bool {
+            var frontier = [start]
+            var seen: [Expr] = [start]
+            while let current = frontier.popLast() {
+                if exprsEqual(current, goal) { return true }
+                for leg in legs
+                where exprsEqual(leg.source, current)
+                    && !seen.contains(where: {
+                        exprsEqual($0, leg.target)
+                    }) {
+                    seen.append(leg.target)
+                    frontier.append(leg.target)
+                }
+            }
+            return false
+        }
+        switch consequent.kind {
+        case .leadsTo(let source, let target):
+            // At least one leg must be spent: source == target
+            // alone is the engine's already-holds case, not a
+            // chain through discharged steps.
+            return legs.contains {
+                exprsEqual($0.source, source)
+                    && chainReaches(from: $0.target, to: target)
+            }
+        case .eventually(let target):
+            return eventuallyFirst.contains {
+                chainReaches(from: $0, to: target)
+            }
+        case .always(let inner):
+            guard case .eventually(let target) = inner.kind
+            else { return false }
+            return alwaysEventuallyFirst.contains {
+                chainReaches(from: $0, to: target)
+            }
+        default:
+            return false
+        }
     }
 
     /// Structural expression equality ignoring line numbers:

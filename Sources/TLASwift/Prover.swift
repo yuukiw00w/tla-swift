@@ -389,6 +389,41 @@ enum ImplicationOutcome {
     case unproven(reason: String)
 }
 
+/// Whether an expression can rank states in the linear
+/// fragment: it linearises, and no bare variable it reads
+/// is known to hold a non-integer (a record-valued TLA+
+/// variable carries a placeholder Int type, and ranking by
+/// the record itself would only waste obligations).
+func isLinearRanking(model: AnalyzedModel, expression: Expr) -> Bool {
+    let prover = Prover(model: model, predicates: [])
+    guard let form = prover.linearForm(expression) else {
+        return false
+    }
+    for variable in form.variables.values
+    where variable.dictionaryKey == nil && !variable.after {
+        if let index = model.variables.firstIndex(
+            where: { $0.name == variable.stateName }),
+           index < model.initialValues.count,
+           case .int = model.initialValues[index] {
+            continue
+        }
+        if model.variableTypes[variable.stateName] == .int,
+           model.initialValues.isEmpty {
+            continue
+        }
+        // A variable with no integer initial value may still
+        // be an integer the model never initialises to a
+        // literal; only a known non-integer initial value
+        // disqualifies it.
+        if let index = model.variables.firstIndex(
+            where: { $0.name == variable.stateName }),
+           index < model.initialValues.count {
+            return false
+        }
+    }
+    return true
+}
+
 /// Decides `assumptions => goal` by searching for a
 /// counterexample state: every disjunctive branch of
 /// `assumptions /\ ~goal` becomes linear constraints;
@@ -2499,6 +2534,17 @@ extension Prover {
                 base: base, key: key, after: after)
         case .member(let base, "count"):
             return lengthForm(base, after: after)
+        case .member(let base, let field)
+        where field != "isEmpty" && field != "first":
+            // Record selection `balances.alice` linearises
+            // as the dictionary entry it reads, like
+            // `balances["alice"]`: the entry variable is the
+            // same proof key either spelling produces.
+            return dictionaryEntryForm(
+                base: base,
+                key: Expr(
+                    .literal(.string(field)), line: expression.line),
+                after: after)
         case .functionCall(let name, let arguments)
             where (name == "Len" || name == "Cardinality")
                 && arguments.count == 1:
@@ -2507,19 +2553,88 @@ extension Prover {
             // A conditional whose branches agree linearly is
             // that form, whichever way the condition goes.
             guard let thenForm = linearForm(thenExpr, after: after),
-                  let elseForm = linearForm(elseExpr, after: after),
-                  thenForm.form.coefficients
-                      == elseForm.form.coefficients,
-                  thenForm.form.constant == elseForm.form.constant,
-                  let side = crossSide(thenForm.side, elseForm.side)
+                  let elseForm = linearForm(elseExpr, after: after)
             else { return nil }
-            _ = condition
-            return (
-                thenForm.form,
-                thenForm.variables.merging(elseForm.variables) {
+            if thenForm.form.coefficients
+                == elseForm.form.coefficients,
+               thenForm.form.constant == elseForm.form.constant,
+               let side = crossSide(thenForm.side, elseForm.side) {
+                return (
+                    thenForm.form,
+                    thenForm.variables.merging(elseForm.variables) {
+                        first, _ in first
+                    },
+                    side)
+            }
+            // Otherwise a fresh variable equal to the taken
+            // branch, split by the condition: the side
+            // alternatives carry the condition's constraints
+            // with the then equation, and its negation's with
+            // the else equation. Two conditionals on the same
+            // condition (the drain's `a'` and `b'`) correlate
+            // through the shared condition constraints; mixed
+            // alternatives are infeasible. A condition outside
+            // the fragment contributes no constraints, which
+            // only weakens the split to "one branch or the
+            // other" -- still sound.
+            let (key, freshVariables) = freshVariable(
+                "conditional", expression, after: after)
+            func equation(
+                _ branch: LinearResult
+            ) -> [LinearConstraint]? {
+                var coefficients = branch.form.coefficients
+                coefficients[key, default: 0] -= 1
+                guard let negated = LinearForm(
+                    coefficients: coefficients,
+                    constant: branch.form.constant
+                ).scaled(by: -1) else { return nil }
+                return [
+                    LinearConstraint(
+                        coefficients: coefficients,
+                        rhs: -branch.form.constant),
+                    LinearConstraint(
+                        coefficients: negated.coefficients,
+                        rhs: -negated.constant),
+                ]
+            }
+            guard let thenEquation = equation(thenForm),
+                  let elseEquation = equation(elseForm)
+            else { return nil }
+            let conditionAlternatives = extractConstraints(condition)
+            let negatedAlternatives = extractConstraints(Expr(
+                .unary(.not, condition), line: condition.line))
+            guard conditionAlternatives.count
+                    * thenForm.side.count
+                    + negatedAlternatives.count
+                    * elseForm.side.count <= 64
+            else { return nil }
+            var side: [[LinearConstraint]] = []
+            var variables = freshVariables
+            for alternative in conditionAlternatives {
+                variables.merge(alternative.variables) {
                     first, _ in first
-                },
-                side)
+                }
+                for branchSide in thenForm.side {
+                    side.append(
+                        alternative.constraints + branchSide
+                            + thenEquation)
+                }
+            }
+            for alternative in negatedAlternatives {
+                variables.merge(alternative.variables) {
+                    first, _ in first
+                }
+                for branchSide in elseForm.side {
+                    side.append(
+                        alternative.constraints + branchSide
+                            + elseEquation)
+                }
+            }
+            variables.merge(thenForm.variables) { first, _ in first }
+            variables.merge(elseForm.variables) { first, _ in first }
+            return (
+                LinearForm(coefficients: [key: 1], constant: 0),
+                variables, side)
         default:
             return nil
         }
@@ -3010,6 +3125,68 @@ extension Prover {
     /// dictionary total written as the sum of its entries --
     /// typically a computed property the expansion inlines --
     /// is then just the sum of entry variables.
+    /// Replaces `@` (the old entry in an EXCEPT update
+    /// value) with the entry expression it stands for, in
+    /// the expression shapes a ranking update uses. Shapes
+    /// not rebuilt keep their `@`, which the lineariser
+    /// then refuses, as before.
+    func substitutingAtSign(
+        in expression: Expr, with replacement: Expr
+    ) -> Expr {
+        switch expression.kind {
+        case .identifier("@"):
+            return replacement
+        case .binary(let op, let left, let right):
+            return Expr(
+                .binary(
+                    op,
+                    substitutingAtSign(in: left, with: replacement),
+                    substitutingAtSign(in: right, with: replacement)),
+                line: expression.line)
+        case .unary(let op, let inner):
+            return Expr(
+                .unary(
+                    op,
+                    substitutingAtSign(in: inner, with: replacement)),
+                line: expression.line)
+        case .conditional(let condition, let then, let otherwise):
+            return Expr(
+                .conditional(
+                    condition: substitutingAtSign(
+                        in: condition, with: replacement),
+                    then: substitutingAtSign(
+                        in: then, with: replacement),
+                    else: substitutingAtSign(
+                        in: otherwise, with: replacement)),
+                line: expression.line)
+        case .member(let base, let name):
+            return Expr(
+                .member(
+                    base: substitutingAtSign(
+                        in: base, with: replacement),
+                    name: name),
+                line: expression.line)
+        case .index(let base, let key):
+            return Expr(
+                .index(
+                    base: substitutingAtSign(
+                        in: base, with: replacement),
+                    key: substitutingAtSign(
+                        in: key, with: replacement)),
+                line: expression.line)
+        case .tlaIndex(let base, let key):
+            return Expr(
+                .tlaIndex(
+                    base: substitutingAtSign(
+                        in: base, with: replacement),
+                    key: substitutingAtSign(
+                        in: key, with: replacement)),
+                line: expression.line)
+        default:
+            return expression
+        }
+    }
+
     func dictionaryEntryForm(
         base: Expr, key: Expr, after: Bool
     ) -> LinearResult? {
@@ -3048,12 +3225,30 @@ extension Prover {
         case .except(let innerBase, let updates):
             // Apply updates in order, last matching key wins.
             for update in updates.reversed() {
-                guard update.path.count == 1,
-                      case .key(let updateKey) = update.path[0],
-                      case .literal(let updateKeyValue) = updateKey.kind
-                else { return nil }
+                guard update.path.count == 1 else { return nil }
+                // A record field update (`!.alice = ...`)
+                // names the same entry as the string key.
+                let updateKeyValue: Value
+                switch update.path[0] {
+                case .key(let updateKey):
+                    guard case .literal(let value) =
+                        updateKey.kind else { return nil }
+                    updateKeyValue = value
+                case .field(let field):
+                    updateKeyValue = .string(field)
+                }
                 if updateKeyValue == keyValue {
-                    return linearForm(update.value, after: after)
+                    // `@` in the update value is the old
+                    // entry: substitute the entry expression
+                    // so `@ - 1` linearises as the entry
+                    // minus one.
+                    let oldEntry = Expr(
+                        .index(base: innerBase, key: key),
+                        line: update.value.line)
+                    return linearForm(
+                        substitutingAtSign(
+                            in: update.value, with: oldEntry),
+                        after: after)
                 }
             }
             return dictionaryEntryForm(
@@ -3064,6 +3259,16 @@ extension Prover {
                    entryKey == keyValue {
                     return linearForm(entry.value, after: after)
                 }
+            }
+            return nil
+        case .literal(.dictionary(let entries)):
+            for entry in entries where entry.key == keyValue {
+                if case .int(let amount) = entry.value {
+                    return (
+                        LinearForm(coefficients: [:], constant: amount),
+                        [:], [[]])
+                }
+                return nil
             }
             return nil
         default:
@@ -3647,6 +3852,10 @@ extension Prover {
                 if !result.contains(value) { result.append(value) }
             }
             return result
+        case .literal(.dictionary(let entries)):
+            // A literal dictionary value, as the initial
+            // predicate spells a record-valued variable.
+            return entries.map(\.key)
         default:
             return nil
         }

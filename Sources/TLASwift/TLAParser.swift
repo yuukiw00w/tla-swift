@@ -88,6 +88,11 @@ private struct TLALexer {
     var column = 1
     var atLineStart = true
     var hints: [(kind: String, name: String, argument: String?)] = []
+    /// `\* @variant EXPR` / `\* @via EXPR` proof annotations,
+    /// with the line each stands on, so the parser can attach
+    /// a contiguous block of them to the THEOREM or proof
+    /// step below it (ProofSyntax.swift).
+    var proofHints: [(line: Int, kind: String, text: String)] = []
 
     init(source: String) {
         characters = Array(source)
@@ -140,7 +145,7 @@ private struct TLALexer {
                     text.append(inner)
                     advance()
                 }
-                recordHint(comment: text)
+                recordHint(comment: text, line: tokenLine)
                 continue
             }
             if character == "(", peek(1) == "*" {
@@ -369,8 +374,26 @@ private struct TLALexer {
         return tokens
     }
 
-    mutating func recordHint(comment: String) {
-        let words = comment.dropFirst(2)
+    mutating func recordHint(comment: String, line: Int) {
+        let body = comment.dropFirst(2)
+            .drop(while: { $0 == " " || $0 == "\t" })
+        // Proof annotations for THEOREM temporal obligations:
+        // `\* @variant EXPR` and repeatable `\* @via EXPR`,
+        // the TLA+ spelling of the source frontend's tags.
+        for kind in ["@variant", "@via"] where body.hasPrefix(kind) {
+            let rest = body.dropFirst(kind.count)
+            guard rest.first == " " || rest.first == "\t" else {
+                continue
+            }
+            let text = rest
+                .drop(while: { $0 == " " || $0 == "\t" })
+            if !text.isEmpty {
+                proofHints.append((
+                    line: line, kind: kind, text: String(text)))
+            }
+            return
+        }
+        let words = body
             .split(whereSeparator: { $0 == " " || $0 == "\t" })
             .map(String.init)
         guard words.count >= 2,
@@ -397,6 +420,7 @@ let tlaKeywords: Set<String> = [
 struct TLAParser {
     let tokens: [TLAToken]
     let hints: [(kind: String, name: String, argument: String?)]
+    let proofHints: [(line: Int, kind: String, text: String)]
     var position = 0
     /// User-defined infix operators (`a \\oplus b == ...`), by
     /// symbol, as their definitions are parsed.
@@ -412,6 +436,39 @@ struct TLAParser {
         var lexer = TLALexer(source: source)
         tokens = try lexer.tokenize()
         hints = lexer.hints
+        proofHints = lexer.proofHints
+    }
+
+    /// The `@variant` / `@via` annotations in the contiguous
+    /// comment block directly above `line` (each on its own
+    /// line, no blank or code line between the block and the
+    /// declaration or step it annotates), in source order.
+    /// A second `@variant` in one block replaces the first,
+    /// as a repeated ranking tag would be ambiguous; `@via`
+    /// annotations accumulate in chain order.
+    func proofAnnotations(
+        aboveLine line: Int
+    ) -> (variant: String?, via: [String]) {
+        var block: [(line: Int, kind: String, text: String)] = []
+        var expected = line - 1
+        for hint in proofHints.reversed() {
+            if hint.line == expected {
+                block.append(hint)
+                expected -= 1
+            } else if hint.line < expected {
+                break
+            }
+        }
+        var variant: String?
+        var via: [String] = []
+        for hint in block.reversed() {
+            if hint.kind == "@variant" {
+                variant = hint.text
+            } else {
+                via.append(hint.text)
+            }
+        }
+        return (variant, via)
     }
 
     var current: TLAToken { tokens[min(position, tokens.count - 1)] }

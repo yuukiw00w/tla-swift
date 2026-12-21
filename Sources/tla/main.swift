@@ -11,7 +11,7 @@ let usage = """
 usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
        tla lint [-config FILE] <file.swift|file.tla>
        tla prove [-config FILE] [--invariant NAME] [--lemma NAME] [--variant EXPR]
-                 [--smt[=PATH]] [--smt-timeout SECONDS]
+                 [--via EXPR] [--smt[=PATH]] [--smt-timeout SECONDS]
                  <file.swift|file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
@@ -87,7 +87,12 @@ fairness tags, chained through intermediate predicates;
 tag) supplies the ranking tried before the automatic
 candidates, and --via EXPR (repeatable, or @via tags)
 names intermediate predicates for the chain, in order,
-tried before the automatic candidates. What the obligations cannot discharge is
+tried before the automatic candidates. Both flags also
+apply to THEOREM temporal obligations, overriding any
+\\* @variant / \\* @via annotations above the theorem or
+a proof step; a structured proof may instead stage
+through intermediate Spec => P ~> R steps closed by QED.
+What the obligations cannot discharge is
 unproven unless the finite checker refutes it or
 exhausts the graph.
 
@@ -328,6 +333,8 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                 let theorems = try proveTheoremsTLA(
                     source: proveSource, config: config,
                     modules: siblingFiles(beside: proveFilePath),
+                    variant: proveVariant,
+                    via: proveVia,
                     smt: proveSMT)
                 if !theorems.isEmpty {
                     var exitCode: Int32 = 0
