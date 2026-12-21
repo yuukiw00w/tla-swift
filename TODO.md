@@ -1746,3 +1746,22 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac unreachable
       at slice time; bundle-sync and run the full suite
       there when it returns)
+
+## Forty-eighth slice: user-supplied intermediates
+
+- [x] Intermediate predicates for leads-to proof chains,
+      tried as a named chain in order ahead of the
+      automatic candidates (Slice48Tests, 9 tests):
+      repeatable `/// @via EXPR` source tags, `via:` API
+      arguments (Swift or TLA+ expressions), repeatable
+      `tla prove --via EXPR`, DSL `via:` terms, and
+      repeatable macro `@Via("EXPR")`. The sequential
+      bank stages through `aliceBalance == 0`, which the
+      candidate set cannot spell; without it only
+      labelled finite exhaustion proves, and a wrong
+      intermediate (`bobBalance == 0`) stays unproven.
+      Dictionary-subscript enabledness is writable now
+      (total domain cannot trap). Examples/prove-via.swift
+- [ ] macOS verification of this slice (Mac unreachable
+      at slice time; bundle-sync and run the full suite
+      there when it returns)

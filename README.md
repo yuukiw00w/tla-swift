@@ -104,7 +104,7 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
 swift run tla lint [-config FILE] <file.swift|file.tla>
 swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
-                    [--variant EXPR] <file.swift|file.tla>
+                    [--variant EXPR] [--via EXPR] <file.swift|file.tla>
 swift run tla --help
 ```
 
@@ -270,10 +270,21 @@ input), `tla prove --variant EXPR`, a DSL
 supplied variant is type-checked as `Int` and tried ahead of
 the automatic candidates, which cannot spell a weighted sum
 of two variables; it is proof-only and changes neither the
-checker nor the generated TLA+. Intermediate predicates are
-still searched from a fixed candidate set -- there is no PTL
-calculus and no liveness proof script.
+checker nor the generated TLA+. Intermediate predicates can
+be supplied the same way: repeatable `/// @via aliceBalance
+== 0` tags beside a temporal tag (in chain order), the
+`via:` argument of the library entry points, repeatable
+`tla prove --via EXPR`, a DSL `Eventually(..., via: [...])`
+term list, or repeatable `@Via("aliceBalance == 0")` macros.
+A supplied intermediate is type-checked as a Bool state
+predicate; the named chain is tried first, in order, and
+the predicates then head the automatic candidate list, so a
+staging predicate the candidates cannot spell (over a
+dictionary subscript, say) can still carry the chain. A
+wrong intermediate proves nothing. There is no PTL calculus
+and no liveness proof script.
 `Examples/prove-temporal.swift`, `Examples/prove-variant.swift`,
+`Examples/prove-via.swift`,
 and `Examples/flap-strong-fair.swift` (SF1; the same model
 under weak fairness is refuted) are the shapes; the library
 entry points are `proveTemporal(source:moduleName:...)`,

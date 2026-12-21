@@ -2189,3 +2189,59 @@ Enabledness predicates also drop unchanged assignments'
 searched, not supplied; there is still no PTL calculus.
 Slice47Tests (11 tests) pin SF1 against WF, the THEOREM
 fairness split, and every variant spelling.
+
+## Forty-eighth slice: user-supplied intermediates
+
+The leads-to chain's intermediate predicates can be named
+where the automatic candidates (Bool operators and
+variable/literal comparisons, capped) cannot spell the
+staging predicate -- over a dictionary subscript, say.
+Spellings mirror `@variant`, all carrying proof-only
+`Expr`s into `AnalyzedTemporalProperty.viaPredicates` in
+chain order, ignored by the checker and code generation:
+
+- source: repeatable `/// @via aliceBalance == 0` beside a
+  temporal tag, in chain order; without one, or on an
+  action, it is a semantic error;
+- API: `proveTemporal(..., via: ["aliceBalance == 0"])`
+  (Swift expressions) and `proveTemporalTLA(..., via: ...)`
+  (TLA+ expressions), overriding a property's own `@via`
+  tags when non-empty;
+- CLI: repeatable `tla prove --via EXPR`;
+- DSL: `Eventually("drained", ..., via: [balances[.alice]
+  == 0])` and kin, plus `via:` terms on the DSL
+  `proveTemporal(_:moduleName:...)` entry point;
+- macros: repeatable `@Via("aliceBalance == 0")` beside
+  `@Eventually` and kin, string-spelled for the same reason
+  as `@Variant`.
+
+Every spelling is resolved and type-checked as a Bool
+state predicate (unknown names and non-Bool expressions
+are errors; a predicate with prime, temporal, or impure
+content is reported unproven, not dropped). The prover
+tries the named chain first, in the order given -- each
+leg by implication or one WF1/SF1/variant edge -- and
+only when a leg does not discharge does the candidate
+search run, with the named predicates (and each disjoined
+with the target) heading its nodes ahead of every
+automatic candidate; the search may then use a subset or
+a different order, with the method naming each user
+intermediate it actually visits. For `<>[]Q` the named
+predicates also head the preserved-predicate candidates.
+Naming a predicate proves nothing by itself: every leg
+still discharges its obligations, so a wrong intermediate
+(`bobBalance == 0` in the sequential bank, refilled by
+transfers) leaves the property unproven once the
+exhaustion fallback is off. The sequential bank pins
+necessity: Alice settles into Bob before Bob drains, the
+staging predicate is over a dictionary subscript, and
+without `@via` only the labelled finite exhaustion proves
+it (Examples/prove-via.swift). Making that dischargeable
+also taught `enabledExpression` that a subscript into a
+model dictionary at a key of its total domain (including
+through in-place updates from sequential subscript
+assignments) cannot trap, so `ENABLED <<settle>>` is
+writable. THEOREM temporal obligations take no supplied
+intermediates yet. Slice48Tests (9 tests) pin every
+spelling, the ordered chain, and the wrong-intermediate
+case.
