@@ -2875,17 +2875,28 @@ private struct LinearConstraint {
     mutating func normalize() {
         // One pass for the zero check and the coefficient
         // gcd; the common already-normalised constraint
-        // allocates nothing.
+        // allocates nothing. A gcd of 1 cannot divide, so
+        // the rest of the pass only looks for zeroes. An
+        // `Int.min` coefficient has no representable
+        // magnitude; it is left undivided (the magnitude
+        // cap decides generated constraints carrying one).
         var coefficientGCD = 0
         var hasZero = false
         for coefficient in coefficients.values {
             if coefficient == 0 {
                 hasZero = true
-            } else {
+            } else if coefficient == Int.min {
+                coefficientGCD = 1
+            } else if coefficientGCD != 1 {
                 coefficientGCD = gcd(
                     coefficientGCD, abs(coefficient))
             }
         }
+        normalize(gcd: coefficientGCD, hasZero: hasZero)
+    }
+
+    /// `normalize` with the scan already done.
+    mutating func normalize(gcd coefficientGCD: Int, hasZero: Bool) {
         if hasZero {
             coefficients = coefficients.filter { $0.value != 0 }
         }
@@ -2919,7 +2930,14 @@ private func floorDiv(_ numerator: Int, _ denominator: Int) -> Int {
 }
 
 private func ceilDiv(_ numerator: Int, _ denominator: Int) -> Int {
-    -floorDiv(-numerator, denominator)
+    // Directly, not by negating the numerator: an
+    // `Int.min` numerator has no negation.
+    let quotient = numerator / denominator
+    if numerator % denominator != 0,
+       (numerator < 0) == (denominator < 0) {
+        return quotient + 1
+    }
+    return quotient
 }
 
 private enum LinearSolution {
@@ -2930,110 +2948,354 @@ private enum LinearSolution {
     case undecided(String)
 }
 
+/// One term of an indexed linear constraint: a variable
+/// by its index in the solver's name table, not by name.
+/// Elimination over string-keyed coefficient dictionaries
+/// hashes every name on every round (occurrence counts,
+/// the partition lookup, each combined coefficient); the
+/// indexed form hashes each name once, on entry, and the
+/// rounds are array scans and merges.
+private struct IndexedTerm {
+    var variable: Int
+    var coefficient: Int
+}
+
+/// `sum(coeff * var) <= rhs` over indexed variables,
+/// terms sorted by variable, no zero coefficients.
+private struct IndexedConstraint {
+    var terms: [IndexedTerm]
+    var rhs: Int
+
+    /// Divides through by the gcd, as
+    /// `LinearConstraint.normalize` does: only when exact
+    /// for every term, rhs included.
+    mutating func normalize() {
+        var coefficientGCD = 0
+        var hasZero = false
+        for term in terms {
+            if term.coefficient == 0 {
+                hasZero = true
+            } else if term.coefficient == Int.min {
+                coefficientGCD = 1
+            } else if coefficientGCD != 1 {
+                coefficientGCD = gcd(
+                    coefficientGCD, abs(term.coefficient))
+            }
+        }
+        normalize(gcd: coefficientGCD, hasZero: hasZero)
+    }
+
+    mutating func normalize(gcd coefficientGCD: Int, hasZero: Bool) {
+        if hasZero {
+            terms = terms.filter { $0.coefficient != 0 }
+        }
+        if coefficientGCD > 1, rhs % coefficientGCD == 0 {
+            for index in terms.indices {
+                terms[index].coefficient /= coefficientGCD
+            }
+            rhs /= coefficientGCD
+        }
+    }
+
+    /// The coefficient of `variable`, or 0 when absent.
+    /// Terms are sorted, so the scan stops at the first
+    /// larger variable; term lists are short enough that
+    /// this beats binary search (measured).
+    func coefficient(of variable: Int) -> Int {
+        for term in terms {
+            if term.variable == variable {
+                return term.coefficient
+            }
+            if term.variable > variable { break }
+        }
+        return 0
+    }
+}
+
 /// Fourier-Motzkin elimination over the integers. Rational
 /// infeasibility is integer infeasibility, so `.infeasible`
 /// is a proof; a witness is extracted by back-substitution
 /// and still verified exactly by the caller.
+///
+/// The elimination order (sparsely-occurring variables
+/// first, ties to the earliest listed), the generated
+/// constraints and their order, both caps, and the
+/// back-substitution choices are the algorithm's
+/// observable behaviour; the indexed representation,
+/// incremental occurrence counts, the eliminated
+/// variable's coefficient carried from the partition
+/// instead of looked up per pair, stages holding only the
+/// constraints that mention their variable, and one scan
+/// of a combined constraint for the magnitude cap and the
+/// normalisation gcd leave all of them
+/// unchanged, so outcomes, reasons, and witnesses stand.
 private func solveLinear(
     _ constraints: [LinearConstraint], variables: [String]
 ) -> LinearSolution {
     let constraintCap = 4096
     let magnitudeCap = 1_000_000_000_000
-    var system = constraints
-    for index in system.indices { system[index].normalize() }
+    // The name table: listed variables first, in listed
+    // order (duplicates once), then any name a constraint
+    // mentions that was not listed. Unlisted names are
+    // never eliminated, as before; they only constrain
+    // the witness through the listed variables' bounds.
+    var names: [String] = []
+    names.reserveCapacity(variables.count)
+    var indexByName: [String: Int] = [:]
+    indexByName.reserveCapacity(variables.count)
+    var remaining: [Int] = []
+    remaining.reserveCapacity(variables.count)
+    for name in variables where indexByName[name] == nil {
+        indexByName[name] = names.count
+        remaining.append(names.count)
+        names.append(name)
+    }
+    // Occurrence counts are taken during conversion
+    // (zero coefficients, which normalisation drops, are
+    // not counted) and maintained across rounds below.
+    var occurrenceCounts = [Int](
+        repeating: 0, count: variables.count)
+    var system: [IndexedConstraint] = []
+    system.reserveCapacity(constraints.count)
+    for constraint in constraints {
+        var terms: [IndexedTerm] = []
+        terms.reserveCapacity(constraint.coefficients.count)
+        for (name, coefficient) in constraint.coefficients {
+            let variable: Int
+            if let existing = indexByName[name] {
+                variable = existing
+            } else {
+                variable = names.count
+                indexByName[name] = variable
+                names.append(name)
+                if variable >= occurrenceCounts.count {
+                    occurrenceCounts.append(0)
+                }
+            }
+            if coefficient != 0 {
+                occurrenceCounts[variable] += 1
+            }
+            terms.append(IndexedTerm(
+                variable: variable, coefficient: coefficient))
+        }
+        if terms.count == 2,
+           terms[0].variable > terms[1].variable {
+            terms.swapAt(0, 1)
+        } else if terms.count > 2 {
+            terms.sort { $0.variable < $1.variable }
+        }
+        var indexed = IndexedConstraint(
+            terms: terms, rhs: constraint.rhs)
+        indexed.normalize()
+        system.append(indexed)
+    }
     // A constant contradiction is infeasible however the
     // remaining variables eliminate; do not spend the
     // rounds on it.
     for constraint in system
-    where constraint.coefficients.isEmpty
-        && constraint.rhs < 0 {
+    where constraint.terms.isEmpty && constraint.rhs < 0 {
         return .infeasible
     }
-    // One stage per eliminated variable, for back-substitution:
-    // the system as it was before eliminating that variable.
-    var stages: [(variable: String, system: [LinearConstraint])] = []
+    // The occurrence counts are maintained across rounds:
+    // the constraints a round removes are subtracted and
+    // the ones it generates added, so the rest of the
+    // system is not recounted every round. The counts are
+    // the ones a fresh pass would take.
+    // One stage per eliminated variable, for
+    // back-substitution: the constraints that mention the
+    // variable, with its coefficient in each. The rest of
+    // the system at that round cannot bound the variable,
+    // so it is not retained or rescanned.
+    var stages: [(
+        variable: Int,
+        positive: [(constraint: IndexedConstraint, coefficient: Int)],
+        negative: [(constraint: IndexedConstraint, coefficient: Int)]
+    )] = []
+    stages.reserveCapacity(remaining.count)
     // Eliminate sparsely-occurring variables first.
-    // Occurrence counts are taken once per round:
-    // recounting inside the comparison made selection
-    // quadratic in the variables, each count a pass over
-    // the system with a dictionary lookup per constraint.
-    // Ties keep the earliest variable, as `min(by:)` did.
-    var remaining = variables
+    // Ties keep the earliest listed variable.
     while !remaining.isEmpty {
-        var occurrenceCounts: [String: Int] = [:]
-        for constraint in system {
-            for name in constraint.coefficients.keys {
-                occurrenceCounts[name, default: 0] += 1
-            }
-        }
+        var variablePosition = 0
         var variable = remaining[0]
-        var variableCount = occurrenceCounts[variable] ?? 0
-        for candidate in remaining.dropFirst() {
-            let count = occurrenceCounts[candidate] ?? 0
+        var variableCount = occurrenceCounts[variable]
+        for position in remaining.indices.dropFirst() {
+            let count = occurrenceCounts[remaining[position]]
             if count < variableCount {
-                variable = candidate
+                variablePosition = position
+                variable = remaining[position]
                 variableCount = count
             }
         }
-        remaining.removeAll { $0 == variable }
-        stages.append((variable, system))
-        var positive: [LinearConstraint] = []
-        var negative: [LinearConstraint] = []
-        var rest: [LinearConstraint] = []
+        remaining.remove(at: variablePosition)
+        // A variable no constraint mentions bounds nothing
+        // and eliminates nothing.
+        if variableCount == 0 {
+            stages.append((variable, [], []))
+            continue
+        }
+        var positive: [(
+            constraint: IndexedConstraint, coefficient: Int
+        )] = []
+        var negative: [(
+            constraint: IndexedConstraint, coefficient: Int
+        )] = []
+        var rest: [IndexedConstraint] = []
         for constraint in system {
-            let coefficient = constraint.coefficients[variable] ?? 0
+            let coefficient = constraint.coefficient(of: variable)
             if coefficient > 0 {
-                positive.append(constraint)
+                positive.append((constraint, coefficient))
             } else if coefficient < 0 {
-                negative.append(constraint)
+                negative.append((constraint, coefficient))
             } else {
                 rest.append(constraint)
             }
         }
+        stages.append((variable, positive, negative))
+        for entry in positive {
+            for term in entry.constraint.terms {
+                occurrenceCounts[term.variable] -= 1
+            }
+        }
+        for entry in negative {
+            for term in entry.constraint.terms {
+                occurrenceCounts[term.variable] -= 1
+            }
+        }
         var next = rest
+        next.reserveCapacity(max(
+            rest.count,
+            min(constraintCap + 1,
+                rest.count + positive.count * negative.count)))
         for pos in positive {
             for neg in negative {
                 // (-cNeg) * pos + cPos * neg eliminates the
-                // variable (both multipliers positive).
-                let posCoefficient = pos.coefficients[variable]!
-                let negCoefficient = neg.coefficients[variable]!
-                var combined = LinearConstraint(
-                    coefficients: [:], rhs: 0)
-                var overflowed = false
-                func accumulate(
-                    _ constraint: LinearConstraint, _ factor: Int
-                ) {
-                    let (rhs, rhsOverflow) = combined.rhs
-                        .addingReportingOverflow(
-                            factor * constraint.rhs)
-                    if rhsOverflow { overflowed = true }
-                    combined.rhs = rhs
-                    for (name, coefficient) in constraint.coefficients
-                    where name != variable {
-                        let (product, productOverflow) = coefficient
-                            .multipliedReportingOverflow(by: factor)
-                        let (sum, sumOverflow) = (combined
-                            .coefficients[name] ?? 0)
-                            .addingReportingOverflow(product)
-                        if productOverflow || sumOverflow {
-                            overflowed = true
-                        }
-                        combined.coefficients[name] = sum
-                    }
-                }
-                accumulate(pos, -negCoefficient)
-                accumulate(neg, posCoefficient)
-                if overflowed
-                    || abs(combined.rhs) > magnitudeCap
-                    || combined.coefficients.values.contains(
-                        where: { abs($0) > magnitudeCap }) {
+                // variable (both multipliers positive). An
+                // `Int.min` coefficient has no positive
+                // multiplier; it is past the magnitude cap
+                // in any case.
+                guard neg.coefficient != Int.min else {
                     return .undecided(
                         "linear elimination coefficients grew too large")
                 }
-                combined.normalize()
-                if combined.coefficients.isEmpty
-                    && combined.rhs < 0 {
+                let posFactor = -neg.coefficient
+                let negFactor = pos.coefficient
+                var overflowed = false
+                let (posRHS, posRHSOverflow) = pos.constraint.rhs
+                    .multipliedReportingOverflow(by: posFactor)
+                let (negRHS, negRHSOverflow) = neg.constraint.rhs
+                    .multipliedReportingOverflow(by: negFactor)
+                let (rhs, rhsOverflow) = posRHS
+                    .addingReportingOverflow(negRHS)
+                if posRHSOverflow || negRHSOverflow || rhsOverflow
+                    || rhs > magnitudeCap
+                    || rhs < -magnitudeCap {
+                    return .undecided(
+                        "linear elimination coefficients grew too large")
+                }
+                // Merge the two sorted term lists, scaling
+                // each side.
+                var terms: [IndexedTerm] = []
+                terms.reserveCapacity(
+                    pos.constraint.terms.count
+                        + neg.constraint.terms.count)
+                var posIndex = 0
+                var negIndex = 0
+                let posTerms = pos.constraint.terms
+                let negTerms = neg.constraint.terms
+                while posIndex < posTerms.count
+                    || negIndex < negTerms.count {
+                    if posIndex < posTerms.count
+                        && posTerms[posIndex].variable == variable {
+                        posIndex += 1
+                        continue
+                    }
+                    if negIndex < negTerms.count
+                        && negTerms[negIndex].variable == variable {
+                        negIndex += 1
+                        continue
+                    }
+                    if negIndex >= negTerms.count
+                        || (posIndex < posTerms.count
+                            && posTerms[posIndex].variable
+                                < negTerms[negIndex].variable) {
+                        let term = posTerms[posIndex]
+                        posIndex += 1
+                        let (product, productOverflow) = term
+                            .coefficient
+                            .multipliedReportingOverflow(
+                                by: posFactor)
+                        if productOverflow { overflowed = true }
+                        terms.append(IndexedTerm(
+                            variable: term.variable,
+                            coefficient: product))
+                    } else if posIndex >= posTerms.count
+                        || negTerms[negIndex].variable
+                            < posTerms[posIndex].variable {
+                        let term = negTerms[negIndex]
+                        negIndex += 1
+                        let (product, productOverflow) = term
+                            .coefficient
+                            .multipliedReportingOverflow(
+                                by: negFactor)
+                        if productOverflow { overflowed = true }
+                        terms.append(IndexedTerm(
+                            variable: term.variable,
+                            coefficient: product))
+                    } else {
+                        let posTerm = posTerms[posIndex]
+                        let negTerm = negTerms[negIndex]
+                        posIndex += 1
+                        negIndex += 1
+                        let (posProduct, posOverflow) = posTerm
+                            .coefficient
+                            .multipliedReportingOverflow(
+                                by: posFactor)
+                        let (negProduct, negOverflow) = negTerm
+                            .coefficient
+                            .multipliedReportingOverflow(
+                                by: negFactor)
+                        let (sum, sumOverflow) = posProduct
+                            .addingReportingOverflow(negProduct)
+                        if posOverflow || negOverflow || sumOverflow {
+                            overflowed = true
+                        }
+                        terms.append(IndexedTerm(
+                            variable: posTerm.variable,
+                            coefficient: sum))
+                    }
+                }
+                if overflowed {
+                    return .undecided(
+                        "linear elimination coefficients grew too large")
+                }
+                // One scan for the magnitude cap, the
+                // normalisation gcd, and zero coefficients.
+                var coefficientGCD = 0
+                var hasZero = false
+                for term in terms {
+                    if term.coefficient > magnitudeCap
+                        || term.coefficient < -magnitudeCap {
+                        return .undecided(
+                            "linear elimination coefficients "
+                                + "grew too large")
+                    }
+                    if term.coefficient == 0 {
+                        hasZero = true
+                    } else if coefficientGCD != 1 {
+                        coefficientGCD = gcd(
+                            coefficientGCD,
+                            abs(term.coefficient))
+                    }
+                }
+                var combined = IndexedConstraint(
+                    terms: terms, rhs: rhs)
+                combined.normalize(
+                    gcd: coefficientGCD, hasZero: hasZero)
+                if combined.terms.isEmpty && combined.rhs < 0 {
                     return .infeasible
+                }
+                for term in combined.terms {
+                    occurrenceCounts[term.variable] += 1
                 }
                 next.append(combined)
                 if next.count > constraintCap {
@@ -3050,27 +3312,52 @@ private func solveLinear(
     }
     // Back-substitute in reverse elimination order. At a
     // variable's stage, its constraints mention only it and
-    // variables eliminated later (already chosen).
-    var witness: [String: Int] = [:]
+    // variables eliminated later (already chosen). Values
+    // default to 0, for variables no constraint bounded
+    // and for unlisted names alike.
+    var values = [Int](repeating: 0, count: names.count)
     for stage in stages.reversed() {
         var lower: Int?
         var upper: Int?
-        for constraint in stage.system {
-            guard let coefficient = constraint
-                .coefficients[stage.variable]
-            else { continue }
-            var rest = constraint.rhs
-            for (name, other) in constraint.coefficients
-            where name != stage.variable {
-                rest -= other * (witness[name] ?? 0)
-            }
-            // coefficient * x <= rest
-            if coefficient > 0 {
-                let bound = floorDiv(rest, coefficient)
-                upper = upper.map { min($0, bound) } ?? bound
-            } else {
-                let bound = ceilDiv(rest, coefficient)
-                lower = lower.map { max($0, bound) } ?? bound
+        for entries in [stage.positive, stage.negative] {
+            for entry in entries {
+                var rest = entry.constraint.rhs
+                for term in entry.constraint.terms
+                where term.variable != stage.variable {
+                    let (product, productOverflow) = term
+                        .coefficient
+                        .multipliedReportingOverflow(
+                            by: values[term.variable])
+                    let (difference, differenceOverflow) = rest
+                        .subtractingReportingOverflow(product)
+                    guard !productOverflow, !differenceOverflow
+                    else {
+                        return .undecided(
+                            "the step constraints are rationally "
+                                + "feasible but no integer witness "
+                                + "was found")
+                    }
+                    rest = difference
+                }
+                // coefficient * x <= rest
+                if entry.coefficient > 0 {
+                    let bound = floorDiv(rest, entry.coefficient)
+                    upper = upper.map { min($0, bound) } ?? bound
+                } else {
+                    // The one unrepresentable bound: the
+                    // lower bound past `Int.max` leaves no
+                    // witness.
+                    guard !(rest == Int.min
+                        && entry.coefficient == -1)
+                    else {
+                        return .undecided(
+                            "the step constraints are rationally "
+                                + "feasible but no integer witness "
+                                + "was found")
+                    }
+                    let bound = ceilDiv(rest, entry.coefficient)
+                    lower = lower.map { max($0, bound) } ?? bound
+                }
             }
         }
         let value: Int
@@ -3088,7 +3375,12 @@ private func solveLinear(
         } else {
             value = 0
         }
-        witness[stage.variable] = value
+        values[stage.variable] = value
+    }
+    var witness: [String: Int] = [:]
+    witness.reserveCapacity(stages.count)
+    for stage in stages {
+        witness[names[stage.variable]] = values[stage.variable]
     }
     return .witness(witness)
 }
