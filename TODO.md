@@ -1893,3 +1893,37 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-third slice: dominated-node pruning in the chain search
+
+- [x] A frontier node B in the leads-to BFS is dominated
+      for a target node S by an earlier-expanded node A
+      when A implies B and B implies A or S, both
+      syntactically over boolean combinations of linear
+      comparisons (a disjunctive B splits into its
+      disjuncts, so the candidate-or-target nodes are
+      covered). The pending assumptions B /\ ~S and
+      A /\ ~S then agree under the invariant, as do the
+      preservation and variant non-increasing goals, so
+      B ~> S discharges exactly when A ~> S does, and A
+      was already tried first; pruning B's edge (goal
+      edge included) cannot change the outcome, the
+      chain found, or the closest reason. Pruning stands
+      down while a strong-fair instance can discharge by
+      SF1 (shape-sensitive premise search, preferred
+      reason) and when a model name contains "SF1". A
+      merely weaker node -- stronger A reached, but B
+      does not imply A or S -- is not dominated: its
+      preservation goal is weaker and it can be the
+      essential staging predicate, pinned by a test
+      whose proof chains through exactly such a node.
+      Outcomes, reasons, and method strings are
+      unchanged (Slice53Tests, 5 tests)
+- [x] VM full suite 698 tests pass, test run
+      71.8 s -> 59.7 s (wall 2m5.1s -> 1m29.0s including
+      the incremental build), the two-counter model
+      2.3 s -> 0.7 s through `tla prove`, corpus 900
+      batch 895/900 (99.4%) unchanged
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

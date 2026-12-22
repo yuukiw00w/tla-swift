@@ -2384,3 +2384,43 @@ reason, or method string changes: a refutation found
 before any undecided branch is still returned as one,
 and the full obligations behind `tla prove` and
 THEOREM/PROOF still refute exactly as before.
+
+## Fifty-third slice: dominated-node pruning in the chain search
+
+The leads-to chain search expands every frontier node
+against every unreached candidate, and many candidates
+are weaker forms of one already expanded: each candidate
+also appears disjoined with the target, and the literal
+comparisons form implication chains (`a = 3`, `a >= 3`,
+`a > 0`, `a >= 0`, ...). A frontier node B is dominated
+for a target node S by an earlier-expanded node A --
+an earlier BFS level, or earlier in the same frontier --
+when A implies B and B implies A or S. Both implications
+are syntactic (interval facts over boolean combinations
+of linear comparisons, a disjunctive B split into its
+disjuncts), the shapes the linear fragment would also
+decide. Under those two implications the edge
+obligations agree: the pending assumptions B /\ ~S and
+A /\ ~S coincide under the invariant, the preservation
+goals S \/ B and S \/ A coincide, and so do the variant
+non-increasing goals, while enabledness, boundedness,
+the fair step, and the decreasing step read only the
+pending assumptions and S. So B ~> S discharges exactly
+when A ~> S does, and A was already tried first,
+reaching S itself when it proved. Pruning B's edge,
+goal edge included, therefore cannot change the
+outcome, the chain found (a pruned edge would have
+failed, or its target was already reached through A),
+or the closest reason (a pruned failure is never the
+first recorded). Two stand-downs keep that argument
+tight: while a strong-fair instance can discharge an
+edge by SF1, whose premise search is shape-sensitive
+and whose reason is preferred over a generic one, and
+when a name in the model contains "SF1", which the
+reason preference reads as a substring. The converse
+pruning is deliberately not taken: a merely weaker node
+that a stronger reached node implies, without implying
+the stronger node or S back, has a weaker preservation
+goal and can be the essential staging predicate (the
+source `count = 5` cannot step to `count = 0`, but
+`count <= 5` variants down to it), so it still expands.
