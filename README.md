@@ -207,8 +207,13 @@ entries (`balances[.alice] + balances[.bob] == 6`,
 sizes (`queue.count + received.count <= 3`), plus Bool facts
 (a pinned flag, a pair equivalence, guarded bounds such as
 `!open || x <= 2`) and coefficient forms (`a == 2 * b`), each
-holding in every initial state — and tried the same way; a
-verified one is printed as a
+holding in every initial state — and tried the same way,
+singles and pairs first, then a counterexample-guided
+iteration for conjunctions of three or more (conjoin a
+lemma excluding the current counterexample, prove again,
+repeat, within a bounded budget;
+`Examples/prove-synthesized-cegis.swift` needs three); a
+verified conjunction is printed as a
 `Synthesized strengthening lemma: a + b == 6` line
 (`Examples/prove-synthesized.swift`) and returned in
 `ProofAttempt.synthesizedLemmas`, rendered in the model's

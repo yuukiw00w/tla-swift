@@ -2633,3 +2633,37 @@ and coefficient cases and the TLA+ rendering. VM full
 suite 727 tests pass (test run 80.9 s); corpus 900 batch
 895/900 (99.4%) unchanged. macOS verification stays
 pending (Mac permission not obtained).
+
+## Fifty-eighth slice: counterexample-guided lemma synthesis
+
+Singles and pairs of synthesised candidates cannot reach a
+model whose missing facts are three or more -- three synced
+counter pairs each need their own relation, and any two
+lemmas leave the third pair's counterexample standing. The
+search now iterates CEGIS-style when singles and pairs fail:
+conjoin a candidate that excludes the current
+counterexample, prove again in full (not proved-only, so a
+refutation yields the next counterexample), and let that
+counterexample drive the next candidate, backtracking over
+candidate choices when a branch dead-ends. A candidate that
+is not preserved, or too weak, is refuted by a step the next
+candidate must exclude, so the iteration also repairs a
+first guess instead of only accumulating independent facts.
+The search is bounded -- at most five lemmas in a
+conjunction, twelve candidate choices per counterexample,
+48 proof attempts in all -- conjunctions already tried are
+not retried under a different addition order, and an
+undecided child is a dead end, since it yields no
+counterexample to guide the search. The guarantee is
+unchanged: nothing is suggested until the conjoined proof
+succeeds, and a genuinely false invariant exhausts the
+budget and gets no suggestion.
+
+`Examples/prove-synthesized-cegis.swift` is the shape: three
+synced pairs synthesise `a == b, c == d, e == f` by
+iteration. Slice58Tests (3 tests, plus an example test) pin
+the three- and four-lemma conjunctions and the false
+invariant still getting nothing. VM full suite 731 tests
+pass (test run 59.6 s); corpus 900 batch 895/900 (99.4%)
+unchanged. macOS verification stays pending (Mac permission
+not obtained).

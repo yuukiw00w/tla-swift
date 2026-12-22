@@ -2113,3 +2113,33 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-eighth slice: counterexample-guided lemma synthesis
+
+- [x] When singles and pairs of synthesised candidates do
+      not prove, the search now iterates CEGIS-style:
+      conjoin a candidate excluding the current
+      counterexample, prove again in full, and let the new
+      counterexample drive the next candidate, backtracking
+      over candidate choices. Bounded at five lemmas per
+      conjunction, twelve candidate choices per
+      counterexample, and 48 proof attempts in all;
+      conjunctions already tried are not retried under a
+      different addition order, and an undecided child is a
+      dead end (no counterexample to guide the search). The
+      contract is unchanged: a conjunction is suggested
+      only when its proof actually succeeds
+- [x] `Examples/prove-synthesized-cegis.swift`: three synced
+      counter pairs, each needing its own relation, so no
+      single lemma or pair proves; the iteration synthesises
+      `a == b, c == d, e == f` (CLI exit 1 with the three
+      lemmas on the synthesized line). Slice58Tests (3 tests:
+      three lemmas, four lemmas, false invariant still gets
+      nothing) plus an example test; existing assertions
+      unchanged
+- [x] VM full suite 731 tests pass (727 + 4, test run
+      59.6 s); corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
