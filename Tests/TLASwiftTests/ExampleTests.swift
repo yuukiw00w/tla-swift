@@ -325,6 +325,25 @@ private func exampleSource(_ name: String) throws -> String {
         "balances[.alice] + balances[.bob] == 6"])
 }
 
+@Test func proveSynthesizedCegisExampleSynthesisesThreeLemmas() throws {
+    let source = try exampleSource("prove-synthesized-cegis.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveSynthesizedCegis")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas.isEmpty)
+    #expect(attempt.synthesizedLemmas == ["a == b", "c == d", "e == f"])
+    let strengthened = try prove(
+        source: source + """
+
+            func lemmas() -> Bool { a == b && c == d && e == f }
+            """,
+        moduleName: "ProveSynthesizedCegis")
+    #expect(strengthened.isProved)
+}
+
 @Test func proveStrengtheningExampleNeedsTheLemma() throws {
     let source = try exampleSource("prove-strengthening.swift")
     let checked = try check(

@@ -166,9 +166,11 @@ public func prove(
 /// with the hypothesis, then pairs when no single candidate
 /// proves. A suggestion is only reported when the conjoined
 /// proof actually succeeds, lemma included in the initial
-/// obligation. When no named lemma proves, linear predicates
+/// obligation. When no named lemma proves, predicates
 /// synthesised from the counterexample are tried the same
-/// way and reported in `synthesizedLemmas`.
+/// way -- singles, pairs, then a counterexample-guided
+/// iteration for conjunctions of three or more -- and
+/// reported in `synthesizedLemmas`.
 public func proveWithSuggestions(
     source: String,
     moduleName: String,
@@ -252,9 +254,10 @@ public func proveTLAWithSuggestions(
 /// strengthening conjunction that proves. Singles first,
 /// then pairs; the search is capped so a model with many
 /// computed properties stays responsive. When no named
-/// lemma proves, linear predicates synthesised from the
-/// counterexample are searched the same way (see
-/// `synthesizedLemmaCandidates`); `equalitySpelling` renders
+/// lemma proves, predicates synthesised from the
+/// counterexample are searched the same way, with a
+/// counterexample-guided iteration past pairs (see
+/// `synthesizedLemmas`); `equalitySpelling` renders
 /// them in the frontend's syntax (`==` for Swift, `=` for
 /// TLA+).
 func proveModelWithSuggestions(
@@ -989,9 +992,18 @@ private func boolLemmaCandidates(
 
 /// Searches synthesised candidates for a conjunction that
 /// proves: singles excluding the counterexample first, then
-/// pairs from a capped pool. Only a verified proof is
-/// reported; nothing is suggested on the strength of the
-/// generation heuristics alone.
+/// pairs from a capped pool, then a counterexample-guided
+/// iteration (CEGIS-style) for conjunctions of three or
+/// more: conjoin a candidate excluding the current
+/// counterexample, prove again, and let the new
+/// counterexample drive the next candidate, backtracking
+/// over candidate choices. The iteration is bounded -- at
+/// most five lemmas in a conjunction, at most twelve
+/// candidate choices tried per counterexample, at most 48
+/// proof attempts in all -- and a conjunction is reported
+/// only when its proof actually succeeds; nothing is
+/// suggested on the strength of the generation heuristics
+/// alone.
 private func synthesizedLemmas(
     model: AnalyzedModel,
     selected: [String]?,
@@ -1026,7 +1038,7 @@ private func synthesizedLemmas(
             guard pair.contains(where: \.excludesCounterexample)
             else { continue }
             attempts += 1
-            if attempts > 64 { return [] }
+            if attempts > 64 { break }
             if proves(pair) {
                 return pair.map {
                     $0.rendered(equalitySpelling: equalitySpelling)
@@ -1034,7 +1046,68 @@ private func synthesizedLemmas(
             }
         }
     }
-    return []
+    // Counterexample-guided iteration. The root is the
+    // original refutation, so no proof is spent re-deriving
+    // it; each child conjoins one candidate that excludes
+    // the counterexample its parent was refuted by, and is
+    // proved in full (not proved-only) so a refutation
+    // yields the next counterexample. A candidate that is
+    // not preserved, or too weak, is refuted by a step the
+    // next candidate must exclude; an undecided child is a
+    // dead end, since it yields no counterexample to guide
+    // the search. Conjunctions already tried are not
+    // retried under a different addition order.
+    var budget = 48
+    var visited: Set<[String]> = []
+    func iterate(
+        chosen: [LemmaCandidate],
+        counterexample: ProofCounterexample
+    ) -> [LemmaCandidate]? {
+        guard chosen.count < 5 else { return nil }
+        let chosenNames = Set(chosen.map(\.swiftRendered))
+        let options = synthesizedLemmaCandidates(
+            model: model, counterexample: counterexample
+        ).filter {
+            $0.excludesCounterexample
+                && !chosenNames.contains($0.swiftRendered)
+        }.prefix(12)
+        for option in options {
+            guard budget > 0 else { return nil }
+            let next = chosen + [option]
+            let key = next.map(\.swiftRendered).sorted()
+            guard visited.insert(key).inserted else { continue }
+            budget -= 1
+            let result = try? proveModel(
+                model, invariants: selected, lemmas: lemmas,
+                extraPredicates: next.map {
+                    (name: $0.rendered(
+                        equalitySpelling: equalitySpelling),
+                     expression: $0.expression)
+                },
+                smt: smt)
+            switch result {
+            case .proved:
+                return next
+            case .refuted(let nextCounterexample)
+                where nextCounterexample.obligation != .initial:
+                if let found = iterate(
+                    chosen: next,
+                    counterexample: nextCounterexample)
+                {
+                    return found
+                }
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+    guard let found = iterate(
+        chosen: [], counterexample: counterexample)
+    else { return [] }
+    return found.map {
+        $0.rendered(equalitySpelling: equalitySpelling)
+    }
 }
 
 
