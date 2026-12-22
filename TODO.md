@@ -2294,3 +2294,37 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Sixty-second slice: real TLC / SANY re-verification
+
+- [x] Re-ran `Conformance/verify_with_tlc.py` (official tla2tools
+      v1.8.0 + Temurin JRE 21, fetched to a temp dir, not
+      committed) over every example added since slice 27 —
+      temporal, variant/via, synthesized-lemma, element-sum, and
+      allSatisfy models included: **42/42 models agree** (35
+      generated Swift models SANY-parsed and TLC-checked with
+      verdict and, when exhausted, distinct-state count compared;
+      7 hand-written `Examples/*.tla` modules under their own or a
+      derived `.cfg`, THEOREM statements appended as PROPERTY
+      definitions so TLC checks them). Liveness differential
+      re-run: 46/46 comparisons agree (23 models x 2 modes)
+- [x] Harness fixes the re-run needed: unbounded prover examples
+      (`prove-all-satisfy`, `prove-element-sum`,
+      `prove-nonlinear`, `prove-theorem.tla`) previously sent TLC
+      into an unbounded search that never finished (and filled a
+      small tmpfs `/tmp` with state files); they now cross-check
+      depth-bounded (`-dfid 8`, no violation, no count compare,
+      labelled per line). DFID distinct count is the final total,
+      not the initial-states line. Theorem subjects are not
+      misclassified as invariants in a derived cfg. Harness logic
+      pinned by `Conformance/test_verify_with_tlc.py` (7 tests)
+- [x] Documented extension found: `Examples/prove-smt.tla` uses
+      `BY SMTT`, which SANY rejects as an unknown operator; the
+      harness accepts exactly that error for that module.
+      No generated-TLA+ defects found this time
+- [x] VM full suite 763 tests pass (unchanged count; harness
+      tests are Python), corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

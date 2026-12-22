@@ -1360,7 +1360,15 @@ derived from the generated module, and TLC's verdict (and distinct
 state count, when both exhaust) is compared with this checker.
 24/24 models agree, including the hand-written two-phase commit;
 the three benchmark specs' TLC distinct counts (44,044 / 282,251 /
-128,889) match this checker's exactly. Two findings were fixed:
+128,889) match this checker's exactly. Re-run in the sixty-second
+slice over every example added since (temporal, variant/via,
+synthesized lemmas, element-sum, allSatisfy): 42/42 models agree
+(35 generated + 7 hand-written, the latter with THEOREM statements
+checked by TLC as PROPERTY definitions), liveness still 46/46.
+Unbounded prover examples are cross-checked depth-bounded
+(`-dfid 8`) rather than exhausted, and `BY SMTT` in
+`Examples/prove-smt.tla` is a documented extension SANY rejects
+as an unknown operator. Two findings were fixed:
 a `@symmetric` enum's cases now print as model-value `CONSTANTS`
 (TLC rejects a `SYMMETRY` set over strings; dictionaries over a
 symmetric enum print in CASE-function form, and a case name

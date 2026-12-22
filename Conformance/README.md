@@ -821,18 +821,42 @@ model-value constants assigned to themselves, `CHECK_DEADLOCK
 FALSE` matching this checker's default), parses it with SANY, and
 model-checks it with TLC. Verdicts must agree; distinct-state
 counts must agree whenever both checkers exhaust the space. The
-hand-written `Examples/TwoPhaseCommit.tla` is checked the same way
-under its own `.cfg`; `VERIFY_BENCHMARKS=1` adds the three
-benchmark specs above (point `TLA_BIN` at a release build — the
-two large specs take minutes in a debug build).
+hand-written modules in `Examples/` are checked the same way under
+their own `.cfg` when one exists, else a derived one, with a
+`THEOREM ... == Spec => <temporal formula>` appended to the copy
+as a `PROPERTY` definition so TLC checks the theorem statement
+itself; `VERIFY_BENCHMARKS=1` adds the three benchmark specs above
+(point `TLA_BIN` at a release build — the two large specs take
+minutes in a debug build).
 
-Result (tla2tools v1.8.0, Temurin JRE 21): 24/24 models agree.
-TLC on the benchmark specs reports 44,044 / 282,251 / 128,889
-distinct states, exactly this checker's counts. The run found two
-defects, both fixed: `@symmetric` cases printed as strings, which
-TLC rejects in a `SYMMETRY` set (they are model-value constants
-now), and `Examples/TwoPhaseCommit.cfg` missing
-`CHECK_DEADLOCK FALSE`.
+Result (tla2tools v1.8.0, Temurin JRE 21): 24/24 models agreed in
+the twenty-seventh slice. TLC on the benchmark specs reports
+44,044 / 282,251 / 128,889 distinct states, exactly this checker's
+counts. The run found two defects, both fixed: `@symmetric` cases
+printed as strings, which TLC rejects in a `SYMMETRY` set (they
+are model-value constants now), and `Examples/TwoPhaseCommit.cfg`
+missing `CHECK_DEADLOCK FALSE`.
+
+Re-run in the sixty-second slice (2026-12-23, same tla2tools
+v1.8.0 / Temurin JRE 21) over every example added since — the
+temporal, variant/via, synthesized-lemma, element-sum, and
+allSatisfy models included: **42/42 models agree** (35 generated
+Swift models + 7 hand-written `.tla` modules), and the liveness
+differential below still agrees 46/46. Three models are unbounded
+(`prove-all-satisfy`, `prove-element-sum`, `prove-nonlinear`, plus
+the hand-written `prove-theorem.tla`): our checker cuts off at its
+state bound, so TLC cross-checks them depth-bounded (`-dfid 8`, no
+violation; 26,210 / 15,777 / 8 / 8 distinct states) with no count
+comparison, and the harness says so per line. Before this slice
+the harness ran TLC unbounded on those models and never finished.
+One documented extension surfaced: `Examples/prove-smt.tla` uses
+`BY SMTT`, this tool's SMT-backend proof step, which SANY rejects
+as an unknown operator; the harness accepts exactly that error
+and nothing else for that module. TLC writes state files under
+the system temp directory — on a VM with a small tmpfs `/tmp`,
+point `TMPDIR` and `-Djava.io.tmpdir` (via `JAVA_TOOL_OPTIONS`)
+at disk-backed storage first. Harness logic is pinned by
+`Conformance/test_verify_with_tlc.py` (7 tests).
 
 `verify_liveness_with_tlc.py` differential-tests liveness verdicts
 specifically, comparing the verdict category (ok / invariant /
