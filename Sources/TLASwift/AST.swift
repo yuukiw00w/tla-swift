@@ -278,6 +278,14 @@ struct Expr: Equatable, Hashable, Sendable {
         /// the mutating `append` / `insert` / `remove` / `removeFirst`
         /// as a statement (lowered by analysis, never evaluated).
         indirect case call(base: Expr, method: String, arguments: [Expr])
+        /// `queue.allSatisfy { $0 >= 0 }`: every element of an
+        /// integer array or set (or every value of an integer
+        /// dictionary, through `.values`) satisfies a linear
+        /// comparison bound. The predicate reads the element
+        /// as the identifier `$0` (a named closure parameter
+        /// is normalised to it by the parser); analysis
+        /// restricts the predicate to that bound shape.
+        indirect case allSatisfy(base: Expr, predicate: Expr)
         /// `Append(queue, item)`, built by analysis from `append`.
         indirect case append(base: Expr, element: Expr)
         /// `Tail(queue)`, built by analysis from `removeFirst()`.

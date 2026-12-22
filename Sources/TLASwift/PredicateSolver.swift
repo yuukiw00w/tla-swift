@@ -1456,6 +1456,15 @@ struct PredicateSolver {
                     parameters: parameters,
                     body: rewrite(body, bound.union(parameters))
                 ), line: expr.line)
+            case .allSatisfy(let base, let predicate):
+                // The element `$0` is bound by the closure;
+                // the bound expression beside it is read in
+                // the enclosing scope.
+                return Expr(.allSatisfy(
+                    base: rewrite(base, bound),
+                    predicate: rewrite(
+                        predicate, bound.union(["$0"]))
+                ), line: expr.line)
             case .actionBox(let body, let subscriptExpression, let isAlways):
                 return Expr(.actionBox(
                     body: rewrite(body, bound),
@@ -1531,6 +1540,11 @@ struct PredicateSolver {
             return Expr(.call(
                 base: transform(base), method: method,
                 arguments: arguments.map(transform)
+            ), line: line)
+        case .allSatisfy(let base, let predicate):
+            return Expr(.allSatisfy(
+                base: transform(base),
+                predicate: transform(predicate)
             ), line: line)
         case .append(let base, let element):
             return Expr(
@@ -1640,6 +1654,8 @@ struct PredicateSolver {
             return [base]
         case .call(let base, _, let arguments):
             return [base] + arguments
+        case .allSatisfy(let base, let predicate):
+            return [base, predicate]
         case .conditional(let condition, let thenExpr, let elseExpr):
             return [condition, thenExpr, elseExpr]
         case .functionCall(_, let arguments):

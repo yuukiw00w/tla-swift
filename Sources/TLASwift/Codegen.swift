@@ -440,6 +440,70 @@ private func print(
         default:
             return baseText
         }
+    case .allSatisfy(let base, let predicate):
+        // An all-elements bound is a bounded universal:
+        // over a sequence's indices, a set's elements, or
+        // a dictionary's keys through `.values`. The
+        // binder is fresh against every name the base and
+        // predicate read, so it cannot capture the bound
+        // expression beside the element.
+        let taken = freeIdentifiers(base)
+            .union(freeIdentifiers(predicate))
+            .union(types.keys)
+        func freshBinder(_ stem: String) -> String {
+            var candidate = stem
+            var suffix = 1
+            while taken.contains(candidate) {
+                suffix += 1
+                candidate = "\(stem)\(suffix)"
+            }
+            return candidate
+        }
+        let domain: String
+        let element: Expr
+        if case .member(let inner, "values") = base.kind {
+            let binder = freshBinder("key")
+            let innerText = print(
+                inner, types: types, parentPrecedence: 8,
+                isRightChild: false, symmetric: symmetric)
+            domain = "\(binder) \\in DOMAIN \(innerText)"
+            element = Expr(
+                .tlaIndex(
+                    base: inner,
+                    key: Expr(
+                        .identifier(binder),
+                        line: expression.line)),
+                line: expression.line)
+        } else if case .set = inferredType(
+            of: base, types: types) {
+            let binder = freshBinder("element")
+            let baseText = print(
+                base, types: types, parentPrecedence: 8,
+                isRightChild: false, symmetric: symmetric)
+            domain = "\(binder) \\in \(baseText)"
+            element = Expr(
+                .identifier(binder), line: expression.line)
+        } else {
+            let binder = freshBinder("index")
+            let baseText = print(
+                base, types: types, parentPrecedence: 8,
+                isRightChild: false, symmetric: symmetric)
+            domain = "\(binder) \\in DOMAIN \(baseText)"
+            element = Expr(
+                .tlaIndex(
+                    base: base,
+                    key: Expr(
+                        .identifier(binder),
+                        line: expression.line)),
+                line: expression.line)
+        }
+        let body = substituting(
+            predicate, assignments: [("$0", element)])
+        let text = "\\A \(domain) : "
+            + print(
+                body, types: types, parentPrecedence: 0,
+                isRightChild: false, symmetric: symmetric)
+        return parentPrecedence > 0 ? "(\(text))" : text
     case .call(let base, let method, let arguments):
         // Only contains and reduce reach code generation;
         // mutating calls were lowered to assignments during
@@ -928,6 +992,9 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
                 || expressionUsesNull(value)
         case .call(let base, _, let arguments):
             return expressionUsesNull(base) || arguments.contains(where: expressionUsesNull)
+        case .allSatisfy(let base, let predicate):
+            return expressionUsesNull(base)
+                || expressionUsesNull(predicate)
         case .conditional(let condition, let thenExpr, let elseExpr):
             return expressionUsesNull(condition) || expressionUsesNull(thenExpr)
                 || expressionUsesNull(elseExpr)
@@ -1061,6 +1128,10 @@ private func primed(
         case .call(let base, let method, let arguments):
             return Expr(.call(
                 base: rewrite(base), method: method, arguments: arguments.map(rewrite)
+            ), line: inner.line)
+        case .allSatisfy(let base, let predicate):
+            return Expr(.allSatisfy(
+                base: rewrite(base), predicate: rewrite(predicate)
             ), line: inner.line)
         case .append(let base, let element):
             return Expr(.append(base: rewrite(base), element: rewrite(element)), line: inner.line)

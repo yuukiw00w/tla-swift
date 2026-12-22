@@ -1207,7 +1207,11 @@ struct Parser {
                     memberName = nil
                 }
                 let isValueMember = memberName.map {
-                    ["count", "isEmpty", "first", "values"].contains($0)
+                    // `allSatisfy` takes a trailing closure, so
+                    // no '(' follows it to mark it a value
+                    // member the way `contains(` does.
+                    ["count", "isEmpty", "first", "values",
+                     "allSatisfy"].contains($0)
                 } ?? false
                 if !isValueMember, !isSymbol("(", at: 2) {
                     index += 1
@@ -1276,7 +1280,33 @@ struct Parser {
                 let line = current.line
                 index += 1
                 let (member, _) = try expectIdentifier(what: "a member name after '.'")
-                if isSymbol("(") {
+                if member == "allSatisfy" {
+                    // `queue.allSatisfy { $0 >= 0 }`, also
+                    // parenthesised and with a named closure
+                    // parameter; the predicate is stored
+                    // reading the element as `$0`.
+                    if isSymbol("(") {
+                        index += 1
+                        let predicate = try parseAllSatisfyClosure()
+                        try expectSymbol(")")
+                        result = Expr(
+                            .allSatisfy(
+                                base: result, predicate: predicate),
+                            line: line)
+                    } else if isSymbol("{") {
+                        let predicate = try parseAllSatisfyClosure()
+                        result = Expr(
+                            .allSatisfy(
+                                base: result, predicate: predicate),
+                            line: line)
+                    } else {
+                        throw TLAError.parse(
+                            line: current.line,
+                            message: "'allSatisfy' takes a closure, "
+                                + "as in 'queue.allSatisfy "
+                                + "{ $0 >= 0 }'")
+                    }
+                } else if isSymbol("(") {
                     index += 1
                     var arguments: [Expr] = []
                     if member == "reduce" {
@@ -1324,6 +1354,33 @@ struct Parser {
                 return result
             }
         }
+    }
+
+    /// `{ $0 >= 0 }` / `{ amount in amount >= 0 }` after
+    /// `allSatisfy`: one expression, with a named parameter
+    /// normalised to `$0` so every later stage reads the
+    /// element under one name. A nested closure's parameter
+    /// is already `$0` by the time this runs, so renaming
+    /// the outer name cannot capture it.
+    private mutating func parseAllSatisfyClosure() throws(TLAError) -> Expr {
+        try expectSymbol("{")
+        var parameter: String?
+        if case .identifier(let candidate) = current.kind,
+           candidate != "$0",
+           case .identifier("in") = peek(1).kind {
+            parameter = candidate
+            index += 2
+        }
+        let predicate = try parseExpression()
+        try expectSymbol("}")
+        guard let parameter else { return predicate }
+        return substituting(
+            predicate, replacementFreeNames: [],
+            replace: { name in
+                name == parameter
+                    ? Expr(.identifier("$0"), line: predicate.line)
+                    : nil
+            }) ?? predicate
     }
 
     /// `[.alice: 2, .bob: 2]` / `[:]` (dictionary) or `[1, 2]` / `[]`

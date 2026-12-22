@@ -505,6 +505,8 @@ func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
             return reads(base)
         case .call(let base, _, let arguments):
             return reads(base) || arguments.contains(where: reads)
+        case .allSatisfy(let base, let predicate):
+            return reads(base) || reads(predicate)
         case .append(let base, let element),
              .setInsert(let base, let element),
              .setRemove(let base, let element):

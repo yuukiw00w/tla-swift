@@ -270,6 +270,8 @@ func isPredicateShapedExpression(_ expression: Expr) -> Bool {
         return name == "isEmpty"
     case .call(_, let method, _):
         return method == "contains"
+    case .allSatisfy:
+        return true
     default:
         return false
     }
@@ -450,6 +452,19 @@ func normalizingRecordSelections(
         kind = .call(
             base: child(base), method: method,
             arguments: arguments.map(child))
+    case .allSatisfy(let base, let predicate):
+        // A `.values` base is the dictionary-values
+        // reading, not a record selection.
+        let rewrittenBase: Expr
+        if case .member(let inner, "values") = base.kind {
+            rewrittenBase = Expr(
+                .member(base: child(inner), name: "values"),
+                line: base.line)
+        } else {
+            rewrittenBase = child(base)
+        }
+        kind = .allSatisfy(
+            base: rewrittenBase, predicate: child(predicate))
     case .append(let base, let element):
         kind = .append(base: child(base), element: child(element))
     case .tail(let base):

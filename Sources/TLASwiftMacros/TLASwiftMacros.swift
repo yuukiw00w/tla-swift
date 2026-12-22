@@ -1181,14 +1181,75 @@ func translateCall(
         }
         return "\(name)(\(arguments.joined(separator: ", ")))"
     }
-    guard call.trailingClosure == nil,
-          let member = call.calledExpression.as(MemberAccessExprSyntax.self),
+    guard let member = call.calledExpression
+            .as(MemberAccessExprSyntax.self),
           let base = member.base
     else {
         throw unsupported(call, "this call")
     }
     let method = member.declName.baseName.text
-    guard method == "contains", call.arguments.count == 1,
+    // A `.values` base is the dictionary-values reading:
+    // `balances.values.reduce(0, +)` and
+    // `balances.values.allSatisfy { $0 >= 0 }` translate
+    // to the DSL's `valuesSum` / `allValuesSatisfy`.
+    let valuesBase: ExprSyntax?
+    if let baseMember = base.as(MemberAccessExprSyntax.self),
+       baseMember.declName.baseName.text == "values" {
+        valuesBase = baseMember.base
+    } else {
+        valuesBase = nil
+    }
+    if method == "reduce" {
+        guard call.trailingClosure == nil,
+              call.arguments.count == 2
+        else {
+            throw unsupported(
+                call, "only 'reduce(0, +)' (the element sum)")
+        }
+        let arguments = Array(call.arguments)
+        guard arguments[0].label == nil,
+              arguments[0].expression.trimmedDescription == "0",
+              arguments[1].label == nil,
+              arguments[1].expression.trimmedDescription == "+"
+        else {
+            throw unsupported(
+                call, "only 'reduce(0, +)' (the element sum)")
+        }
+        if let valuesBase {
+            return "\(try translateExpr(valuesBase, context: context))"
+                + ".valuesSum"
+        }
+        return "\(try translateExpr(base, context: context)).sum"
+    }
+    if method == "allSatisfy" {
+        let closure: ClosureExprSyntax
+        if let trailing = call.trailingClosure,
+           call.arguments.isEmpty {
+            closure = trailing
+        } else if call.trailingClosure == nil,
+                  call.arguments.count == 1,
+                  let argument = call.arguments.first,
+                  argument.label == nil,
+                  let parenthesised = argument.expression
+                      .as(ClosureExprSyntax.self) {
+            closure = parenthesised
+        } else {
+            throw unsupported(
+                call,
+                "'allSatisfy' with a single closure, as in "
+                    + "'queue.allSatisfy { $0 >= 0 }'")
+        }
+        let body = try translateAllSatisfyClosure(
+            closure, context: context)
+        if let valuesBase {
+            return "\(try translateExpr(valuesBase, context: context))"
+                + ".allValuesSatisfy { \(body) }"
+        }
+        return "\(try translateExpr(base, context: context))"
+            + ".allSatisfy { \(body) }"
+    }
+    guard call.trailingClosure == nil,
+          method == "contains", call.arguments.count == 1,
           let argument = call.arguments.first, argument.label == nil
     else {
         throw unsupported(call, "the method '\(method)' here")
@@ -1196,6 +1257,63 @@ func translateCall(
     let baseTerm = try translateExpr(base, context: context)
     let element = try translateExpr(argument.expression, context: context)
     return "\(baseTerm).contains(\(element))"
+}
+
+/// An `allSatisfy` closure as DSL closure code: one
+/// expression reading the element as `$0` or a named
+/// parameter, translated with the element bound to a
+/// fresh local so the generated DSL closure parameter
+/// cannot capture a model name.
+func translateAllSatisfyClosure(
+    _ closure: ClosureExprSyntax, context: ExprContext
+) throws -> String {
+    var parameter = "$0"
+    if let signature = closure.signature,
+       let clause = signature.parameterClause {
+        switch clause {
+        case .simpleInput(let parameters):
+            guard parameters.count == 1,
+                  let only = parameters.first
+            else {
+                throw unsupported(
+                    closure,
+                    "an 'allSatisfy' closure with one parameter")
+            }
+            parameter = only.name.text
+        case .parameterClause(let parameters):
+            guard parameters.parameters.count == 1,
+                  let only = parameters.parameters.first
+            else {
+                throw unsupported(
+                    closure,
+                    "an 'allSatisfy' closure with one parameter")
+            }
+            parameter = (only.secondName ?? only.firstName).text
+        }
+    }
+    guard closure.statements.count == 1,
+          let statement = closure.statements.first,
+          case .expr(let body) = statement.item
+    else {
+        throw unsupported(
+            closure,
+            "an 'allSatisfy' closure with one expression, "
+                + "as in '{ $0 >= 0 }'")
+    }
+    let taken = context.variables.union(context.constants)
+        .union(context.derived).union(context.parameters)
+        .union(context.locals)
+    var element = "__element"
+    var suffix = 1
+    while taken.contains(element) {
+        suffix += 1
+        element = "__element\(suffix)"
+    }
+    var inner = context
+    inner.locals.insert(element)
+    inner.substitutions[parameter] = element
+    let translated = try translateExpr(body, context: inner)
+    return "\(element) in \(translated)"
 }
 
 /// Folds an unfolded operator sequence by precedence, parenthesising

@@ -392,6 +392,9 @@ private func collectReads(
         }
     case .member(let base, _):
         collectReads(base, into: &reads, calls: &calls)
+    case .allSatisfy(let base, let predicate):
+        collectReads(base, into: &reads, calls: &calls)
+        collectReads(predicate, into: &reads, calls: &calls)
     case .call(let base, _, let arguments):
         collectReads(base, into: &reads, calls: &calls)
         for argument in arguments {
@@ -516,6 +519,9 @@ private func collectPrimed(
         for element in elements { collectPrimed(element, into: &assigned) }
     case .member(let base, _), .subexpression(let base, _):
         collectPrimed(base, into: &assigned)
+    case .allSatisfy(let base, let predicate):
+        collectPrimed(base, into: &assigned)
+        collectPrimed(predicate, into: &assigned)
     case .call(let base, _, let arguments):
         collectPrimed(base, into: &assigned)
         for argument in arguments { collectPrimed(argument, into: &assigned) }

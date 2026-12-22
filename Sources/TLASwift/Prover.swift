@@ -366,6 +366,18 @@ private struct LemmaAggregate {
     let quantifiedRendering: Bool
 }
 
+/// An integer array or set variable, for all-elements
+/// bound candidates (`queue.allSatisfy { $0 >= 0 }`):
+/// the elements of every initial state and of the
+/// counterexample before-state. Typed integer
+/// collections only, like the element-sum atom.
+private struct LemmaCollection {
+    let name: String
+    let isSet: Bool
+    let initialElements: [[Int]]
+    let beforeElements: [Int]
+}
+
 /// A candidate lemma: a predicate expression plus its
 /// rendering in each frontend's syntax. Whether it is
 /// preserved and strong enough is decided by running the
@@ -433,13 +445,14 @@ private func lemmaAtoms(
     counterexample: ProofCounterexample
 ) -> (
     atoms: [LemmaAtom], bools: [LemmaBoolVariable],
-    aggregates: [LemmaAggregate]
+    aggregates: [LemmaAggregate],
+    collections: [LemmaCollection]
 ) {
     guard !model.initialStates.isEmpty,
           model.initialStates.allSatisfy({
               $0.count == model.variables.count
           })
-    else { return ([], [], []) }
+    else { return ([], [], [], []) }
     let beforeByName = Dictionary(
         counterexample.before.map { ($0.name, $0.value) },
         uniquingKeysWith: { first, _ in first })
@@ -467,6 +480,7 @@ private func lemmaAtoms(
     var atoms: [LemmaAtom] = []
     var bools: [LemmaBoolVariable] = []
     var aggregates: [LemmaAggregate] = []
+    var collections: [LemmaCollection] = []
     for (index, variable) in model.variables.enumerated() {
         let name = variable.name
         guard let before = beforeByName[name] else { continue }
@@ -629,6 +643,32 @@ private func lemmaAtoms(
                     }
                     return checkedSum(terms)
                 }
+                func elements(of value: Value) -> [Int]? {
+                    let values: [Value]
+                    switch value {
+                    case .array(let elements),
+                         .set(let elements):
+                        values = elements
+                    default:
+                        return nil
+                    }
+                    var result: [Int] = []
+                    for element in values {
+                        guard case .int(let amount) = element
+                        else { return nil }
+                        result.append(amount)
+                    }
+                    return result
+                }
+                let initialElements = initials.map(elements)
+                if initialElements.allSatisfy({ $0 != nil }),
+                   let beforeElements = elements(of: before) {
+                    collections.append(LemmaCollection(
+                        name: name, isSet: first.1,
+                        initialElements: initialElements
+                            .map { $0! },
+                        beforeElements: beforeElements))
+                }
                 let initialSums = initials.map(elementSum)
                 if initialSums.allSatisfy({ $0 != nil }),
                    let beforeSum = elementSum(before) {
@@ -667,7 +707,8 @@ private func lemmaAtoms(
     }
     return (
         Array(atoms.prefix(10)), Array(bools.prefix(6)),
-        Array(aggregates.prefix(4)))
+        Array(aggregates.prefix(4)),
+        Array(collections.prefix(4)))
 }
 
 /// Quantified candidates over a dictionary's entries: the
@@ -682,7 +723,8 @@ private func lemmaAtoms(
 /// total. Array and set element sums are ordinary atoms
 /// (see `lemmaAtoms`), decided by the element-sum proof
 /// variables; all-elements bounds over a varying domain
-/// are not generated.
+/// are generated separately, as real `allSatisfy`
+/// predicates.
 private func aggregateLemmaCandidates(
     aggregates: [LemmaAggregate]
 ) -> [LemmaCandidate] {
@@ -909,6 +951,132 @@ private func aggregateLemmaCandidates(
     return candidates
 }
 
+/// All-elements bound candidates over an integer array
+/// or set (`queue.allSatisfy { $0 >= 0 }`), mirroring
+/// the dictionary all-entries shapes: the sign facts
+/// first, then bounds at the initial extreme, a few
+/// steps toward the counterexample extreme, and the
+/// weakest bound that still excludes it. The candidate
+/// expression is the `allSatisfy` predicate itself, so
+/// the proof decides it through the generic-element
+/// fragment; whether it is preserved is decided by
+/// running the proof, never assumed.
+private func allSatisfyLemmaCandidates(
+    collections: [LemmaCollection]
+) -> [LemmaCandidate] {
+    var candidates: [LemmaCandidate] = []
+    var seen: Set<String> = []
+    for collection in collections {
+        let initialValues = collection.initialElements
+            .flatMap { $0 }
+        func add(
+            _ comparison: BinaryOperator, _ bound: Int
+        ) {
+            let op = comparison == .greaterOrEqual
+                ? ">=" : "<="
+            let swift = "\(collection.name).allSatisfy"
+                + " { $0 \(op) \(bound) }"
+            let tla = collection.isSet
+                ? "\\A element \\in \(collection.name):"
+                    + " element \(op) \(bound)"
+                : "\\A index \\in DOMAIN \(collection.name):"
+                    + " \(collection.name)[index]"
+                    + " \(op) \(bound)"
+            guard collection.initialElements.allSatisfy({
+                      $0.allSatisfy {
+                          comparisonHolds(
+                              comparison, $0, bound)
+                      }
+                  }),
+                  seen.insert(swift).inserted
+            else { return }
+            candidates.append(LemmaCandidate(
+                expression: Expr(
+                    .allSatisfy(
+                        base: Expr(
+                            .identifier(collection.name),
+                            line: 0),
+                        predicate: Expr(
+                            .binary(
+                                comparison,
+                                Expr(
+                                    .identifier("$0"),
+                                    line: 0),
+                                Expr(
+                                    .literal(.int(bound)),
+                                    line: 0)),
+                            line: 0)),
+                    line: 0),
+                swiftRendered: swift,
+                tlaRendered: tla,
+                excludesCounterexample:
+                    !collection.beforeElements.allSatisfy {
+                        comparisonHolds(comparison, $0, bound)
+                    },
+                widensSearchBudget: true))
+        }
+        // The sign facts hold vacuously over an empty
+        // initial collection, which is the usual queue:
+        // `queue.allSatisfy { $0 >= 0 }` is exactly the
+        // fact a consume step needs.
+        if initialValues.allSatisfy({ $0 >= 0 }) {
+            add(.greaterOrEqual, 0)
+        }
+        if initialValues.allSatisfy({ $0 <= 0 }) {
+            add(.lessOrEqual, 0)
+        }
+        if let beforeMax = collection.beforeElements.max(),
+           beforeMax > (initialValues.max() ?? Int.min) {
+            var bounds: [Int] = []
+            if let initialMax = initialValues.max() {
+                let stepped = [1, 2].compactMap {
+                    offset -> Int? in
+                    let (bound, overflow) = initialMax
+                        .addingReportingOverflow(offset)
+                    return overflow ? nil : bound
+                }
+                for bound in [initialMax] + stepped
+                where bound < beforeMax
+                    && !bounds.contains(bound) {
+                    bounds.append(bound)
+                }
+            }
+            if beforeMax != Int.min,
+               !bounds.contains(beforeMax - 1) {
+                bounds.append(beforeMax - 1)
+            }
+            for bound in bounds.sorted() {
+                add(.lessOrEqual, bound)
+            }
+        }
+        if let beforeMin = collection.beforeElements.min(),
+           beforeMin < (initialValues.min() ?? Int.max) {
+            var bounds: [Int] = []
+            if let initialMin = initialValues.min() {
+                let stepped = [1, 2].compactMap {
+                    offset -> Int? in
+                    let (bound, overflow) = initialMin
+                        .subtractingReportingOverflow(offset)
+                    return overflow ? nil : bound
+                }
+                for bound in [initialMin] + stepped
+                where bound > beforeMin
+                    && !bounds.contains(bound) {
+                    bounds.append(bound)
+                }
+            }
+            if beforeMin != Int.max,
+               !bounds.contains(beforeMin + 1) {
+                bounds.append(beforeMin + 1)
+            }
+            for bound in bounds.sorted(by: >) {
+                add(.greaterOrEqual, bound)
+            }
+        }
+    }
+    return candidates
+}
+
 /// Candidate lemmas generated from the refuting step, over
 /// the atoms and Bool variables above:
 ///
@@ -926,7 +1094,10 @@ private func aggregateLemmaCandidates(
 ///   pair equivalence, and guarded bounds
 ///   (`!open || x <= 2`);
 /// - coefficient forms (`a == 2 * b`, `2 * a + b <= 6`)
-///   pinned, one-sided, and counterexample-excluding.
+///   pinned, one-sided, and counterexample-excluding;
+/// - all-elements bounds over integer arrays and sets
+///   (`queue.allSatisfy { $0 >= 0 }`), after the cheaper
+///   shapes so existing searches keep their order.
 ///
 /// Every candidate holds in every initial state (checked
 /// exactly); whether it is preserved and strong enough is
@@ -935,8 +1106,9 @@ private func synthesizedLemmaCandidates(
     model: AnalyzedModel,
     counterexample: ProofCounterexample
 ) -> [LemmaCandidate] {
-    let (atoms, bools, aggregates) = lemmaAtoms(
-        model: model, counterexample: counterexample)
+    let (atoms, bools, aggregates, collections) =
+        lemmaAtoms(
+            model: model, counterexample: counterexample)
     guard let firstAtom = atoms.first,
           !firstAtom.initialValues.isEmpty
     else {
@@ -1209,6 +1381,11 @@ private func synthesizedLemmaCandidates(
                 }
             }
         }
+    }
+    for candidate in allSatisfyLemmaCandidates(
+        collections: collections)
+    where seen.insert(candidate.swiftRendered).inserted {
+        candidates.append(candidate)
     }
     return candidates
 }
@@ -3440,6 +3617,10 @@ func freeIdentifiers(
         names.formUnion(freeIdentifiers(
             body, bound: bound.union(bindings.map(\.name))))
         return names
+    case .allSatisfy(let base, let predicate):
+        return freeIdentifiers(base, bound: bound)
+            .union(freeIdentifiers(
+                predicate, bound: bound.union(["$0"])))
     default:
         var names = Set<String>()
         for child in expressionChildren(of: expression) {
@@ -3605,6 +3786,15 @@ func substituting(
             return Expr(
                 .call(base: newBase, method: method,
                       arguments: newArguments),
+                line: expr.line)
+        case .allSatisfy(let base, let predicate):
+            guard let newBase = rebuild(base, bound),
+                  let newPredicate = rebuildBound(
+                      predicate, bound, adding: ["$0"])
+            else { return nil }
+            return Expr(
+                .allSatisfy(
+                    base: newBase, predicate: newPredicate),
                 line: expr.line)
         case .functionCall(let name, let arguments):
             var newArguments: [CallArgument] = []
@@ -6349,6 +6539,10 @@ extension Prover {
             return extractConstraints(body)
         case .unary(.not, let inner):
             return extractNegated(inner)
+        case .allSatisfy(let base, let predicate):
+            return allSatisfyConstraints(
+                base: base, predicate: predicate,
+                negated: false)
         case .member(let base, "isEmpty"):
             return lengthComparison(
                 base: base, op: .equal, value: 0)
@@ -6691,6 +6885,10 @@ extension Prover {
                 op: flipped, left: left, right: right)
         case .label(_, let body):
             return extractNegated(body)
+        case .allSatisfy(let base, let predicate):
+            return allSatisfyConstraints(
+                base: base, predicate: predicate,
+                negated: true)
         default:
             if let bool = boolLeafConstraints(inner, holds: false) {
                 return bool
@@ -7354,6 +7552,674 @@ extension Prover {
         return nil
     }
 
+    // MARK: - All-elements bounds
+
+    /// The product of two extraction alternative lists:
+    /// every pairing, constraints concatenated. Past the
+    /// cap the whole conjunct is dropped to one
+    /// unconstrained alternative, which only enlarges
+    /// the system (sound for a hypothesis and for a
+    /// negated goal alike).
+    func crossAlternatives(
+        _ left: [(constraints: [LinearConstraint],
+                  variables: [String: ProofVariable])],
+        _ right: [(constraints: [LinearConstraint],
+                   variables: [String: ProofVariable])]
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard left.count * right.count <= 1024
+        else { return [([], [:])] }
+        return left.flatMap { first in
+            right.map { second in
+                (
+                    first.constraints + second.constraints,
+                    first.variables.merging(second.variables) {
+                        existing, _ in existing
+                    })
+            }
+        }
+    }
+
+    /// The linear bound an `allSatisfy` predicate states
+    /// about one element: `coefficient * element + rest`
+    /// compared against zero by `op`, where `rest` is
+    /// the predicate's difference with the element read
+    /// as zero. Nil outside the fragment (a non-linear
+    /// or non-comparison predicate, or a rest the linear
+    /// fragment cannot read): the conjunct is then
+    /// dropped, which only enlarges the system.
+    func allSatisfyShape(
+        predicate: Expr
+    ) -> (op: BinaryOperator, coefficient: Int,
+          rest: LinearResult)? {
+        guard let bound = allSatisfyBoundShape(predicate)
+        else { return nil }
+        let (coefficient, op, left, right) = bound
+        let zero = Expr(.literal(.int(0)), line: predicate.line)
+        guard let leftForm = linearForm(substituting(
+                left, assignments: [("$0", zero)])),
+              let rightForm = linearForm(substituting(
+                right, assignments: [("$0", zero)])),
+              let rest = combined(leftForm, rightForm, sign: -1)
+        else { return nil }
+        return (op, coefficient, rest)
+    }
+
+    /// A structural key for an expression, ignoring
+    /// source lines: the hypothesis
+    /// `balances.values.allSatisfy { $0 >= 0 }` and the
+    /// negated goal over an updated dictionary recurse
+    /// to the same `balances.values` reading written on
+    /// different lines, and their generic elements must
+    /// be the same proof variable.
+    func canonicalExpressionKey(_ expression: Expr) -> String {
+        func key(_ expr: Expr) -> String {
+            canonicalExpressionKey(expr)
+        }
+        switch expression.kind {
+        case .literal(let value):
+            return "literal(\(value))"
+        case .identifier(let name):
+            return "identifier(\(name))"
+        case .memberAccess(let typeName, let caseName):
+            return "memberAccess(\(typeName ?? ""),\(caseName))"
+        case .unary(let op, let inner):
+            return "unary(\(op),\(key(inner)))"
+        case .binary(let op, let left, let right):
+            return "binary(\(op),\(key(left)),\(key(right)))"
+        case .dictionaryLiteral(let entries):
+            return "dictionaryLiteral("
+                + entries.map {
+                    "\(key($0.key)):\(key($0.value))"
+                }.joined(separator: ",") + ")"
+        case .index(let base, let index):
+            return "index(\(key(base)),\(key(index)))"
+        case .dictionaryUpdate(let base, let index, let value):
+            return "dictionaryUpdate(\(key(base)),"
+                + "\(key(index)),\(key(value)))"
+        case .nilLiteral:
+            return "nil"
+        case .coalesce(let left, let right):
+            return "coalesce(\(key(left)),\(key(right)))"
+        case .unwrap(let inner):
+            return "unwrap(\(key(inner)))"
+        case .arrayLiteral(let elements):
+            return "arrayLiteral("
+                + elements.map(key).joined(separator: ",")
+                + ")"
+        case .setLiteral(let elements):
+            return "setLiteral("
+                + elements.map(key).joined(separator: ",")
+                + ")"
+        case .member(let base, let name):
+            return "member(\(key(base)),\(name))"
+        case .call(let base, let method, let arguments):
+            return "call(\(key(base)),\(method),"
+                + arguments.map(key).joined(separator: ",")
+                + ")"
+        case .allSatisfy(let base, let predicate):
+            return "allSatisfy(\(key(base)),\(key(predicate)))"
+        case .append(let base, let element):
+            return "append(\(key(base)),\(key(element)))"
+        case .tail(let base):
+            return "tail(\(key(base)))"
+        case .arrayUpdate(let base, let index, let value):
+            return "arrayUpdate(\(key(base)),"
+                + "\(key(index)),\(key(value)))"
+        case .setInsert(let base, let element):
+            return "setInsert(\(key(base)),\(key(element)))"
+        case .setRemove(let base, let element):
+            return "setRemove(\(key(base)),\(key(element)))"
+        case .conditional(let condition, let then, let otherwise):
+            return "conditional(\(key(condition)),"
+                + "\(key(then)),\(key(otherwise)))"
+        case .functionCall(let name, let arguments):
+            return "functionCall(\(name),"
+                + arguments.map { key($0.value) }
+                    .joined(separator: ",") + ")"
+        case .prime(let inner):
+            return "prime(\(key(inner)))"
+        case .label(let name, let body):
+            return "label(\(name),\(key(body)))"
+        default:
+            // TLA+ constructs: the kind description with
+            // source positions stripped.
+            return "\(expression.kind)".replacingOccurrences(
+                of: ", line: -?[0-9]+, nameID: -?[0-9]+",
+                with: "", options: .regularExpression)
+        }
+    }
+
+    /// The generic element of a collection expression
+    /// under one predicate: an abstract proof variable
+    /// keyed by both, so the hypothesis
+    /// `queue.allSatisfy { $0 >= 0 }` bounds exactly the
+    /// variable the negated goal's "some old element
+    /// violates" case reads. A different predicate keys
+    /// a different variable (sharing one across bounds
+    /// would be unsound); the branch post-processing
+    /// bounds it from the hypothesis instead.
+    func genericElementForm(
+        base: Expr, predicate: Expr
+    ) -> LinearResult {
+        let key = "allSatisfyElement\u{3}"
+            + canonicalExpressionKey(base)
+            + "\u{3}" + canonicalExpressionKey(predicate)
+        return (
+            LinearForm(coefficients: [key: 1]),
+            [key: ProofVariable(
+                stateName: "", dictionaryKey: nil,
+                after: false, kind: .abstract)],
+            [[]])
+    }
+
+    /// Constraints stating one element form satisfies
+    /// (or, negated, violates) an `allSatisfy` bound.
+    func allSatisfyBoundAlternatives(
+        shape: (op: BinaryOperator, coefficient: Int,
+                rest: LinearResult),
+        element: LinearResult, negated: Bool
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard let scaled = element.form.scaled(
+                by: shape.coefficient),
+              let form = scaled.adding(shape.rest.form, sign: 1),
+              let side = crossSide(element.side, shape.rest.side)
+        else { return [([], [:])] }
+        let combinedForm: LinearResult = (
+            form,
+            element.variables.merging(shape.rest.variables) {
+                first, _ in first
+            },
+            side)
+        let zero: LinearResult = (LinearForm(), [:], [[]])
+        let op: BinaryOperator
+        if !negated {
+            op = shape.op
+        } else {
+            // The violation is the flipped comparison;
+            // equality and disequality flip to each other.
+            switch shape.op {
+            case .less: op = .greaterOrEqual
+            case .lessOrEqual: op = .greater
+            case .greater: op = .lessOrEqual
+            case .greaterOrEqual: op = .less
+            case .equal: op = .notEqual
+            case .notEqual: op = .equal
+            default: return [([], [:])]
+            }
+        }
+        return formComparisonConstraints(
+            op: op, leftForm: combinedForm, rightForm: zero)
+    }
+
+    /// An `allSatisfy` conjunct, holding or negated.
+    ///
+    /// Holding, it bounds the collection's generic
+    /// element, each known dictionary entry, and (for a
+    /// constant bound) the element sum against the
+    /// count; over a derived collection it recurses to
+    /// the parts every element comes from (an append's
+    /// old elements and new element, a concat's sides),
+    /// so an invariant carried through an action closes
+    /// against the before-state hypothesis.
+    ///
+    /// Negated, some element violates: the alternatives
+    /// are the places that element can come from (an old
+    /// element, the appended or inserted value, a
+    /// literal's element, an updated entry), each
+    /// carrying the flipped bound. A case the fragment
+    /// cannot read stays as an unconstrained alternative
+    /// rather than being dropped, which would invent a
+    /// proof.
+    func allSatisfyConstraints(
+        base: Expr, predicate: Expr, negated: Bool
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard let shape = allSatisfyShape(predicate: predicate)
+        else { return [([], [:])] }
+        func bound(
+            _ element: LinearResult
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            allSatisfyBoundAlternatives(
+                shape: shape, element: element,
+                negated: negated)
+        }
+        func generic(
+            _ collection: Expr
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            bound(genericElementForm(
+                base: collection, predicate: predicate))
+        }
+        func recurse(
+            _ collection: Expr
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            allSatisfyConstraints(
+                base: collection, predicate: predicate,
+                negated: negated)
+        }
+        switch base.kind {
+        case .append(let inner, let element),
+             .setInsert(let inner, let element):
+            // Every element is an old element or the new
+            // one.
+            if negated {
+                var alternatives = generic(inner)
+                if let form = linearForm(element) {
+                    alternatives += bound(form)
+                } else {
+                    alternatives.append(([], [:]))
+                }
+                return alternatives
+            }
+            guard let form = linearForm(element)
+            else { return recurse(inner) }
+            return crossAlternatives(recurse(inner), bound(form))
+        case .tail(let inner), .setRemove(let inner, _):
+            // A subset: holding bounds only its own
+            // generic element, but a violating element
+            // was already there.
+            return negated ? generic(inner) : generic(base)
+        case .arrayUpdate(let inner, _, let value):
+            // The violating element is an old element or
+            // the written value; holding bounds the
+            // written value and the updated generic
+            // element (the overwritten old element may
+            // have violated).
+            if negated {
+                var alternatives = generic(inner)
+                if let form = linearForm(value) {
+                    alternatives += bound(form)
+                } else {
+                    alternatives.append(([], [:]))
+                }
+                return alternatives
+            }
+            guard let form = linearForm(value)
+            else { return generic(base) }
+            return crossAlternatives(generic(base), bound(form))
+        case .binary(.concat, let left, let right):
+            // A concat: every element comes from a side.
+            if negated {
+                return recurse(left) + recurse(right)
+            }
+            return crossAlternatives(
+                recurse(left), recurse(right))
+        case .conditional(let condition, let then, let otherwise):
+            // Either way the chosen side carries the
+            // bound (or the violation).
+            return crossAlternatives(
+                    extractConstraints(condition), recurse(then))
+                + crossAlternatives(
+                    extractNegated(condition), recurse(otherwise))
+        case .arrayLiteral(let elements),
+             .setLiteral(let elements):
+            if negated {
+                if elements.isEmpty {
+                    // No element can violate: infeasible.
+                    return [([LinearConstraint(
+                        coefficients: [:], rhs: -1)], [:])]
+                }
+                var alternatives: [(
+                    constraints: [LinearConstraint],
+                    variables: [String: ProofVariable]
+                )] = []
+                for element in elements {
+                    if let form = linearForm(element) {
+                        alternatives += bound(form)
+                    } else {
+                        alternatives.append(([], [:]))
+                    }
+                }
+                return alternatives
+            }
+            var alternatives: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )] = [([], [:])]
+            for element in elements {
+                guard let form = linearForm(element)
+                else { continue }
+                alternatives = crossAlternatives(
+                    alternatives, bound(form))
+            }
+            return alternatives
+        case .member(let inner, "values"):
+            if negated {
+                if case .dictionaryUpdate(
+                        let dictionary, _, let value) = inner.kind {
+                    var alternatives = recurse(Expr(
+                        .member(base: dictionary, name: "values"),
+                        line: base.line))
+                    if let form = linearForm(value) {
+                        alternatives += bound(form)
+                    } else {
+                        alternatives.append(([], [:]))
+                    }
+                    return alternatives
+                }
+                return generic(base)
+            }
+            return allSatisfyValuesConstraints(
+                base: base, inner: inner,
+                predicate: predicate, shape: shape)
+        default:
+            break
+        }
+        if negated {
+            return generic(base)
+        }
+        return allSatisfyCollectionConstraints(
+            base: base, predicate: predicate, shape: shape)
+    }
+
+    /// A holding `allSatisfy` over a collection the
+    /// recursion does not decompose: the generic element
+    /// bound, plus the element-sum-against-count
+    /// relation for a constant bound.
+    func allSatisfyCollectionConstraints(
+        base: Expr, predicate: Expr,
+        shape: (op: BinaryOperator, coefficient: Int,
+                rest: LinearResult)
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        let generic = allSatisfyBoundAlternatives(
+            shape: shape,
+            element: genericElementForm(
+                base: base, predicate: predicate),
+            negated: false)
+        guard let sumRelation = allSatisfySumRelation(
+            base: base, shape: shape)
+        else { return generic }
+        return crossAlternatives(generic, sumRelation)
+    }
+
+    /// A holding `balances.values.allSatisfy { ... }`:
+    /// the generic value bound, every known entry's
+    /// bound, and the total-against-count relation.
+    func allSatisfyValuesConstraints(
+        base: Expr, inner: Expr, predicate: Expr,
+        shape: (op: BinaryOperator, coefficient: Int,
+                rest: LinearResult)
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        var alternatives = allSatisfyBoundAlternatives(
+            shape: shape,
+            element: genericElementForm(
+                base: base, predicate: predicate),
+            negated: false)
+        if let keys = dictionaryKeys(of: inner),
+           keys.count <= 64 {
+            for key in keys {
+                let entry = Expr(
+                    .index(
+                        base: inner,
+                        key: Expr(.literal(key), line: base.line)),
+                    line: base.line)
+                guard let form = linearForm(entry)
+                else { continue }
+                alternatives = crossAlternatives(
+                    alternatives,
+                    allSatisfyBoundAlternatives(
+                        shape: shape, element: form,
+                        negated: false))
+            }
+        }
+        if let sumRelation = allSatisfySumRelation(
+            base: base, shape: shape) {
+            alternatives = crossAlternatives(
+                alternatives, sumRelation)
+        }
+        return alternatives
+    }
+
+    /// The element-sum-against-count consequence of a
+    /// constant all-elements bound: `a * e + r >= 0` for
+    /// every element sums to `a * sum + r * count >= 0`
+    /// (strict comparisons keep their unit per element).
+    /// Nil when the bound reads state, the sum or count
+    /// is outside the fragment, or the comparison is a
+    /// disequality.
+    func allSatisfySumRelation(
+        base: Expr,
+        shape: (op: BinaryOperator, coefficient: Int,
+                rest: LinearResult)
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        guard shape.rest.form.isConstant,
+              let sum = elementSumForm(base, after: false)
+        else { return nil }
+        let count: LinearResult
+        if let length = lengthForm(base, after: false) {
+            count = length
+        } else if case .member(let inner, "values") = base.kind,
+                  let keys = dictionaryKeys(of: inner) {
+            count = (LinearForm(constant: keys.count), [:], [[]])
+        } else {
+            return nil
+        }
+        let rest = shape.rest.form.constant
+        // The relation is `a * sum + (r + adjust) * count
+        // >= 0`, or the mirrored `<= 0`, or both for
+        // equality.
+        let relations: [(adjust: Int, greaterOrEqual: Bool)]
+        switch shape.op {
+        case .greaterOrEqual:
+            relations = [(0, true)]
+        case .greater:
+            relations = [(-1, true)]
+        case .lessOrEqual:
+            relations = [(0, false)]
+        case .less:
+            relations = [(1, false)]
+        case .equal:
+            relations = [(0, true), (0, false)]
+        default:
+            return nil
+        }
+        var alternatives: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [([], [:])]
+        for relation in relations {
+            guard let scaledSum = sum.form.scaled(
+                    by: shape.coefficient),
+                  let scaledCount = count.form.scaled(
+                    by: rest + relation.adjust),
+                  let form = scaledSum.adding(
+                    scaledCount, sign: 1),
+                  let side = crossSide(sum.side, count.side)
+            else { return nil }
+            let constraint = relation.greaterOrEqual
+                ? LinearConstraint(
+                    coefficients: form.coefficients
+                        .mapValues { -$0 },
+                    rhs: form.constant)
+                : LinearConstraint(
+                    coefficients: form.coefficients,
+                    rhs: -form.constant)
+            let variables = sum.variables.merging(
+                count.variables) { first, _ in first }
+            alternatives = crossAlternatives(
+                alternatives,
+                side.map { ($0 + [constraint], variables) })
+        }
+        return alternatives
+    }
+
+    /// Bounds the branch's other readings of a
+    /// collection from its holding `allSatisfy`
+    /// conjuncts: element-index variables (a tail's
+    /// head, an update's old element), dictionary entry
+    /// variables under a values bound, generic elements
+    /// keyed by a different predicate, and contained
+    /// elements (`queue.contains(x)`, `x \in pending`).
+    /// Extraction is conjunct-local, so without this
+    /// pass a consume step could not use
+    /// `queue.allSatisfy { $0 >= 0 }` to bound the head
+    /// it adds to `received`. Every added constraint
+    /// holds of the real elements, so infeasibility
+    /// stays a proof; a disequality bound splits the
+    /// alternatives, capped like the branch product.
+    func boundingAllSatisfyElements(
+        conjuncts: [Expr],
+        alternatives: [(constraints: [LinearConstraint],
+                        variables: [String: ProofVariable])]
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        struct Bound {
+            var base: Expr
+            var shape: (op: BinaryOperator, coefficient: Int,
+                        rest: LinearResult)
+            var name: String
+            var after: Bool
+            var dictionaryKey: Value?
+            var values: Bool
+        }
+        var bounds: [Bound] = []
+        for conjunct in conjuncts {
+            var leaf = conjunct
+            while case .label(_, let body) = leaf.kind {
+                leaf = body
+            }
+            guard case .allSatisfy(let base, let predicate) =
+                    leaf.kind,
+                  let shape = allSatisfyShape(
+                    predicate: predicate)
+            else { continue }
+            // The state variable (and entry, for a
+            // dictionary of collections) the bound is
+            // over, when it is a plain reading.
+            var target = base
+            var after = false
+            if case .prime(let inner) = target.kind {
+                target = inner
+                after = true
+            }
+            switch target.kind {
+            case .identifier(let name):
+                bounds.append(Bound(
+                    base: base, shape: shape, name: name,
+                    after: after, dictionaryKey: nil,
+                    values: false))
+            case .member(let inner, "values"):
+                var dictionary = inner
+                var dictionaryAfter = after
+                if case .prime(let primed) = dictionary.kind {
+                    dictionary = primed
+                    dictionaryAfter = true
+                }
+                if case .identifier(let name) = dictionary.kind {
+                    bounds.append(Bound(
+                        base: base, shape: shape, name: name,
+                        after: dictionaryAfter,
+                        dictionaryKey: nil, values: true))
+                }
+            case .index(let inner, let key):
+                if case .identifier(let name) = inner.kind,
+                   case .literal(let value) = key.kind {
+                    bounds.append(Bound(
+                        base: base, shape: shape, name: name,
+                        after: after, dictionaryKey: value,
+                        values: false))
+                }
+            default:
+                break
+            }
+        }
+        guard !bounds.isEmpty else { return alternatives }
+        // Contained elements of a bounded collection.
+        var contained: [(name: String, after: Bool,
+                         form: LinearResult)] = []
+        for conjunct in conjuncts {
+            var leaf = conjunct
+            while case .label(_, let body) = leaf.kind {
+                leaf = body
+            }
+            let element: Expr?
+            let collection: Expr?
+            switch leaf.kind {
+            case .call(let base, "contains", let arguments)
+                where arguments.count == 1:
+                collection = base
+                element = arguments[0]
+            case .binary(.membership, let item, let set):
+                collection = set
+                element = item
+            default:
+                collection = nil
+                element = nil
+            }
+            guard let collection, let element else { continue }
+            var target = collection
+            var after = false
+            if case .prime(let inner) = target.kind {
+                target = inner
+                after = true
+            }
+            guard case .identifier(let name) = target.kind,
+                  let form = linearForm(element)
+            else { continue }
+            contained.append((name, after, form))
+        }
+        var result = alternatives
+        for bound in bounds {
+            var next: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )] = []
+            let genericPrefix = "allSatisfyElement\u{3}"
+                + canonicalExpressionKey(bound.base) + "\u{3}"
+            for alternative in result {
+                var elementForms: [LinearResult] = []
+                for (key, variable) in alternative.variables {
+                    let isElementReading: Bool
+                    if bound.values {
+                        isElementReading =
+                            variable.kind == .integer
+                            && variable.stateName == bound.name
+                            && variable.after == bound.after
+                            && variable.dictionaryKey != nil
+                    } else {
+                        isElementReading =
+                            variable.kind == .element
+                            && variable.stateName == bound.name
+                            && variable.after == bound.after
+                            && variable.dictionaryKey
+                                == bound.dictionaryKey
+                    }
+                    if isElementReading
+                        || key.hasPrefix(genericPrefix) {
+                        elementForms.append((
+                            LinearForm(coefficients: [key: 1]),
+                            [key: variable], [[]]))
+                    }
+                }
+                for entry in contained
+                where !bound.values
+                    && entry.name == bound.name
+                    && entry.after == bound.after {
+                    elementForms.append(entry.form)
+                }
+                var crossed = [alternative]
+                for form in elementForms {
+                    crossed = crossAlternatives(
+                        crossed,
+                        allSatisfyBoundAlternatives(
+                            shape: bound.shape, element: form,
+                            negated: false))
+                }
+                next += crossed
+                if next.count > 256 { return nil }
+            }
+            result = next
+        }
+        return result
+    }
+
     /// The extraction alternatives of one branch's
     /// conjuncts, or nil past the product cap. Duplicate
     /// conjuncts (an assumption repeated as a guard, say)
@@ -7384,7 +8250,9 @@ extension Prover {
                     first, _ in first
                 }
             }
-            return [(constraints, variables)]
+            return boundingAllSatisfyElements(
+                conjuncts: unique,
+                alternatives: [(constraints, variables)])
         }
         var alternatives: [(
             constraints: [LinearConstraint],
@@ -7407,7 +8275,8 @@ extension Prover {
             alternatives = next
             if alternatives.count > 256 { return nil }
         }
-        return alternatives
+        return boundingAllSatisfyElements(
+            conjuncts: unique, alternatives: alternatives)
     }
 
     /// One disjunctive branch of `Inv /\ guards /\ ~Inv'`:

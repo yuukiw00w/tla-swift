@@ -363,6 +363,30 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(strengthened.isProved)
 }
 
+@Test func proveAllSatisfyExampleSynthesisesTheBound() throws {
+    let source = try exampleSource("prove-all-satisfy.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveAllSatisfy")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas.isEmpty)
+    #expect(attempt.synthesizedLemmas == [
+        "queue.allSatisfy { $0 >= 0 }"])
+    // The synthesised lemma is model syntax: adding it as
+    // an invariant proves.
+    let strengthened = try prove(
+        source: source + """
+
+            func nonneg() -> Bool {
+                queue.allSatisfy { $0 >= 0 }
+            }
+            """,
+        moduleName: "ProveAllSatisfy")
+    #expect(strengthened.isProved)
+}
+
 @Test func proveSynthesizedCegisExampleSynthesisesThreeLemmas() throws {
     let source = try exampleSource("prove-synthesized-cegis.swift")
     let attempt = try proveWithSuggestions(

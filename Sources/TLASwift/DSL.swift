@@ -612,6 +612,34 @@ extension Term where T == [Int] {
             base: expr, method: "reduce",
             arguments: [Expr(.literal(.int(0)), line: 1)]))
     }
+
+    /// An all-elements bound, `queue.allSatisfy
+    /// { $0 >= 0 }` in the source frontend. The closure
+    /// reads the element as its argument; analysis
+    /// restricts it to a linear comparison bound, as in
+    /// the source frontend.
+    public func allSatisfy(
+        _ predicate: (Term<Int>) -> Term<Bool>
+    ) -> Term<Bool> {
+        allSatisfyTerm(base: expr, refs: refs, predicate)
+    }
+}
+
+/// Builds an `allSatisfy` term: the closure is applied
+/// to the element placeholder `$0`, the name the IR
+/// predicate reads it under.
+private func allSatisfyTerm(
+    base: Expr, refs: [DeclRef],
+    _ predicate: (Term<Int>) -> Term<Bool>
+) -> Term<Bool> {
+    let element = Term<Int>(
+        expr: Expr(.identifier("$0"), line: 1), refs: [])
+    let body = predicate(element)
+    return Term<Bool>(
+        expr: Expr(
+            .allSatisfy(base: base, predicate: body.expr),
+            line: 1),
+        refs: mergedRefs([refs, body.refs]))
 }
 
 extension Term where T == Set<Int> {
@@ -621,6 +649,14 @@ extension Term where T == Set<Int> {
         map(.call(
             base: expr, method: "reduce",
             arguments: [Expr(.literal(.int(0)), line: 1)]))
+    }
+
+    /// An all-elements bound, `pending.allSatisfy
+    /// { $0 <= 3 }` in the source frontend.
+    public func allSatisfy(
+        _ predicate: (Term<Int>) -> Term<Bool>
+    ) -> Term<Bool> {
+        allSatisfyTerm(base: expr, refs: refs, predicate)
     }
 }
 
@@ -651,6 +687,29 @@ extension Term where T: DictionaryModelValue {
     }
 
     public subscript(key: T.Key) -> Term<T.Value> { self[Term<T.Key>(key)] }
+}
+
+extension Term where T: DictionaryModelValue, T.Value == Int {
+    /// The dictionary total, `balances.values.reduce(0, +)`
+    /// in the source frontend.
+    public var valuesSum: Term<Int> {
+        map(.call(
+            base: Expr(
+                .member(base: expr, name: "values"), line: 1),
+            method: "reduce",
+            arguments: [Expr(.literal(.int(0)), line: 1)]))
+    }
+
+    /// An all-values bound, `balances.values.allSatisfy
+    /// { $0 >= 0 }` in the source frontend.
+    public func allValuesSatisfy(
+        _ predicate: (Term<Int>) -> Term<Bool>
+    ) -> Term<Bool> {
+        allSatisfyTerm(
+            base: Expr(
+                .member(base: expr, name: "values"), line: 1),
+            refs: refs, predicate)
+    }
 }
 
 extension Term where T: OptionalModelValue {
@@ -685,10 +744,29 @@ extension Var where T: ArrayModelValue {
 
 extension Var where T == [Int] {
     public var sum: Term<Int> { term.sum }
+    public func allSatisfy(
+        _ predicate: (Term<Int>) -> Term<Bool>
+    ) -> Term<Bool> {
+        term.allSatisfy(predicate)
+    }
 }
 
 extension Var where T == Set<Int> {
     public var sum: Term<Int> { term.sum }
+    public func allSatisfy(
+        _ predicate: (Term<Int>) -> Term<Bool>
+    ) -> Term<Bool> {
+        term.allSatisfy(predicate)
+    }
+}
+
+extension Var where T: DictionaryModelValue, T.Value == Int {
+    public var valuesSum: Term<Int> { term.valuesSum }
+    public func allValuesSatisfy(
+        _ predicate: (Term<Int>) -> Term<Bool>
+    ) -> Term<Bool> {
+        term.allValuesSatisfy(predicate)
+    }
 }
 
 extension Var where T: SetModelValue {

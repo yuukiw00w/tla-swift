@@ -622,6 +622,15 @@ private final class ModelRewriter {
                     base: child(base), method: method,
                     arguments: arguments.map(child)),
                 line: expression.line)
+        case .allSatisfy(let base, let predicate):
+            return Expr(
+                .allSatisfy(
+                    base: child(base),
+                    predicate: rewrite(
+                        predicate, bound: bound.union(["$0"]),
+                        operatorShadow: operatorShadow,
+                        inlineStack: inlineStack)),
+                line: expression.line)
         case .append(let base, let element):
             return Expr(
                 .append(base: child(base), element: child(element)),

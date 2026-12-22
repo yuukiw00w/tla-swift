@@ -1679,6 +1679,12 @@ private func rewritingBeforeAccesses(
             return Expr(.arrayLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
         case .setLiteral(let elements):
             return Expr(.setLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
+        case .allSatisfy(let base, let predicate):
+            return Expr(
+                .allSatisfy(
+                    base: try rewrite(base),
+                    predicate: try rewrite(predicate)),
+                line: expression.line)
         case .call(let base, let method, let arguments):
             if case .identifier(let baseName) = base.kind, baseName == parameter {
                 throw TLAError.semantic(
@@ -1906,6 +1912,16 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
         for argument in arguments {
             collectNames(in: argument, calls: &calls, identifiers: &identifiers)
         }
+    case .allSatisfy(let base, let predicate):
+        collectNames(in: base, calls: &calls, identifiers: &identifiers)
+        // The element `$0` is bound by the closure, not a
+        // name the model declares.
+        var predicateIdentifiers: Set<String> = []
+        collectNames(
+            in: predicate, calls: &calls,
+            identifiers: &predicateIdentifiers)
+        identifiers.formUnion(
+            predicateIdentifiers.subtracting(["$0"]))
     case .dictionaryUpdate(let base, let key, let value),
          .arrayUpdate(let base, let key, let value):
         collectNames(in: base, calls: &calls, identifiers: &identifiers)
@@ -3395,7 +3411,7 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
     case .memberAccess, .unary, .binary, .dictionaryLiteral, .index,
          .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap,
          .arrayLiteral, .setLiteral, .member, .call, .append, .tail,
-         .arrayUpdate, .setInsert, .setRemove, .conditional, .functionCall,
+         .arrayUpdate, .setInsert, .setRemove, .conditional, .functionCall, .allSatisfy,
          .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
         throw TLAError.semantic(
             line: pattern.line,
@@ -3487,6 +3503,17 @@ func substituting(
                 base: substituting(base, assignments: assignments, renaming: renaming),
                 method: method,
                 arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming) }
+            ),
+            line: expression.line
+        )
+    case .allSatisfy(let base, let predicate):
+        return Expr(
+            .allSatisfy(
+                base: substituting(base, assignments: assignments, renaming: renaming),
+                predicate: substituting(
+                    predicate,
+                    assignments: assignments.filter { $0.name != "$0" },
+                    renaming: renaming)
             ),
             line: expression.line
         )
@@ -4167,6 +4194,13 @@ func resolveEnumLiterals(
             .call(base: resolvedBase, method: method, arguments: resolvedArguments),
             line: expression.line
         )
+    case .allSatisfy(let base, let predicate):
+        return Expr(
+            .allSatisfy(
+                base: try resolve(base, nil),
+                predicate: try resolve(predicate, .bool)),
+            line: expression.line
+        )
     case .append(let base, let element):
         return Expr(
             .append(base: try resolve(base, expected), element: try resolve(element, nil)),
@@ -4346,6 +4380,109 @@ private func typeHint(
     operators: [String: OperatorSignature]
 ) -> ValueType? {
     try? inferType(of: expression, types: types, enums: enums, operators: operators)
+}
+
+/// Whether an expression reads the `allSatisfy` element
+/// `$0` (or a stray `$1`), anywhere inside it. A nested
+/// `allSatisfy` predicate's `$0` is that closure's own
+/// element, so the walk stops at its predicate -- which
+/// is also what makes a nested quantification an
+/// unsupported bound shape below.
+func readsClosureElement(_ expression: Expr) -> Bool {
+    if case .identifier(let name) = expression.kind,
+       name.hasPrefix("$") {
+        return true
+    }
+    if case .allSatisfy(let base, _) = expression.kind {
+        return readsClosureElement(base)
+    }
+    return expressionChildren(of: expression)
+        .contains(where: readsClosureElement)
+}
+
+/// The coefficient of `$0` in a linear reading of an
+/// expression, or nil when the element appears
+/// nonlinearly (squared, divided, inside a call or a
+/// nested quantification). A side that never reads the
+/// element has coefficient 0.
+func closureElementCoefficient(_ expression: Expr) -> Int? {
+    switch expression.kind {
+    case .identifier("$0"):
+        return 1
+    case .unary(.negate, let inner):
+        return closureElementCoefficient(inner).map { -$0 }
+    case .binary(.add, let left, let right):
+        guard let leftCoefficient = closureElementCoefficient(left),
+              let rightCoefficient = closureElementCoefficient(right)
+        else { return nil }
+        let (sum, overflow) = leftCoefficient
+            .addingReportingOverflow(rightCoefficient)
+        return overflow ? nil : sum
+    case .binary(.subtract, let left, let right):
+        guard let leftCoefficient = closureElementCoefficient(left),
+              let rightCoefficient = closureElementCoefficient(right)
+        else { return nil }
+        let (difference, overflow) = leftCoefficient
+            .subtractingReportingOverflow(rightCoefficient)
+        return overflow ? nil : difference
+    case .binary(.multiply, let left, let right):
+        func constantValue(_ expr: Expr) -> Int? {
+            switch expr.kind {
+            case .literal(.int(let value)):
+                return value
+            case .unary(.negate, let inner):
+                return constantValue(inner).map { -$0 }
+            default:
+                return nil
+            }
+        }
+        if let factor = constantValue(left),
+           let coefficient = closureElementCoefficient(right) {
+            let (product, overflow) = factor
+                .multipliedReportingOverflow(by: coefficient)
+            return overflow ? nil : product
+        }
+        if let factor = constantValue(right),
+           let coefficient = closureElementCoefficient(left) {
+            let (product, overflow) = factor
+                .multipliedReportingOverflow(by: coefficient)
+            return overflow ? nil : product
+        }
+        return readsClosureElement(expression) ? nil : 0
+    default:
+        return readsClosureElement(expression) ? nil : 0
+    }
+}
+
+/// An `allSatisfy` predicate's bound shape: a linear
+/// comparison whose element coefficient is nonzero, as
+/// `coefficient * $0 + rest <op> 0` split into the
+/// coefficient, the operator, and the two sides. Nil for
+/// every other shape -- the supported subset is exactly
+/// the all-elements bound the proof fragment decides, so
+/// analysis refuses the rest by name instead of letting
+/// it reach the checker unproven.
+func allSatisfyBoundShape(
+    _ predicate: Expr
+) -> (coefficient: Int, op: BinaryOperator,
+      left: Expr, right: Expr)? {
+    func containsAllSatisfy(_ expression: Expr) -> Bool {
+        if case .allSatisfy = expression.kind { return true }
+        return expressionChildren(of: expression)
+            .contains(where: containsAllSatisfy)
+    }
+    guard !containsAllSatisfy(predicate),
+          case .binary(let op, let left, let right)
+            = predicate.kind,
+          [.less, .lessOrEqual, .greater, .greaterOrEqual,
+           .equal, .notEqual].contains(op),
+          let leftCoefficient = closureElementCoefficient(left),
+          let rightCoefficient = closureElementCoefficient(right)
+    else { return nil }
+    let (coefficient, overflow) = leftCoefficient
+        .subtractingReportingOverflow(rightCoefficient)
+    guard !overflow, coefficient != 0 else { return nil }
+    return (coefficient, op, left, right)
 }
 
 /// Lightweight type inference over the subset. Returns `nil` only when the
@@ -4550,7 +4687,8 @@ func inferType(
             throw TLAError.semantic(
                 line: expression.line,
                 message: "'.values' is only supported as the base of "
-                    + "'reduce(0, +)' (the dictionary total)"
+                    + "'reduce(0, +)' (the dictionary total) or "
+                    + "'allSatisfy { $0 >= 0 }'"
             )
         default:
             throw TLAError.semantic(
@@ -4559,6 +4697,57 @@ func inferType(
                     + ".count, .isEmpty, and .first (arrays)"
             )
         }
+    case .allSatisfy(let base, let predicate):
+        // `queue.allSatisfy { $0 >= 0 }` /
+        // `pending.allSatisfy { $0 <= 3 }` /
+        // `balances.values.allSatisfy { $0 >= 0 }`: an
+        // all-elements bound over an integer collection.
+        // The predicate is restricted to a linear
+        // comparison bound on the element, the shape the
+        // proof fragment decides; anything else is refused
+        // here rather than reaching the checker unproven.
+        guard allSatisfyBoundShape(predicate) != nil else {
+            throw TLAError.semantic(
+                line: predicate.line,
+                message: "'allSatisfy' supports a linear "
+                    + "comparison bound on the element, as in "
+                    + "'queue.allSatisfy { $0 >= 0 }'")
+        }
+        if case .member(let inner, "values") = base.kind {
+            let innerType = try inferType(
+                of: inner, types: types, enums: enums,
+                operators: operators)
+            guard case .dictionary(_, .int, _) = innerType
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'values.allSatisfy' requires a "
+                        + "dictionary with Int values, found "
+                        + "\(innerType?.swiftName ?? "an unknown type")")
+            }
+        } else {
+            let baseType = try inferType(
+                of: base, types: types, enums: enums,
+                operators: operators)
+            switch baseType {
+            case .array(.int), .set(.int):
+                break
+            default:
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'allSatisfy' requires an [Int] or "
+                        + "Set<Int>, found "
+                        + "\(baseType?.swiftName ?? "an unknown type")")
+            }
+        }
+        // The bound beside the element is an ordinary Int
+        // expression in the enclosing scope.
+        var predicateTypes = types
+        predicateTypes["$0"] = .int
+        _ = try inferType(
+            of: predicate, types: predicateTypes, enums: enums,
+            operators: operators)
+        return .bool
     case .call(let base, let method, let arguments):
         if method == "reduce" {
             // `queue.reduce(0, +)` / `pending.reduce(0, +)` /
@@ -4643,7 +4832,7 @@ func inferType(
                 line: expression.line,
                 message: "method '\(method)' is not supported; collections support "
                     + "append, removeFirst, insert, remove, contains, "
-                    + "and reduce(0, +)"
+                    + "reduce(0, +), and allSatisfy { $0 >= 0 }"
             )
         }
     case .append(let base, _), .tail(let base), .arrayUpdate(let base, _, _),
@@ -4844,7 +5033,7 @@ func evaluate(
     variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
     switch expression.kind {
-    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _):
+    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _), .allSatisfy(_, _):
         return try evaluatePrimary(
             expression, environment: &environment,
             operators: &operators, depth: depth, variables: variables
@@ -5061,6 +5250,53 @@ private func evaluatePrimary(
         default:
             throw TLAError.evaluation(message: "member '.\(name)' on \(baseValue)")
         }
+    case .allSatisfy(let base, let predicate):
+        // Every element satisfies the bound; the closure
+        // element `$0` is bound per element and restored
+        // after, so a nested reading cannot leak.
+        let elements: [Value]
+        if case .member(let inner, "values") = base.kind {
+            let innerValue = try evaluate(
+                inner, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+            guard case .dictionary(let entries) = innerValue
+            else {
+                throw TLAError.evaluation(
+                    message: "'values.allSatisfy' on "
+                        + "\(innerValue)")
+            }
+            elements = entries.map(\.value)
+        } else {
+            let baseValue = try evaluate(
+                base, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+            switch baseValue {
+            case .array(let values), .set(let values):
+                elements = values
+            default:
+                throw TLAError.evaluation(
+                    message: "'allSatisfy' on \(baseValue)")
+            }
+        }
+        let elementID = NameInterner.id(for: "$0")
+        let previous = environment.value(forID: elementID)
+        defer { environment.set(previous, forID: elementID) }
+        for element in elements {
+            environment.set(element, forID: elementID)
+            let value = try evaluate(
+                predicate, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+            guard case .bool(let holds) = value else {
+                throw TLAError.evaluation(
+                    message: "'allSatisfy' predicate did not "
+                        + "evaluate to Bool")
+            }
+            if !holds { return .bool(false) }
+        }
+        return .bool(true)
     case .call(let base, let method, let arguments):
         if method == "reduce" {
             // The element sum. Overflow traps, as Swift's
@@ -6161,6 +6397,8 @@ func expressionChildren(of expression: Expr) -> [Expr] {
         return [base, key, value]
     case .call(let base, _, let arguments):
         return [base] + arguments
+    case .allSatisfy(let base, let predicate):
+        return [base, predicate]
     case .functionCall(_, let arguments):
         return arguments.map(\.value)
     case .quantified(_, let binders, let body),

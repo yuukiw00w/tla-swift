@@ -1571,6 +1571,8 @@ struct TLALowering {
             return [base]
         case .call(let base, _, let arguments):
             return [base] + arguments
+        case .allSatisfy(let base, let predicate):
+            return [base, predicate]
         case .conditional(let condition, let thenExpr, let elseExpr):
             return [condition, thenExpr, elseExpr]
         case .functionCall(_, let arguments):

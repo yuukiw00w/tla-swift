@@ -155,6 +155,18 @@ struct Lexer {
             }
             return Token(kind: .identifier(name), line: tokenLine)
         }
+        if character == "$", peek(1)?.isNumber == true {
+            // A closure's implicit argument (`$0` in
+            // `queue.allSatisfy { $0 >= 0 }`), lexed as an
+            // identifier so the parser can bind it.
+            var name = "$"
+            index += 1
+            while let inner = current, inner.isNumber {
+                name.append(inner)
+                index += 1
+            }
+            return Token(kind: .identifier(name), line: tokenLine)
+        }
         if character.isNumber {
             var digits = ""
             while let inner = current, inner.isNumber {
