@@ -1,0 +1,84 @@
+{
+  "examples": [
+    {
+      "title": "Counter (violates)",
+      "file": "counter.swift",
+      "module": "Counter",
+      "source": "// The counter from the tla-ts README, in Swift.\n// `small` is violated after three calls to `increment`:\n//   swift run tla Examples/counter.swift   (exit code 1)\nvar count = 0\n\nfunc increment() {\n    count += 1\n}\n\nfunc small() -> Bool {\n    count < 3\n}\n",
+      "tla": "---- MODULE Counter ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES count\nvars == <<count>>\nInit == count = 0\nincrement == count' = count + 1\nNext == increment\nSpec == /\\ Init\n        /\\ [][Next]_vars\nsmall == count < 3\n====\n",
+      "check": "Check: invariant \"small\" violated (explored 4 states)\nCounterexample trace:\n  Init: count = 0\n  increment: count = 1\n  increment: count = 2\n  increment: count = 3",
+      "exitCode": 1,
+      "exploredStates": 4
+    },
+    {
+      "title": "Bounded counter (holds)",
+      "file": "bounded-counter.swift",
+      "module": "BoundedCounter",
+      "source": "// A guarded counter: `increment` is only enabled below the limit, so the\n// reachable state space is finite and `bounded` holds in every state.\n//   swift run tla Examples/bounded-counter.swift   (exit code 0)\nvar count = 0\n\nfunc increment() {\n    if count < 3 {\n        count += 1\n    }\n}\n\nfunc decrement() {\n    if count > 0 {\n        count -= 1\n    }\n}\n\nfunc bounded() -> Bool {\n    count >= 0 && count <= 3\n}\n",
+      "tla": "---- MODULE BoundedCounter ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES count\nvars == <<count>>\nInit == count = 0\nincrement ==\n    /\\ count < 3\n    /\\ count' = count + 1\ndecrement ==\n    /\\ count > 0\n    /\\ count' = count - 1\nNext == increment \\/ decrement\nSpec == /\\ Init\n        /\\ [][Next]_vars\nbounded == count >= 0 /\\ count <= 3\n====\n",
+      "check": "Check: no violation; state space exhausted (explored 4 states)",
+      "exitCode": 0,
+      "exploredStates": 4
+    },
+    {
+      "title": "Bank transfer (violates)",
+      "file": "bank-transfer.swift",
+      "module": "BankTransfer",
+      "source": "// The bank transfer from the tla-ts documentation, in Swift.\n// `amount` is an Int, so the checker tries every integer from -3 to 3 --\n// including -3. A transfer of -3 from alice takes 3 from bob, and\n// `noOverdraft` is violated in a single step:\n//   swift run tla Examples/bank-transfer.swift   (exit code 1)\n// Examples/bank-transfer-guarded.swift shows the fix.\nvar alice = 2\nvar bob = 2\n\nfunc transfer(amount: Int) {\n    alice -= amount\n    bob += amount\n}\n\nfunc noOverdraft() -> Bool {\n    alice >= 0 && bob >= 0\n}\n",
+      "tla": "---- MODULE BankTransfer ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES alice, bob\nvars == <<alice, bob>>\nInit ==\n    /\\ alice = 2\n    /\\ bob = 2\ntransfer(amount) ==\n    /\\ alice' = alice - amount\n    /\\ bob' = bob + amount\nNext == \\E amount \\in -3..3 : transfer(amount)\nSpec == /\\ Init\n        /\\ [][Next]_vars\nnoOverdraft == alice >= 0 /\\ bob >= 0\n====\n",
+      "check": "Check: invariant \"noOverdraft\" violated (explored 2 states)\nCounterexample trace:\n  Init: alice = 2, bob = 2\n  transfer(amount: -3): alice = 5, bob = -1",
+      "exitCode": 1,
+      "exploredStates": 2
+    },
+    {
+      "title": "Bank transfer, guarded (holds)",
+      "file": "bank-transfer-guarded.swift",
+      "module": "BankTransferGuarded",
+      "source": "// The bank transfer with guards: a transfer only fires for a positive\n// amount that alice can cover, so `noOverdraft` holds in every reachable\n// state and the state space is exhausted.\n//   swift run tla Examples/bank-transfer-guarded.swift   (exit code 0)\nvar alice = 2\nvar bob = 2\n\nfunc transfer(amount: Int) {\n    guard amount > 0 else { return }\n    guard amount <= alice else { return }\n    alice -= amount\n    bob += amount\n}\n\nfunc noOverdraft() -> Bool {\n    alice >= 0 && bob >= 0\n}\n",
+      "tla": "---- MODULE BankTransferGuarded ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES alice, bob\nvars == <<alice, bob>>\nInit ==\n    /\\ alice = 2\n    /\\ bob = 2\ntransfer(amount) ==\n    /\\ amount > 0\n    /\\ amount <= alice\n    /\\ alice' = alice - amount\n    /\\ bob' = bob + amount\nNext == \\E amount \\in -3..3 : transfer(amount)\nSpec == /\\ Init\n        /\\ [][Next]_vars\nnoOverdraft == alice >= 0 /\\ bob >= 0\n====\n",
+      "check": "Check: no violation; state space exhausted (explored 3 states)",
+      "exitCode": 0,
+      "exploredStates": 3
+    },
+    {
+      "title": "Job without fairness (stalls)",
+      "file": "job.swift",
+      "module": "Job",
+      "source": "// A job that can stall: every path ends in done, but nothing says\n// start or finish is ever called, so stuttering forever is a legal\n// run and @eventually fails. The tla-ts temporal-properties example.\n//   swift run tla Examples/job.swift   (exit code 1)\nenum Status { case queued, running, done }\n\nvar status: Status = .queued\n\nfunc start() {\n    guard status == .queued else { return }\n    status = .running\n}\n\nfunc finish() {\n    guard status == .running else { return }\n    status = .done\n}\n\n/// @eventually\nfunc finishes() -> Bool { status == .done }\n",
+      "tla": "---- MODULE Job ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES status\nvars == <<status>>\nInit == status = \"queued\"\nstart ==\n    /\\ status = \"queued\"\n    /\\ status' = \"running\"\nfinish ==\n    /\\ status = \"running\"\n    /\\ status' = \"done\"\nNext == start \\/ finish\nSpec == /\\ Init\n        /\\ [][Next]_vars\nfinishes == status = \"done\"\nfinishesProperty == <>finishes\n====\n",
+      "check": "Check: temporal property \"finishes\" violated (explored 3 states)\nCounterexample trace:\n  Init: status = .queued\n  Stuttering: status = .queued",
+      "exitCode": 1,
+      "exploredStates": 3
+    },
+    {
+      "title": "Job with fairness (finishes)",
+      "file": "job-fair.swift",
+      "module": "JobFair",
+      "source": "// The same job with fairness on both actions: a run that could call\n// start (then finish) forever but never does is ruled out, so the\n// job finishes on every fair run. It still ends in done, where no\n// action can run; deadlock is not reported unless -checkDeadlock\n// is passed, as in tla-ts.\n//   swift run tla Examples/job-fair.swift   (exit code 0)\nenum Status { case queued, running, done }\n\nvar status: Status = .queued\n\n/// @fair\nfunc start() {\n    guard status == .queued else { return }\n    status = .running\n}\n\n/// @fair\nfunc finish() {\n    guard status == .running else { return }\n    status = .done\n}\n\n/// @eventually\nfunc finishes() -> Bool { status == .done }\n",
+      "tla": "---- MODULE JobFair ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES status\nvars == <<status>>\nInit == status = \"queued\"\nstart ==\n    /\\ status = \"queued\"\n    /\\ status' = \"running\"\nfinish ==\n    /\\ status = \"running\"\n    /\\ status' = \"done\"\nNext == start \\/ finish\nSpec == /\\ Init\n        /\\ [][Next]_vars\n        /\\ WF_vars(start)\n        /\\ WF_vars(finish)\nfinishes == status = \"done\"\nfinishesProperty == <>finishes\n====\n",
+      "check": "Check: no violation; state space exhausted (explored 3 states)",
+      "exitCode": 0,
+      "exploredStates": 3
+    },
+    {
+      "title": "Signal (never settles)",
+      "file": "signal.swift",
+      "module": "Signal",
+      "source": "// Repeating versus settling: the light turns green again and again\n// (@alwaysEventually holds) but never stays green\n// (@eventuallyAlways fails). The tla-ts example.\n//   swift run tla Examples/signal.swift   (exit code 1)\nenum Light { case red, green }\n\nvar light: Light = .red\n\n/// @fair\nfunc toggle() {\n    light = light == .red ? .green : .red\n}\n\n/// @alwaysEventually\nfunc turnsGreen() -> Bool { light == .green }\n\n/// @eventuallyAlways\nfunc staysGreen() -> Bool { light == .green }\n",
+      "tla": "---- MODULE Signal ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLES light\nvars == <<light>>\nInit == light = \"red\"\ntoggle == light' = IF light = \"red\" THEN \"green\" ELSE \"red\"\nNext == toggle\nSpec == /\\ Init\n        /\\ [][Next]_vars\n        /\\ WF_vars(toggle)\nturnsGreen == light = \"green\"\nstaysGreen == light = \"green\"\nturnsGreenProperty == []<>turnsGreen\nstaysGreenProperty == <>[]staysGreen\n====\n",
+      "check": "Check: temporal property \"staysGreen\" violated (explored 2 states)\nCounterexample trace:\n  Init: light = .red\n  toggle: light = .green\n  Back to state 1: toggle",
+      "exitCode": 1,
+      "exploredStates": 2
+    },
+    {
+      "title": "Bounded queue (violates)",
+      "file": "bounded-queue.swift",
+      "module": "BoundedQueue",
+      "source": "// A bounded queue, the tla-ts queue benchmark in miniature: produce\n// appends while there is capacity, consume moves the head to `received`.\n// The queue itself is bounded, but `received` is not, so\n// `receivedIsShort` (the benchmark's ReceivedIsShort) is violated after\n// three items pass through.\n//   swift run tla Examples/bounded-queue.swift   (exit code 1)\n// Examples/bounded-queue-guarded.swift bounds the total instead.\nenum Item { case a, b }\n\nvar queue: [Item] = []\nvar received: [Item] = []\n\nfunc produce(item: Item) {\n    guard queue.count < 2 else { return }\n    queue.append(item)\n}\n\nfunc consume() {\n    guard let head = queue.first else { return }\n    received.append(head)\n    queue.removeFirst()\n}\n\nfunc receivedIsShort() -> Bool {\n    received.count < 3\n}\n",
+      "tla": "---- MODULE BoundedQueue ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nCONSTANTS Null\nVARIABLES queue, received\nvars == <<queue, received>>\nInit ==\n    /\\ queue = <<>>\n    /\\ received = <<>>\nproduce(item) ==\n    /\\ Len(queue) < 2\n    /\\ queue' = Append(queue, item)\n    /\\ UNCHANGED received\nconsume ==\n    /\\ (IF Len(queue) = 0 THEN Null ELSE Head(queue)) /= Null\n    /\\ queue' = Tail(queue)\n    /\\ received' = Append(received, Head(queue))\nNext ==\n    \\/ \\E item \\in {\"a\", \"b\"} : produce(item)\n    \\/ consume\nSpec == /\\ Init\n        /\\ [][Next]_vars\nreceivedIsShort == Len(received) < 3\n====\n",
+      "check": "Check: invariant \"receivedIsShort\" violated (explored 36 states)\nCounterexample trace:\n  Init: queue = [], received = []\n  produce(item: .a): queue = [.a], received = []\n  produce(item: .a): queue = [.a, .a], received = []\n  consume: queue = [.a], received = [.a]\n  produce(item: .a): queue = [.a, .a], received = [.a]\n  consume: queue = [.a], received = [.a, .a]\n  consume: queue = [], received = [.a, .a, .a]",
+      "exitCode": 1,
+      "exploredStates": 36
+    }
+  ]
+}
