@@ -2456,3 +2456,52 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-by-fact.tla` example (no Java in the VM;
       the slice-62 count of 42/42 predates it)
+
+## Sixty-sixth slice: USE/HIDE context steps
+
+- [x] `USE facts [DEF defs]` / `HIDE facts [DEF defs]`
+      proof steps (named, anonymous `<1>.`, unnamed
+      `<1> USE ...`): adjust the context for the rest of
+      the proof sequence, scoped to it (a nested proof's
+      USE/HIDE does not leak out). Atomic application;
+      unknown facts/definitions/steps, an undischarged
+      step, a backend name, and a HIDE of a fact not in
+      context are unproven obligations naming the item.
+      The steps take no proof
+- [x] USE under the BY contract: expression facts are
+      discharged from the context and earlier facts in
+      the list (the step's DEF part unfolds first)
+      before they may be assumed (`USE FALSE` assumes
+      nothing); named facts must already be proved; a
+      bare definition name unfolds and asserts nothing
+- [x] HIDE only narrows: facts are removed, definitions
+      fold (module, parameterised, and local DEFINE;
+      induction/temporal obligations mentioning a hidden
+      definition stay unproven naming it, while exact
+      matches, discharged step facts, and leads-to
+      chains still close). A narrowed obligation that is
+      not discharged is unproven, never refuted. An
+      explicit BY citation (`BY <1>1`, `BY DEF Inv`)
+      brings a hidden fact or definition back for that
+      leaf. Definitions start usable (unlike TLAPM), so
+      `USE DEF` undoes `HIDE DEF`
+- [x] Soundness fixes found on the way: a proved
+      ASSUME/PROVE lemma or step establishes
+      `assumptions => goal`, not the bare goal (citing it
+      where the assumption does not hold proved the goal
+      before); a literal `TRUE` goal discharges directly
+- [x] Example `Examples/prove-use-hide.tla`;
+      Slice66Tests (14 tests). README and website CLI
+      page updated; the TLAPM gap no longer includes
+      USE/HIDE
+- [x] VM full suite 795 tests pass (781 + 14); site
+      builds (9 pages + llms.txt); corpus 900 batch
+      895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-by-fact.tla` and `prove-use-hide.tla`
+      examples (no Java in the VM; the slice-62 count
+      of 42/42 predates them)

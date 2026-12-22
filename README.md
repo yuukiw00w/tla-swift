@@ -348,8 +348,9 @@ A `.tla` module may also carry `THEOREM` / `LEMMA` /
 `PROPOSITION` / `COROLLARY` declarations with structured
 proofs (`PROOF OBVIOUS` / `OMITTED` / `BY ... DEF ...`, and
 `<1>1. ... <1> QED` steps, nested, with `SUFFICES` / `CASE` /
-`HAVE` / `PICK` / `TAKE` / `WITNESS` / `DEFINE` and
-`ASSUME ... PROVE ...` statements). The checker ignores them,
+`HAVE` / `PICK` / `TAKE` / `WITNESS` / `DEFINE` / `USE` /
+`HIDE` and `ASSUME ... PROVE ...` statements). The checker
+ignores them,
 as TLC does. `tla prove` on such a module decomposes each
 proof into obligations and discharges what it can:
 `Spec => []Inv` by induction, `Inv /\ [Next]_vars => Inv'` as
@@ -368,6 +369,19 @@ the obligation unproven with the fact named in the reason.
 A bare name keeps its old meaning (discharged step, earlier
 proved theorem, definition, or backend), so a definition
 used as a fact is written parenthesised, `BY (Inv)`.
+`USE facts [DEF defs]` and `HIDE facts [DEF defs]` steps
+(named, anonymous `<1>. USE ...`, or unnamed `<1> USE ...`)
+adjust the context for the rest of the proof sequence: USE
+adds facts under the same contract as BY (an expression
+fact is discharged first, a named fact must already be
+proved), and HIDE removes facts and folds definitions,
+which only narrows the search -- a narrowed obligation
+that is not discharged is unproven, never refuted, and an
+explicit BY citation brings a hidden fact or definition
+back for that leaf. Definitions start usable (the prover
+unfolds operators by default, unlike TLAPM), so `USE DEF`
+is what undoes a `HIDE DEF`. A proved ASSUME/PROVE lemma
+or step establishes the implication, not the bare goal.
 `OMITTED` and unknown `BY` facts are reported as
 unproven obligations (exit 3), never as proved; a refuted
 obligation exits 1. A `BY SMTT(...)` step requests the SMT
@@ -390,8 +404,9 @@ an unproven obligation naming it, never a silent drop.
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
 `Examples/prove-temporal.tla`,
 `Examples/prove-theorem-variant.tla`,
-`Examples/prove-theorem-via.tla`, and
-`Examples/prove-by-fact.tla` are the shapes. The
+`Examples/prove-theorem-via.tla`,
+`Examples/prove-by-fact.tla`, and
+`Examples/prove-use-hide.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation

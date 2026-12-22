@@ -2957,3 +2957,92 @@ ASSUME/PROVE in nested expression position, no
 USE/HIDE, and step-structure checking goes no further
 than the obligations each step generates. BY facts are
 no longer names only.
+
+## Sixty-sixth slice: USE/HIDE context steps
+
+The USE/HIDE gap from the forty-third slice closes:
+`USE facts [DEF defs]` and `HIDE facts [DEF defs]` are
+proof steps -- named (`<1>1. USE ...`), anonymous
+(`<1>. USE ...`), or unnamed (`<1> USE ...`, wildcard
+level included) -- that adjust the context for the rest
+of the proof sequence. An outer USE is visible inside a
+step's nested proof; a USE or HIDE inside that nested
+proof does not leak back to the outer sequence. The
+steps take no proof of their own, and each is one
+obligation: proved when every named fact and definition
+could be brought in or taken out, unproven naming the
+item otherwise (unknown fact, definition, or step, an
+undischarged step, a backend name, a HIDE of a fact that
+is not in context). A step that fails leaves the context
+unchanged: application is atomic.
+
+USE follows the BY contract from the sixty-fifth slice.
+An expression fact is discharged from the context and
+the earlier facts in the same list, in order, before it
+may be assumed, so `USE FALSE` assumes nothing; the
+step's DEF part unfolds before its own facts are
+discharged, so `USE (Inv) DEF Inv` can prove the fact by
+unfolding. A named fact must already be proved -- a
+discharged step or an earlier proved theorem -- and a
+bare definition name unfolds the definition and asserts
+nothing, as in BY. HIDE removes facts (step, theorem,
+assumption, or expression, matched modulo local DEFINE
+unfolding) and folds definitions: a hidden definition
+does not unfold in obligations discharged against the
+context, however it is reached, including through
+another definition that mentions it, and a hidden
+invariant or temporal consequent keeps its induction or
+temporal obligation unproven naming the definition
+(discharged initial/preservation facts and leads-to
+chains, which mention the folded form themselves, still
+close their goals). Definitions start usable here --
+the prover unfolds operators by default, unlike TLAPM,
+where they start hidden -- so `USE DEF` is what undoes
+a `HIDE DEF`, and an exact fact match still closes a
+hidden-definition goal (`ASSUME Inv PROVE Inv`).
+
+HIDE only narrows the search, and the reporting says
+so: an obligation discharged against a narrowed context
+that is not proved is unproven, never refuted, because
+the counterexample may rest on exactly what was hidden
+(hiding the assumption a goal rests on does not refute
+the theorem). An explicit BY citation brings a hidden
+fact or definition back for that leaf alone -- `BY
+<1>1` after `HIDE <1>1`, `BY DEF Inv` after `HIDE DEF
+Inv` -- and the enclosing context is unchanged.
+
+Two soundness fixes ride along, both found by writing
+the USE tests. A proved ASSUME/PROVE lemma or step now
+establishes the implication `assumptions => goal`, not
+the bare goal: before, citing such a lemma where its
+assumption did not hold proved the goal outright, by BY
+and by step fact alike. Modus ponens recognition closes
+the goal where the assumption does hold. And a literal
+`TRUE` goal is discharged directly, instead of falling
+into the linear fragment, which rejected it for the
+temporal assumptions around it.
+
+`Examples/prove-use-hide.tla` is the shape (USE a lemma,
+chained expression facts, HIDE/USE DEF, hide and restore
+a step fact), and Slice66Tests (14 tests) pins the
+contract: theorem-fact USE with and without, the three
+step forms, expression facts proved first, hide/restore
+by USE and by BY, definition folding (module, parameterised,
+and local DEFINE) with exact-match closure, hiding an
+assumption, unknown items, an undischarged step, proof
+sequence scoping, same-step DEF unfolding, no-proof
+steps, ASSUME/PROVE facts keeping their assumptions, and
+the example. Existing assertions unchanged. VM full
+suite 795 tests pass (781 + 14); corpus 900 batch
+895/900 (99.4%) unchanged; site builds. macOS
+verification stays pending (Mac permission not
+obtained), as does real TLC/SANY re-verification
+including the new examples (no Java in the VM).
+
+The TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, no library lemmas, no
+ASSUME/PROVE in nested expression position, definitions
+usable by default rather than hidden, and
+step-structure checking goes no further than the
+obligations each step generates. BY facts are no longer
+names only, and USE/HIDE adjust the context.

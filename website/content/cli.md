@@ -84,6 +84,10 @@ evaluation); outside the fragment the answer is `undecided` (exit 3)
 with a reason, never a guessed proof. A `.tla` module may also carry
 `THEOREM`/`PROOF` proof syntax, decomposed into obligations for the
 same prover; a `BY` fact may be an arbitrary expression, proved from
-the context before it may be assumed for the goal. There is no
+the context before it may be assumed for the goal, and `USE`/`HIDE`
+steps add facts and definitions to the context for the rest of a
+proof sequence or remove them (hiding only narrows the search: a
+narrowed obligation is unproven, never refuted, and a BY citation
+brings a hidden fact or definition back for that leaf). There is no
 Isabelle/Zenon/PTL backend and no library of lemmas: this is the
 minimal TLAPM analogue, not a TLAPM reimplementation.
