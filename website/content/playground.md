@@ -24,7 +24,9 @@ swift run tla model.tla.swift
 
 That prints the regenerated TLA+ module and either a
 counterexample trace or an exhausted state space, exactly as in
-the [Quickstart](quickstart.html). The [CLI](cli.html) page covers
+the [Quickstart](quickstart.html). The [Bug showcase](showcase.html)
+pairs several of these examples with their fixed twins and the
+counterexample trace for each bug. The [CLI](cli.html) page covers
 `prove`, `lint`, and checking `.tla` modules directly.
 
 ## Why not live in the browser?

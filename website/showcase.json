@@ -1,0 +1,158 @@
+{
+  "pairs": [
+    {
+      "id": "negative-balance",
+      "title": "The transfer that overdraws",
+      "category": "Negative balance",
+      "summary": "The amount is an Int, so the checker tries every value in -3...3 -- including -3. A transfer of -3 from alice takes 3 from bob, and the no-overdraft invariant falls in a single step. The bug is an input nobody pictured, not an interleaving.",
+      "fix": "Guard the transfer: only a positive amount that alice can cover fires. Every reachable state then keeps both balances non-negative, and the state space exhausts.",
+      "broken": {
+        "file": "bank-transfer.swift",
+        "module": "BankTransfer",
+        "source": "// The bank transfer from the tla-ts documentation, in Swift.\n// `amount` is an Int, so the checker tries every integer from -3 to 3 --\n// including -3. A transfer of -3 from alice takes 3 from bob, and\n// `noOverdraft` is violated in a single step:\n//   swift run tla Examples/bank-transfer.swift   (exit code 1)\n// Examples/bank-transfer-guarded.swift shows the fix.\nvar alice = 2\nvar bob = 2\n\nfunc transfer(amount: Int) {\n    alice -= amount\n    bob += amount\n}\n\nfunc noOverdraft() -> Bool {\n    alice >= 0 && bob >= 0\n}\n",
+        "check": "Check: invariant \"noOverdraft\" violated (explored 2 states)\nCounterexample trace:\n  Init: alice = 2, bob = 2\n  transfer(amount: -3): alice = 5, bob = -1",
+        "exitCode": 1,
+        "exploredStates": 2,
+        "flags": []
+      },
+      "fixed": {
+        "file": "bank-transfer-guarded.swift",
+        "module": "BankTransferGuarded",
+        "source": "// The bank transfer with guards: a transfer only fires for a positive\n// amount that alice can cover, so `noOverdraft` holds in every reachable\n// state and the state space is exhausted.\n//   swift run tla Examples/bank-transfer-guarded.swift   (exit code 0)\nvar alice = 2\nvar bob = 2\n\nfunc transfer(amount: Int) {\n    guard amount > 0 else { return }\n    guard amount <= alice else { return }\n    alice -= amount\n    bob += amount\n}\n\nfunc noOverdraft() -> Bool {\n    alice >= 0 && bob >= 0\n}\n",
+        "check": "Check: no violation; state space exhausted (explored 3 states)",
+        "exitCode": 0,
+        "exploredStates": 3,
+        "flags": []
+      }
+    },
+    {
+      "id": "check-then-act-race",
+      "title": "The last seat, sold twice",
+      "category": "Race (check-then-act)",
+      "summary": "Alice and bob each check that a seat is free, and only later book it. Both checks pass before either booking lands, so one seat is sold twice. No single action is wrong; the interleaving is the bug.",
+      "fix": "Fuse check and book into one atomic action. The second booking sees seats == 0 and is refused, so the seat is sold at most once in every interleaving.",
+      "broken": {
+        "file": "race.swift",
+        "module": "Race",
+        "source": "// Check-then-act on the last seat: alice and bob each check that a\n// seat is free, and only later book it. Both checks can pass before\n// either booking lands, so the seat is sold twice and `notOversold`\n// is violated. The interleaving is the bug; no single action is.\n//   swift run tla Examples/race.swift   (exit code 1)\n// Examples/race-fixed.swift makes check and book one atomic action.\nenum Stage { case idle, checked, booked }\n\nvar seats = 1\nvar aliceStage: Stage = .idle\nvar bobStage: Stage = .idle\nvar booked = 0\n\nfunc aliceChecks() {\n    guard aliceStage == .idle && seats > 0 else { return }\n    aliceStage = .checked\n}\n\nfunc aliceBooks() {\n    guard aliceStage == .checked else { return }\n    aliceStage = .booked\n    booked += 1\n    seats -= 1\n}\n\nfunc bobChecks() {\n    guard bobStage == .idle && seats > 0 else { return }\n    bobStage = .checked\n}\n\nfunc bobBooks() {\n    guard bobStage == .checked else { return }\n    bobStage = .booked\n    booked += 1\n    seats -= 1\n}\n\nfunc notOversold() -> Bool {\n    booked <= 1 && seats >= 0\n}\n",
+        "check": "Check: invariant \"notOversold\" violated (explored 9 states)\nCounterexample trace:\n  Init: seats = 1, aliceStage = .idle, bobStage = .idle, booked = 0\n  aliceChecks: seats = 1, aliceStage = .checked, bobStage = .idle, booked = 0\n  bobChecks: seats = 1, aliceStage = .checked, bobStage = .checked, booked = 0\n  aliceBooks: seats = 0, aliceStage = .booked, bobStage = .checked, booked = 1\n  bobBooks: seats = -1, aliceStage = .booked, bobStage = .booked, booked = 2",
+        "exitCode": 1,
+        "exploredStates": 9,
+        "flags": []
+      },
+      "fixed": {
+        "file": "race-fixed.swift",
+        "module": "RaceFixed",
+        "source": "// The seat race with check and book fused into one atomic action:\n// the second booking sees `seats == 0` and is refused, so\n// `notOversold` holds and the state space exhausts.\n//   swift run tla Examples/race-fixed.swift   (exit code 0)\nenum Stage { case idle, booked }\n\nvar seats = 1\nvar aliceStage: Stage = .idle\nvar bobStage: Stage = .idle\nvar booked = 0\n\nfunc aliceBooks() {\n    guard aliceStage == .idle && seats > 0 else { return }\n    aliceStage = .booked\n    booked += 1\n    seats -= 1\n}\n\nfunc bobBooks() {\n    guard bobStage == .idle && seats > 0 else { return }\n    bobStage = .booked\n    booked += 1\n    seats -= 1\n}\n\nfunc notOversold() -> Bool {\n    booked <= 1 && seats >= 0\n}\n",
+        "check": "Check: no violation; state space exhausted (explored 3 states)",
+        "exitCode": 0,
+        "exploredStates": 3,
+        "flags": []
+      }
+    },
+    {
+      "id": "lock-order-deadlock",
+      "title": "Two locks, taken in opposite orders",
+      "category": "Deadlock",
+      "summary": "Task one takes lockA then lockB; task two takes lockB then lockA. Each can hold one lock and wait for the other forever. Deadlock checking is off by default, so this pair runs with -checkDeadlock.",
+      "fix": "One global lock order: both tasks take lockA before lockB. Whoever holds lockA can always finish and release, so no reachable state is deadlocked.",
+      "broken": {
+        "file": "deadlock.swift",
+        "module": "Deadlock",
+        "source": "// Two tasks, two locks, opposite acquisition orders: task one takes\n// lockA then lockB, task two takes lockB then lockA. Each can hold\n// one lock and wait for the other forever. Deadlock checking is off\n// by default (as in tla-ts), so ask for it explicitly:\n//   swift run tla -checkDeadlock Examples/deadlock.swift   (exit code 1)\n// Examples/deadlock-fixed.swift takes the locks in one global order.\nenum Holder { case none, one, two }\n\nvar lockA: Holder = .none\nvar lockB: Holder = .none\n\nfunc oneTakesA() {\n    guard lockA == .none else { return }\n    lockA = .one\n}\n\nfunc oneTakesB() {\n    guard lockA == .one && lockB == .none else { return }\n    lockB = .one\n}\n\nfunc twoTakesB() {\n    guard lockB == .none else { return }\n    lockB = .two\n}\n\nfunc twoTakesA() {\n    guard lockB == .two && lockA == .none else { return }\n    lockA = .two\n}\n\nfunc release() {\n    guard lockA == lockB && lockA != .none else { return }\n    lockA = .none\n    lockB = .none\n}\n",
+        "check": "Check: deadlock reached (explored 6 states)\nTrace to the deadlock:\n  Init: lockA = .none, lockB = .none\n  oneTakesA: lockA = .one, lockB = .none\n  twoTakesB: lockA = .one, lockB = .two",
+        "exitCode": 1,
+        "exploredStates": 6,
+        "flags": [
+          "-checkDeadlock"
+        ]
+      },
+      "fixed": {
+        "file": "deadlock-fixed.swift",
+        "module": "DeadlockFixed",
+        "source": "// The deadlock with one global lock order: both tasks take lockA\n// before lockB, so whoever holds lockA can always finish, release,\n// and let the other in. With deadlock checking on, the state space\n// exhausts with no deadlocked state:\n//   swift run tla -checkDeadlock Examples/deadlock-fixed.swift   (exit code 0)\nenum Holder { case none, one, two }\n\nvar lockA: Holder = .none\nvar lockB: Holder = .none\n\nfunc oneTakesA() {\n    guard lockA == .none else { return }\n    lockA = .one\n}\n\nfunc oneTakesB() {\n    guard lockA == .one && lockB == .none else { return }\n    lockB = .one\n}\n\nfunc twoTakesA() {\n    guard lockA == .none else { return }\n    lockA = .two\n}\n\nfunc twoTakesB() {\n    guard lockA == .two && lockB == .none else { return }\n    lockB = .two\n}\n\nfunc release() {\n    guard lockA == lockB && lockA != .none else { return }\n    lockA = .none\n    lockB = .none\n}\n",
+        "check": "Check: no violation; state space exhausted (explored 5 states)",
+        "exitCode": 0,
+        "exploredStates": 5,
+        "flags": [
+          "-checkDeadlock"
+        ]
+      }
+    },
+    {
+      "id": "starvation-without-fairness",
+      "title": "The job that never runs",
+      "category": "Starvation without fairness",
+      "summary": "Every path through the job ends in done, but nothing says start or finish is ever called: stuttering forever is a legal run, so the eventually property fails. Safety alone cannot rule out a scheduler that never schedules.",
+      "fix": "Fairness on both actions: a run that could call start (then finish) forever but never does is ruled out, so the job finishes on every fair run.",
+      "broken": {
+        "file": "job.swift",
+        "module": "Job",
+        "source": "// A job that can stall: every path ends in done, but nothing says\n// start or finish is ever called, so stuttering forever is a legal\n// run and @eventually fails. The tla-ts temporal-properties example.\n//   swift run tla Examples/job.swift   (exit code 1)\nenum Status { case queued, running, done }\n\nvar status: Status = .queued\n\nfunc start() {\n    guard status == .queued else { return }\n    status = .running\n}\n\nfunc finish() {\n    guard status == .running else { return }\n    status = .done\n}\n\n/// @eventually\nfunc finishes() -> Bool { status == .done }\n",
+        "check": "Check: temporal property \"finishes\" violated (explored 3 states)\nCounterexample trace:\n  Init: status = .queued\n  Stuttering: status = .queued",
+        "exitCode": 1,
+        "exploredStates": 3,
+        "flags": []
+      },
+      "fixed": {
+        "file": "job-fair.swift",
+        "module": "JobFair",
+        "source": "// The same job with fairness on both actions: a run that could call\n// start (then finish) forever but never does is ruled out, so the\n// job finishes on every fair run. It still ends in done, where no\n// action can run; deadlock is not reported unless -checkDeadlock\n// is passed, as in tla-ts.\n//   swift run tla Examples/job-fair.swift   (exit code 0)\nenum Status { case queued, running, done }\n\nvar status: Status = .queued\n\n/// @fair\nfunc start() {\n    guard status == .queued else { return }\n    status = .running\n}\n\n/// @fair\nfunc finish() {\n    guard status == .running else { return }\n    status = .done\n}\n\n/// @eventually\nfunc finishes() -> Bool { status == .done }\n",
+        "check": "Check: no violation; state space exhausted (explored 3 states)",
+        "exitCode": 0,
+        "exploredStates": 3,
+        "flags": []
+      }
+    },
+    {
+      "id": "duplicate-delivery",
+      "title": "The message processed three times",
+      "category": "Duplicate delivery",
+      "summary": "The set remembers what was delivered, but nothing checks it, so the same message is processed again and again. At-least-once delivery without deduplication is a counterexample in three steps.",
+      "fix": "Check the set before processing: a message that was already delivered is refused, so each message is processed at most once.",
+      "broken": {
+        "file": "duplicate-delivery.swift",
+        "module": "DuplicateDelivery",
+        "source": "// Duplicate delivery without deduplication: the set remembers what was\n// delivered, but nothing checks it, so the same message is processed\n// again and again and `atMostTwo` is violated in three deliveries.\n//   swift run tla Examples/duplicate-delivery.swift   (exit code 1)\n// Examples/duplicate-delivery-guarded.swift adds the contains check.\nenum Message { case a, b }\n\nvar delivered: Set<Message> = []\nvar processed = 0\n\nfunc deliver(message: Message) {\n    delivered.insert(message)\n    processed += 1\n}\n\nfunc atMostTwo() -> Bool {\n    processed <= 2\n}\n",
+        "check": "Check: invariant \"atMostTwo\" violated (explored 7 states)\nCounterexample trace:\n  Init: delivered = [], processed = 0\n  deliver(message: .a): delivered = [.a], processed = 1\n  deliver(message: .a): delivered = [.a], processed = 2\n  deliver(message: .a): delivered = [.a], processed = 3",
+        "exitCode": 1,
+        "exploredStates": 7,
+        "flags": []
+      },
+      "fixed": {
+        "file": "duplicate-delivery-guarded.swift",
+        "module": "DuplicateDeliveryGuarded",
+        "source": "// Duplicate delivery prevented by the set: a message that was already\n// delivered is refused, so each of the two messages is processed at\n// most once and the state space exhausts in four states.\n//   swift run tla Examples/duplicate-delivery-guarded.swift   (exit code 0)\nenum Message { case a, b }\n\nvar delivered: Set<Message> = []\nvar processed = 0\n\nfunc deliver(message: Message) {\n    guard !delivered.contains(message) else { return }\n    delivered.insert(message)\n    processed += 1\n}\n\nfunc atMostTwo() -> Bool {\n    processed <= 2\n}\n",
+        "check": "Check: no violation; state space exhausted (explored 4 states)",
+        "exitCode": 0,
+        "exploredStates": 4,
+        "flags": []
+      }
+    },
+    {
+      "id": "unbounded-growth",
+      "title": "The bounded queue with an unbounded sink",
+      "category": "Unbounded growth",
+      "summary": "The queue itself is bounded at capacity 2, but received is not: items pass through forever and the received list outgrows its bound. Bounding one stage of a pipeline does not bound the pipeline.",
+      "fix": "Bound the total number of items in flight, split between queue and received. The state space becomes finite and exhausts.",
+      "broken": {
+        "file": "bounded-queue.swift",
+        "module": "BoundedQueue",
+        "source": "// A bounded queue, the tla-ts queue benchmark in miniature: produce\n// appends while there is capacity, consume moves the head to `received`.\n// The queue itself is bounded, but `received` is not, so\n// `receivedIsShort` (the benchmark's ReceivedIsShort) is violated after\n// three items pass through.\n//   swift run tla Examples/bounded-queue.swift   (exit code 1)\n// Examples/bounded-queue-guarded.swift bounds the total instead.\nenum Item { case a, b }\n\nvar queue: [Item] = []\nvar received: [Item] = []\n\nfunc produce(item: Item) {\n    guard queue.count < 2 else { return }\n    queue.append(item)\n}\n\nfunc consume() {\n    guard let head = queue.first else { return }\n    received.append(head)\n    queue.removeFirst()\n}\n\nfunc receivedIsShort() -> Bool {\n    received.count < 3\n}\n",
+        "check": "Check: invariant \"receivedIsShort\" violated (explored 36 states)\nCounterexample trace:\n  Init: queue = [], received = []\n  produce(item: .a): queue = [.a], received = []\n  produce(item: .a): queue = [.a, .a], received = []\n  consume: queue = [.a], received = [.a]\n  produce(item: .a): queue = [.a, .a], received = [.a]\n  consume: queue = [.a], received = [.a, .a]\n  consume: queue = [], received = [.a, .a, .a]",
+        "exitCode": 1,
+        "exploredStates": 36,
+        "flags": []
+      },
+      "fixed": {
+        "file": "bounded-queue-guarded.swift",
+        "module": "BoundedQueueGuarded",
+        "source": "// The bounded queue with the total number of items bounded, so the\n// state space is finite and exhausts: at most three items ever exist,\n// split between `queue` (capacity 2) and `received`.\n//   swift run tla Examples/bounded-queue-guarded.swift   (exit code 0)\nenum Item { case a, b }\n\nvar queue: [Item] = []\nvar received: [Item] = []\n\nfunc produce(item: Item) {\n    guard queue.count < 2 && queue.count + received.count < 3 else { return }\n    queue.append(item)\n}\n\nfunc consume() {\n    guard let head = queue.first else { return }\n    received.append(head)\n    queue.removeFirst()\n}\n\nfunc receivedIsBounded() -> Bool {\n    received.count <= 3 && queue.count <= 2\n}\n",
+        "check": "Check: no violation; state space exhausted (explored 41 states)",
+        "exitCode": 0,
+        "exploredStates": 41,
+        "flags": []
+      }
+    }
+  ]
+}

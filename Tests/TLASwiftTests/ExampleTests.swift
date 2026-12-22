@@ -462,3 +462,43 @@ private func exampleSource(_ name: String) throws -> String {
     }
     #expect(method.contains("SF1"))
 }
+
+@Test func deadlockExampleDeadlocksAndFixedTwinExhausts() throws {
+    // Opposite lock orders: each task holds one lock and waits for
+    // the other. Only reported with deadlock checking on.
+    let source = try exampleSource("deadlock.swift")
+    let result = try check(
+        source: source, moduleName: "Deadlock", maxStates: 100,
+        checkDeadlock: true
+    )
+    guard case .deadlocked(let deadlock) = result else {
+        Issue.record("expected deadlock, got \(result)")
+        return
+    }
+    #expect(deadlock.actions == ["oneTakesA", "twoTakesB"])
+    let fixed = try exampleSource("deadlock-fixed.swift")
+    let fixedResult = try check(
+        source: fixed, moduleName: "DeadlockFixed", maxStates: 100,
+        checkDeadlock: true
+    )
+    #expect(fixedResult == .noViolationExhausted(exploredStates: 5))
+}
+
+@Test func raceExampleOversellsAndFixedTwinExhausts() throws {
+    // Check-then-act: both checks pass before either booking lands.
+    let source = try exampleSource("race.swift")
+    let result = try check(source: source, moduleName: "Race", maxStates: 100)
+    guard case .violated(let violation) = result else {
+        Issue.record("expected violation, got \(result)")
+        return
+    }
+    #expect(violation.invariant == "notOversold")
+    #expect(violation.actions == [
+        "aliceChecks", "bobChecks", "aliceBooks", "bobBooks",
+    ])
+    let fixed = try exampleSource("race-fixed.swift")
+    let fixedResult = try check(
+        source: fixed, moduleName: "RaceFixed", maxStates: 100
+    )
+    #expect(fixedResult == .noViolationExhausted(exploredStates: 3))
+}

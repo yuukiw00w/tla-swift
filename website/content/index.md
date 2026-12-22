@@ -13,6 +13,8 @@ counterexample trace in Swift terms.
 - [Quickstart](quickstart.html) — install and check the counter.
 - [Playground](playground.html) — browse shipped examples with their
   generated TLA+ and check results, edit, and download to run.
+- [Bug showcase](showcase.html) — classic bugs as broken/fixed model
+  pairs, with the counterexample trace for each broken twin.
 - [Frontends](frontends.html) — write models as plain Swift source, a
   result-builder DSL, or with Swift Macros.
 - [Tags](tags.html) — temporal properties, fairness, views, symmetry,

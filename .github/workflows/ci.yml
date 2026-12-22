@@ -85,7 +85,7 @@ jobs:
       - name: generated pages exist
         shell: bash
         run: |
-          for page in index quickstart playground frontends tags cli conformance design; do
+          for page in index quickstart playground showcase frontends tags cli conformance design; do
             test -f "website/dist/$page.html" || { echo "missing $page.html"; exit 1; }
           done
           test -f website/dist/llms.txt
