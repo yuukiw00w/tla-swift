@@ -7,7 +7,9 @@
 /// `PROOF OMITTED`, `PROOF BY [ONLY] facts [DEF defs]`, and
 /// step proofs (`<1>1. ... <1> QED`) whose steps may carry
 /// nested proofs and the TLAPM step forms `SUFFICES`, `CASE`,
-/// `HAVE`, `PICK`, `TAKE`, `WITNESS`, and `DEFINE`.
+/// `HAVE`, `PICK`, `TAKE`, `WITNESS`, `DEFINE`, and the
+/// context steps `USE` / `HIDE` (named `<1>1. USE ...`,
+/// anonymous `<1>. USE ...`, or unnamed `<1> USE ...`).
 ///
 /// `proveTheoremsTLA` decomposes each proof into obligations
 /// and discharges what it can with the existing prover:
@@ -22,10 +24,22 @@
 /// discharged steps, and earlier BY facts in the same list
 /// -- before it may be assumed for the goal, and a fact
 /// that is refuted or undecided keeps the obligation
-/// unproven with the fact named, never assumed. A
-/// `BY SMTT(...)` step requests the SMT backend
-/// (SMTBackend.swift), discovering a solver when none was
-/// configured. Everything else -- `OMITTED`, a `BY` naming
+/// unproven with the fact named, never assumed. A `USE`
+/// step adds facts and definitions to the context for
+/// the rest of the proof sequence under the same
+/// contract (an expression fact is discharged first, a
+/// named fact must already be proved), and a `HIDE`
+/// step removes facts and definitions from it, which
+/// only narrows the search: a narrowed obligation that
+/// is not discharged is unproven, never refuted, and an
+/// explicit `BY` citation brings a hidden fact or
+/// definition back for that leaf. Definitions start
+/// usable here (the prover unfolds operators by
+/// default, unlike TLAPM), so `USE DEF` is what undoes
+/// a `HIDE DEF`. A `BY SMTT(...)` step requests the SMT
+/// backend (SMTBackend.swift), discovering a solver when
+/// none was configured. Everything else -- `OMITTED`, a
+/// `BY` naming
 /// another backend or an unknown fact, a step form outside
 /// the fragment -- is reported as an unproven obligation
 /// with a reason, never as proved. This is deliberately far
@@ -179,6 +193,10 @@ struct TLAProofStatement {
         case take(binders: [TLABinder])
         case witness([Expr])
         case define([(name: String, parameters: [String], body: Expr)])
+        /// `USE facts [DEF defs]`: add to the context.
+        case use(facts: [TLAProofFact], defs: [String])
+        /// `HIDE facts [DEF defs]`: remove from the context.
+        case hide(facts: [TLAProofFact], defs: [String])
         case qed
     }
 
@@ -219,7 +237,10 @@ enum TLAProof {
 struct TLAProofStep {
     /// The `<n>` level; nil for the wildcard `<*>`.
     let level: Int?
-    let label: String
+    /// The step label; nil for an anonymous (`<1>.`) or
+    /// unnamed (`<1> USE ...`) step, which no `BY` fact
+    /// can reference.
+    let label: String?
     let statement: TLAProofStatement
     let proof: TLAProof?
     let line: Int
@@ -230,7 +251,15 @@ struct TLAProofStep {
     var viaHints: [String] = []
 
     var reference: String {
-        "<\(level.map(String.init) ?? "*")>\(label)"
+        let levelText = level.map(String.init) ?? "*"
+        if let label {
+            return "<\(levelText)>\(label)"
+        }
+        switch statement.form {
+        case .use: return "<\(levelText)>USE"
+        case .hide: return "<\(levelText)>HIDE"
+        default: return "<\(levelText)>"
+        }
     }
 }
 
@@ -238,7 +267,8 @@ struct TLAProofStep {
 
 extension TLAParser {
     /// Whether the tokens at `offset` start a proof step
-    /// `<1>2.` / `<*>QED` / `<2>foo.`.
+    /// `<1>2.` / `<*>QED` / `<2>foo.` / `<1> USE ...` /
+    /// `<1>. HIDE ...`.
     func isProofStepStart(at offset: Int) -> Bool {
         guard isSymbol("<", at: offset) else { return false }
         var index = offset + 1
@@ -251,10 +281,16 @@ extension TLAParser {
         }
         guard isSymbol(">", at: index) else { return false }
         index += 1
+        // Anonymous step: `<1>. USE ...`, `<1>. DEFINE ...`.
+        if isSymbol(".", at: index) {
+            return true
+        }
         switch peek(index).kind {
         case .number, .identifier:
             return isSymbol(".", at: index + 1)
                 || peek(index).kind == .identifier("QED")
+                || peek(index).kind == .identifier("USE")
+                || peek(index).kind == .identifier("HIDE")
         default:
             return false
         }
@@ -294,10 +330,30 @@ extension TLAParser {
     }
 
     /// A theorem/step statement: ASSUME/PROVE, a step form
-    /// (SUFFICES/CASE/HAVE/PICK/TAKE/WITNESS/DEFINE), or a
-    /// plain asserted expression.
-    mutating func parseProofStatement() throws(TLAError) -> TLAProofStatement {
+    /// (SUFFICES/CASE/HAVE/PICK/TAKE/WITNESS/DEFINE, and
+    /// USE/HIDE inside a proof), or a plain asserted
+    /// expression.
+    mutating func parseProofStatement(
+        allowContextSteps: Bool = false
+    ) throws(TLAError) -> TLAProofStatement {
         let line = current.line
+        if isKeyword("USE") || isKeyword("HIDE") {
+            let keyword = current.text
+            guard allowContextSteps else {
+                throw error(
+                    "\(keyword) is a proof step, not a theorem "
+                        + "statement")
+            }
+            advance()
+            let (facts, defs) = try parseProofFactList(
+                what: keyword)
+            return TLAProofStatement(
+                form: keyword == "USE"
+                    ? .use(facts: facts, defs: defs)
+                    : .hide(facts: facts, defs: defs),
+                assumptions: [], newNames: [], goal: nil,
+                line: line)
+        }
         if isKeyword("ASSUME") {
             advance()
             var assumptions: [Expr] = []
@@ -434,28 +490,8 @@ extension TLAParser {
                 advance()
                 only = true
             }
-            var facts: [TLAProofFact] = []
-            var defs: [String] = []
-            if !isKeyword("DEF") {
-                facts.append(try parseProofFact())
-                while isSymbol(",") {
-                    advance()
-                    facts.append(try parseProofFact())
-                }
-            }
-            if isKeyword("DEF") {
-                advance()
-                defs.append(try parseProofNameFact())
-                while isSymbol(",") {
-                    advance()
-                    defs.append(try parseProofNameFact())
-                }
-            }
-            guard !facts.isEmpty || !defs.isEmpty else {
-                throw error(
-                    "PROOF BY needs at least one fact or DEF name",
-                    at: peek(0))
-            }
+            let (facts, defs) = try parseProofFactList(
+                what: "PROOF BY")
             return .by(facts: facts, defs: defs, only: only, line: line)
         }
         if isProofStepStart(at: 0) {
@@ -464,6 +500,37 @@ extension TLAParser {
         throw error(
             "expected OBVIOUS, OMITTED, BY, or proof steps "
                 + "after PROOF, found '\(current.text)'")
+    }
+
+    /// A fact list shared by `BY`, `USE`, and `HIDE`:
+    /// `facts [DEF defs]`, or `DEF defs` alone. At least
+    /// one fact or DEF name is required.
+    mutating func parseProofFactList(
+        what: String
+    ) throws(TLAError) -> (facts: [TLAProofFact], defs: [String]) {
+        var facts: [TLAProofFact] = []
+        var defs: [String] = []
+        if !isKeyword("DEF") {
+            facts.append(try parseProofFact())
+            while isSymbol(",") {
+                advance()
+                facts.append(try parseProofFact())
+            }
+        }
+        if isKeyword("DEF") {
+            advance()
+            defs.append(try parseProofNameFact())
+            while isSymbol(",") {
+                advance()
+                defs.append(try parseProofNameFact())
+            }
+        }
+        guard !facts.isEmpty || !defs.isEmpty else {
+            throw error(
+                "\(what) needs at least one fact or DEF name",
+                at: peek(0))
+        }
+        return (facts, defs)
     }
 
     /// Backend names a BY fact may invoke. `SMTT`/`SMT`
@@ -670,16 +737,39 @@ extension TLAParser {
                 stepLevel = nil
             }
             try expectSymbol(">")
-            let label: String
-            switch current.kind {
-            case .number(let value):
-                label = String(value)
+            // A step is named (`<1>1. ...`), anonymous
+            // (`<1>. USE ...`), or unnamed (`<1> USE ...`,
+            // `<1> QED`); only a named step can be cited
+            // by a BY/USE/HIDE fact.
+            let label: String?
+            var isQED = false
+            if isSymbol(".") {
                 advance()
-            case .identifier(let name):
-                label = name
-                advance()
-            default:
-                throw error("expected a step label", at: peek(0))
+                label = nil
+            } else if isKeyword("USE") || isKeyword("HIDE") {
+                label = nil
+            } else {
+                switch current.kind {
+                case .number(let value):
+                    label = String(value)
+                    advance()
+                case .identifier(let name):
+                    label = name
+                    advance()
+                default:
+                    throw error(
+                        "expected a step label", at: peek(0))
+                }
+                if label == "QED" {
+                    isQED = true
+                    if isSymbol(".") { advance() }
+                } else if isSymbol(".") {
+                    advance()
+                } else {
+                    throw error(
+                        "expected '.' after proof step label "
+                            + "'\(label ?? "")'")
+                }
             }
             if let stepLevel {
                 if let level, level != stepLevel {
@@ -690,16 +780,16 @@ extension TLAParser {
                 }
                 level = stepLevel
             }
-            guard labels.insert(label).inserted else {
-                throw error("duplicate proof step label '\(label)'")
+            if let label {
+                guard labels.insert(label).inserted else {
+                    throw error(
+                        "duplicate proof step label '\(label)'")
+                }
             }
-            let isQED = label == "QED"
-            if isSymbol(".") {
+            if !isQED, label == nil, isKeyword("QED") {
                 advance()
-            } else if !isQED {
-                throw error(
-                    "expected '.' after proof step label "
-                        + "'\(label)'")
+                if isSymbol(".") { advance() }
+                isQED = true
             }
             let statement: TLAProofStatement
             if isQED {
@@ -708,7 +798,8 @@ extension TLAParser {
                     form: .qed, assumptions: [], newNames: [],
                     goal: nil, line: line)
             } else {
-                statement = try parseProofStatement()
+                statement = try parseProofStatement(
+                    allowContextSteps: true)
             }
             var proof: TLAProof?
             if isKeyword("PROOF") {
@@ -744,6 +835,18 @@ private struct ProofContext {
     /// Local DEFINEs: name to body (parameterless only;
     /// parameterised defines stay unexpanded).
     var definitions: [String: Expr] = [:]
+    /// Definitions folded by `HIDE DEF` (module operators
+    /// and local DEFINEs alike): they do not unfold in
+    /// obligations discharged against this context until
+    /// `USE DEF` or a `BY DEF` citation unfolds them.
+    /// Definitions start usable, unlike TLAPM.
+    var hiddenDefinitions: Set<String> = []
+    /// Facts removed by `HIDE` and not yet brought back
+    /// by `USE` or an explicit `BY` citation. While any
+    /// fact or definition is hidden, a narrowed
+    /// obligation that is not discharged is unproven,
+    /// never refuted: hiding only narrows the search.
+    var hiddenFacts: [Expr] = []
     /// The `@variant` annotation in scope for temporal
     /// obligations: the theorem's, replaced by a step's
     /// own annotation for that step's subtree. Raw text,
@@ -796,8 +899,8 @@ private struct TheoremEngine {
             kind: theorem.kind, name: name, line: theorem.line,
             obligations: obligations)
         if result.isProved, let declared = theorem.name,
-           let goal {
-            provedTheorems[declared] = goal
+           let established = establishedFact(theorem.statement) {
+            provedTheorems[declared] = established
         }
         return result
     }
@@ -962,6 +1065,38 @@ private struct TheoremEngine {
                             + "the prover fragment")))
                 context.stepStatements[step.reference] =
                     step.statement
+            case .use, .hide:
+                // USE/HIDE adjust the context for the rest
+                // of this proof sequence. They take no
+                // proof of their own; the step obligation
+                // records whether every named fact and
+                // definition could be brought in (USE) or
+                // taken out (HIDE).
+                let outcome: TheoremObligation
+                if step.proof != nil {
+                    let keyword =
+                        if case .use = step.statement.form {
+                            "USE"
+                        } else {
+                            "HIDE"
+                        }
+                    outcome = TheoremObligation(
+                        name: stepName, line: step.line,
+                        status: .unproven(
+                            reason: "\(keyword) steps take "
+                                + "no proof"))
+                } else {
+                    outcome = applyContextStep(
+                        step, context: &context, name: stepName)
+                }
+                obligations.append(outcome)
+                if step.label != nil {
+                    context.stepStatements[step.reference] =
+                        step.statement
+                    if outcome.isProved {
+                        context.provedSteps.insert(step.reference)
+                    }
+                }
             case .plain, .have, .assumeProve:
                 var stepContext = context
                 stepContext.extraNames.formUnion(
@@ -975,9 +1110,10 @@ private struct TheoremEngine {
                 context.stepStatements[step.reference] =
                     step.statement
                 if obligations[before...].allSatisfy(\.isProved),
-                   let established = step.statement.goal {
+                   let established = establishedFact(
+                       step.statement) {
                     context.provedSteps.insert(step.reference)
-                    context.facts.append(established)
+                    addFact(established, to: &context)
                     context.extraNames.formUnion(
                         step.statement.newNames)
                 }
@@ -991,6 +1127,351 @@ private struct TheoremEngine {
                 status: .unproven(
                     reason: "structured proof has no QED step")))
         }
+    }
+
+    /// The fact a proved statement establishes: the goal
+    /// itself, or `assumptions => goal` for ASSUME/PROVE,
+    /// so citing the statement where its assumptions do
+    /// not hold proves nothing. Only plain, HAVE, and
+    /// ASSUME/PROVE statements establish a fact; SUFFICES
+    /// and CASE steps do not (their goals are conditional
+    /// in a way this shape cannot state).
+    func establishedFact(
+        _ statement: TLAProofStatement
+    ) -> Expr? {
+        switch statement.form {
+        case .plain, .have, .assumeProve:
+            break
+        default:
+            return nil
+        }
+        guard let goal = statement.goal else { return nil }
+        guard !statement.assumptions.isEmpty else {
+            return goal
+        }
+        let antecedent = statement.assumptions.dropFirst()
+            .reduce(statement.assumptions[0]) {
+                Expr(
+                    .binary(.and, $0, $1), line: statement.line)
+            }
+        return Expr(
+            .binary(.implies, antecedent, goal),
+            line: statement.line)
+    }
+
+    /// Whether two expressions are the same fact, modulo
+    /// local DEFINE unfolding.
+    func factsMatch(
+        _ left: Expr, _ right: Expr, context: ProofContext
+    ) -> Bool {
+        exprsEqual(left, right)
+            || exprsEqual(
+                substitutingDefinitions(
+                    left, definitions: context.definitions),
+                substitutingDefinitions(
+                    right, definitions: context.definitions))
+    }
+
+    /// Adds a fact to the context (once), bringing it
+    /// back from the hidden list if it was there.
+    func addFact(_ fact: Expr, to context: inout ProofContext) {
+        if !context.facts.contains(where: {
+            factsMatch($0, fact, context: context)
+        }) {
+            context.facts.append(fact)
+        }
+        let snapshot = context
+        context.hiddenFacts.removeAll {
+            factsMatch($0, fact, context: snapshot)
+        }
+    }
+
+    /// Removes every matching fact from the context,
+    /// recording it as hidden. Returns whether anything
+    /// was removed.
+    @discardableResult
+    func removeFact(
+        _ fact: Expr, from context: inout ProofContext
+    ) -> Bool {
+        let before = context.facts.count
+        let snapshot = context
+        context.facts.removeAll {
+            factsMatch($0, fact, context: snapshot)
+        }
+        guard context.facts.count != before else {
+            return false
+        }
+        if !context.hiddenFacts.contains(where: {
+            factsMatch($0, fact, context: context)
+        }) {
+            context.hiddenFacts.append(fact)
+        }
+        return true
+    }
+
+    func isDefinition(
+        _ name: String, context: ProofContext
+    ) -> Bool {
+        model.operatorsByName[name] != nil
+            || context.definitions[name] != nil
+    }
+
+    /// The local DEFINEs that unfold in this context:
+    /// all of them except the hidden ones.
+    func effectiveDefinitions(
+        _ context: ProofContext
+    ) -> [String: Expr] {
+        context.definitions.filter {
+            !context.hiddenDefinitions.contains($0.key)
+        }
+    }
+
+    /// The module operators that unfold in this context:
+    /// all of them except the hidden ones. A hidden
+    /// definition stays folded -- an opaque proposition
+    /// -- however it is reached, including through
+    /// another definition that mentions it.
+    func usableOperators(
+        _ context: ProofContext
+    ) -> [String: AnalyzedOperator] {
+        model.operatorsByName.filter {
+            !context.hiddenDefinitions.contains($0.key)
+        }
+    }
+
+    /// The hidden definitions an expression mentions, by
+    /// identifier or operator application.
+    func hiddenMentions(
+        in expression: Expr, context: ProofContext
+    ) -> [String] {
+        guard !context.hiddenDefinitions.isEmpty else {
+            return []
+        }
+        var mentioned: Set<String> = []
+        func visit(_ expr: Expr) {
+            switch expr.kind {
+            case .identifier(let name),
+                 .functionCall(let name, _):
+                if context.hiddenDefinitions.contains(name) {
+                    mentioned.insert(name)
+                }
+            default:
+                break
+            }
+            for child in expressionChildren(of: expr) {
+                visit(child)
+            }
+        }
+        visit(expression)
+        return mentioned.sorted()
+    }
+
+    func hiddenDefinitionReason(_ names: [String]) -> String {
+        "the goal mentions hidden definition(s) "
+            + names.joined(separator: ", ")
+            + " (HIDE DEF); USE DEF or BY DEF unfolds "
+            + "them -- the narrowed obligation is "
+            + "unproven, not refuted"
+    }
+
+    /// Applies one USE or HIDE step to the context,
+    /// atomically: if any named fact or definition
+    /// cannot be brought in or taken out, the context is
+    /// unchanged and the step obligation is unproven
+    /// naming the item. USE expression facts are
+    /// discharged from the context (and earlier facts in
+    /// the same list, with the step's DEF part already
+    /// unfolded) before they may be assumed, exactly as
+    /// BY expression facts are; a named USE fact must
+    /// already be proved. HIDE only narrows: it removes
+    /// facts and folds definitions, and a later USE or
+    /// explicit BY citation brings them back.
+    mutating func applyContextStep(
+        _ step: TLAProofStep,
+        context: inout ProofContext,
+        name: String
+    ) -> TheoremObligation {
+        let isUse: Bool
+        let facts: [TLAProofFact]
+        let defs: [String]
+        switch step.statement.form {
+        case .use(let useFacts, let useDefs):
+            isUse = true
+            facts = useFacts
+            defs = useDefs
+        case .hide(let hideFacts, let hideDefs):
+            isUse = false
+            facts = hideFacts
+            defs = hideDefs
+        default:
+            return TheoremObligation(
+                name: name, line: step.line,
+                status: .unproven(
+                    reason: "not a USE/HIDE step"))
+        }
+        let keyword = isUse ? "USE" : "HIDE"
+        func unproven(_ reason: String) -> TheoremObligation {
+            TheoremObligation(
+                name: name, line: step.line,
+                status: .unproven(reason: reason))
+        }
+        for definition in defs {
+            guard isDefinition(definition, context: context)
+            else {
+                return unproven(
+                    "\(keyword) DEF \(definition): "
+                        + "unknown definition")
+            }
+        }
+        var tentative = context
+        if isUse {
+            // The DEF part unfolds before the step's own
+            // expression facts are discharged.
+            tentative.hiddenDefinitions.subtract(defs)
+            var additions: [Expr] = []
+            for fact in facts {
+                switch fact {
+                case .step(let reference):
+                    guard let statement =
+                        context.stepStatements[reference]
+                    else {
+                        return unproven(
+                            "USE \(reference): unknown step")
+                    }
+                    guard context.provedSteps
+                        .contains(reference)
+                    else {
+                        return unproven(
+                            "USE \(reference): that step was "
+                                + "not discharged")
+                    }
+                    if let established =
+                        establishedFact(statement) {
+                        additions.append(established)
+                    }
+                case .name(let factName):
+                    if let statement =
+                        provedTheorems[factName] {
+                        additions.append(statement)
+                    } else if isDefinition(
+                        factName, context: context) {
+                        // A bare definition name unfolds the
+                        // definition, as `USE DEF` does; it
+                        // asserts nothing. A definition used
+                        // as a fact is written parenthesised.
+                        tentative.hiddenDefinitions
+                            .remove(factName)
+                    } else if TLAParser.proofBackendNames
+                        .contains(
+                            String(
+                                factName.prefix(
+                                    while: { $0 != "(" }))) {
+                        return unproven(
+                            "USE \(factName): USE does not "
+                                + "invoke a proof backend "
+                                + "(BY SMTT does)")
+                    } else {
+                        return unproven(
+                            "USE \(factName): unknown fact "
+                                + "(not a proved step, "
+                                + "theorem, or definition)")
+                    }
+                case .expression(let expression, let text):
+                    let definitions =
+                        effectiveDefinitions(tentative)
+                    let factObligation = dischargeGoal(
+                        substitutingDefinitions(
+                            expression,
+                            definitions: definitions),
+                        facts: (tentative.facts + additions)
+                            .map {
+                                substitutingDefinitions(
+                                    $0,
+                                    definitions: definitions)
+                            },
+                        context: tentative, name: name,
+                        line: expression.line, smt: smt)
+                    switch factObligation.status {
+                    case .proved:
+                        additions.append(expression)
+                    case .unproven(let reason):
+                        return unproven(
+                            "USE \(text): fact was not "
+                                + "discharged (\(reason)); "
+                                + "it is not assumed")
+                    case .refuted, .refutedState:
+                        return unproven(
+                            "USE \(text): fact was refuted; "
+                                + "it is not assumed")
+                    }
+                }
+            }
+            context = tentative
+            for addition in additions {
+                addFact(addition, to: &context)
+            }
+        } else {
+            var removals: [Expr] = []
+            for fact in facts {
+                switch fact {
+                case .step(let reference):
+                    guard let statement =
+                        context.stepStatements[reference]
+                    else {
+                        return unproven(
+                            "HIDE \(reference): unknown step")
+                    }
+                    if let established =
+                        establishedFact(statement) {
+                        removals.append(established)
+                    }
+                case .name(let factName):
+                    if let statement =
+                        provedTheorems[factName] {
+                        removals.append(statement)
+                    } else if isDefinition(
+                        factName, context: context) {
+                        tentative.hiddenDefinitions
+                            .insert(factName)
+                    } else if TLAParser.proofBackendNames
+                        .contains(
+                            String(
+                                factName.prefix(
+                                    while: { $0 != "(" }))) {
+                        return unproven(
+                            "HIDE \(factName): a proof "
+                                + "backend is not a fact "
+                                + "in context")
+                    } else {
+                        return unproven(
+                            "HIDE \(factName): unknown fact "
+                                + "(not a step, theorem, or "
+                                + "definition)")
+                    }
+                case .expression(let expression, let text):
+                    let known = context.facts.contains {
+                        factsMatch(
+                            $0, expression, context: context)
+                    } || context.hiddenFacts.contains {
+                        factsMatch(
+                            $0, expression, context: context)
+                    }
+                    guard known else {
+                        return unproven(
+                            "HIDE \(text): no such fact "
+                                + "in context")
+                    }
+                    removals.append(expression)
+                }
+            }
+            context = tentative
+            context.hiddenDefinitions.formUnion(defs)
+            for removal in removals {
+                removeFact(removal, from: &context)
+            }
+        }
+        return TheoremObligation(
+            name: name, line: step.line, status: .proved)
     }
 
     /// One leaf obligation: a goal under a context, with
@@ -1013,6 +1494,15 @@ private struct TheoremEngine {
         }
         guard let goal else {
             return unproven("no goal to discharge")
+        }
+        // A BY DEF citation unfolds a hidden definition
+        // for this leaf alone, and a BY step/theorem
+        // citation brings a hidden fact back for this
+        // leaf alone; the enclosing context is unchanged.
+        var effectiveContext = context
+        if let byFacts {
+            effectiveContext.hiddenDefinitions
+                .subtract(byFacts.defs)
         }
         var facts = context.facts
         var backendSMT: SMTBackendOptions?
@@ -1040,9 +1530,29 @@ private struct TheoremEngine {
                             "BY \(reference): that step was "
                                 + "not discharged")
                     }
+                    if let statement =
+                        context.stepStatements[reference],
+                       let established =
+                        establishedFact(statement),
+                       !facts.contains(where: {
+                           factsMatch(
+                               $0, established,
+                               context: context)
+                       }) {
+                        facts.append(established)
+                        effectiveContext.hiddenFacts.removeAll {
+                            factsMatch(
+                                $0, established,
+                                context: context)
+                        }
+                    }
                 case .name(let factName):
                     if let statement = provedTheorems[factName] {
                         facts.append(statement)
+                        effectiveContext.hiddenFacts.removeAll {
+                            factsMatch(
+                                $0, statement, context: context)
+                        }
                     } else if model.operatorsByName[factName]
                         != nil
                         || context.definitions[factName] != nil
@@ -1082,17 +1592,17 @@ private struct TheoremEngine {
                                 + "theorem, or definition)")
                     }
                 case .expression(let expression, let text):
+                    let definitions =
+                        effectiveDefinitions(effectiveContext)
                     let substituted = substitutingDefinitions(
-                        expression,
-                        definitions: context.definitions)
+                        expression, definitions: definitions)
                     let substitutedFacts = facts.map {
                         substitutingDefinitions(
-                            $0,
-                            definitions: context.definitions)
+                            $0, definitions: definitions)
                     }
                     let factObligation = dischargeGoal(
                         substituted, facts: substitutedFacts,
-                        context: context, name: name,
+                        context: effectiveContext, name: name,
                         line: expression.line,
                         smt: backendSMT ?? smt)
                     switch factObligation.status {
@@ -1119,16 +1629,58 @@ private struct TheoremEngine {
                 }
             }
         }
+        let definitions = effectiveDefinitions(effectiveContext)
         let substitutedGoal = substitutingDefinitions(
-            goal, definitions: context.definitions)
+            goal, definitions: definitions)
         let substitutedFacts = facts.map {
-            substitutingDefinitions(
-                $0, definitions: context.definitions)
+            substitutingDefinitions($0, definitions: definitions)
         }
-        return dischargeGoal(
+        let result = dischargeGoal(
             substitutedGoal, facts: substitutedFacts,
-            context: context, name: name, line: line,
+            context: effectiveContext, name: name, line: line,
             smt: backendSMT ?? smt)
+        // HIDE only narrows the search: an obligation
+        // discharged against a narrowed context that is
+        // not proved is unproven, never refuted -- the
+        // counterexample may rest on exactly what was
+        // hidden. When the goal itself mentions a hidden
+        // definition, that is the reason named, whatever
+        // the fragment said about the folded form.
+        let goalMentions = hiddenMentions(
+            in: substitutedGoal, context: effectiveContext)
+        switch result.status {
+        case .unproven where !goalMentions.isEmpty:
+            return unproven(
+                hiddenDefinitionReason(goalMentions))
+        case .refuted where !goalMentions.isEmpty,
+             .refutedState where !goalMentions.isEmpty:
+            return unproven(
+                hiddenDefinitionReason(goalMentions))
+        case .refuted, .refutedState:
+            var hidden: [String] = []
+            if !effectiveContext.hiddenDefinitions.isEmpty {
+                hidden.append(
+                    "hidden definition(s) "
+                        + effectiveContext.hiddenDefinitions
+                        .sorted().joined(separator: ", ")
+                        + " excluded (HIDE DEF); USE DEF "
+                        + "or BY DEF unfolds them")
+            }
+            if !effectiveContext.hiddenFacts.isEmpty {
+                hidden.append(
+                    "hidden fact(s) excluded (HIDE); "
+                        + "USE or a BY citation brings "
+                        + "them back")
+            }
+            guard !hidden.isEmpty else { return result }
+            return unproven(
+                "not discharged with "
+                    + hidden.joined(separator: "; ")
+                    + " -- the narrowed obligation is "
+                    + "unproven, not refuted")
+        case .proved, .unproven:
+            return result
+        }
     }
 
     /// Substitutes parameterless local DEFINEs into an
@@ -1161,6 +1713,12 @@ private struct TheoremEngine {
         func obligation(_ status: TheoremObligation.Status)
             -> TheoremObligation {
             TheoremObligation(name: name, line: line, status: status)
+        }
+        // Definitions hidden by HIDE DEF stay folded in
+        // every expansion below.
+        let operators = usableOperators(context)
+        if case .literal(.bool(true)) = goal.kind {
+            return obligation(.proved)
         }
         // A goal already established by an earlier step.
         if facts.contains(where: { exprsEqual($0, goal) }) {
@@ -1232,7 +1790,7 @@ private struct TheoremEngine {
             // spec: without [][Next] assumed, they do not
             // imply []Inv, however they were supplied
             // (discharged steps, ASSUME items, BY facts).
-            if antecedentCoversSpec(antecedent),
+            if antecedentCoversSpec(antecedent, context: context),
                (antecedentParts + facts).contains(where: {
                    isInitialStep($0, invariant: invariant)
                }), (antecedentParts + facts).contains(where: {
@@ -1240,12 +1798,25 @@ private struct TheoremEngine {
                }) {
                 return obligation(.proved)
             }
-            guard antecedentCoversSpec(antecedent) else {
+            guard antecedentCoversSpec(antecedent, context: context) else {
                 return obligation(.unproven(
                     reason: "temporal invariant theorem whose "
                         + "antecedent does not unfold to "
                         + "Init /\\ [][Next]_vars; induction "
                         + "does not apply"))
+            }
+            // Induction unfolds the invariant through the
+            // model; a hidden invariant definition stays
+            // folded, so the obligation is unproven until
+            // it is unfolded again. (Discharged initial
+            // and preservation facts above still close it:
+            // they mention the folded form themselves.)
+            let hiddenInvariant = hiddenMentions(
+                in: invariant, context: context)
+            guard hiddenInvariant.isEmpty else {
+                return obligation(.unproven(
+                    reason: hiddenDefinitionReason(
+                        hiddenInvariant)))
             }
             return inductionObligation(
                 invariant: invariant, includeInitial: true,
@@ -1260,7 +1831,7 @@ private struct TheoremEngine {
         if case .binary(.implies, let antecedent, let consequent)
             = goal.kind,
            isTemporalGoal(consequent) {
-            guard antecedentCoversSpec(antecedent) else {
+            guard antecedentCoversSpec(antecedent, context: context) else {
                 return obligation(.unproven(
                     reason: "temporal theorem whose antecedent "
                         + "does not unfold to "
@@ -1280,12 +1851,23 @@ private struct TheoremEngine {
                 facts: facts) {
                 return obligation(.proved)
             }
+            // The temporal engine reads the consequent
+            // through the model; a hidden definition in
+            // it stays folded and the obligation is
+            // unproven until it is unfolded again.
+            let hiddenConsequent = hiddenMentions(
+                in: consequent, context: context)
+            guard hiddenConsequent.isEmpty else {
+                return obligation(.unproven(
+                    reason: hiddenDefinitionReason(
+                        hiddenConsequent)))
+            }
             // The engine proves with the fairness the
             // antecedent assumes, not the module's: two
             // specs in one module may assume WF and SF on
             // the same action, and borrowing the stronger
             // one would prove the weaker theorem.
-            let assumedFairness = fairnessNames(in: antecedent)
+            let assumedFairness = fairnessNames(in: antecedent, context: context)
             let fairnessKey = assumedFairness.names.sorted()
                 .map {
                     assumedFairness.strongNames.contains($0)
@@ -1333,7 +1915,8 @@ private struct TheoremEngine {
                     engine.userVariant = try resolveVariantExpression(
                         substitutingDefinitions(
                             parsed,
-                            definitions: context.definitions),
+                            definitions: effectiveDefinitions(
+                                context)),
                         name: hint, model: model, tla: true)
                 } else {
                     engine.userVariant = nil
@@ -1350,7 +1933,8 @@ private struct TheoremEngine {
                             return try resolveViaExpression(
                                 substitutingDefinitions(
                                     parsed,
-                                    definitions: context.definitions),
+                                    definitions: effectiveDefinitions(
+                                        context)),
                                 name: hint, model: model, tla: true)
                         }
                 }
@@ -1369,23 +1953,23 @@ private struct TheoremEngine {
                     outcome = engine.proveEventuallyAlways(
                         target: expandOperators(
                             target,
-                            operators: model.operatorsByName))
+                            operators: operators))
                 } else {
                     outcome = .unproven(reason: "unreachable")
                 }
             case .leadsTo(let source, let target):
                 outcome = engine.proveLeadsTo(
                     from: expandOperators(
-                        source, operators: model.operatorsByName),
+                        source, operators: operators),
                     to: expandOperators(
-                        target, operators: model.operatorsByName))
+                        target, operators: operators))
             case .eventually(let target):
                 if let initial = engine.initialPredicate() {
                     outcome = engine.proveLeadsTo(
                         from: initial,
                         to: expandOperators(
                             target,
-                            operators: model.operatorsByName))
+                            operators: operators))
                 } else {
                     outcome = .unproven(
                         reason: "the initial states cannot be "
@@ -1397,7 +1981,7 @@ private struct TheoremEngine {
                         from: engine.invariantPredicate(),
                         to: expandOperators(
                             target,
-                            operators: model.operatorsByName))
+                            operators: operators))
                 } else {
                     outcome = .unproven(
                         reason: "only []<>Q is discharged, "
@@ -1411,7 +1995,7 @@ private struct TheoremEngine {
             temporalEngine = engine
             switch outcome {
             case .proved(let proof):
-                let assumed = fairnessNames(in: antecedent)
+                let assumed = fairnessNames(in: antecedent, context: context)
                 let missing = proof.fairActions
                     .subtracting(assumed.names)
                 let missingStrong = proof.strongFairActions
@@ -1443,6 +2027,13 @@ private struct TheoremEngine {
             = goal.kind,
            case .prime(let invariant) = consequent.kind,
            antecedentIsStep(antecedent, invariant: invariant) {
+            let hiddenInvariant = hiddenMentions(
+                in: invariant, context: context)
+            guard hiddenInvariant.isEmpty else {
+                return obligation(.unproven(
+                    reason: hiddenDefinitionReason(
+                        hiddenInvariant)))
+            }
             return inductionObligation(
                 invariant: invariant, includeInitial: false,
                 name: name, line: line, smt: smt)
@@ -1454,7 +2045,7 @@ private struct TheoremEngine {
         if case .binary(.implies, let antecedent, let consequent)
             = goal.kind,
            case .always(let invariant) = consequent.kind,
-           antecedentCoversSpec(antecedent),
+           antecedentCoversSpec(antecedent, context: context),
            facts.contains(where: {
                isInitialStep($0, invariant: invariant)
            }),
@@ -1465,7 +2056,8 @@ private struct TheoremEngine {
         }
         switch proveImplication(
             model, assumptions: facts, goal: goal,
-            extraIntegerNames: context.extraNames, smt: smt)
+            extraIntegerNames: context.extraNames, smt: smt,
+            hiddenDefinitions: context.hiddenDefinitions)
         {
         case .proved:
             return obligation(.proved)
@@ -1538,10 +2130,10 @@ private struct TheoremEngine {
     /// and does not count: it does not guarantee any one
     /// action is ever taken.
     func fairnessNames(
-        in antecedent: Expr
+        in antecedent: Expr, context: ProofContext
     ) -> (names: Set<String>, strongNames: Set<String>) {
         let expanded = expandOperators(
-            antecedent, operators: model.operatorsByName)
+            antecedent, operators: usableOperators(context))
         var names: Set<String> = []
         var strongNames: Set<String> = []
         for conjunct in conjunctionParts(expanded) {
@@ -1565,9 +2157,11 @@ private struct TheoremEngine {
         return (names, strongNames)
     }
 
-    func antecedentCoversSpec(_ antecedent: Expr) -> Bool {
+    func antecedentCoversSpec(
+        _ antecedent: Expr, context: ProofContext
+    ) -> Bool {
         let expanded = expandOperators(
-            antecedent, operators: model.operatorsByName)
+            antecedent, operators: usableOperators(context))
         let conjuncts = conjunctionParts(expanded)
         let hasNext = conjuncts.contains { conjunct in
             if case .actionBox(let body, _, let isAlways)

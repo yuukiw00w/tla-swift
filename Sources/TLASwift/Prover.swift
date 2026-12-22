@@ -2465,16 +2465,26 @@ extension Prover {
 /// system), and a feasible witness is reported only after
 /// exact verification. `extraIntegerNames` are names the
 /// proof introduced (`NEW CONSTANT n`, PICK/TAKE binders)
-/// treated as integer variables.
+/// treated as integer variables. `hiddenDefinitions`
+/// (a proof's `HIDE DEF`) stay folded: they are not
+/// unfolded here, however they are reached, so they
+/// read as opaque propositions. Proving with a folded
+/// definition is sound (it holds for every value the
+/// proposition could take); refuting is not, and the
+/// caller downgrades a refutation under a narrowed
+/// context to unproven.
 func proveImplication(
     _ model: AnalyzedModel,
     assumptions: [Expr],
     goal: Expr,
     extraIntegerNames: Set<String> = [],
     smt: SMTBackendOptions? = nil,
-    provedOnly: Bool = false
+    provedOnly: Bool = false,
+    hiddenDefinitions: Set<String> = []
 ) -> ImplicationOutcome {
-    let operatorsByName = model.operatorsByName
+    let operatorsByName = model.operatorsByName.filter {
+        !hiddenDefinitions.contains($0.key)
+    }
     let expandedAssumptions = assumptions.map {
         expandOperators($0, operators: operatorsByName)
     }

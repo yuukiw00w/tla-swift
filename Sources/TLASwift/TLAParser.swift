@@ -412,6 +412,7 @@ let tlaKeywords: Set<String> = [
     "ASSUME", "AXIOM", "THEOREM", "LEMMA", "COROLLARY", "PROPOSITION",
     "PROOF", "OBVIOUS", "OMITTED", "BY", "QED", "SUFFICES", "HAVE",
     "PICK", "TAKE", "WITNESS", "DEFINE", "NEW", "PROVE", "ONLY", "DEF",
+    "USE", "HIDE",
     "INSTANCE", "LOCAL", "RECURSIVE", "LET", "IN", "IF", "THEN",
     "ELSE", "CASE", "OTHER", "CHOOSE", "EXCEPT", "UNCHANGED", "ENABLED",
     "DOMAIN", "SUBSET", "UNION", "TRUE", "FALSE", "LAMBDA", "WITH",
