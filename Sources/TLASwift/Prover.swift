@@ -106,14 +106,24 @@ public enum ProofResult: Equatable, Sendable {
 /// step, strengthening lemmas found by search: Bool computed
 /// properties (or unselected invariants) whose conjunction
 /// with the hypothesis proves. Empty when nothing was found
-/// or the attempt was not refuted by a step.
+/// or the attempt was not refuted by a step. When no named
+/// lemma proves, `synthesizedLemmas` may instead carry
+/// linear predicates generated from the counterexample
+/// (rendered in the model's syntax, e.g. `x == y` or, for a
+/// TLA+ module, `x = y`) whose conjunction was verified to
+/// prove the same way.
 public struct ProofAttempt: Equatable, Sendable {
     public let result: ProofResult
     public let suggestedLemmas: [String]
+    public let synthesizedLemmas: [String]
 
-    public init(result: ProofResult, suggestedLemmas: [String]) {
+    public init(
+        result: ProofResult, suggestedLemmas: [String],
+        synthesizedLemmas: [String] = []
+    ) {
         self.result = result
         self.suggestedLemmas = suggestedLemmas
+        self.synthesizedLemmas = synthesizedLemmas
     }
 }
 
@@ -154,7 +164,9 @@ public func prove(
 /// with the hypothesis, then pairs when no single candidate
 /// proves. A suggestion is only reported when the conjoined
 /// proof actually succeeds, lemma included in the initial
-/// obligation.
+/// obligation. When no named lemma proves, linear predicates
+/// synthesised from the counterexample are tried the same
+/// way and reported in `synthesizedLemmas`.
 public func proveWithSuggestions(
     source: String,
     moduleName: String,
@@ -229,7 +241,7 @@ public func proveTLAWithSuggestions(
             source: source, config: parsedConfig, modules: modules)
         return try proveModelWithSuggestions(
             model, invariants: invariants, lemmas: lemmas,
-            smt: smt)
+            smt: smt, equalitySpelling: "=")
     }
 }
 
@@ -237,12 +249,18 @@ public func proveTLAWithSuggestions(
 /// computed properties and unselected invariants for a
 /// strengthening conjunction that proves. Singles first,
 /// then pairs; the search is capped so a model with many
-/// computed properties stays responsive.
+/// computed properties stays responsive. When no named
+/// lemma proves, linear predicates synthesised from the
+/// counterexample are searched the same way (see
+/// `synthesizedLemmaCandidates`); `equalitySpelling` renders
+/// them in the frontend's syntax (`==` for Swift, `=` for
+/// TLA+).
 func proveModelWithSuggestions(
     _ model: AnalyzedModel,
     invariants selected: [String]?,
     lemmas: [String],
-    smt: SMTBackendOptions? = nil
+    smt: SMTBackendOptions? = nil,
+    equalitySpelling: String = "=="
 ) throws(TLAError) -> ProofAttempt {
     let result = try proveModel(
         model, invariants: selected, lemmas: lemmas, smt: smt)
@@ -282,7 +300,267 @@ func proveModelWithSuggestions(
             }
         }
     }
-    return ProofAttempt(result: result, suggestedLemmas: [])
+    let synthesized = synthesizedLemmas(
+        model: model, selected: selected, lemmas: lemmas,
+        counterexample: counterexample, smt: smt,
+        equalitySpelling: equalitySpelling)
+    return ProofAttempt(
+        result: result, suggestedLemmas: [],
+        synthesizedLemmas: synthesized)
+}
+
+// MARK: - Synthesised strengthening lemmas
+
+/// A candidate lemma as a linear form over state variables:
+/// `sum(coefficient * variable) <comparison> bound`, with
+/// coefficients in {-1, 1} over one or two variables.
+private struct LemmaCandidate {
+    let terms: [(name: String, coefficient: Int)]
+    let comparison: BinaryOperator
+    let bound: Int
+    /// Whether the candidate fails in the counterexample
+    /// before-state. A single lemma that holds there cannot
+    /// prove (the refuting step still breaks the invariant
+    /// under it), so singles are drawn from those that fail;
+    /// a pair needs only one of the two to fail, since the
+    /// other may guard a different action.
+    let excludesCounterexample: Bool
+
+    func holds(in values: [String: Int]) -> Bool? {
+        var sum = 0
+        for term in terms {
+            guard let value = values[term.name] else {
+                return nil
+            }
+            sum += term.coefficient * value
+        }
+        switch comparison {
+        case .equal: return sum == bound
+        case .lessOrEqual: return sum <= bound
+        case .greaterOrEqual: return sum >= bound
+        case .less: return sum < bound
+        case .greater: return sum > bound
+        default: return nil
+        }
+    }
+
+    var expression: Expr {
+        var lhs = Expr(.identifier(terms[0].name), line: 0)
+        if terms[0].coefficient < 0 {
+            lhs = Expr(.unary(.negate, lhs), line: 0)
+        }
+        for term in terms.dropFirst() {
+            lhs = Expr(
+                .binary(
+                    term.coefficient < 0 ? .subtract : .add,
+                    lhs, Expr(.identifier(term.name), line: 0)),
+                line: 0)
+        }
+        return Expr(
+            .binary(
+                comparison, lhs,
+                Expr(.literal(.int(bound)), line: 0)),
+            line: 0)
+    }
+
+    func rendered(equalitySpelling: String) -> String {
+        let op: String
+        switch comparison {
+        case .equal: op = equalitySpelling
+        case .lessOrEqual: op = "<="
+        case .greaterOrEqual: op = ">="
+        case .less: op = "<"
+        case .greater: op = ">"
+        default: op = "?"
+        }
+        if terms.count == 2, terms[1].coefficient < 0 {
+            // `a - b <= d` reads better moved across:
+            // `a <= b + d`, `a + |d| <= b` for negative d,
+            // and plain `a <= b` for d == 0.
+            let a = terms[0].name
+            let b = terms[1].name
+            if bound == 0 { return "\(a) \(op) \(b)" }
+            if bound > 0 { return "\(a) \(op) \(b) + \(bound)" }
+            return "\(a) + \(-bound) \(op) \(b)"
+        }
+        var lhs = terms[0].coefficient < 0
+            ? "-\(terms[0].name)" : terms[0].name
+        for term in terms.dropFirst() {
+            lhs += term.coefficient < 0
+                ? " - \(term.name)" : " + \(term.name)"
+        }
+        return "\(lhs) \(op) \(bound)"
+    }
+}
+
+/// Candidate lemmas generated from the refuting step: pair
+/// differences and sums pinned to their initial values,
+/// the same as one-sided bounds, and single-variable bounds
+/// from the initial and counterexample values. Every
+/// candidate holds in every initial state (checked exactly);
+/// whether it is preserved and strong enough is decided by
+/// running the proof with it conjoined, never assumed.
+private func synthesizedLemmaCandidates(
+    model: AnalyzedModel,
+    counterexample: ProofCounterexample
+) -> [LemmaCandidate] {
+    func intValues(_ state: [VariableValue]) -> [String: Int] {
+        var values: [String: Int] = [:]
+        for entry in state {
+            if case .int(let value) = entry.value {
+                values[entry.name] = value
+            }
+        }
+        return values
+    }
+    let before = intValues(counterexample.before)
+    let initialStates: [[String: Int]] = model.initialStates.map {
+        state in
+        var values: [String: Int] = [:]
+        for (variable, value) in zip(model.variables, state) {
+            if case .int(let int) = value {
+                values[variable.name] = int
+            }
+        }
+        return values
+    }
+    guard let initial = initialStates.first else { return [] }
+    // Integer variables, in declaration order, capped so the
+    // pair generation stays bounded on wide models.
+    let variables = model.variables.map(\.name).filter {
+        initial[$0] != nil && before[$0] != nil
+    }
+    let cappedVariables = Array(variables.prefix(10))
+
+    var candidates: [LemmaCandidate] = []
+    var seen: Set<String> = []
+    func add(
+        _ terms: [(String, Int)], _ comparison: BinaryOperator,
+        _ bound: Int
+    ) {
+        let candidate = LemmaCandidate(
+            terms: terms.map { (name: $0.0, coefficient: $0.1) },
+            comparison: comparison, bound: bound,
+            excludesCounterexample: false)
+        // Must hold in every initial state; a state where a
+        // variable is not an integer rejects the candidate.
+        for state in initialStates
+        where candidate.holds(in: state) != true {
+            return
+        }
+        let key = candidate.rendered(equalitySpelling: "==")
+        guard seen.insert(key).inserted else { return }
+        candidates.append(LemmaCandidate(
+            terms: candidate.terms, comparison: comparison,
+            bound: bound,
+            excludesCounterexample:
+                candidate.holds(in: before) == false))
+    }
+
+    let pairs: [(String, String)] = cappedVariables.indices
+        .flatMap { first in
+            cappedVariables.indices
+                .filter { $0 > first }
+                .map { (cappedVariables[first], cappedVariables[$0]) }
+        }
+    // Strongest shapes first: exact relations, then
+    // one-sided ones, then single-variable bounds. Within a
+    // shape, candidates excluding the counterexample come
+    // first (see `excludesCounterexample`).
+    func addShape(
+        _ generate: ((String, String)) -> Void
+    ) {
+        let start = candidates.count
+        for pair in pairs { generate(pair) }
+        let shape = Array(candidates[start...])
+        candidates.replaceSubrange(
+            start..., with: shape.filter(\.excludesCounterexample)
+                + shape.filter { !$0.excludesCounterexample })
+    }
+    addShape { a, b in
+        add([(a, 1), (b, -1)], .equal, initial[a]! - initial[b]!)
+    }
+    addShape { a, b in
+        add([(a, 1), (b, 1)], .equal, initial[a]! + initial[b]!)
+    }
+    addShape { a, b in
+        add(
+            [(a, 1), (b, -1)], .lessOrEqual,
+            initial[a]! - initial[b]!)
+        add(
+            [(a, 1), (b, -1)], .greaterOrEqual,
+            initial[a]! - initial[b]!)
+    }
+    addShape { a, b in
+        add(
+            [(a, 1), (b, 1)], .lessOrEqual,
+            initial[a]! + initial[b]!)
+        add(
+            [(a, 1), (b, 1)], .greaterOrEqual,
+            initial[a]! + initial[b]!)
+    }
+    for variable in cappedVariables {
+        add([(variable, 1)], .lessOrEqual, initial[variable]!)
+        add([(variable, 1)], .greaterOrEqual, initial[variable]!)
+        add([(variable, 1)], .equal, initial[variable]!)
+        if initial[variable]! < before[variable]! {
+            add([(variable, 1)], .less, before[variable]!)
+        }
+        if initial[variable]! > before[variable]! {
+            add([(variable, 1)], .greater, before[variable]!)
+        }
+    }
+    return candidates
+}
+
+/// Searches synthesised candidates for a conjunction that
+/// proves: singles excluding the counterexample first, then
+/// pairs from a capped pool. Only a verified proof is
+/// reported; nothing is suggested on the strength of the
+/// generation heuristics alone.
+private func synthesizedLemmas(
+    model: AnalyzedModel,
+    selected: [String]?,
+    lemmas: [String],
+    counterexample: ProofCounterexample,
+    smt: SMTBackendOptions?,
+    equalitySpelling: String
+) -> [String] {
+    let candidates = synthesizedLemmaCandidates(
+        model: model, counterexample: counterexample)
+    func proves(_ extra: [LemmaCandidate]) -> Bool {
+        (try? proveModel(
+            model, invariants: selected, lemmas: lemmas,
+            extraPredicates: extra.map {
+                (name: $0.rendered(
+                    equalitySpelling: equalitySpelling),
+                 expression: $0.expression)
+            },
+            smt: smt, provedOnly: true))?
+            .isProved == true
+    }
+    let singles = candidates.filter(\.excludesCounterexample)
+    for candidate in singles.prefix(24) where proves([candidate]) {
+        return [candidate.rendered(
+            equalitySpelling: equalitySpelling)]
+    }
+    let pool = Array(candidates.prefix(14))
+    var attempts = 0
+    for first in pool.indices {
+        for second in pool.indices where second > first {
+            let pair = [pool[first], pool[second]]
+            guard pair.contains(where: \.excludesCounterexample)
+            else { continue }
+            attempts += 1
+            if attempts > 64 { return [] }
+            if proves(pair) {
+                return pair.map {
+                    $0.rendered(equalitySpelling: equalitySpelling)
+                }
+            }
+        }
+    }
+    return []
 }
 
 // MARK: - Obligation driver
@@ -300,6 +578,7 @@ func proveModel(
     _ model: AnalyzedModel,
     invariants selected: [String]?,
     lemmas: [String],
+    extraPredicates: [(name: String, expression: Expr)] = [],
     smt: SMTBackendOptions? = nil,
     provedOnly: Bool = false
 ) throws(TLAError) -> ProofResult {
@@ -333,6 +612,12 @@ func proveModel(
             name: name,
             expanded: expandOperators(
                 lemma.expression, operators: operatorsByName)))
+    }
+    for extra in extraPredicates {
+        predicates.append(ProofPredicate(
+            name: extra.name,
+            expanded: expandOperators(
+                extra.expression, operators: operatorsByName)))
     }
     guard !predicates.isEmpty else {
         return .undecided(

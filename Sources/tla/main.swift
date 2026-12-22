@@ -460,6 +460,21 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                         ? "it" : "them")
                     + " proves the invariant; rerun with \(flags))")
             }
+            if !attempt.synthesizedLemmas.isEmpty {
+                let lemmas = attempt.synthesizedLemmas
+                    .joined(separator: ", ")
+                print("  Synthesized strengthening lemma"
+                    + (attempt.synthesizedLemmas.count == 1
+                        ? "" : "s")
+                    + ": \(lemmas) (not in the model; conjoining "
+                    + (attempt.synthesizedLemmas.count == 1
+                        ? "it" : "them")
+                    + " proves the invariant -- add "
+                    + (attempt.synthesizedLemmas.count == 1
+                        ? "it" : "them")
+                    + " as an invariant or Bool computed "
+                    + "property and rerun)")
+            }
         }
         proveExitCode = 1
     case .undecided(let reason, let obligation):

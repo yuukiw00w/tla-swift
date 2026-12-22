@@ -293,6 +293,25 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(strengthened.isProved)
 }
 
+@Test func proveSynthesizedExampleSynthesisesTheSumLemma() throws {
+    let source = try exampleSource("prove-synthesized.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveSynthesized")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas.isEmpty)
+    #expect(attempt.synthesizedLemmas == ["a + b == 6"])
+    let strengthened = try prove(
+        source: source + """
+
+            func total() -> Bool { a + b == 6 }
+            """,
+        moduleName: "ProveSynthesized")
+    #expect(strengthened.isProved)
+}
+
 @Test func proveStrengtheningExampleNeedsTheLemma() throws {
     let source = try exampleSource("prove-strengthening.swift")
     let checked = try check(
