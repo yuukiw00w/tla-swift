@@ -206,8 +206,13 @@ entries (`balances[.alice] + balances[.bob] == 6`,
 `Examples/prove-synthesized-dict.swift`), and collection
 sizes (`queue.count + received.count <= 3`), plus Bool facts
 (a pinned flag, a pair equivalence, guarded bounds such as
-`!open || x <= 2`) and coefficient forms (`a == 2 * b`), each
-holding in every initial state — and tried the same way,
+`!open || x <= 2`), coefficient forms (`a == 2 * b`), and
+quantified aggregates over a dictionary's entries — the
+total (`balances.values.reduce(0, +) == 9`) and all-entries
+bounds (`balances.values.allSatisfy { $0 >= 0 }`,
+`Examples/prove-synthesized-total.swift`), which no pair of
+entries can express when there are three or more accounts —
+each holding in every initial state, and tried the same way,
 singles and pairs first, then a counterexample-guided
 iteration for conjunctions of three or more (conjoin a
 lemma excluding the current counterexample, prove again,

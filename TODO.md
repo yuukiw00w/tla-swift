@@ -2143,3 +2143,47 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-ninth slice: quantified synthesised lemmas
+
+- [x] A dictionary with three or more integer entries now
+      gets quantified aggregate candidates, strongest
+      first: the pinned total
+      (`balances.values.reduce(0, +) == 9`), the sign facts
+      (`balances.values.allSatisfy { $0 >= 0 }` / `{ $0 <= 0 }`),
+      all-entries bounds at the initial extremes, a few
+      steps toward the counterexample extreme, and the
+      weakest bound excluding it, then the weakest,
+      one-sided, and stepped total bounds. Internally they
+      are the expanded sum / conjunction over the entry
+      atoms, exactly what the linear fragment decides;
+      the quantified Swift rendering is used only when the
+      dictionary type fixes the key domain to exactly
+      those entries, otherwise (an untyped TLA+ variable)
+      the rendering is the expanded form. Entries are
+      capped at sixteen so the expanded conjunction stays
+      within the fragment's branch budget, and the pair
+      pool / attempt cap widen when aggregates are present
+      so they do not crowd out the pair shapes. Array and
+      set element aggregates are not generated: their
+      length and domain vary and the fragment has no
+      element-sum proof variable, so they stay outside the
+      candidate shapes rather than being guessed at. The
+      contract is unchanged: a candidate is suggested only
+      when conjoining it actually proves
+- [x] `Examples/prove-synthesized-total.swift`: three
+      accounts, where no pair sum is preserved; the
+      iteration synthesises the total and the nonnegative
+      all-entries bound (CLI exit 1 with both lemmas on
+      the synthesized line). Slice59Tests (5 tests: the
+      three-account total pair, an all-entries bound
+      alone, a total bound with the sign fact, the TLA+
+      expanded rendering, a false invariant still getting
+      nothing) plus an example test; existing assertions
+      unchanged
+- [x] VM full suite 737 tests pass (731 + 6, test run
+      62.2 s); corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

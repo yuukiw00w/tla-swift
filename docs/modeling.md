@@ -2667,3 +2667,40 @@ invariant still getting nothing. VM full suite 731 tests
 pass (test run 59.6 s); corpus 900 batch 895/900 (99.4%)
 unchanged. macOS verification stays pending (Mac permission
 not obtained).
+
+## Fifty-ninth slice: quantified synthesised lemmas
+
+Pair candidates cannot express a fact about all of a
+dictionary's entries once there are three or more: in a
+three-account transfer no pair sum is preserved, because
+the third account can pay into either side of the pair.
+Synthesis now also generates quantified aggregate
+candidates over such a dictionary, strongest first: the
+pinned total (`balances.values.reduce(0, +) == 9`), the
+sign facts (`balances.values.allSatisfy { $0 >= 0 }`),
+all-entries bounds at the initial extremes and a few
+steps toward the counterexample extreme, and the weakest,
+one-sided, and stepped total bounds. Internally each is
+the expanded sum or conjunction over the entry atoms --
+exactly the shape the linear fragment already decides --
+and the quantified Swift rendering is used only when the
+dictionary type fixes the key domain to exactly those
+entries, so the rendered predicate is the expanded one in
+every state; an untyped TLA+ variable, whose domain could
+grow, renders expanded instead. Entries are capped at
+sixteen, and the pair pool widens when aggregates are
+present so they do not crowd out the pair shapes behind
+them. Array and set element aggregates stay ungenerated:
+their length and domain vary and the fragment has no
+element-sum proof variable to decide them with.
+
+`Examples/prove-synthesized-total.swift` is the shape:
+three accounts synthesise the total and the nonnegative
+all-entries bound together, neither proving alone.
+Slice59Tests (5 tests, plus an example test) pin the
+total pair, an all-entries bound alone, a total bound
+with the sign fact, the TLA+ expanded rendering, and a
+false invariant still getting nothing. VM full suite 737
+tests pass (test run 62.2 s); corpus 900 batch 895/900
+(99.4%) unchanged. macOS verification stays pending (Mac
+permission not obtained).
