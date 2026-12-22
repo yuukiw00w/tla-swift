@@ -2410,3 +2410,49 @@ then implement smallest-first:
       not obtained; bundle-sync and run the full suite
       there when permitted)
 - [ ] Live in-browser checking (Wasm port) remains open
+
+## Sixty-fifth slice: arbitrary expressions as BY facts
+
+- [x] `PROOF BY expr, ... [DEF defs]` (the TLAPM form):
+      a BY fact may be an arbitrary expression -- a
+      comparison, an operator application, a parenthesised
+      definition, a temporal formula -- parsed with the
+      ordinary expression parser (commas inside the
+      expression do not split the fact list; `<>P` and
+      `<<x, y>>` are expressions, not step references).
+      Each expression fact is discharged from the context
+      (ASSUME items, discharged steps, earlier BY facts in
+      the same list, in order) before it may be assumed
+      for the goal; a refuted or undecided fact keeps the
+      obligation unproven with the fact named in the
+      reason (`BY FALSE` proves nothing). A `SMTT` fact
+      anywhere in the list requests the SMT backend for
+      the expression facts too. Bare names keep their old
+      meaning (discharged step, earlier proved theorem,
+      definition, backend; other backend names such as
+      `Zenon`/`Isa(...)` stay unproven), so a definition
+      used as a fact is written `BY (Inv)`
+- [x] Modus ponens recognition: an established
+      implication whose antecedent (or each conjunct)
+      matches an established fact exactly closes the goal,
+      so a proved BY fact `Spec => <>Q` closes `<>Q`
+      under `ASSUME Spec`. Soundness fix found on the
+      way: initial/preservation facts now close
+      `Spec => []Inv` only when the antecedent itself
+      covers the spec -- `Init => []Inv` with those facts
+      supplied by steps or BY expressions stays unproven
+- [x] Example `Examples/prove-by-fact.tla` (temporal fact
+      by modus ponens, chained facts, parenthesised
+      definition); Slice65Tests (12 tests). README and
+      website CLI page updated; the TLAPM gap no longer
+      includes BY facts being names only
+- [x] VM full suite 781 tests pass (769 + 12); site
+      builds (9 pages + llms.txt); corpus 900 batch
+      895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-by-fact.tla` example (no Java in the VM;
+      the slice-62 count of 42/42 predates it)

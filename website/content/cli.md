@@ -81,6 +81,9 @@ The checker passes this model, `prove` refutes `small` alone, and
 induction hypothesis. The step search is exact for the linear integer
 fragment (Fourier–Motzkin elimination, witnesses verified by exact
 evaluation); outside the fragment the answer is `undecided` (exit 3)
-with a reason, never a guessed proof. There is no proof syntax, no
-temporal reasoning, and no SMT/Isabelle backend: this is the minimal
-TLAPM analogue, not a TLAPM reimplementation.
+with a reason, never a guessed proof. A `.tla` module may also carry
+`THEOREM`/`PROOF` proof syntax, decomposed into obligations for the
+same prover; a `BY` fact may be an arbitrary expression, proved from
+the context before it may be assumed for the goal. There is no
+Isabelle/Zenon/PTL backend and no library of lemmas: this is the
+minimal TLAPM analogue, not a TLAPM reimplementation.

@@ -2886,3 +2886,74 @@ suite 763 tests pass (750 + 13, test run 61.4 s);
 corpus 900 batch 895/900 (99.4%) unchanged. macOS
 verification stays pending (Mac permission not
 obtained).
+
+## Sixty-fifth slice: arbitrary expressions as BY facts
+
+The BY-fact gap from the forty-third slice closes: a
+`BY` fact may be an arbitrary expression, as in TLAPM.
+`PROOF BY n + 1 >= 1, (FairSpec => <>(state = "done"))
+DEF Inv` parses each fact with the ordinary expression
+parser, so commas inside an application, tuple, or set
+do not split the fact list, and `<>P` / `<<x, y>>` are
+expressions rather than step references. A single
+identifier ending at a fact terminator stays a name --
+discharged step, earlier proved theorem, definition, or
+backend -- with the meaning it already had; in
+particular a definition name asserts nothing, and a
+definition used as a fact is written parenthesised,
+`BY (Inv)`. Other backend names (`Zenon`, `Isa(...)`,
+`PTL`, ...) stay unproven obligations; an operator
+application with any other name is an expression fact.
+
+The soundness contract is the point. Each expression
+fact is discharged from the context -- ASSUME items,
+discharged steps, and earlier BY facts in the same list,
+in order -- by the same obligation engine as a goal
+(induction, temporal obligations with fairness checked
+against the fact's own antecedent, linear implication,
+SMT when requested), and only then assumed for the
+goal. A fact that is refuted or undecided keeps the
+whole obligation unproven with the fact named in the
+reason; it is never assumed, so `BY FALSE` and a goal
+repeated as its own BY fact prove nothing. A `SMTT`
+fact anywhere in the list requests the backend for the
+expression facts too, wherever it stands, so a
+nonlinear fact before it is discharged by the solver
+and then assumed for the linear goal.
+
+Two recognition rules make proved facts usable beyond
+the linear fragment, both exact-match only. Modus
+ponens: an established implication whose antecedent,
+or each of its conjuncts, is itself an established
+fact closes the goal, so `BY (FairSpec => <>Q)` closes
+`<>Q` under `ASSUME FairSpec` -- a goal that is
+unproven without the fact. And the initial/preservation
+recognition is tightened: those facts close
+`Spec => []Inv` only when the antecedent itself unfolds
+to Init /\ [][Next]_vars. Before, discharged initial
+and preservation steps (or, now, BY expression facts)
+would have closed `Init => []Inv` too, which does not
+follow without [][Next] assumed; that shape now stays
+unproven however the facts are supplied.
+
+`Examples/prove-by-fact.tla` is the shape (temporal
+fact by modus ponens, chained arithmetic facts,
+parenthesised definition), and Slice65Tests (12 tests)
+pins the contract: proved-then-used, false and
+undecided facts never assumed, chaining, commas and
+DEF, parenthesised versus bare definition, step and
+expression facts mixed at QED, the weak-antecedent
+shape, other backends, eventually/tuple parsing, SMT
+ordering, and the example. Existing assertions
+unchanged. VM full suite 781 tests pass (769 + 12);
+corpus 900 batch 895/900 (99.4%) unchanged; site builds.
+macOS verification stays pending (Mac permission not
+obtained), as does real TLC/SANY re-verification
+including the new example (no Java in the VM).
+
+The TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, no library lemmas, no
+ASSUME/PROVE in nested expression position, no
+USE/HIDE, and step-structure checking goes no further
+than the obligations each step generates. BY facts are
+no longer names only.

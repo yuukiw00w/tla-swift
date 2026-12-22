@@ -358,11 +358,23 @@ fragment, `Spec => P ~> Q` / `Spec => <>Q` / `Spec => []<>Q` /
 `Spec => <>[]Q` by the temporal obligations above (the
 fairness the proof relies on must be assumed by the antecedent
 itself), and a QED step from the discharged steps before it.
+A `BY` fact may be an arbitrary expression, as in TLAPM
+(`PROOF BY n + 1 >= 1, (Spec => <>Q) DEF Inv`): each
+expression fact is proved from the context -- ASSUME items,
+discharged steps, and earlier BY facts in the same list --
+before it may be assumed for the goal, so `BY FALSE`
+proves nothing. A fact that is refuted or undecided keeps
+the obligation unproven with the fact named in the reason.
+A bare name keeps its old meaning (discharged step, earlier
+proved theorem, definition, or backend), so a definition
+used as a fact is written parenthesised, `BY (Inv)`.
 `OMITTED` and unknown `BY` facts are reported as
 unproven obligations (exit 3), never as proved; a refuted
 obligation exits 1. A `BY SMTT(...)` step requests the SMT
 backend explicitly and discovers a solver even without
-`--smt` (other backends stay unproven). A temporal
+`--smt` (other backends stay unproven), and a `SMTT` fact
+anywhere in the list requests it for the expression facts
+too. A temporal
 obligation takes the same supplied ranking and
 intermediates as a PROPERTY obligation: a `\* @variant
 EXPR` or repeatable `\* @via EXPR` annotation in the
@@ -377,8 +389,9 @@ closed at QED by transitivity. A malformed annotation is
 an unproven obligation naming it, never a silent drop.
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
 `Examples/prove-temporal.tla`,
-`Examples/prove-theorem-variant.tla`, and
-`Examples/prove-theorem-via.tla` are the shapes. The
+`Examples/prove-theorem-variant.tla`,
+`Examples/prove-theorem-via.tla`, and
+`Examples/prove-by-fact.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation
