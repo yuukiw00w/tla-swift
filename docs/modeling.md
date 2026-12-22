@@ -2592,3 +2592,44 @@ invariant getting nothing, named-lemma preference, and the
 TLA+ rendering. VM full suite 718 tests pass (test run
 61.5 s); corpus 900 batch 895/900 (99.4%) unchanged. macOS
 verification stays pending (Mac permission not obtained).
+
+## Fifty-seventh slice: synthesised lemma atoms widened
+
+Synthesis previously only mentioned plain integer
+variables, so the dictionary bank, the queue, and any
+flag-guarded model got a bare refutation even when the
+missing fact was a total or a guard. Candidates now run
+over atoms -- integer variables, dictionary entries,
+array lengths, set cardinalities -- plus Bool variables.
+The shapes widen with them: pair sums and differences get
+the weakest bound that still excludes the counterexample
+(the queue's `queue.count + received.count <= 3`, where
+the initial total is 0 and only `== 0` / `<= 0` were
+offered before), Bool candidates pin a flag to its
+initial value, equate or disequate a pair, and guard an
+atom bound (`!open || x <= 2`), and coefficient forms
+(`a == 2 * b`) join the unit forms. Rendering follows the
+frontend, down to `balances["alice"] + balances["bob"] = 6`
+and `~open \/ x <= 2` for a TLA+ module. The guarantee is
+the same as before: holding in every initial state is
+checked exactly, and nothing is suggested until the
+conjoined proof succeeds.
+
+The Bool shapes need fragment support, which landed with
+them: a typed Bool variable is a 0/1 proof variable, so
+guards, negations, and flag (dis)equalities extract as
+linear constraints. Untyped TLA+ variables read as Bools
+deliberately do not encode this way -- `flag # TRUE` with
+`flag = 5` is satisfiable, and a 0/1 key would invent a
+contradiction -- they stay with the finite-domain
+enumeration. A literal `false` conjunct (an assignment
+substituted into the after-state predicate) now makes
+its branch infeasible instead of merely undecided, and
+`pending.contains(item)` / `item \in pending` witnesses
+cardinality at least one. Slice57Tests (8 tests, plus an
+example test over `Examples/prove-synthesized-dict.swift`)
+pin the dictionary, length, cardinality, guarded, pinned,
+and coefficient cases and the TLA+ rendering. VM full
+suite 727 tests pass (test run 80.9 s); corpus 900 batch
+895/900 (99.4%) unchanged. macOS verification stays
+pending (Mac permission not obtained).

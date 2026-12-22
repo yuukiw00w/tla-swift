@@ -2069,3 +2069,47 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-seventh slice: synthesised lemma atoms widened
+
+- [x] Candidate generation now runs over atoms, not just
+      integer variables: dictionary entries
+      (`balances[.alice]`), array lengths and set
+      cardinalities (`queue.count`, `pending.count`), and
+      Bool variables, capped at ten atoms and six flags.
+      Pair sums/differences also get the weakest bound
+      that still excludes the counterexample
+      (`queue.count + received.count <= 3` from an initial
+      total of 0 and a counterexample total of 4), Bool
+      candidates cover a pinned flag, pair
+      equivalence/disequivalence, and guarded bounds
+      (`!open || x <= 2`), and coefficient forms
+      (`a == 2 * b`, `2 * a + b`) are tried pinned,
+      one-sided, and counterexample-excluding. Rendering
+      follows the frontend (`balances["alice"] + ... = 6`,
+      `Len(queue)`, `Cardinality(pending)`, `~open \/ ...`
+      for TLA+). The contract is unchanged: initial-state
+      holding is checked exactly and a candidate is
+      suggested only when the conjoined proof succeeds
+- [x] Fragment support the Bool candidates need: typed
+      Bool variables are 0/1 proof variables (leaf,
+      negation, equality/disequality against literals and
+      each other, with bounds; untyped TLA+ variables stay
+      with finite-domain enumeration, since a non-Bool
+      value there would make a 0/1 key invent
+      contradictions), a literal `false` conjunct makes
+      its branch infeasible, and `contains` / membership
+      in a collection variable witnesses cardinality >= 1
+- [x] `Examples/prove-synthesized-dict.swift` synthesises
+      the dictionary total. Slice57Tests (8 tests:
+      dictionary sum, queue-length bound, set-cardinality
+      bound, Bool guarded bound, Bool pinned flag,
+      coefficient lemma, TLA+ dictionary rendering, false
+      dictionary invariant gets nothing) plus an example
+      test; existing assertions unchanged
+- [x] VM full suite 727 tests pass (718 + 9, test run
+      80.9 s); corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

@@ -197,11 +197,18 @@ then pairs — and prints it as a ready-to-rerun
 shape is `proveWithSuggestions(...)` (and the TLA+/DSL
 variants), returning a `ProofAttempt` whose `suggestedLemmas`
 is non-empty only when the conjoined proof actually succeeds.
-When no named lemma proves, linear predicates are synthesised
-from the counterexample instead — pair differences and sums
-pinned to their initial values, one-sided variants, and
-single-variable bounds, each holding in every initial state —
-and tried the same way; a verified one is printed as a
+When no named lemma proves, predicates are synthesised from
+the counterexample instead — pair differences and sums pinned
+to their initial values, one-sided variants, the weakest pair
+bound that still excludes the counterexample, and
+single-variable bounds, over integer variables, dictionary
+entries (`balances[.alice] + balances[.bob] == 6`,
+`Examples/prove-synthesized-dict.swift`), and collection
+sizes (`queue.count + received.count <= 3`), plus Bool facts
+(a pinned flag, a pair equivalence, guarded bounds such as
+`!open || x <= 2`) and coefficient forms (`a == 2 * b`), each
+holding in every initial state — and tried the same way; a
+verified one is printed as a
 `Synthesized strengthening lemma: a + b == 6` line
 (`Examples/prove-synthesized.swift`) and returned in
 `ProofAttempt.synthesizedLemmas`, rendered in the model's
@@ -219,7 +226,8 @@ them exactly and insert/remove bounding them; dictionary
 totals written as entry sums, quantified facts over finite
 domains such as `\A a \in DOMAIN balances`, and division or
 remainder by a constant are in the fragment, and a square
-gets a tangent-bundle lower bound; Bool/enum variables are
+gets a tangent-bundle lower bound; typed Bool variables are
+0/1 variables in the fragment and enum variables are
 enumerated), decided by Fourier–Motzkin
 elimination. A feasible branch yields a witness state that is
 verified by exact evaluation before it is reported, so a
