@@ -2187,3 +2187,52 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Sixtieth slice: element-sum proof variables
+
+- [x] `queue.reduce(0, +)` / `pending.reduce(0, +)` /
+      `balances.values.reduce(0, +)` are model syntax
+      (parser, type checking, evaluation with overflow
+      trapping as Swift does, DSL `queue.sum` /
+      `pending.sum`), printed in TLA+ through recursive
+      `ElementSumSeq` / `ElementSumSet` /
+      `ElementSumValues` operators emitted only for the
+      shapes a model reads (names reserved in analysis);
+      the generated module round-trips through the TLA+
+      frontend. The quantified total slice 59
+      synthesises is now ordinary syntax
+- [x] Fragment: an element-sum proof variable per integer
+      collection (and dictionary-entry collection), with
+      exact update relations -- append adds, tail
+      subtracts the head element variable (shared with
+      `queue.first`, the unwrapped `guard let` binding,
+      and `queue[0]`), insert/remove split on membership,
+      an array update swaps the old element for the
+      value, concatenation adds, a conditional
+      collection splits by its condition, a dictionary
+      total is the expanded entry sum through updates,
+      and a relational collection equality links sums as
+      well as lengths. Unrelatable shapes (a set literal
+      with a repeated non-literal element, union /
+      intersection / difference) stay undecided.
+      Witness reconstruction rebuilds length, element
+      sum, and elements together
+- [x] Synthesis: element-sum atoms beside the count
+      atoms, search budgets widened for element-sum
+      forms as for quantified aggregates;
+      `Examples/prove-element-sum.swift` synthesises
+      `queue.reduce(0, +) + received <= 10` (CLI exit 1
+      with the lemma on the synthesized line, and adding
+      it as an invariant proves). Slice60Tests (12 tests:
+      append, consume cancellation, set insert/remove,
+      array update, dictionary values, repeated set
+      literal undecided, queue/set synthesis, false
+      invariant gets nothing, compile/check/generate,
+      DSL equivalence, generated-TLA+ round-trip) plus
+      an example test; existing assertions unchanged
+- [x] VM full suite 750 tests pass (737 + 13, test run
+      68.7 s); corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

@@ -2704,3 +2704,69 @@ false invariant still getting nothing. VM full suite 737
 tests pass (test run 62.2 s); corpus 900 batch 895/900
 (99.4%) unchanged. macOS verification stays pending (Mac
 permission not obtained).
+
+## Sixtieth slice: element-sum proof variables
+
+The element sum of an integer collection is now model
+syntax and a proof variable: `queue.reduce(0, +)` on
+`[Int]`, `pending.reduce(0, +)` on `Set<Int>`, and
+`balances.values.reduce(0, +)` on an Int-valued
+dictionary (the DSL spells the first two `queue.sum` /
+`pending.sum`; the generated TLA+ reads them through
+recursive `ElementSumSeq` / `ElementSumSet` /
+`ElementSumValues` operators, emitted only for the
+shapes a model reads, and the generated module
+round-trips through the TLA+ frontend). Overflow traps,
+as Swift's `reduce(0, +)` does. This also makes the
+quantified total slice 59 synthesises ordinary syntax a
+user can add as an invariant.
+
+In the fragment, a state variable's element sum is an
+element-sum proof variable, related through updates
+exactly where the relation is linear: append adds the
+element, tail subtracts the head -- the same element
+variable a `queue.first` read (or the unwrapped
+`guard let` binding) and a `queue[0]` subscript produce,
+so a consume step's `received += head` cancels it --
+insert and remove split on membership (already present
+keeps the sum, absent adds or subtracts the element),
+an array update subtracts the old element (shared with
+a subscript read) and adds the value, concatenation
+adds, a conditional collection splits by its condition,
+and a dictionary total is the expanded entry sum
+through updates. A relational step constraint between
+collections links element sums as well as lengths.
+Shapes whose sum cannot be related -- a set literal
+with a repeated non-literal element (it collapses, so
+its sum is not the sum of the spellings), a union,
+intersection, or difference -- stay outside the
+fragment: the obligation is undecided, never guessed.
+Witness reconstruction rebuilds a collection to the
+witnessed length, element sum, and elements together,
+so a refutation still verifies exactly.
+
+Lemma synthesis gains element-sum atoms beside the
+count atoms, so a missing total over a queue or a set
+(`queue.reduce(0, +) + received <= 10`) can be
+suggested; the search budgets widen for element-sum
+forms as they do for quantified aggregates, since the
+sum atom sits behind the count shapes. All-elements
+bounds over a varying domain (`allSatisfy` over a queue)
+are still not generated, and a TLA+ module gets no
+element-sum candidates (it has no spelling to render);
+the contract is unchanged -- a candidate is suggested
+only when the conjoined proof succeeds.
+
+`Examples/prove-element-sum.swift` is the shape:
+flushing a queue into `received` needs the element
+total as its strengthening lemma, and adding the
+synthesised lemma as an invariant proves. Slice60Tests
+(12 tests: append, consume cancellation, set
+insert/remove, array update, dictionary values, the
+repeated set literal staying undecided, queue and set
+synthesis, a false invariant getting nothing, compile/
+check/generate, DSL equivalence, and the generated
+TLA+ round-trip) plus an example test pin it. VM full
+suite 750 tests pass (test run 68.7 s); corpus 900
+batch 895/900 (99.4%) unchanged. macOS verification
+stays pending (Mac permission not obtained).
