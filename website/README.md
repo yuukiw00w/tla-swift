@@ -2,8 +2,8 @@
 
 Static documentation site, modelled on the tla-ts website's docs
 section (the original is a React/Vite app with a playground and bug
-showcase; this is the dependency-free equivalent for now, bug
-showcase still open).
+showcase; this is the dependency-free equivalent, with static
+versions of both).
 
 - Sources: `content/*.md`, one page per file. Example code is
   embedded with `{{example:Name.swift}}` placeholders that resolve
@@ -39,6 +39,19 @@ showcase still open).
   and explored-state count against the library's `compile`/`check`,
   so the page cannot show a result the current checker would not
   produce.
+- Bug showcase: `content/showcase.md` plus `showcase.json`, six
+  classic bugs as broken/fixed pairs of shipped examples (negative
+  balance, check-then-act race, lock-order deadlock, starvation
+  without fairness, duplicate delivery, unbounded growth). Each
+  broken twin shows its counterexample trace and exit code 1, each
+  fixed twin its exhausted state space and exit code 0; twins that
+  are playground examples deep-link into the playground
+  (`playground.html#example=<file>`). Like the playground data,
+  `showcase.json` is captured from real `tla` runs by
+  `generate_showcase.py` (the deadlock pair with `-checkDeadlock`),
+  `build_site.py` fails if a source drifted from `Examples/` or a
+  twin's exit code is wrong, and `Slice64Tests` pins every pair
+  against the library's `check`.
 - CI builds the site on every push/PR (the `site` job in
   `.github/workflows/ci.yml`); `.github/workflows/pages.yml` deploys
   `website/dist` to GitHub Pages. Neither has run on GitHub yet —

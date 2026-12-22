@@ -766,7 +766,7 @@ then implement smallest-first:
 - [x] Documentation site and guides (thirty-sixth slice:
       overview, quickstart, frontends, tags, CLI, conformance,
       design; static playground in the sixty-third slice, bug
-      showcase from the tla-ts site remains open)
+      showcase in the sixty-fourth)
 - [ ] GitHub repository creation (currently blocked: the Muse GitHub App
       gets 403 on create; the user creates the repo, then we push)
 - [ ] CI (Linux + macOS), GitHub Action, release process, Homebrew formula
@@ -2369,5 +2369,44 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Live in-browser checking (Wasm port) and the bug
-      showcase from the tla-ts site remain open
+- [ ] Live in-browser checking (Wasm port) remains open
+
+## Sixty-fourth slice: website bug showcase
+
+- [x] Bug showcase page (`website/content/showcase.md`, in the
+      navigation and linked from the overview and the
+      playground): six classic bugs as broken/fixed pairs of
+      shipped examples — negative balance (bank transfer),
+      check-then-act race (new `Examples/race.swift` /
+      `race-fixed.swift`: both checks pass before either booking
+      lands, the seat is sold twice; fused check-and-book
+      exhausts), lock-order deadlock (new
+      `Examples/deadlock.swift` / `deadlock-fixed.swift`:
+      opposite acquisition orders deadlock under
+      `-checkDeadlock`, one global order exhausts),
+      starvation without fairness (job), duplicate delivery,
+      and unbounded growth (bounded queue). Each broken twin
+      shows its counterexample trace and exit code 1, each
+      fixed twin its exhausted state space and exit code 0,
+      with the run command; twins that are playground examples
+      deep-link into the playground
+      (`playground.html#example=<file>`, five links)
+- [x] No drift, same contract as the playground:
+      `website/showcase.json` is captured from real `tla` runs
+      by `website/generate_showcase.py` (which fails if a twin's
+      exit code is not the expected one), `build_site.py` fails
+      if a source drifted from `Examples/` or an exit code is
+      wrong, and Slice64Tests (2 tests) pins every pair's
+      source, check text, exit code, and explored-state count
+      against the library's `check`, requiring the broken twin
+      to be a violation and the fixed twin to exhaust.
+      ExampleTests gains the deadlock and race pairs. The
+      `llms.txt` rendering lists the pairs and verdicts as
+      text. CI's site job checks `showcase.html` exists
+- [x] VM full suite 769 tests pass (765 + 2 + 2); site builds
+      (9 pages + llms.txt); corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Live in-browser checking (Wasm port) remains open
