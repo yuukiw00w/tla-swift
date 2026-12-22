@@ -2770,3 +2770,111 @@ TLA+ round-trip) plus an example test pin it. VM full
 suite 750 tests pass (test run 68.7 s); corpus 900
 batch 895/900 (99.4%) unchanged. macOS verification
 stays pending (Mac permission not obtained).
+
+## Sixty-first slice: allSatisfy bounds
+
+The all-elements bound is now model syntax, closing the
+gap slices 59 and 60 left: the quantified all-entries
+bound synthesis rendered as
+`balances.values.allSatisfy { $0 >= 0 }` could not be
+written back into a model, and no all-elements bound
+over a queue or a set could be stated or synthesised at
+all. `queue.allSatisfy { $0 >= 0 }` on `[Int]`,
+`pending.allSatisfy { $0 <= 3 }` on `Set<Int>`, and
+`balances.values.allSatisfy { $0 >= 0 }` on an
+Int-valued dictionary are expressions (parser, type
+checking, evaluation; a named closure parameter is
+normalised to `$0`, and the parenthesised closure form
+works). The predicate is restricted to a linear
+comparison bound on the element -- the element appears
+linearly with a nonzero coefficient, the other side is
+an ordinary Int expression -- and anything else (a
+nonlinear predicate, a non-comparison predicate, a
+nested `allSatisfy`, a non-integer collection) is a
+named semantic error, not a silent approximation. The
+generated TLA+ is the bounded universal
+(`\A index \in DOMAIN queue: queue[index] >= 0`,
+`\A element \in pending: element <= 3`,
+`\A key \in DOMAIN balances: balances[key] >= 0`, with
+the binder freshened against the names the base and
+predicate read), and the generated module round-trips
+through the TLA+ frontend. The DSL spells the same
+shapes `queue.allSatisfy { $0 >= 0 }` /
+`pending.allSatisfy { $0 <= 3 }` /
+`balances.allValuesSatisfy { $0 >= 0 }` (and the
+dictionary total `balances.valuesSum`), and the macros
+frontend translates `queue.reduce(0, +)`,
+`balances.values.reduce(0, +)`, and `allSatisfy`
+closures to the DSL forms, so all three frontends
+generate byte-identical TLA+ for the same model.
+
+In the proof fragment, a holding bound constrains a
+generic element of the collection (an abstract proof
+variable keyed by the collection expression and the
+predicate, so the hypothesis bounds exactly the
+variable the negated goal's "some old element
+violates" case reads; a different predicate keys a
+different variable and is bounded from the hypothesis
+by the branch post-processing instead), every known
+dictionary entry under a values bound, and -- for a
+constant bound -- the element sum against the count
+(`$0 >= 0` everywhere sums to `queue.reduce(0, +) >= 0`;
+a strict bound keeps its unit per element). Over a
+derived collection it recurses to the parts every
+element comes from: an append's or insert's old
+elements and new element, a concat's sides, a
+conditional's chosen side; a tail or remove bounds
+only its own generic element, and an array update
+bounds the written value and the updated generic
+element. A negated bound is the existence of a
+violating element, split over where it can come from
+(an old element, the appended/inserted/written value,
+a literal's element -- the empty literal is
+infeasible --, an updated dictionary entry, recursing
+through nested updates); a case the fragment cannot
+read stays as an unconstrained alternative rather than
+being dropped, which would invent a proof. Because
+extraction is conjunct-local, a branch post-processing
+pass also bounds the branch's other readings of a
+bounded collection -- element-index variables (the
+head a consume step adds), dictionary entry variables,
+generic elements keyed by another predicate, and
+contained elements (`queue.contains(x)`) -- so
+`queue.allSatisfy { $0 >= 0 }` is what lets
+`received >= 0` survive a consume. The SMT backend
+does not translate `allSatisfy`; the conjunct is
+dropped there, which only enlarges the system (a sat
+witness is still verified exactly), so an SMT proof
+that needs the bound stays undecided rather than
+guessed.
+
+Lemma synthesis gains all-elements bound candidates
+over integer arrays and sets, mirroring the dictionary
+all-entries shapes: the sign facts (vacuously true
+over the usual empty initial queue), bounds at the
+initial extreme, a few steps toward the
+counterexample extreme, and the weakest bound that
+still excludes it. They sit after the cheaper shapes
+so existing searches keep their order, widen the
+search budgets like the quantified aggregates, and are
+suggested only when the conjoined proof succeeds, as
+ever.
+
+`Examples/prove-all-satisfy.swift` is the shape:
+consuming a queue into `received` needs the
+all-elements bound as its strengthening lemma -- no
+count or element-total fact suffices, since a queue
+holding [-5, 10] has a nonnegative total and still
+consumes below zero -- and adding the synthesised
+lemma as an invariant proves. Slice61Tests (12 tests:
+append/tail bounds, the hypothesis bounding the head,
+set insert/remove, array update, dictionary values,
+a false bound refuted, unsupported predicates
+rejected, compile/check/generate with the generated
+TLA+ round-trip, named closures and guards, synthesis,
+DSL equivalence, macro equivalence) plus an example
+test pin it; existing assertions unchanged. VM full
+suite 763 tests pass (750 + 13, test run 61.4 s);
+corpus 900 batch 895/900 (99.4%) unchanged. macOS
+verification stays pending (Mac permission not
+obtained).

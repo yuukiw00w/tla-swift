@@ -2236,3 +2236,61 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Sixty-first slice: allSatisfy bounds
+
+- [x] `queue.allSatisfy { $0 >= 0 }` / `pending.allSatisfy
+      { $0 <= 3 }` / `balances.values.allSatisfy
+      { $0 >= 0 }` are model syntax (parser with `$0` and
+      named closure parameters, type checking restricting
+      the predicate to a linear comparison bound on the
+      element and the collection to `[Int]` / `Set<Int>` /
+      Int-valued dictionary values, evaluation), printed
+      in TLA+ as the bounded universal with a freshened
+      binder; the generated module round-trips through
+      the TLA+ frontend. DSL `queue.allSatisfy { ... }` /
+      `pending.allSatisfy { ... }` /
+      `balances.allValuesSatisfy { ... }` (plus
+      `balances.valuesSum`), and the macros frontend
+      translates `reduce(0, +)` and `allSatisfy` closures;
+      DSL/macro/source generate byte-identical TLA+.
+      Unsupported predicate shapes are named semantic
+      errors
+- [x] Fragment: a holding bound constrains the
+      collection's generic element (keyed by collection
+      expression and predicate), every known dictionary
+      entry, and for a constant bound the element sum
+      against the count; recursion over append/insert,
+      concat, and conditional collections, generic-only
+      for tail/remove, written value plus generic for an
+      array update. A negated bound splits over where the
+      violating element can come from (old element,
+      appended/inserted/written value, literal element,
+      updated entry through nested updates; empty literal
+      infeasible; an unreadable case stays unconstrained,
+      never dropped). Branch post-processing bounds the
+      branch's element-index, dictionary-entry,
+      other-predicate generic, and contained-element
+      readings from a holding bound. SMT drops the
+      conjunct (sound; undecided when the bound is
+      needed)
+- [x] Synthesis: all-elements bound candidates over
+      integer arrays and sets (sign facts, initial
+      extreme, stepped, weakest excluding), after the
+      cheaper shapes with widened budgets;
+      `Examples/prove-all-satisfy.swift` synthesises
+      `queue.allSatisfy { $0 >= 0 }` (CLI exit 1 with the
+      lemma on the synthesized line, and adding it as an
+      invariant proves). Slice61Tests (12 tests:
+      append/tail, hypothesis bounds head, set
+      insert/remove, array update, dictionary values,
+      false bound refuted, unsupported rejected,
+      compile/check/round-trip, named closure and guard,
+      synthesis, DSL equivalence, macro equivalence) plus
+      an example test; existing assertions unchanged
+- [x] VM full suite 763 tests pass (750 + 13, test run
+      61.4 s); corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

@@ -214,6 +214,10 @@ total (`balances.values.reduce(0, +) == 9`) and all-entries
 bounds (`balances.values.allSatisfy { $0 >= 0 }`,
 `Examples/prove-synthesized-total.swift`), which no pair of
 entries can express when there are three or more accounts —
+and all-elements bounds over integer arrays and sets
+(`queue.allSatisfy { $0 >= 0 }`,
+`Examples/prove-all-satisfy.swift`), which no count or
+element-total fact can express —
 each holding in every initial state, and tried the same way,
 singles and pairs first, then a counterexample-guided
 iteration for conjunctions of three or more (conjoin a
@@ -242,6 +246,15 @@ a `queue.first` read is), insert/remove split on membership,
 an array update swaps the old element for the value, and a
 shape the fragment cannot relate (a set literal with a
 repeated non-literal element, a union) stays undecided;
+all-elements bounds (`queue.allSatisfy { $0 >= 0 }`,
+`pending.allSatisfy { $0 <= 3 }`,
+`balances.values.allSatisfy { $0 >= 0 }`) bound a generic
+element of the collection, every known dictionary entry,
+the head and other element readings in the branch, and
+(for a constant bound) the element sum against the count,
+and a negated bound splits over the places the violating
+element can come from (an old element, the appended or
+inserted value, a literal's element, an updated entry);
 dictionary totals written as entry sums, quantified facts
 over finite
 domains such as `\A a \in DOMAIN balances`, and division or
@@ -489,8 +502,11 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   dictionary is a total function over its key domain: an enum-keyed one
   must initialise every case, reads are `balances[from]` /
   `balances[.alice]`, writes are `balances[from] -= amount` or
-  `= expr`, the total `balances.values.reduce(0, +)` on Int values,
-  and equality and whole-dictionary assignment work. In TLA+
+  `= expr`, the total `balances.values.reduce(0, +)` and the
+  all-values bound `balances.values.allSatisfy { $0 >= 0 }` on
+  Int values (DSL `balances.valuesSum` /
+  `balances.allValuesSatisfy { $0 >= 0 }`), and equality and
+  whole-dictionary assignment work. In TLA+
   it is a record (`[alice |-> 2, bob |-> 2]`, as tla-ts prints an
   object) updated with `EXCEPT`. Deviation from Swift: subscript reads
   the value type, not an Optional, because the function is total over
@@ -508,14 +524,21 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   subscript read/write `queue[i]`, `queue.count`, `queue.isEmpty`,
   `queue.first`, the element sum `queue.reduce(0, +)` on `[Int]`
   (printed through a recursive `ElementSumSeq` operator; the DSL
-  spells it `queue.sum`), and equality. In TLA+ an array is a sequence
+  spells it `queue.sum`), the all-elements bound
+  `queue.allSatisfy { $0 >= 0 }` on `[Int]` (a linear comparison
+  bound on the element, named or `$0`; printed as the bounded
+  universal `\A index \in DOMAIN queue: queue[index] >= 0`; DSL
+  `queue.allSatisfy { $0 >= 0 }`), and equality. In TLA+ an array is a sequence
   (`<<1, 2>>`, `Append`, `Tail`, `Head`, `Len`, `queue[i + 1]`). An
   array parameter ranges over every array up to 3 long, the tla-ts
   bound for `T[]` (15 values for `[Bool]`, 400 for `[Int]`).
 - Sets: `var seen: Set<Account> = []`, `insert(x)`, `remove(x)`,
   `contains(x)`, `seen.count`, `seen.isEmpty`, the element sum
   `pending.reduce(0, +)` on `Set<Int>` (a recursive
-  `ElementSumSet` operator; DSL `pending.sum`), and equality, printed
+  `ElementSumSet` operator; DSL `pending.sum`), the
+  all-elements bound `pending.allSatisfy { $0 <= 3 }` on
+  `Set<Int>` (printed `\A element \in pending: element <= 3`),
+  and equality, printed
   as a TLA+ set (`seen \cup {x}`, `x \in seen`, `Cardinality`). A set
   parameter ranges over every subset when that is at most 1024 subsets.
 - Crashes: an out-of-bounds subscript, `removeFirst()` on an empty
