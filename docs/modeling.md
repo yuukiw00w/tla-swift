@@ -2424,3 +2424,49 @@ the stronger node or S back, has a weaker preservation
 goal and can be the essential staging predicate (the
 source `count = 5` cannot step to `count = 0`, but
 `count <= 5` variants down to it), so it still expands.
+
+## Fifty-fourth slice: obligation-level normalisation cache
+
+The obligation caches keyed on the exact statement, but
+the chain search asks one obligation in several boolean
+shapes. The pending assumptions of a candidate-or-target
+node, `(C \/ T) /\ ~T`, are the candidate's own,
+`C /\ ~T`, by absorption; its preservation goal
+`T \/ (C \/ T)` is `T \/ C`, and its variant
+non-increasing goal `T \/ ((C \/ T) /\ v <= before)` is
+`T \/ (C /\ v <= before)`. Obligations are therefore
+normalised before they are keyed and solved: assumption
+conjunctions flatten and deduplicate, a negated
+disjunction splits (`~(D \/ T)` is `~D /\ ~T`), double
+negation cancels, negated comparisons flip to the direct
+comparison the candidate set spells (`~(a = 0)` is
+`a != 0`), disjunctive conjuncts absorb against the
+conjuncts around them, comparison conjuncts the rest
+already imply by interval facts drop (`a >= 0` beside
+`a > 0` -- never on the strength of a contradiction
+among the rest, which would dismantle the contradiction
+one conjunct at a time), and goal disjunctions and
+conjunctions absorb against their own parts. The step
+cache key drops the goal name, which only labels a
+counterexample no caller reads, and the variant-pruning
+check is cached by canonical pending assumptions. An
+exact-statement key is tried before normalising, so a
+repeat in one shape stays a plain lookup, with the
+outcome held under both keys.
+
+The line is drawn where a rewrite stops being one whose
+DNF branches the solver already enumerates alike.
+Dropping a goal disjunct another disjunct implies
+(`count > 0` beside `count >= 0`) looks like the same
+kind of redundancy, but it was observed to discharge an
+edge the unnormalised statement left unproven -- the
+disjunct still shapes the solver's case splits -- and
+with it to change the chain found and the method
+string, so implied disjuncts stand. The measured effect
+is honestly thin: the two-counter model is unchanged
+(about 0.6 s through `tla prove` either way), because
+dominated-node pruning already removes most duplicate
+edges there; the shared entries are the ones pruning
+stands down for, strong fairness and non-comparison
+candidates, plus the pending shapes sibling properties
+and SF1 premises re-ask.

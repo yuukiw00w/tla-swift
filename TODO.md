@@ -1927,3 +1927,49 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-fourth slice: obligation-level normalisation cache
+
+- [x] Temporal obligations are normalised before they
+      are keyed and solved, so the shapes the chain
+      search asks one obligation in share a cache entry:
+      pending assumptions absorb (`(C \/ T) /\ ~T` is
+      `C /\ ~T`, a disjunctive conjunct a conjunct
+      already covers is redundant), conjunctions flatten
+      and deduplicate, a negated disjunction splits,
+      negated comparisons flip to the direct comparison
+      (`~(a = 0)` is `a != 0`), comparison conjuncts the
+      rest already imply by interval facts drop
+      (`a >= 0` beside `a > 0`, never on the strength of
+      a contradiction), and goal disjunctions absorb
+      (`T \/ (C \/ T)` is `T \/ C`,
+      `T \/ ((C \/ T) /\ v <= before)` is
+      `T \/ (C /\ v <= before)`). The step key no longer
+      carries the goal name, which only labels a
+      counterexample no caller reads, and the variant
+      pruning check is cached by canonical pending
+      assumptions. An exact-statement key is tried
+      first, so repeats in one shape do not pay for
+      normalising again. Implied goal disjuncts are
+      deliberately not dropped: that was observed to
+      discharge an edge the unnormalised statement left
+      unproven, changing the chain and the method
+      string, so the line is drawn at rewrites whose
+      DNF branches the solver already enumerates alike.
+      Outcomes, reasons, and method strings are
+      unchanged (Slice54Tests, 8 tests)
+- [x] VM full suite 706 tests pass, test run
+      59.2 s -> 57.4 s (wall 68 s -> 66 s, both
+      incremental; the run is dominated by checker
+      tests the temporal prover does not touch), the
+      two-counter model 0.61 s -> 0.62 s per run over
+      10 runs through `tla prove` -- no measurable gain
+      there, honestly: dominated-node pruning already
+      removes most duplicate edges in that model, so
+      the shared entries are the ones pruning stands
+      down for (strong fairness, non-comparison
+      candidates). Corpus 900 batch 895/900 (99.4%)
+      unchanged
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
