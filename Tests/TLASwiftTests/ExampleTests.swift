@@ -325,6 +325,20 @@ private func exampleSource(_ name: String) throws -> String {
         "balances[.alice] + balances[.bob] == 6"])
 }
 
+@Test func proveSynthesizedTotalExampleSynthesisesQuantified() throws {
+    let source = try exampleSource("prove-synthesized-total.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveSynthesizedTotal")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas.isEmpty)
+    #expect(attempt.synthesizedLemmas == [
+        "balances.values.reduce(0, +) == 9",
+        "balances.values.allSatisfy { $0 >= 0 }"])
+}
+
 @Test func proveSynthesizedCegisExampleSynthesisesThreeLemmas() throws {
     let source = try exampleSource("prove-synthesized-cegis.swift")
     let attempt = try proveWithSuggestions(

@@ -110,10 +110,11 @@ public enum ProofResult: Equatable, Sendable {
 /// lemma proves, `synthesizedLemmas` may instead carry
 /// predicates generated from the counterexample -- linear
 /// forms over integer variables, dictionary entries, and
-/// collection sizes, Bool guards, and coefficient forms --
-/// rendered in the model's syntax (e.g. `x == y` or, for a
-/// TLA+ module, `x = y`), whose conjunction was verified to
-/// prove the same way.
+/// collection sizes, Bool guards, coefficient forms, and
+/// quantified aggregates over a dictionary's entries (the
+/// total, all-entries bounds) -- rendered in the model's
+/// syntax (e.g. `x == y` or, for a TLA+ module, `x = y`),
+/// whose conjunction was verified to prove the same way.
 public struct ProofAttempt: Equatable, Sendable {
     public let result: ProofResult
     public let suggestedLemmas: [String]
@@ -338,6 +339,23 @@ private struct LemmaBoolVariable {
     let beforeValue: Bool
 }
 
+/// A dictionary with three or more integer entries, for
+/// quantified candidates over all of its entries: the
+/// total and all-entries bounds. Internally those are the
+/// expanded sum / conjunction over the entry atoms, which
+/// is exactly what the linear fragment decides. The
+/// quantified Swift rendering (`balances.values.reduce`,
+/// `allSatisfy`) is used only when the dictionary type
+/// fixes the key domain to exactly these entries, so the
+/// rendered predicate is the expanded one in every state;
+/// otherwise (an untyped TLA+ variable, whose domain could
+/// grow) the rendering is the expanded form itself.
+private struct LemmaAggregate {
+    let name: String
+    let entries: [LemmaAtom]
+    let quantifiedRendering: Bool
+}
+
 /// A candidate lemma: a predicate expression plus its
 /// rendering in each frontend's syntax. Whether it is
 /// preserved and strong enough is decided by running the
@@ -354,6 +372,10 @@ private struct LemmaCandidate {
     /// a pair needs only one of the two to fail, since the
     /// other may guard a different action.
     let excludesCounterexample: Bool
+    /// Whether this is a quantified aggregate candidate
+    /// (a dictionary total or all-entries bound), which
+    /// the search budgets widen for.
+    var isAggregate: Bool = false
 
     func rendered(equalitySpelling: String) -> String {
         equalitySpelling == "=" ? tlaRendered : swiftRendered
@@ -397,12 +419,15 @@ private func comparisonHolds(
 private func lemmaAtoms(
     model: AnalyzedModel,
     counterexample: ProofCounterexample
-) -> (atoms: [LemmaAtom], bools: [LemmaBoolVariable]) {
+) -> (
+    atoms: [LemmaAtom], bools: [LemmaBoolVariable],
+    aggregates: [LemmaAggregate]
+) {
     guard !model.initialStates.isEmpty,
           model.initialStates.allSatisfy({
               $0.count == model.variables.count
           })
-    else { return ([], []) }
+    else { return ([], [], []) }
     let beforeByName = Dictionary(
         counterexample.before.map { ($0.name, $0.value) },
         uniquingKeysWith: { first, _ in first })
@@ -429,6 +454,7 @@ private func lemmaAtoms(
     }
     var atoms: [LemmaAtom] = []
     var bools: [LemmaBoolVariable] = []
+    var aggregates: [LemmaAggregate] = []
     for (index, variable) in model.variables.enumerated() {
         let name = variable.name
         guard let before = beforeByName[name] else { continue }
@@ -464,6 +490,7 @@ private func lemmaAtoms(
             }
             guard case .dictionary(let firstEntries) = initials[0]
             else { continue }
+            let entryAtomStart = atoms.count
             for entry in firstEntries {
                 guard case .int = entry.value,
                       let swiftKey = keyRendered(
@@ -502,6 +529,32 @@ private func lemmaAtoms(
                     tlaName: "\(name)[\(tlaKey)]",
                     initialValues: values,
                     beforeValue: beforeValue))
+            }
+            // A quantified aggregate needs every entry, so
+            // it is generated only when all of them became
+            // atoms (integer in every initial state and in
+            // the counterexample, with renderable keys),
+            // the keys are distinct, and there are at
+            // least three -- a pair sum already covers two
+            // -- and at most sixteen, so the expanded
+            // conjunction stays within the fragment's
+            // branch budget.
+            let entryAtoms = Array(atoms[entryAtomStart...])
+            if entryAtoms.count == firstEntries.count,
+               (3...16).contains(entryAtoms.count),
+               Set(entryAtoms.map(\.tlaName)).count
+                   == entryAtoms.count {
+                var quantifiedRendering = false
+                if case .dictionary(_, .int, let keys) = type,
+                   keys.count == firstEntries.count,
+                   keys.allSatisfy({ key in
+                       firstEntries.contains { $0.key == key }
+                   }) {
+                    quantifiedRendering = true
+                }
+                aggregates.append(LemmaAggregate(
+                    name: name, entries: entryAtoms,
+                    quantifiedRendering: quantifiedRendering))
             }
             continue
         }
@@ -558,12 +611,256 @@ private func lemmaAtoms(
                 beforeValue: beforeValue))
         }
     }
-    return (Array(atoms.prefix(10)), Array(bools.prefix(6)))
+    return (
+        Array(atoms.prefix(10)), Array(bools.prefix(6)),
+        Array(aggregates.prefix(4)))
+}
+
+/// Quantified candidates over a dictionary's entries: the
+/// total pinned to its initial value, the weakest total
+/// bound excluding the counterexample, one-sided total
+/// bounds, and all-entries bounds (`allSatisfy`) at the
+/// initial extremes, a few steps toward the
+/// counterexample extreme, and the weakest bound that
+/// still excludes it -- plus the sign facts
+/// `allSatisfy { $0 >= 0 }` / `{ $0 <= 0 }` when the
+/// initial entries have that sign, which pair well with a
+/// total. Array and set element aggregates are not
+/// generated: their length and domain vary, and the
+/// fragment has no element-sum proof variable to decide
+/// them with, so they stay outside the candidate shapes
+/// rather than being guessed at.
+private func aggregateLemmaCandidates(
+    aggregates: [LemmaAggregate]
+) -> [LemmaCandidate] {
+    var candidates: [LemmaCandidate] = []
+    var seen: Set<String> = []
+    func add(
+        _ expression: Expr, swift: String, tla: String,
+        initialHolds: [Bool], beforeHolds: Bool
+    ) {
+        guard initialHolds.allSatisfy({ $0 }),
+              seen.insert(swift).inserted
+        else { return }
+        candidates.append(LemmaCandidate(
+            expression: expression, swiftRendered: swift,
+            tlaRendered: tla,
+            excludesCounterexample: !beforeHolds,
+            isAggregate: true))
+    }
+    func opString(
+        _ comparison: BinaryOperator, tla: Bool
+    ) -> String {
+        switch comparison {
+        case .equal: return tla ? "=" : "=="
+        case .lessOrEqual: return "<="
+        case .greaterOrEqual: return ">="
+        default: return "?"
+        }
+    }
+    for aggregate in aggregates {
+        let entries = aggregate.entries
+        let initialCount = entries[0].initialValues.count
+        // The total, as the expanded sum of entry atoms.
+        var totalExpression = entries[0].expression
+        for entry in entries.dropFirst() {
+            totalExpression = Expr(
+                .binary(.add, totalExpression, entry.expression),
+                line: 0)
+        }
+        var initialTotals: [Int] = []
+        var totalsValid = true
+        for state in 0..<initialCount {
+            guard let total = checkedSum(entries.map {
+                (1, $0.initialValues[state])
+            }) else {
+                totalsValid = false
+                break
+            }
+            initialTotals.append(total)
+        }
+        let beforeTotal = checkedSum(
+            entries.map { (1, $0.beforeValue) })
+        if beforeTotal == nil { totalsValid = false }
+        func addTotal(
+            _ comparison: BinaryOperator, _ bound: Int
+        ) {
+            guard totalsValid, let beforeTotal else { return }
+            let op = opString(comparison, tla: false)
+            let tlaOp = opString(comparison, tla: true)
+            let swift = aggregate.quantifiedRendering
+                ? "\(aggregate.name).values.reduce(0, +)"
+                    + " \(op) \(bound)"
+                : entries.map(\.swiftName)
+                    .joined(separator: " + ")
+                    + " \(op) \(bound)"
+            add(
+                Expr(
+                    .binary(
+                        comparison, totalExpression,
+                        Expr(
+                            .literal(.int(bound)), line: 0)),
+                    line: 0),
+                swift: swift,
+                tla: entries.map(\.tlaName)
+                    .joined(separator: " + ")
+                    + " \(tlaOp) \(bound)",
+                initialHolds: initialTotals.map {
+                    comparisonHolds(comparison, $0, bound)
+                },
+                beforeHolds: comparisonHolds(
+                    comparison, beforeTotal, bound))
+        }
+        // All-entries bounds, as the expanded conjunction.
+        let initialValues = entries.flatMap(\.initialValues)
+        let beforeValues = entries.map(\.beforeValue)
+        func addAll(
+            _ comparison: BinaryOperator, _ bound: Int
+        ) {
+            var expression = Expr(
+                .binary(
+                    comparison, entries[0].expression,
+                    Expr(.literal(.int(bound)), line: 0)),
+                line: 0)
+            for entry in entries.dropFirst() {
+                expression = Expr(
+                    .binary(
+                        .and, expression,
+                        Expr(
+                            .binary(
+                                comparison, entry.expression,
+                                Expr(
+                                    .literal(.int(bound)),
+                                    line: 0)),
+                            line: 0)),
+                    line: 0)
+            }
+            let op = opString(comparison, tla: false)
+            let swift = aggregate.quantifiedRendering
+                ? "\(aggregate.name).values.allSatisfy"
+                    + " { $0 \(op) \(bound) }"
+                : entries.map {
+                    "\($0.swiftName) \(op) \(bound)"
+                }.joined(separator: " && ")
+            add(
+                expression,
+                swift: swift,
+                tla: entries.map {
+                    "\($0.tlaName) \(op) \(bound)"
+                }.joined(separator: " /\\ "),
+                initialHolds: (0..<initialCount).map { state in
+                    entries.allSatisfy {
+                        comparisonHolds(
+                            comparison,
+                            $0.initialValues[state], bound)
+                    }
+                },
+                beforeHolds: beforeValues.allSatisfy {
+                    comparisonHolds(comparison, $0, bound)
+                })
+        }
+        // Strongest first: the pinned total, the sign
+        // facts (the usual pair partner of a total), the
+        // all-entries bounds excluding the counterexample,
+        // then the weakest total bound excluding it and
+        // the one-sided and stepped totals.
+        if totalsValid,
+           let first = initialTotals.first,
+           initialTotals.allSatisfy({ $0 == first }) {
+            addTotal(.equal, first)
+        }
+        if let initialMin = initialValues.min(),
+           initialMin >= 0 {
+            addAll(.greaterOrEqual, 0)
+        }
+        if let initialMax = initialValues.max(),
+           initialMax <= 0 {
+            addAll(.lessOrEqual, 0)
+        }
+        if let initialMax = initialValues.max(),
+           let beforeMax = beforeValues.max(),
+           beforeMax > initialMax {
+            var bounds: [Int] = []
+            let stepped = [1, 2].compactMap { offset -> Int? in
+                let (bound, overflow) = initialMax
+                    .addingReportingOverflow(offset)
+                return overflow ? nil : bound
+            }
+            for bound in [initialMax] + stepped
+                + [beforeMax - 1]
+            where bound >= initialMax && bound < beforeMax
+                && !bounds.contains(bound) {
+                bounds.append(bound)
+            }
+            for bound in bounds.sorted() {
+                addAll(.lessOrEqual, bound)
+            }
+        }
+        if let initialMin = initialValues.min(),
+           let beforeMin = beforeValues.min(),
+           beforeMin < initialMin {
+            var bounds: [Int] = []
+            let stepped = [1, 2].compactMap { offset -> Int? in
+                let (bound, overflow) = initialMin
+                    .subtractingReportingOverflow(offset)
+                return overflow ? nil : bound
+            }
+            for bound in [initialMin] + stepped
+                + [beforeMin + 1]
+            where bound <= initialMin && bound > beforeMin
+                && !bounds.contains(bound) {
+                bounds.append(bound)
+            }
+            for bound in bounds.sorted(by: >) {
+                addAll(.greaterOrEqual, bound)
+            }
+        }
+        if totalsValid, let beforeTotal,
+           let maxInitial = initialTotals.max(),
+           let minInitial = initialTotals.min() {
+            if beforeTotal > maxInitial,
+               beforeTotal != Int.min {
+                addTotal(.lessOrEqual, beforeTotal - 1)
+            }
+            if beforeTotal < minInitial,
+               beforeTotal != Int.max {
+                addTotal(.greaterOrEqual, beforeTotal + 1)
+            }
+            addTotal(.lessOrEqual, maxInitial)
+            addTotal(.greaterOrEqual, minInitial)
+            // Stepped total bounds, and the bound one past
+            // the counterexample total: a mint guarded by
+            // the total itself is bounded by a threshold
+            // above both the initial and counterexample
+            // totals, which only the last of these reaches.
+            for offset in [1, 2] {
+                let (upper, upperOverflow) = maxInitial
+                    .addingReportingOverflow(offset)
+                if !upperOverflow {
+                    addTotal(.lessOrEqual, upper)
+                }
+                let (lower, lowerOverflow) = minInitial
+                    .subtractingReportingOverflow(offset)
+                if !lowerOverflow {
+                    addTotal(.greaterOrEqual, lower)
+                }
+            }
+            if beforeTotal != Int.max {
+                addTotal(.lessOrEqual, beforeTotal + 1)
+            }
+            if beforeTotal != Int.min {
+                addTotal(.greaterOrEqual, beforeTotal - 1)
+            }
+        }
+    }
+    return candidates
 }
 
 /// Candidate lemmas generated from the refuting step, over
 /// the atoms and Bool variables above:
 ///
+/// - quantified aggregates over a dictionary's entries
+///   (the total, all-entries bounds), strongest first;
 /// - pair differences and sums pinned to their initial
 ///   values, the same as one-sided bounds, and the weakest
 ///   sum/difference bound that still excludes the
@@ -585,7 +882,7 @@ private func synthesizedLemmaCandidates(
     model: AnalyzedModel,
     counterexample: ProofCounterexample
 ) -> [LemmaCandidate] {
-    let (atoms, bools) = lemmaAtoms(
+    let (atoms, bools, aggregates) = lemmaAtoms(
         model: model, counterexample: counterexample)
     guard let firstAtom = atoms.first,
           !firstAtom.initialValues.isEmpty
@@ -605,6 +902,12 @@ private func synthesizedLemmaCandidates(
         guard seen.insert(candidate.swiftRendered).inserted
         else { return }
         candidates.append(candidate)
+    }
+
+    for candidate in aggregateLemmaCandidates(
+        aggregates: aggregates)
+    {
+        add(candidate)
     }
 
     func formValues(
@@ -1030,7 +1333,13 @@ private func synthesizedLemmas(
         return [candidate.rendered(
             equalitySpelling: equalitySpelling)]
     }
-    let pool = Array(candidates.prefix(14))
+    // Quantified aggregates sit at the front of the
+    // candidate list; widen the pair pool and attempt cap
+    // when they are present so they do not crowd out the
+    // pair shapes behind them.
+    let hasAggregate = candidates.contains(where: \.isAggregate)
+    let pool = Array(candidates.prefix(hasAggregate ? 18 : 14))
+    let attemptCap = hasAggregate ? 96 : 64
     var attempts = 0
     for first in pool.indices {
         for second in pool.indices where second > first {
@@ -1038,7 +1347,7 @@ private func synthesizedLemmas(
             guard pair.contains(where: \.excludesCounterexample)
             else { continue }
             attempts += 1
-            if attempts > 64 { break }
+            if attempts > attemptCap { break }
             if proves(pair) {
                 return pair.map {
                     $0.rendered(equalitySpelling: equalitySpelling)
