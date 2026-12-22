@@ -17,6 +17,12 @@
 /// (TemporalProver.swift, fairness checked against the
 /// antecedent), state-predicate implications by the linear
 /// fragment, and a QED step from the steps before it. A
+/// `BY` fact may be an arbitrary expression (the TLAPM
+/// form): it is proved from the context -- ASSUME items,
+/// discharged steps, and earlier BY facts in the same list
+/// -- before it may be assumed for the goal, and a fact
+/// that is refuted or undecided keeps the obligation
+/// unproven with the fact named, never assumed. A
 /// `BY SMTT(...)` step requests the SMT backend
 /// (SMTBackend.swift), discovering a solver when none was
 /// configured. Everything else -- `OMITTED`, a `BY` naming
@@ -185,13 +191,28 @@ struct TLAProofStatement {
     let line: Int
 }
 
+/// One `BY` fact. A bare name keeps its established
+/// meaning -- a discharged step, an earlier proved
+/// theorem, a definition (unfolding is already how the
+/// prover reads operators), or a backend -- while an
+/// arbitrary expression is a fact to prove from the
+/// context before it may be assumed. A definition used
+/// as a fact is therefore written parenthesised,
+/// `BY (Inv)`, which parses as an expression.
+enum TLAProofFact {
+    case step(String)
+    case name(String)
+    /// The expression and its source text, for reasons.
+    case expression(Expr, text: String)
+}
+
 enum TLAProof {
     case obvious(line: Int)
     case omitted(line: Int)
-    /// `BY [ONLY] facts [DEF defs]`; facts are step
-    /// references (`<1>1`), definition/theorem names, or
-    /// backend invocations (`SMTT(...)`, kept verbatim).
-    case by(facts: [String], defs: [String], only: Bool, line: Int)
+    /// `BY [ONLY] facts [DEF defs]`.
+    case by(
+        facts: [TLAProofFact], defs: [String],
+        only: Bool, line: Int)
     case steps([TLAProofStep])
 }
 
@@ -413,7 +434,7 @@ extension TLAParser {
                 advance()
                 only = true
             }
-            var facts: [String] = []
+            var facts: [TLAProofFact] = []
             var defs: [String] = []
             if !isKeyword("DEF") {
                 facts.append(try parseProofFact())
@@ -424,10 +445,10 @@ extension TLAParser {
             }
             if isKeyword("DEF") {
                 advance()
-                defs.append(try parseProofFact())
+                defs.append(try parseProofNameFact())
                 while isSymbol(",") {
                     advance()
-                    defs.append(try parseProofFact())
+                    defs.append(try parseProofNameFact())
                 }
             }
             guard !facts.isEmpty || !defs.isEmpty else {
@@ -445,10 +466,124 @@ extension TLAParser {
                 + "after PROOF, found '\(current.text)'")
     }
 
-    /// One BY fact: a step reference `<1>1`, a name (possibly
-    /// qualified `M!Op`), or a backend invocation `SMTT(...)`
-    /// kept verbatim so the obligation can report it.
-    mutating func parseProofFact() throws(TLAError) -> String {
+    /// Backend names a BY fact may invoke. `SMTT`/`SMT`
+    /// request the SMT backend; the others are reported
+    /// unproven, as TLAPM backends this prover does not
+    /// have. An operator application with any other name
+    /// is an expression fact, not a backend invocation.
+    static let proofBackendNames: Set<String> = [
+        "SMTT", "SMT", "Isa", "Isabelle", "Zenon", "PTL",
+        "LS4",
+    ]
+
+    /// Whether the tokens at `offset` end a BY fact list
+    /// item: the comma separator, the DEF section, the
+    /// next proof step or declaration, or the module end.
+    func isProofFactTerminator(at offset: Int) -> Bool {
+        if isSymbol(",", at: offset) || isSymbol("====", at: offset)
+            || isSymbol("----", at: offset)
+        {
+            return true
+        }
+        if peek(offset).kind == .end { return true }
+        // An identifier cannot continue an expression that
+        // is a single name, so it starts whatever follows
+        // the proof (a definition, a declaration).
+        if case .identifier = peek(offset).kind { return true }
+        for keyword in [
+            "DEF", "THEOREM", "LEMMA", "PROPOSITION",
+            "COROLLARY", "ASSUME", "AXIOM", "CONSTANTS",
+            "CONSTANT", "VARIABLES", "VARIABLE", "EXTENDS",
+            "INSTANCE", "LOCAL", "RECURSIVE",
+        ] where isKeyword(keyword, at: offset) {
+            return true
+        }
+        return isProofStepStart(at: offset)
+    }
+
+    /// One BY fact: a step reference `<1>1`, a bare name
+    /// (possibly qualified `M!Op`, or a backend invocation
+    /// `SMTT(...)` kept verbatim), or an arbitrary
+    /// expression. A single identifier followed by a fact
+    /// terminator is a name; anything else -- a comparison,
+    /// an application, a parenthesised definition, a
+    /// temporal formula -- is an expression fact, parsed
+    /// with the ordinary expression parser, which stops
+    /// at the comma separator and before a proof step.
+    mutating func parseProofFact() throws(TLAError) -> TLAProofFact {
+        // `<1>1` is a step reference; `<>P` and `<<x, y>>`
+        // start expressions.
+        if isSymbol("<"),
+           peek(1).isNumberOrIdentifier
+               || isSymbol("*", at: 1),
+           isSymbol(">", at: 2),
+           peek(3).isNumberOrIdentifier
+        {
+            return .step(try parseProofNameFact())
+        }
+        if case .identifier(let name) = current.kind,
+           !tlaKeywords.contains(name)
+        {
+            if Self.proofBackendNames.contains(name),
+               isSymbol("(", at: 1)
+            {
+                return .name(try parseProofNameFact())
+            }
+            // Bare name, possibly qualified, ending at a
+            // fact terminator.
+            var width = 1
+            if isSymbol("!", at: 1),
+               case .identifier = peek(2).kind
+            {
+                width = 3
+            }
+            if isProofFactTerminator(at: width) {
+                return .name(try parseProofNameFact())
+            }
+        }
+        let start = position
+        let expression = try parseExpr(
+            minPrecedence: 0, bullet: nil)
+        guard position > start else {
+            throw error(
+                "expected a BY fact, found '\(current.text)'")
+        }
+        return .expression(
+            expression,
+            text: proofFactText(tokens[start..<position]))
+    }
+
+    /// A BY fact's source text from its tokens, for
+    /// unproven reasons: `x >= 1`, `Foo(x) >= 0`.
+    func proofFactText(_ slice: ArraySlice<TLAToken>) -> String {
+        var text = ""
+        for token in slice {
+            let piece = token.text
+            if text.isEmpty || piece == ")" || piece == "]"
+                || piece == "," || piece == "." || piece == "'"
+                || piece.hasPrefix("_")
+                || text.hasSuffix("(") || text.hasSuffix("[")
+                || text.hasSuffix(".")
+                || ((piece == "(" || piece == "[")
+                    && (text.last?.isLetter == true
+                        || text.last?.isNumber == true
+                        || text.hasSuffix("_")
+                        || text.hasSuffix("]")
+                        || text.hasSuffix(")")))
+            {
+                text += piece
+            } else {
+                text += " " + piece
+            }
+        }
+        return text
+    }
+
+    /// A BY name fact or DEF name: a step reference
+    /// `<1>1`, a name (possibly qualified `M!Op`), or a
+    /// backend invocation `SMTT(...)` kept verbatim so the
+    /// obligation can report it.
+    mutating func parseProofNameFact() throws(TLAError) -> String {
         if isProofStepStart(at: 0) || isSymbol("<") {
             // `<1>1` without the trailing period of a step.
             let line = current.line
@@ -860,13 +995,16 @@ private struct TheoremEngine {
 
     /// One leaf obligation: a goal under a context, with
     /// optional BY facts/defs restricting or extending what
-    /// may be used.
+    /// may be used. An expression fact is discharged from
+    /// the context and the BY facts before it, and only
+    /// then assumed for the goal; a fact that is refuted
+    /// or undecided keeps the obligation unproven.
     mutating func obligation(
         goal: Expr?,
         context: ProofContext,
         name: String,
         line: Int,
-        byFacts: (facts: [String], defs: [String])?
+        byFacts: (facts: [TLAProofFact], defs: [String])?
     ) -> TheoremObligation {
         func unproven(_ reason: String) -> TheoremObligation {
             TheoremObligation(
@@ -879,36 +1017,97 @@ private struct TheoremEngine {
         var facts = context.facts
         var backendSMT: SMTBackendOptions?
         if let byFacts {
+            // A SMTT fact anywhere in the list requests the
+            // backend for the expression facts too, wherever
+            // in the list it stands.
             for fact in byFacts.facts {
-                if fact.hasPrefix("<") {
-                    guard context.provedSteps.contains(fact) else {
-                        return unproven(
-                            "BY \(fact): that step was not "
-                                + "discharged")
-                    }
-                } else if let statement = provedTheorems[fact] {
-                    facts.append(statement)
-                } else if model.operatorsByName[fact] != nil
-                    || context.definitions[fact] != nil {
-                    // A definition name: unfolding is already
-                    // how the prover reads operators.
-                    continue
-                } else if fact == "SMTT" || fact.hasPrefix("SMTT(")
-                    || fact == "SMT" || fact.hasPrefix("SMT(") {
-                    // The SMT backend, requested explicitly:
-                    // use the configured options, or discover
-                    // a solver ($TLA_SMT_SOLVER, then PATH).
+                if case .name(let factName) = fact,
+                   factName == "SMTT"
+                       || factName.hasPrefix("SMTT(")
+                       || factName == "SMT"
+                       || factName.hasPrefix("SMT(")
+                {
                     backendSMT = smt ?? SMTBackendOptions()
-                } else if fact.contains("(") {
-                    return unproven(
-                        "BY \(fact): that proof backend is not "
-                            + "available (SMTT is); the obligation "
-                            + "was attempted with the built-in "
-                            + "prover only")
-                } else {
-                    return unproven(
-                        "BY \(fact): unknown fact (not a proved "
-                            + "step, theorem, or definition)")
+                }
+            }
+            for fact in byFacts.facts {
+                switch fact {
+                case .step(let reference):
+                    guard context.provedSteps
+                        .contains(reference)
+                    else {
+                        return unproven(
+                            "BY \(reference): that step was "
+                                + "not discharged")
+                    }
+                case .name(let factName):
+                    if let statement = provedTheorems[factName] {
+                        facts.append(statement)
+                    } else if model.operatorsByName[factName]
+                        != nil
+                        || context.definitions[factName] != nil
+                    {
+                        // A definition name: unfolding is
+                        // already how the prover reads
+                        // operators. It asserts nothing; a
+                        // definition used as a fact is
+                        // written parenthesised.
+                        continue
+                    } else if factName == "SMTT"
+                        || factName.hasPrefix("SMTT(")
+                        || factName == "SMT"
+                        || factName.hasPrefix("SMT(")
+                    {
+                        // The SMT backend, requested
+                        // explicitly: use the configured
+                        // options, or discover a solver
+                        // ($TLA_SMT_SOLVER, then PATH).
+                        backendSMT = smt ?? SMTBackendOptions()
+                    } else if TLAParser.proofBackendNames
+                        .contains(
+                            String(
+                                factName.prefix(
+                                    while: { $0 != "(" })))
+                    {
+                        return unproven(
+                            "BY \(factName): that proof "
+                                + "backend is not available "
+                                + "(SMTT is); the obligation "
+                                + "was attempted with the "
+                                + "built-in prover only")
+                    } else {
+                        return unproven(
+                            "BY \(factName): unknown fact "
+                                + "(not a proved step, "
+                                + "theorem, or definition)")
+                    }
+                case .expression(let expression, let text):
+                    let substituted = substitutingDefinitions(
+                        expression,
+                        definitions: context.definitions)
+                    let substitutedFacts = facts.map {
+                        substitutingDefinitions(
+                            $0,
+                            definitions: context.definitions)
+                    }
+                    let factObligation = dischargeGoal(
+                        substituted, facts: substitutedFacts,
+                        context: context, name: name,
+                        line: expression.line,
+                        smt: backendSMT ?? smt)
+                    switch factObligation.status {
+                    case .proved:
+                        facts.append(expression)
+                    case .unproven(let reason):
+                        return unproven(
+                            "BY \(text): fact was not "
+                                + "discharged (\(reason)); "
+                                + "it is not assumed")
+                    case .refuted, .refutedState:
+                        return unproven(
+                            "BY \(text): fact was refuted; "
+                                + "it is not assumed")
+                    }
                 }
             }
             for definition in byFacts.defs {
@@ -967,6 +1166,28 @@ private struct TheoremEngine {
         if facts.contains(where: { exprsEqual($0, goal) }) {
             return obligation(.proved)
         }
+        // Modus ponens: an established implication whose
+        // antecedent (or each of its conjuncts) is itself
+        // an established fact. This is what lets a proved
+        // BY expression fact `Spec => <>Q` close a goal
+        // `<>Q` under `ASSUME Spec`. The antecedent must
+        // match a fact exactly, never recursively, so no
+        // circularity is possible.
+        for fact in facts {
+            guard case .binary(
+                .implies, let antecedent, let consequent)
+                = fact.kind,
+                exprsEqual(consequent, goal)
+            else { continue }
+            if facts.contains(where: {
+                exprsEqual($0, antecedent)
+            }) || conjunctionParts(antecedent).allSatisfy({
+                part in
+                facts.contains { exprsEqual($0, part) }
+            }) {
+                return obligation(.proved)
+            }
+        }
         // A conjunction goal splits into its conjuncts.
         if case .binary(.and, let left, let right) = goal.kind {
             let leftObligation = dischargeGoal(
@@ -1006,11 +1227,17 @@ private struct TheoremEngine {
             = goal.kind,
            case .always(let invariant) = consequent.kind {
             let antecedentParts = conjunctionParts(antecedent)
-            if (antecedentParts + facts).contains(where: {
-                isInitialStep($0, invariant: invariant)
-            }), (antecedentParts + facts).contains(where: {
-                isPreservationStep($0, invariant: invariant)
-            }) {
+            // Initial and preservation facts close the goal
+            // only when the antecedent itself carries the
+            // spec: without [][Next] assumed, they do not
+            // imply []Inv, however they were supplied
+            // (discharged steps, ASSUME items, BY facts).
+            if antecedentCoversSpec(antecedent),
+               (antecedentParts + facts).contains(where: {
+                   isInitialStep($0, invariant: invariant)
+               }), (antecedentParts + facts).contains(where: {
+                   isPreservationStep($0, invariant: invariant)
+               }) {
                 return obligation(.proved)
             }
             guard antecedentCoversSpec(antecedent) else {
@@ -1222,9 +1449,12 @@ private struct TheoremEngine {
         }
         // QED of an invariant proof: the goal follows from
         // discharged Init=>Inv and Inv/\Next=>Inv' steps,
-        // which are among the context facts.
-        if case .binary(.implies, _, let consequent) = goal.kind,
+        // which are among the context facts -- again only
+        // when the goal's antecedent carries the spec.
+        if case .binary(.implies, let antecedent, let consequent)
+            = goal.kind,
            case .always(let invariant) = consequent.kind,
+           antecedentCoversSpec(antecedent),
            facts.contains(where: {
                isInitialStep($0, invariant: invariant)
            }),
