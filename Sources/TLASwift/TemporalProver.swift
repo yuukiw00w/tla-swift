@@ -623,6 +623,17 @@ struct TemporalProver {
     var stepCache: [StepKey: StepOutcome] = [:]
     var predicateCandidateCache: [(name: String, expr: Expr)]?
     var enabledCache: [EnabledKey: Expr?] = [:]
+    /// Syntactic-implication and comparison-shape outcomes
+    /// for dominated-node pruning in the chain search;
+    /// both depend only on the model and the invariant
+    /// hypothesis, fixed for this engine.
+    var syntacticImplicationCache: [SyntacticPair: Bool] = [:]
+    var comparisonPredicateCache: [Expr: Bool] = [:]
+
+    struct SyntacticPair: Hashable {
+        let from: Expr
+        let to: Expr
+    }
 
     struct EdgeKey: Hashable {
         let allowSF1: Bool
@@ -1042,8 +1053,69 @@ struct TemporalProver {
                 frontier.append(index)
             }
         }
+        // Dominated-node pruning. A frontier node B is
+        // dominated for a target node S by a node A that
+        // expanded earlier (an earlier level, or earlier
+        // in this frontier) when A implies B and B implies
+        // A or S, both syntactically over boolean
+        // combinations of linear comparisons. The pending
+        // assumptions B /\ ~S and A /\ ~S then agree under
+        // the invariant, and so do the preservation goal
+        // S \/ B against S \/ A and the variant
+        // non-increasing goal, so the edge B ~> S
+        // discharges exactly when A ~> S does -- and A was
+        // already tried first, reaching S itself when it
+        // proved. Pruning B's edge therefore cannot change
+        // the outcome, the chain found, or the closest
+        // reason: a pruned failure's reason is never the
+        // first recorded, and never an SF1 reason the
+        // earlier failure lacked. That last point is why
+        // pruning stands down while a strong-fair instance
+        // can discharge an edge by SF1 (its premise search
+        // is shape-sensitive, and its reason is preferred),
+        // and when a name in the model contains "SF1",
+        // which the reason preference reads as a substring.
+        // A merely weaker node -- stronger A reached, but
+        // B does not imply A or S -- is not dominated: its
+        // preservation goal is weaker, and it can be the
+        // essential staging predicate.
+        let pruningEnabled = (!allowSF1
+            || !fairInstances.contains {
+                $0.fairness == .strong
+            })
+            && !unique.contains { $0.name.contains("SF1") }
+            && !model.variables.contains {
+                $0.name.contains("SF1")
+            }
+            && !model.actions.contains {
+                $0.name.contains("SF1")
+            }
         var closestReason: String?
+        var expandedBefore: [Int] = []
         while !frontier.isEmpty {
+            // The dominators of each frontier node: earlier
+            // expanded comparison predicates implying it.
+            var dominators: [Int: [Int]] = [:]
+            if pruningEnabled {
+                for (position, node) in frontier.enumerated()
+                where isComparisonPredicate(unique[node].expr) {
+                    var list: [Int] = []
+                    for earlier in expandedBefore
+                        + frontier[..<position]
+                    where earlier != node
+                        && isComparisonPredicate(
+                            unique[earlier].expr)
+                        && predicateImplies(
+                            unique[earlier].expr,
+                            unique[node].expr)
+                    {
+                        list.append(earlier)
+                    }
+                    if !list.isEmpty {
+                        dominators[node] = list
+                    }
+                }
+            }
             // The goal edge from every frontier node first:
             // a chain reaching the goal at this level is
             // shortest however the other edges fall, and
@@ -1051,6 +1123,11 @@ struct TemporalProver {
             // edges from nodes that cannot reach it.
             if !visited.contains(goalIndex) {
                 for from in frontier where from != goalIndex {
+                    if isDominatedEdge(
+                        from: from, to: goalIndex,
+                        nodes: unique, dominators: dominators) {
+                        continue
+                    }
                     if case .proved(let proof) = proveEdge(
                         from: unique[from], to: unique[goalIndex],
                         allowSF1: allowSF1) {
@@ -1066,6 +1143,11 @@ struct TemporalProver {
                 for to in unique.indices
                 where to != from && !visited.contains(to)
                     && to != goalIndex {
+                    if isDominatedEdge(
+                        from: from, to: to,
+                        nodes: unique, dominators: dominators) {
+                        continue
+                    }
                     switch proveEdge(
                         from: unique[from], to: unique[to],
                         allowSF1: allowSF1)
@@ -1094,12 +1176,113 @@ struct TemporalProver {
                     }
                 }
             }
+            expandedBefore += frontier
             frontier = next
         }
         return .unproven(
             reason: closestReason
                 ?? "no chain of WF1/variant steps reaches the "
                     + "target through the candidate predicates")
+    }
+
+    /// Whether the edge `from ~> to` is dominated: some
+    /// earlier-expanded node A implies `from`, and `from`
+    /// implies A or `to`, so A ~> to was already tried
+    /// with equivalent obligations (see the pruning
+    /// comment in `proveLeadsTo`). Dominators are tried
+    /// latest first: the closest predicate to `from` is
+    /// the one whose disjunction with `to` it most
+    /// readily implies.
+    mutating func isDominatedEdge(
+        from: Int, to: Int,
+        nodes: [(name: String, expr: Expr)],
+        dominators: [Int: [Int]]
+    ) -> Bool {
+        guard let list = dominators[from],
+              isComparisonPredicate(nodes[to].expr)
+        else { return false }
+        for earlier in list.reversed() {
+            let goal = Expr(
+                .binary(
+                    .or, nodes[earlier].expr, nodes[to].expr),
+                line: nodes[to].expr.line)
+            if predicateImplies(nodes[from].expr, goal) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether `from` syntactically implies `to` under the
+    /// invariant hypothesis: interval facts of the
+    /// assumption conjuncts against a boolean combination
+    /// of linear comparisons, with a disjunctive `from`
+    /// split into its disjuncts (the candidate-or-target
+    /// shape, whose disjunction the interval facts alone
+    /// would drop). Only shapes the linear fragment would
+    /// also decide are recognised, as in
+    /// `syntacticImplication`.
+    mutating func predicateImplies(
+        _ from: Expr, _ to: Expr
+    ) -> Bool {
+        if from == to { return true }
+        let key = SyntacticPair(from: from, to: to)
+        if let cached = syntacticImplicationCache[key] {
+            return cached
+        }
+        let outcome: Bool
+        switch from.kind {
+        case .label(_, let body):
+            outcome = predicateImplies(body, to)
+        case .binary(.or, let left, let right):
+            outcome = predicateImplies(left, to)
+                && predicateImplies(right, to)
+        default:
+            outcome = syntacticImplication(
+                model: model,
+                assumptions: invariantHypothesis + [from],
+                goal: to)
+        }
+        syntacticImplicationCache[key] = outcome
+        return outcome
+    }
+
+    /// Whether an expression is a boolean combination of
+    /// linear comparisons: the shapes dominated-node
+    /// pruning reasons about. A leaf comparison qualifies
+    /// exactly when the syntactic fast path recognises it
+    /// (it implies itself by interval facts); a nonlinear
+    /// or enum-equality leaf does not.
+    mutating func isComparisonPredicate(_ expr: Expr) -> Bool {
+        if let cached = comparisonPredicateCache[expr] {
+            return cached
+        }
+        let outcome: Bool
+        switch expr.kind {
+        case .label(_, let body):
+            outcome = isComparisonPredicate(body)
+        case .literal(.bool):
+            outcome = true
+        case .binary(let op, let left, let right):
+            switch op {
+            case .and, .or, .implies, .iff:
+                outcome = isComparisonPredicate(left)
+                    && isComparisonPredicate(right)
+            case .equal, .notEqual, .less, .lessOrEqual,
+                 .greater, .greaterOrEqual:
+                outcome = syntacticImplication(
+                    model: model, assumptions: [expr],
+                    goal: expr)
+            default:
+                outcome = false
+            }
+        case .unary(.not, let inner):
+            outcome = isComparisonPredicate(inner)
+        default:
+            outcome = false
+        }
+        comparisonPredicateCache[expr] = outcome
+        return outcome
     }
 
     /// The user intermediates as chain nodes, operators
