@@ -312,6 +312,19 @@ private func exampleSource(_ name: String) throws -> String {
     #expect(strengthened.isProved)
 }
 
+@Test func proveSynthesizedDictExampleSynthesisesTheTotal() throws {
+    let source = try exampleSource("prove-synthesized-dict.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveSynthesizedDict")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas.isEmpty)
+    #expect(attempt.synthesizedLemmas == [
+        "balances[.alice] + balances[.bob] == 6"])
+}
+
 @Test func proveStrengtheningExampleNeedsTheLemma() throws {
     let source = try exampleSource("prove-strengthening.swift")
     let checked = try check(

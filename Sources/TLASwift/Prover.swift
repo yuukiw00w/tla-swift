@@ -108,9 +108,11 @@ public enum ProofResult: Equatable, Sendable {
 /// with the hypothesis proves. Empty when nothing was found
 /// or the attempt was not refuted by a step. When no named
 /// lemma proves, `synthesizedLemmas` may instead carry
-/// linear predicates generated from the counterexample
-/// (rendered in the model's syntax, e.g. `x == y` or, for a
-/// TLA+ module, `x = y`) whose conjunction was verified to
+/// predicates generated from the counterexample -- linear
+/// forms over integer variables, dictionary entries, and
+/// collection sizes, Bool guards, and coefficient forms --
+/// rendered in the model's syntax (e.g. `x == y` or, for a
+/// TLA+ module, `x = y`), whose conjunction was verified to
 /// prove the same way.
 public struct ProofAttempt: Equatable, Sendable {
     public let result: ProofResult
@@ -311,13 +313,37 @@ func proveModelWithSuggestions(
 
 // MARK: - Synthesised strengthening lemmas
 
-/// A candidate lemma as a linear form over state variables:
-/// `sum(coefficient * variable) <comparison> bound`, with
-/// coefficients in {-1, 1} over one or two variables.
+/// An integer-valued reading of the state a candidate lemma
+/// can mention: an integer variable, a dictionary entry
+/// (`balances[.alice]`), or a collection size
+/// (`queue.count`, `pending.count`). Values are taken from
+/// every initial state and from the counterexample
+/// before-state; an atom missing or non-integer in any of
+/// them is not generated.
+private struct LemmaAtom {
+    let expression: Expr
+    let swiftName: String
+    let tlaName: String
+    let initialValues: [Int]
+    let beforeValue: Int
+}
+
+/// A Bool variable a candidate can guard on or pin.
+private struct LemmaBoolVariable {
+    let name: String
+    let initialValues: [Bool]
+    let beforeValue: Bool
+}
+
+/// A candidate lemma: a predicate expression plus its
+/// rendering in each frontend's syntax. Whether it is
+/// preserved and strong enough is decided by running the
+/// proof with it conjoined, never assumed; generation only
+/// guarantees it holds in every initial state.
 private struct LemmaCandidate {
-    let terms: [(name: String, coefficient: Int)]
-    let comparison: BinaryOperator
-    let bound: Int
+    let expression: Expr
+    let swiftRendered: String
+    let tlaRendered: String
     /// Whether the candidate fails in the counterexample
     /// before-state. A single lemma that holds there cannot
     /// prove (the refuting step still breaks the invariant
@@ -326,34 +352,299 @@ private struct LemmaCandidate {
     /// other may guard a different action.
     let excludesCounterexample: Bool
 
-    func holds(in values: [String: Int]) -> Bool? {
-        var sum = 0
-        for term in terms {
-            guard let value = values[term.name] else {
-                return nil
-            }
-            sum += term.coefficient * value
-        }
-        switch comparison {
-        case .equal: return sum == bound
-        case .lessOrEqual: return sum <= bound
-        case .greaterOrEqual: return sum >= bound
-        case .less: return sum < bound
-        case .greater: return sum > bound
-        default: return nil
+    func rendered(equalitySpelling: String) -> String {
+        equalitySpelling == "=" ? tlaRendered : swiftRendered
+    }
+}
+
+/// Checked arithmetic for candidate generation: initial and
+/// counterexample values can be extreme, and an overflowing
+/// form simply generates no candidate.
+private func checkedSum(_ terms: [(Int, Int)]) -> Int? {
+    var sum = 0
+    for (coefficient, value) in terms {
+        let (product, productOverflow) = coefficient
+            .multipliedReportingOverflow(by: value)
+        guard !productOverflow else { return nil }
+        let (next, overflow) = sum
+            .addingReportingOverflow(product)
+        guard !overflow else { return nil }
+        sum = next
+    }
+    return sum
+}
+
+private func comparisonHolds(
+    _ comparison: BinaryOperator, _ lhs: Int, _ bound: Int
+) -> Bool {
+    switch comparison {
+    case .equal: return lhs == bound
+    case .lessOrEqual: return lhs <= bound
+    case .greaterOrEqual: return lhs >= bound
+    case .less: return lhs < bound
+    case .greater: return lhs > bound
+    default: return false
+    }
+}
+
+/// The atoms and Bool variables candidates are generated
+/// over, in declaration order (dictionary entries in entry
+/// order), capped so pair generation stays bounded on wide
+/// models.
+private func lemmaAtoms(
+    model: AnalyzedModel,
+    counterexample: ProofCounterexample
+) -> (atoms: [LemmaAtom], bools: [LemmaBoolVariable]) {
+    guard !model.initialStates.isEmpty,
+          model.initialStates.allSatisfy({
+              $0.count == model.variables.count
+          })
+    else { return ([], []) }
+    let beforeByName = Dictionary(
+        counterexample.before.map { ($0.name, $0.value) },
+        uniquingKeysWith: { first, _ in first })
+    func keyRendered(_ key: Value, tla: Bool) -> String? {
+        switch key {
+        case .enumeration(_, let caseName):
+            return tla ? "\"\(caseName)\"" : ".\(caseName)"
+        case .string(let string):
+            let escaped = string
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        case .int(let value):
+            return String(value)
+        case .bool(let value):
+            return tla
+                ? (value ? "TRUE" : "FALSE")
+                : (value ? "true" : "false")
+        case .modelValue(let name):
+            return name
+        default:
+            return nil
         }
     }
+    var atoms: [LemmaAtom] = []
+    var bools: [LemmaBoolVariable] = []
+    for (index, variable) in model.variables.enumerated() {
+        let name = variable.name
+        guard let before = beforeByName[name] else { continue }
+        let initials = model.initialStates.map { $0[index] }
+        let type = model.variableTypes[name]
+        // Bool variables, for guarded and pinned candidates.
+        let boolInitials = initials.compactMap { value -> Bool? in
+            if case .bool(let bool) = value { return bool }
+            return nil
+        }
+        if boolInitials.count == initials.count,
+           case .bool(let beforeBool) = before,
+           type == .bool || type == .int || type == nil {
+            bools.append(LemmaBoolVariable(
+                name: name, initialValues: boolInitials,
+                beforeValue: beforeBool))
+            continue
+        }
+        // Dictionary entries with integer values.
+        if initials.allSatisfy({
+            if case .dictionary = $0 { return true }
+            return false
+        }), case .dictionary(let beforeEntries) = before {
+            if case .dictionary(_, let valueType, _) = type,
+               valueType != .int {
+                continue
+            }
+            switch type {
+            case .dictionary, .int, nil:
+                break
+            default:
+                continue
+            }
+            guard case .dictionary(let firstEntries) = initials[0]
+            else { continue }
+            for entry in firstEntries {
+                guard case .int = entry.value,
+                      let swiftKey = keyRendered(
+                        entry.key, tla: false),
+                      let tlaKey = keyRendered(entry.key, tla: true)
+                else { continue }
+                var values: [Int] = []
+                var valid = true
+                for initial in initials {
+                    guard case .dictionary(let entries) = initial,
+                          let found = entries.first(where: {
+                              $0.key == entry.key
+                          }),
+                          case .int(let value) = found.value
+                    else {
+                        valid = false
+                        break
+                    }
+                    values.append(value)
+                }
+                guard valid,
+                      let found = beforeEntries.first(where: {
+                          $0.key == entry.key
+                      }),
+                      case .int(let beforeValue) = found.value
+                else { continue }
+                atoms.append(LemmaAtom(
+                    expression: Expr(
+                        .index(
+                            base: Expr(
+                                .identifier(name), line: 0),
+                            key: Expr(
+                                .literal(entry.key), line: 0)),
+                        line: 0),
+                    swiftName: "\(name)[\(swiftKey)]",
+                    tlaName: "\(name)[\(tlaKey)]",
+                    initialValues: values,
+                    beforeValue: beforeValue))
+            }
+            continue
+        }
+        // Array lengths and set cardinalities.
+        func collectionCount(_ value: Value) -> (Int, Bool)? {
+            switch value {
+            case .array(let elements):
+                return (elements.count, false)
+            case .set(let elements):
+                return (elements.count, true)
+            default:
+                return nil
+            }
+        }
+        if let first = collectionCount(initials[0]),
+           let beforeCount = collectionCount(before),
+           beforeCount.1 == first.1,
+           initials.allSatisfy({
+               collectionCount($0)?.1 == first.1
+           }) {
+            switch type {
+            case .array, .set, .int, nil:
+                break
+            default:
+                continue
+            }
+            atoms.append(LemmaAtom(
+                expression: Expr(
+                    .member(
+                        base: Expr(.identifier(name), line: 0),
+                        name: "count"),
+                    line: 0),
+                swiftName: "\(name).count",
+                tlaName: first.1
+                    ? "Cardinality(\(name))" : "Len(\(name))",
+                initialValues: initials.map {
+                    collectionCount($0)!.0
+                },
+                beforeValue: beforeCount.0))
+            continue
+        }
+        // Plain integer variables.
+        let intInitials = initials.compactMap { value -> Int? in
+            if case .int(let int) = value { return int }
+            return nil
+        }
+        if intInitials.count == initials.count,
+           case .int(let beforeValue) = before,
+           type == .int || type == nil {
+            atoms.append(LemmaAtom(
+                expression: Expr(.identifier(name), line: 0),
+                swiftName: name, tlaName: name,
+                initialValues: intInitials,
+                beforeValue: beforeValue))
+        }
+    }
+    return (Array(atoms.prefix(10)), Array(bools.prefix(6)))
+}
 
-    var expression: Expr {
-        var lhs = Expr(.identifier(terms[0].name), line: 0)
-        if terms[0].coefficient < 0 {
+/// Candidate lemmas generated from the refuting step, over
+/// the atoms and Bool variables above:
+///
+/// - pair differences and sums pinned to their initial
+///   values, the same as one-sided bounds, and the weakest
+///   sum/difference bound that still excludes the
+///   counterexample (`queue.count + received.count <= 3`
+///   when the initial total is 0 and the counterexample
+///   total is 4);
+/// - single-atom bounds from the initial and
+///   counterexample values;
+/// - Bool facts: a flag pinned to its initial value, a
+///   pair equivalence, and guarded bounds
+///   (`!open || x <= 2`);
+/// - coefficient forms (`a == 2 * b`, `2 * a + b <= 6`)
+///   pinned, one-sided, and counterexample-excluding.
+///
+/// Every candidate holds in every initial state (checked
+/// exactly); whether it is preserved and strong enough is
+/// decided by running the proof with it conjoined.
+private func synthesizedLemmaCandidates(
+    model: AnalyzedModel,
+    counterexample: ProofCounterexample
+) -> [LemmaCandidate] {
+    let (atoms, bools) = lemmaAtoms(
+        model: model, counterexample: counterexample)
+    guard let firstAtom = atoms.first,
+          !firstAtom.initialValues.isEmpty
+    else {
+        // Bool-only candidates still apply when no integer
+        // atom exists; they are generated below with an
+        // empty atom list.
+        if bools.isEmpty { return [] }
+        return boolLemmaCandidates(
+            atoms: [], bools: bools)
+    }
+    let initialCount = firstAtom.initialValues.count
+
+    var candidates: [LemmaCandidate] = []
+    var seen: Set<String> = []
+    func add(_ candidate: LemmaCandidate) {
+        guard seen.insert(candidate.swiftRendered).inserted
+        else { return }
+        candidates.append(candidate)
+    }
+
+    func formValues(
+        _ terms: [(LemmaAtom, Int)]
+    ) -> (initial: [Int], before: Int)? {
+        var initial: [Int] = []
+        for state in 0..<initialCount {
+            guard let value = checkedSum(terms.map {
+                ($0.1, $0.0.initialValues[state])
+            }) else { return nil }
+            initial.append(value)
+        }
+        guard let before = checkedSum(terms.map {
+            ($0.1, $0.0.beforeValue)
+        }) else { return nil }
+        return (initial, before)
+    }
+
+    func termExpression(_ atom: LemmaAtom, _ coefficient: Int)
+        -> Expr
+    {
+        coefficient == 1
+            ? atom.expression
+            : Expr(
+                .binary(
+                    .multiply,
+                    Expr(.literal(.int(coefficient)), line: 0),
+                    atom.expression),
+                line: 0)
+    }
+    func linearExpression(
+        _ terms: [(LemmaAtom, Int)],
+        _ comparison: BinaryOperator, _ bound: Int
+    ) -> Expr {
+        var lhs = termExpression(terms[0].0, abs(terms[0].1))
+        if terms[0].1 < 0 {
             lhs = Expr(.unary(.negate, lhs), line: 0)
         }
         for term in terms.dropFirst() {
             lhs = Expr(
                 .binary(
-                    term.coefficient < 0 ? .subtract : .add,
-                    lhs, Expr(.identifier(term.name), line: 0)),
+                    term.1 < 0 ? .subtract : .add, lhs,
+                    termExpression(term.0, abs(term.1))),
                 line: 0)
         }
         return Expr(
@@ -362,152 +653,335 @@ private struct LemmaCandidate {
                 Expr(.literal(.int(bound)), line: 0)),
             line: 0)
     }
-
-    func rendered(equalitySpelling: String) -> String {
+    func linearRendered(
+        _ terms: [(LemmaAtom, Int)],
+        _ comparison: BinaryOperator, _ bound: Int,
+        tla: Bool
+    ) -> String {
         let op: String
         switch comparison {
-        case .equal: op = equalitySpelling
+        case .equal: op = tla ? "=" : "=="
         case .lessOrEqual: op = "<="
         case .greaterOrEqual: op = ">="
         case .less: op = "<"
         case .greater: op = ">"
         default: op = "?"
         }
-        if terms.count == 2, terms[1].coefficient < 0 {
+        func magnitude(_ atom: LemmaAtom, _ coefficient: Int)
+            -> String
+        {
+            let name = tla ? atom.tlaName : atom.swiftName
+            return coefficient == 1
+                ? name : "\(coefficient) * \(name)"
+        }
+        if terms.count == 2, terms[0].1 > 0, terms[1].1 < 0,
+           bound != Int.min {
             // `a - b <= d` reads better moved across:
             // `a <= b + d`, `a + |d| <= b` for negative d,
             // and plain `a <= b` for d == 0.
-            let a = terms[0].name
-            let b = terms[1].name
+            let a = magnitude(terms[0].0, terms[0].1)
+            let b = magnitude(terms[1].0, -terms[1].1)
             if bound == 0 { return "\(a) \(op) \(b)" }
             if bound > 0 { return "\(a) \(op) \(b) + \(bound)" }
             return "\(a) + \(-bound) \(op) \(b)"
         }
-        var lhs = terms[0].coefficient < 0
-            ? "-\(terms[0].name)" : terms[0].name
+        var lhs = terms[0].1 < 0
+            ? "-\(magnitude(terms[0].0, -terms[0].1))"
+            : magnitude(terms[0].0, terms[0].1)
         for term in terms.dropFirst() {
-            lhs += term.coefficient < 0
-                ? " - \(term.name)" : " + \(term.name)"
+            lhs += term.1 < 0
+                ? " - \(magnitude(term.0, -term.1))"
+                : " + \(magnitude(term.0, term.1))"
         }
         return "\(lhs) \(op) \(bound)"
     }
-}
 
-/// Candidate lemmas generated from the refuting step: pair
-/// differences and sums pinned to their initial values,
-/// the same as one-sided bounds, and single-variable bounds
-/// from the initial and counterexample values. Every
-/// candidate holds in every initial state (checked exactly);
-/// whether it is preserved and strong enough is decided by
-/// running the proof with it conjoined, never assumed.
-private func synthesizedLemmaCandidates(
-    model: AnalyzedModel,
-    counterexample: ProofCounterexample
-) -> [LemmaCandidate] {
-    func intValues(_ state: [VariableValue]) -> [String: Int] {
-        var values: [String: Int] = [:]
-        for entry in state {
-            if case .int(let value) = entry.value {
-                values[entry.name] = value
-            }
-        }
-        return values
-    }
-    let before = intValues(counterexample.before)
-    let initialStates: [[String: Int]] = model.initialStates.map {
-        state in
-        var values: [String: Int] = [:]
-        for (variable, value) in zip(model.variables, state) {
-            if case .int(let int) = value {
-                values[variable.name] = int
-            }
-        }
-        return values
-    }
-    guard let initial = initialStates.first else { return [] }
-    // Integer variables, in declaration order, capped so the
-    // pair generation stays bounded on wide models.
-    let variables = model.variables.map(\.name).filter {
-        initial[$0] != nil && before[$0] != nil
-    }
-    let cappedVariables = Array(variables.prefix(10))
-
-    var candidates: [LemmaCandidate] = []
-    var seen: Set<String> = []
-    func add(
-        _ terms: [(String, Int)], _ comparison: BinaryOperator,
-        _ bound: Int
+    func addLinear(
+        _ terms: [(LemmaAtom, Int)],
+        _ comparison: BinaryOperator, _ bound: Int
     ) {
-        let candidate = LemmaCandidate(
-            terms: terms.map { (name: $0.0, coefficient: $0.1) },
-            comparison: comparison, bound: bound,
-            excludesCounterexample: false)
-        // Must hold in every initial state; a state where a
-        // variable is not an integer rejects the candidate.
-        for state in initialStates
-        where candidate.holds(in: state) != true {
-            return
-        }
-        let key = candidate.rendered(equalitySpelling: "==")
-        guard seen.insert(key).inserted else { return }
-        candidates.append(LemmaCandidate(
-            terms: candidate.terms, comparison: comparison,
-            bound: bound,
-            excludesCounterexample:
-                candidate.holds(in: before) == false))
+        guard let values = formValues(terms),
+              values.initial.allSatisfy({
+                  comparisonHolds(comparison, $0, bound)
+              })
+        else { return }
+        add(LemmaCandidate(
+            expression: linearExpression(terms, comparison, bound),
+            swiftRendered: linearRendered(
+                terms, comparison, bound, tla: false),
+            tlaRendered: linearRendered(
+                terms, comparison, bound, tla: true),
+            excludesCounterexample: !comparisonHolds(
+                comparison, values.before, bound)))
     }
 
-    let pairs: [(String, String)] = cappedVariables.indices
+    let pairs: [(LemmaAtom, LemmaAtom)] = atoms.indices
         .flatMap { first in
-            cappedVariables.indices
+            atoms.indices
                 .filter { $0 > first }
-                .map { (cappedVariables[first], cappedVariables[$0]) }
+                .map { (atoms[first], atoms[$0]) }
         }
     // Strongest shapes first: exact relations, then
-    // one-sided ones, then single-variable bounds. Within a
+    // one-sided ones, then single-atom bounds. Within a
     // shape, candidates excluding the counterexample come
     // first (see `excludesCounterexample`).
-    func addShape(
-        _ generate: ((String, String)) -> Void
-    ) {
+    func addShape(_ generate: ((LemmaAtom, LemmaAtom)) -> Void) {
         let start = candidates.count
         for pair in pairs { generate(pair) }
+        guard start < candidates.count else { return }
         let shape = Array(candidates[start...])
         candidates.replaceSubrange(
             start..., with: shape.filter(\.excludesCounterexample)
                 + shape.filter { !$0.excludesCounterexample })
     }
-    addShape { a, b in
-        add([(a, 1), (b, -1)], .equal, initial[a]! - initial[b]!)
+    func initialForm(_ terms: [(LemmaAtom, Int)]) -> Int? {
+        formValues(terms)?.initial.first
     }
     addShape { a, b in
-        add([(a, 1), (b, 1)], .equal, initial[a]! + initial[b]!)
-    }
-    addShape { a, b in
-        add(
-            [(a, 1), (b, -1)], .lessOrEqual,
-            initial[a]! - initial[b]!)
-        add(
-            [(a, 1), (b, -1)], .greaterOrEqual,
-            initial[a]! - initial[b]!)
-    }
-    addShape { a, b in
-        add(
-            [(a, 1), (b, 1)], .lessOrEqual,
-            initial[a]! + initial[b]!)
-        add(
-            [(a, 1), (b, 1)], .greaterOrEqual,
-            initial[a]! + initial[b]!)
-    }
-    for variable in cappedVariables {
-        add([(variable, 1)], .lessOrEqual, initial[variable]!)
-        add([(variable, 1)], .greaterOrEqual, initial[variable]!)
-        add([(variable, 1)], .equal, initial[variable]!)
-        if initial[variable]! < before[variable]! {
-            add([(variable, 1)], .less, before[variable]!)
+        let terms = [(a, 1), (b, -1)]
+        if let bound = initialForm(terms) {
+            addLinear(terms, .equal, bound)
         }
-        if initial[variable]! > before[variable]! {
-            add([(variable, 1)], .greater, before[variable]!)
+    }
+    addShape { a, b in
+        let terms = [(a, 1), (b, 1)]
+        if let bound = initialForm(terms) {
+            addLinear(terms, .equal, bound)
+        }
+    }
+    addShape { a, b in
+        let terms = [(a, 1), (b, -1)]
+        if let bound = initialForm(terms) {
+            addLinear(terms, .lessOrEqual, bound)
+            addLinear(terms, .greaterOrEqual, bound)
+        }
+    }
+    addShape { a, b in
+        let terms = [(a, 1), (b, 1)]
+        if let bound = initialForm(terms) {
+            addLinear(terms, .lessOrEqual, bound)
+            addLinear(terms, .greaterOrEqual, bound)
+        }
+    }
+    for atom in atoms {
+        let initial = atom.initialValues[0]
+        addLinear([(atom, 1)], .lessOrEqual, initial)
+        addLinear([(atom, 1)], .greaterOrEqual, initial)
+        addLinear([(atom, 1)], .equal, initial)
+        if initial < atom.beforeValue {
+            addLinear([(atom, 1)], .less, atom.beforeValue)
+        }
+        if initial > atom.beforeValue {
+            addLinear([(atom, 1)], .greater, atom.beforeValue)
+        }
+    }
+    // The weakest pair bound that still excludes the
+    // counterexample: a total that starts at 0 and is 4 in
+    // the counterexample gets `<= 3`, where the pinned
+    // forms above only offer `== 0` and `<= 0`.
+    addShape { a, b in
+        for terms in [[(a, 1), (b, 1)], [(a, 1), (b, -1)]] {
+            guard let values = formValues(terms),
+                  let initial = values.initial.first
+            else { continue }
+            if values.before > initial,
+               values.before != Int.min {
+                addLinear(
+                    terms, .lessOrEqual, values.before - 1)
+            }
+            if values.before < initial,
+               values.before != Int.max {
+                addLinear(
+                    terms, .greaterOrEqual, values.before + 1)
+            }
+        }
+    }
+    for candidate in boolLemmaCandidates(
+        atoms: atoms, bools: bools)
+    where seen.insert(candidate.swiftRendered).inserted {
+        candidates.append(candidate)
+    }
+    // Coefficient forms, after the unit shapes and the
+    // Bool facts: exact, one-sided, then the weakest
+    // counterexample-excluding bound.
+    let forms: [(LemmaAtom, LemmaAtom) -> [(LemmaAtom, Int)]] = [
+        { a, b in [(a, 2), (b, 1)] },
+        { a, b in [(a, 1), (b, 2)] },
+        { a, b in [(a, 2), (b, -1)] },
+        { a, b in [(a, 1), (b, -2)] },
+    ]
+    do {
+        for form in forms {
+            addShape { a, b in
+                let terms = form(a, b)
+                if let bound = initialForm(terms) {
+                    addLinear(terms, .equal, bound)
+                }
+            }
+        }
+        for form in forms {
+            addShape { a, b in
+                let terms = form(a, b)
+                if let bound = initialForm(terms) {
+                    addLinear(terms, .lessOrEqual, bound)
+                    addLinear(terms, .greaterOrEqual, bound)
+                }
+            }
+        }
+        for form in forms {
+            addShape { a, b in
+                let terms = form(a, b)
+                guard let values = formValues(terms),
+                      let initial = values.initial.first
+                else { return }
+                if values.before > initial,
+                   values.before != Int.min {
+                    addLinear(
+                        terms, .lessOrEqual, values.before - 1)
+                }
+                if values.before < initial,
+                   values.before != Int.max {
+                    addLinear(
+                        terms, .greaterOrEqual,
+                        values.before + 1)
+                }
+            }
+        }
+    }
+    return candidates
+}
+
+/// Bool candidates: a flag pinned to its initial value, a
+/// pair equivalence or disequivalence, and guarded atom
+/// bounds (`!open || x <= 2`: while the flag is up, the
+/// atom stays under the bound). Guarded bounds that
+/// exclude the counterexample come first, then the
+/// initial-value bounds.
+private func boolLemmaCandidates(
+    atoms: [LemmaAtom], bools: [LemmaBoolVariable]
+) -> [LemmaCandidate] {
+    var candidates: [LemmaCandidate] = []
+    var seen: Set<String> = []
+    func add(
+        _ expression: Expr, swift: String, tla: String,
+        initialHolds: [Bool], beforeHolds: Bool
+    ) {
+        guard initialHolds.allSatisfy({ $0 }),
+              seen.insert(swift).inserted
+        else { return }
+        candidates.append(LemmaCandidate(
+            expression: expression, swiftRendered: swift,
+            tlaRendered: tla,
+            excludesCounterexample: !beforeHolds))
+    }
+    func identifier(_ name: String) -> Expr {
+        Expr(.identifier(name), line: 0)
+    }
+    for flag in bools {
+        let initial = flag.initialValues[0]
+        add(
+            Expr(
+                .binary(
+                    .equal, identifier(flag.name),
+                    Expr(.literal(.bool(initial)), line: 0)),
+                line: 0),
+            swift: "\(flag.name) == \(initial)",
+            tla: "\(flag.name) = \(initial ? "TRUE" : "FALSE")",
+            initialHolds: flag.initialValues.map { $0 == initial },
+            beforeHolds: flag.beforeValue == initial)
+    }
+    for first in bools.indices {
+        for second in bools.indices where second > first {
+            let a = bools[first]
+            let b = bools[second]
+            add(
+                Expr(
+                    .binary(
+                        .equal, identifier(a.name),
+                        identifier(b.name)),
+                    line: 0),
+                swift: "\(a.name) == \(b.name)",
+                tla: "\(a.name) = \(b.name)",
+                initialHolds: zip(
+                    a.initialValues, b.initialValues
+                ).map { $0 == $1 },
+                beforeHolds: a.beforeValue == b.beforeValue)
+            add(
+                Expr(
+                    .binary(
+                        .notEqual, identifier(a.name),
+                        identifier(b.name)),
+                    line: 0),
+                swift: "\(a.name) != \(b.name)",
+                tla: "\(a.name) # \(b.name)",
+                initialHolds: zip(
+                    a.initialValues, b.initialValues
+                ).map { $0 != $1 },
+                beforeHolds: a.beforeValue != b.beforeValue)
+        }
+    }
+    // Guarded bounds, counterexample-excluding shapes
+    // first: `flag => atom <= before - 1` and kin, then
+    // the initial-value bounds.
+    let boundShapes: [(
+        comparison: BinaryOperator,
+        bound: (LemmaAtom) -> Int?
+    )] = [
+        (.lessOrEqual, { atom in
+            atom.beforeValue == Int.min
+                ? nil : atom.beforeValue - 1
+        }),
+        (.greaterOrEqual, { atom in
+            atom.beforeValue == Int.max
+                ? nil : atom.beforeValue + 1
+        }),
+        (.lessOrEqual, { $0.initialValues[0] }),
+        (.greaterOrEqual, { $0.initialValues[0] }),
+    ]
+    for shape in boundShapes {
+        for flag in bools {
+            for polarity in [true, false] {
+                for atom in atoms {
+                    guard let bound = shape.bound(atom)
+                    else { continue }
+                    let guardHolds = { (value: Bool) in
+                        polarity ? value : !value
+                    }
+                    let comparison = Expr(
+                        .binary(
+                            shape.comparison, atom.expression,
+                            Expr(
+                                .literal(.int(bound)), line: 0)),
+                        line: 0)
+                    let negatedGuard = polarity
+                        ? Expr(
+                            .unary(.not, identifier(flag.name)),
+                            line: 0)
+                        : identifier(flag.name)
+                    let op = shape.comparison == .lessOrEqual
+                        ? "<=" : ">="
+                    add(
+                        Expr(
+                            .binary(.or, negatedGuard, comparison),
+                            line: 0),
+                        swift: "\(polarity ? "!" : "")\(flag.name)"
+                            + " || \(atom.swiftName) \(op) \(bound)",
+                        tla: "\(polarity ? "~" : "")\(flag.name)"
+                            + " \\/ \(atom.tlaName) \(op) \(bound)",
+                        initialHolds: zip(
+                            flag.initialValues,
+                            atom.initialValues
+                        ).map {
+                            !guardHolds($0)
+                                || comparisonHolds(
+                                    shape.comparison, $1, bound)
+                        },
+                        beforeHolds: !guardHolds(flag.beforeValue)
+                            || comparisonHolds(
+                                shape.comparison,
+                                atom.beforeValue, bound))
+                }
+            }
         }
     }
     return candidates
@@ -562,6 +1036,7 @@ private func synthesizedLemmas(
     }
     return []
 }
+
 
 // MARK: - Obligation driver
 
@@ -4617,6 +5092,152 @@ extension Prover {
         }
     }
 
+    /// A typed Bool state variable as a 0/1 proof variable:
+    /// the leaf `open` is `open = 1`, `!open` is `open = 0`,
+    /// and `a == b` / `a != false` are linear (dis)equalities
+    /// over the same keys, each with the `0 <= b <= 1` bounds.
+    /// Only typed Bool variables encode this way: an untyped
+    /// TLA+ variable read as a Bool might hold a non-Bool
+    /// value elsewhere (`flag # TRUE` with `flag = 5`), where
+    /// a 0/1 key would invent a contradiction; those stay
+    /// with the finite-domain enumeration. Witness
+    /// reconstruction overwrites the key with the enumerated
+    /// finite value, so exact verification is unaffected.
+    func boolVariable(
+        _ expression: Expr
+    ) -> (key: String, variable: ProofVariable)? {
+        let name: String
+        let after: Bool
+        switch expression.kind {
+        case .identifier(let read):
+            name = read
+            after = false
+        case .prime(let inner):
+            guard case .identifier(let read) = inner.kind
+            else { return nil }
+            name = read
+            after = true
+        default:
+            return nil
+        }
+        guard model.variableTypes[name] == .bool,
+              variableIndexByName[name] != nil
+        else { return nil }
+        let key = proofKey(stateName: name, after: after)
+        return (key, ProofVariable(
+            stateName: name, dictionaryKey: nil, after: after))
+    }
+
+    /// The 0/1 affine form of a Bool leaf side: a variable,
+    /// its negation, or a literal, as
+    /// `coefficient * key + constant`.
+    func boolForm(
+        _ expression: Expr
+    ) -> (key: String?, coefficient: Int, constant: Int,
+          variable: ProofVariable?)? {
+        switch expression.kind {
+        case .literal(.bool(let value)):
+            return (nil, 0, value ? 1 : 0, nil)
+        case .unary(.not, let inner):
+            guard let form = boolForm(inner),
+                  form.key != nil
+            else { return nil }
+            return (form.key, -form.coefficient,
+                    1 - form.constant, form.variable)
+        default:
+            guard let found = boolVariable(expression)
+            else { return nil }
+            return (found.key, 1, 0, found.variable)
+        }
+    }
+
+    /// Constraints for a Bool leaf holding (or, negated,
+    /// failing): a variable pinned to 1 or 0, a literal
+    /// deciding the branch outright. Nil when the leaf is
+    /// not a Bool variable or literal.
+    func boolLeafConstraints(
+        _ leaf: Expr, holds: Bool
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        if case .literal(.bool(let value)) = leaf.kind {
+            // A false conjunct (an assignment substituted
+            // `false` into the after-state predicate) makes
+            // the branch infeasible, not merely undecided.
+            return value == holds
+                ? [([], [:])]
+                : [([LinearConstraint(
+                    coefficients: [:], rhs: -1)], [:])]
+        }
+        guard let found = boolVariable(leaf) else { return nil }
+        let value = holds ? 1 : 0
+        return [([
+            LinearConstraint(
+                coefficients: [found.key: 1], rhs: value),
+            LinearConstraint(
+                coefficients: [found.key: -1], rhs: -value),
+        ], [found.key: found.variable])]
+    }
+
+    /// `a == b`, `a != false`, `!a == b` and kin as linear
+    /// constraints over the 0/1 keys. Nil when neither side
+    /// is a Bool form.
+    func boolComparisonConstraints(
+        op: BinaryOperator, left: Expr, right: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        guard op == .equal || op == .notEqual,
+              let leftForm = boolForm(left),
+              let rightForm = boolForm(right),
+              leftForm.key != nil || rightForm.key != nil
+        else { return nil }
+        var coefficients: [String: Int] = [:]
+        var variables: [String: ProofVariable] = [:]
+        var bounds: [LinearConstraint] = []
+        for (form, sign) in [(leftForm, 1), (rightForm, -1)] {
+            guard let key = form.key,
+                  let variable = form.variable
+            else { continue }
+            coefficients[key, default: 0] += sign * form.coefficient
+            if variables[key] == nil {
+                variables[key] = variable
+                bounds.append(LinearConstraint(
+                    coefficients: [key: 1], rhs: 1))
+                bounds.append(LinearConstraint(
+                    coefficients: [key: -1], rhs: 0))
+            }
+        }
+        coefficients = coefficients.filter { $0.value != 0 }
+        let constant = leftForm.constant - rightForm.constant
+        // difference = coefficients + constant; the branch
+        // needs difference == 0, or != 0 as two alternatives.
+        func alternative(
+            _ adjustment: Int, negated: Bool
+        ) -> (constraints: [LinearConstraint],
+              variables: [String: ProofVariable]) {
+            let signed = negated
+                ? coefficients.mapValues { -$0 } : coefficients
+            let rhs = (negated ? constant : -constant)
+                + adjustment
+            return (bounds + [LinearConstraint(
+                coefficients: signed, rhs: rhs)], variables)
+        }
+        if op == .equal {
+            return [(
+                bounds + [
+                    LinearConstraint(
+                        coefficients: coefficients,
+                        rhs: -constant),
+                    LinearConstraint(
+                        coefficients: coefficients.mapValues {
+                            -$0
+                        },
+                        rhs: constant),
+                ], variables)]
+        }
+        return [alternative(-1, negated: false),
+                alternative(-1, negated: true)]
+    }
+
     /// Constraints from one leaf conjunct. Alternatives are
     /// disjunctive splits (`x \in {1, 2}`); a leaf outside the
     /// fragment contributes no constraint (see the file
@@ -4633,6 +5254,12 @@ extension Prover {
         case .member(let base, "isEmpty"):
             return lengthComparison(
                 base: base, op: .equal, value: 0)
+        case .call(let base, "contains", let arguments)
+            where arguments.count == 1:
+            // A contained element witnesses a nonempty
+            // collection; the element itself is not linear.
+            return lengthComparison(
+                base: base, op: .greaterOrEqual, value: 1)
         case .quantified(let isUniversal, let binders, let body):
             return quantifiedConstraints(
                 isUniversal: isUniversal, binders: binders, body: body)
@@ -4644,9 +5271,27 @@ extension Prover {
                     op: op, left: left, right: right) {
                     return empty
                 }
+                if let bool = boolComparisonConstraints(
+                    op: op, left: left, right: right) {
+                    return bool
+                }
                 return comparisonConstraints(
                     op: op, left: left, right: right)
             case .membership, .notMembership:
+                if op == .membership {
+                    // `item \in pending` witnesses a nonempty
+                    // collection, like `pending.contains`.
+                    switch right.kind {
+                    case .identifier, .prime:
+                        if lengthForm(right, after: false) != nil {
+                            return lengthComparison(
+                                base: right,
+                                op: .greaterOrEqual, value: 1)
+                        }
+                    default:
+                        break
+                    }
+                }
                 return membershipConstraints(
                     negated: op == .notMembership,
                     left: left, right: right)
@@ -4654,6 +5299,9 @@ extension Prover {
                 return [([], [:])]
             }
         default:
+            if let bool = boolLeafConstraints(leaf, holds: true) {
+                return bool
+            }
             return [([], [:])]
         }
     }
@@ -4937,11 +5585,18 @@ extension Prover {
                 op: flipped, left: left, right: right) {
                 return empty
             }
+            if let bool = boolComparisonConstraints(
+                op: flipped, left: left, right: right) {
+                return bool
+            }
             return comparisonConstraints(
                 op: flipped, left: left, right: right)
         case .label(_, let body):
             return extractNegated(body)
         default:
+            if let bool = boolLeafConstraints(inner, holds: false) {
+                return bool
+            }
             return [([], [:])]
         }
     }
