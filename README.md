@@ -880,7 +880,13 @@ Markdown sources under `website/content/`, built by the
 dependency-free `python3 website/build_site.py` into
 `website/dist/` (gitignored) with internal-link checking and
 example code embedded from `Examples/` at build time, so pages
-cannot drift from the shipped examples.
+cannot drift from the shipped examples. Its playground page is a
+static example browser — eight shipped examples with their
+generated TLA+ and check results pre-generated from real `tla`
+runs and pinned by tests; the source is editable in the browser,
+editing marks the outputs stale, and the edited model downloads
+for a local `swift run tla` (the checker does not run in the
+browser; website/README.md records why there is no Wasm build).
 [.github/workflows/pages.yml](.github/workflows/pages.yml)
 deploys it to GitHub Pages once the repository exists and Pages
 is enabled.

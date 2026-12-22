@@ -765,8 +765,8 @@ then implement smallest-first:
       plugin; decide the Swift equivalent)
 - [x] Documentation site and guides (thirty-sixth slice:
       overview, quickstart, frontends, tags, CLI, conformance,
-      design; playground and bug showcase from the tla-ts site
-      remain open)
+      design; static playground in the sixty-third slice, bug
+      showcase from the tla-ts site remains open)
 - [ ] GitHub repository creation (currently blocked: the Muse GitHub App
       gets 403 on create; the user creates the repo, then we push)
 - [ ] CI (Linux + macOS), GitHub Action, release process, Homebrew formula
@@ -2328,3 +2328,46 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Sixty-third slice: website playground
+
+- [x] Static playground page (`website/content/playground.md`,
+      in the navigation and linked from the overview): pick one
+      of eight shipped examples (counter and bounded counter,
+      bank transfer and its guarded twin, job with and without
+      fairness, signal, bounded queue — invariant and temporal
+      violations beside exhausted proofs), read and edit the
+      Swift source in a textarea, and see the generated TLA+,
+      the check verdict with its counterexample trace, the exit
+      code, and the explored-state count. Editing marks the
+      TLA+ and check result stale (they describe the unedited
+      example); reset, download of the edited model
+      (`model.tla.swift`), and copy of the `swift run tla ...`
+      command are the path from an edit to a real verdict.
+      `#example=<file>` deep-links an example; without
+      JavaScript the first example renders statically
+- [x] Decision recorded (website/README.md, playground page):
+      no live Wasm checker for now. It would need a Swift Wasm
+      SDK build of a library using Foundation threading (the
+      dedicated large-stack thread), subprocesses for the SMT
+      backend, and a SwiftSyntax macro plugin — a porting
+      effort of its own, against the site's dependency-free
+      static shape. Results are pre-generated instead:
+      `website/playground.json` is captured from real `tla`
+      runs by `website/generate_playground.py`,
+      `build_site.py` fails if an entry's source drifted from
+      `Examples/`, and Slice63Tests (2 tests) pins every
+      entry's source, generated TLA+, check text, exit code,
+      and explored-state count against the library's
+      `compile`/`check`. The `llms.txt` rendering lists the
+      examples and verdicts as text. CI's site job checks
+      `playground.html` exists; Pages already triggers on
+      `website/**` and `Examples/**`
+- [x] VM full suite 765 tests pass (763 + 2); site builds
+      (8 pages + llms.txt); corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Live in-browser checking (Wasm port) and the bug
+      showcase from the tla-ts site remain open
