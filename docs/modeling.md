@@ -2547,3 +2547,48 @@ elimination, so there is little left for this slice to
 win there -- and the full suite's test run is 59.5 s
 before and after, dominated by checker tests
 elimination does not touch.
+
+## Fifty-sixth slice: synthesised strengthening lemmas
+
+The strengthening search only had the model's own Bool
+computed properties and unselected invariants to offer; a
+model without the needed fact written down got a bare
+refutation. Now, when the named search finds nothing, linear
+predicates are synthesised from the refuting step and searched
+the same way. Candidates are generated over the integer
+variables (declaration order, capped at ten): pair differences
+and pair sums pinned to their initial values (`x == y`,
+`a + b == 6`), the same relations one-sided (`x <= y`), and
+single-variable bounds from the initial and counterexample
+values (`x <= 3`, `x < 3`). Every candidate is checked to hold
+in every initial state exactly, so the initial obligation
+cannot fail for a generated lemma; the rest -- preservation
+and strength -- is decided by running the proof with the
+candidate conjoined, never assumed from the generation
+heuristics. A suggestion therefore carries the same guarantee
+as a named one, and a genuinely false invariant (an unbounded
+counter against `x <= 3`) gets no suggestion: every candidate
+either holds in the counterexample, fails initially, or is not
+preserved.
+
+Singles are drawn from candidates that fail in the
+counterexample before-state -- one that holds there cannot
+prove, since the refuting step still breaks the invariant
+under it. Pairs come from a capped pool of all candidates
+(only one of the two need exclude the counterexample; the
+other may guard a different action), with the attempt count
+capped like the named search. Named lemmas stay preferred:
+synthesis runs only when the named search found nothing.
+Results render in the frontend's syntax -- `x == y` for Swift
+and DSL models, `x = y` for a TLA+ module -- in
+`ProofAttempt.synthesizedLemmas` and as a CLI
+`Synthesized strengthening lemma:` line, distinct from the
+rerunnable `--lemma` candidate line since the lemma is not in
+the model yet. `Examples/prove-synthesized.swift` is the
+shape: a transfer whose total `a + b == 6` is synthesised,
+verified, and printed. Slice56Tests (6 tests, plus an example
+test) pin the equality, sum, and pair cases, the false
+invariant getting nothing, named-lemma preference, and the
+TLA+ rendering. VM full suite 718 tests pass (test run
+61.5 s); corpus 900 batch 895/900 (99.4%) unchanged. macOS
+verification stays pending (Mac permission not obtained).

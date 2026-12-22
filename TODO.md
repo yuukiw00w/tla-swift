@@ -2034,3 +2034,38 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-sixth slice: synthesised strengthening lemmas
+
+- [x] When the named strengthening search (Bool computed
+      properties, unselected invariants) finds nothing on a
+      step refutation, linear predicates are synthesised
+      from the counterexample and searched the same way:
+      pair differences and sums pinned to their initial
+      values, one-sided variants, and single-variable bounds
+      from the initial/counterexample values, over the
+      integer variables (capped at ten). Candidates must
+      hold in every initial state (checked exactly); singles
+      must also fail in the counterexample before-state (one
+      holding there cannot prove), pairs are drawn from a
+      capped pool with capped attempts. A candidate is
+      suggested only when the conjoined proof succeeds, so
+      a genuinely false invariant gets no suggestion.
+      Named lemmas stay preferred; synthesis runs only when
+      the named search found nothing
+- [x] Surface: `ProofAttempt.synthesizedLemmas`, rendered in
+      the frontend's syntax (`x == y` Swift/DSL, `x = y`
+      TLA+); CLI prints a distinct
+      `Synthesized strengthening lemma:` line (the lemma is
+      not in the model, so it is not a rerunnable `--lemma`
+      flag). `Examples/prove-synthesized.swift` synthesises
+      `a + b == 6` for a transfer model. Slice56Tests
+      (6 tests: equality, sum, pair, false invariant gets
+      nothing, named preference, TLA+ rendering) plus an
+      example test; existing assertions unchanged
+- [x] VM full suite 718 tests pass (711 + 7, test run
+      61.5 s); corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

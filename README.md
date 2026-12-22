@@ -197,6 +197,17 @@ then pairs — and prints it as a ready-to-rerun
 shape is `proveWithSuggestions(...)` (and the TLA+/DSL
 variants), returning a `ProofAttempt` whose `suggestedLemmas`
 is non-empty only when the conjoined proof actually succeeds.
+When no named lemma proves, linear predicates are synthesised
+from the counterexample instead — pair differences and sums
+pinned to their initial values, one-sided variants, and
+single-variable bounds, each holding in every initial state —
+and tried the same way; a verified one is printed as a
+`Synthesized strengthening lemma: a + b == 6` line
+(`Examples/prove-synthesized.swift`) and returned in
+`ProofAttempt.synthesizedLemmas`, rendered in the model's
+syntax (`x = y` for a TLA+ module). Nothing is suggested on
+the strength of the generation heuristics alone: a genuinely
+false invariant gets no suggestion.
 
 The step search is exact for the linear integer fragment: each
 action path, parameter combination, and disjunctive branch of
