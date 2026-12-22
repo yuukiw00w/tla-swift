@@ -2470,3 +2470,80 @@ edges there; the shared entries are the ones pruning
 stands down for, strong fairness and non-comparison
 candidates, plus the pending shapes sibling properties
 and SF1 premises re-ask.
+
+## Fifty-fifth slice: Fourier-Motzkin elimination speed
+
+Elimination ran over string-keyed coefficient
+dictionaries, so every round hashed every variable name
+it touched: recounting occurrences over the whole
+system, looking the eliminated variable up in each
+constraint to partition it and again in each pair to
+combine, inserting each combined coefficient by name,
+and rescanning each stage's whole retained system to
+back-substitute. A profile of a dense model (fourteen
+counters with pairwise difference bounds, whose step
+obligation generates constraints past the cap and stays
+undecided) put `solveLinear` at about a third of the
+run, the combination closure and dictionary work most
+of it.
+
+Constraints now convert once, on entry, to indexed
+form: variables are indices into a name table (the
+listed variables first, in listed order; a name a
+constraint mentions that was not listed is appended and
+never eliminated, exactly as before), and each
+constraint is its terms sorted by variable. The rounds
+are then array scans and merges. Occurrence counts are
+taken during conversion -- zero coefficients, which
+normalisation drops, are not counted -- and maintained
+incrementally, subtracting the constraints a round
+removes and adding the ones it generates, so the rest
+of the system is never recounted. The partition carries
+the eliminated variable's coefficient with each
+constraint, so combining a pair does not look it up
+again. A stage retains only the positive and negative
+constraints that mention its variable, which are the
+only ones that can bound it in back-substitution,
+instead of the whole system at that round. A combined
+constraint is merged from the two sorted term lists and
+scanned once for the magnitude cap, the normalisation
+gcd, and zero coefficients.
+
+Nothing observable moves: the elimination order
+(sparsely-occurring first, ties to the earliest listed
+variable), the generated constraints and their order,
+the constraint and magnitude caps and where they trip,
+and the back-substitution choices are all as before, so
+proved/unproven/refuted, the undecided reasons, the
+temporal method strings that depend on which
+obligations discharge, and the counterexample witness
+are unchanged. The dense model still hits the cap and
+stays undecided with the same reason -- pruning
+redundant constraints down to a decidable system would
+change that outcome, so redundant-constraint removal
+stays out, as do floor-division coefficient
+normalisation (`2x <= 3` to `x <= 1`, exact over the
+integers but measured no gain and able to move a cap
+undecided to decided) and choosing the variable by
+smallest positive-times-negative count (no gain, and it
+changes order, witnesses, and cap outcomes). Binary
+search for the partition coefficient was also measured
+and reverted: term lists are short, and the early-exit
+scan wins. One crash is fixed along the way: a
+combination whose right-hand-side product overflowed
+`Int` trapped instead of reporting the
+coefficients-grew-too-large undecided; `Int.min`
+coefficients in normalisation and back-substitution
+bounds take the same undecided path.
+
+Measured interleaved against the pre-slice binary
+through `tla prove`, ten runs each: the dense model at
+eight counters 0.299 s -> 0.196 s, at fourteen
+0.951 s -> 0.810 s, with `solveLinear` falling from
+32.6% to 19.8% of the fourteen-counter profile. The
+two-counter model is unchanged within noise around
+0.62 s -- most of its obligations discharge before
+elimination, so there is little left for this slice to
+win there -- and the full suite's test run is 59.5 s
+before and after, dominated by checker tests
+elimination does not touch.

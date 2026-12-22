@@ -1973,3 +1973,64 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Fifty-fifth slice: Fourier-Motzkin elimination speed
+
+- [x] Elimination ran over string-keyed coefficient
+      dictionaries, hashing every variable name on every
+      round (occurrence counts, the partition lookup, each
+      combined coefficient, the back-substitution scan).
+      Constraints now convert once to indexed form --
+      variables by index in a name table (listed variables
+      first, unlisted names appended and never eliminated,
+      as before), terms sorted by variable -- and the
+      rounds are array scans and merges: occurrence counts
+      are taken during conversion and maintained
+      incrementally (removed constraints subtracted,
+      generated ones added), the eliminated variable's
+      coefficient is carried from the partition instead of
+      looked up per pair, stages retain only the
+      constraints mentioning their variable instead of the
+      whole system, and one scan of a combined constraint
+      covers the magnitude cap, the normalisation gcd,
+      and zero coefficients. The elimination order,
+      generated constraints and their order, both caps,
+      and the back-substitution choices are unchanged, so
+      proved/unproven/refuted, reasons, method strings,
+      and the counterexample witness stand (Slice55Tests,
+      5 tests, including the dense cap reason and the
+      exact refutation state). One crash fixed on the
+      way: a combination whose right-hand-side product
+      overflowed `Int` trapped; it is now the
+      coefficients-grew-too-large undecided, as are
+      `Int.min` coefficients in normalisation and
+      back-substitution bounds
+- [x] Measured interleaved against the pre-slice binary,
+      10 runs each through `tla prove`: a dense
+      pairwise-difference model that hits the constraint
+      cap, 8 counters 0.299 s -> 0.196 s and 14 counters
+      0.951 s -> 0.810 s (gprofng: `solveLinear` 32.6% ->
+      19.8% of the 14-counter run); the two-counter model
+      unchanged within noise around 0.62 s, its
+      obligations being mostly discharged before
+      elimination. VM full suite 711 tests pass, test run
+      59.5 s before and after (wall 68.3 s -> 67.8 s; the
+      run is dominated by checker tests elimination does
+      not touch). Corpus 900 batch 895/900 (99.4%)
+      unchanged
+- [x] Tried and reverted, measured: binary search for
+      the partition coefficient (term lists are short;
+      14-counter dense 0.808 s -> 0.825 s), floor-division
+      coefficient normalisation (`2x <= 3` to `x <= 1`;
+      exact over the integers but no gain, and it can
+      move a cap undecided to decided), and choosing the
+      variable by smallest positive-times-negative count
+      instead of sparsest occurrence (no gain, and it
+      changes elimination order, witnesses, and cap
+      outcomes). Redundant-constraint removal stays out
+      for the same cap reason: pruning the dense system
+      to a decidable one would change its undecided
+      outcome, which this slice does not do
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
