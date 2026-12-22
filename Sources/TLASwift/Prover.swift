@@ -461,6 +461,47 @@ func syntacticImplication(
         assumptions: assumptions, goal: goal)
 }
 
+/// Assumption conjuncts with the redundant comparison
+/// conjuncts dropped: a side-constraint-free linear
+/// comparison the other conjuncts already imply by
+/// interval facts (`a >= 0` beside `a > 0`) carries no
+/// constraint the solver does not already extract from
+/// the rest, so dropping it leaves every DNF branch's
+/// constraint system -- and with it the outcome --
+/// unchanged, while letting pending assumptions that
+/// differ only in such a conjunct share a cache entry.
+/// A conjunct is never dropped on the strength of a
+/// contradiction among the rest: that would let the
+/// contradiction itself be dismantled one conjunct at
+/// a time.
+func droppingRedundantComparisonConjuncts(
+    model: AnalyzedModel, conjuncts: [Expr]
+) -> [Expr] {
+    let prover = Prover(model: model, predicates: [])
+    var result = conjuncts
+    var index = 0
+    while index < result.count {
+        let conjunct = result[index]
+        guard prover.comparisonFact(conjunct) != nil else {
+            index += 1
+            continue
+        }
+        var others = result
+        others.remove(at: index)
+        let falseGoal = Expr(.literal(.bool(false)), line: 0)
+        if prover.syntacticallyImplies(
+            assumptions: others, goal: conjunct),
+           !prover.syntacticallyImplies(
+               assumptions: others, goal: falseGoal) {
+            result = others
+            index = 0
+        } else {
+            index += 1
+        }
+    }
+    return result
+}
+
 extension Prover {
     /// One term of a normalised linear form.
     struct FormTerm: Hashable {

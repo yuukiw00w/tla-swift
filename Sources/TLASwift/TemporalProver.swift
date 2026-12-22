@@ -543,6 +543,372 @@ func normalizingRecordSelections(
     return Expr(kind, line: expression.line)
 }
 
+// MARK: - Obligation normalisation
+
+/// The boolean structure of an obligation statement,
+/// normalised so the shapes the chain search asks the
+/// same obligation in share one cache entry: the pending
+/// assumptions of a candidate-or-target node,
+/// `(C \/ T) /\ ~T`, absorb to the candidate's own,
+/// `C /\ ~T`; the preservation goal `T \/ (C \/ T)`
+/// absorbs to `T \/ C`; the variant non-increasing goal
+/// `T \/ ((C \/ T) /\ v <= before)` absorbs to
+/// `T \/ (C /\ v <= before)`. Every rewrite is a boolean
+/// equivalence -- conjunction flattening, duplicate
+/// conjuncts/disjuncts, absorption, De Morgan on a
+/// negated disjunction, double negation, labels -- whose
+/// DNF branches the solver already enumerates in the
+/// same order (its `dnf` flattens and pushes negation
+/// exactly this way, and constraint extraction already
+/// deduplicates conjuncts), so normalising the statement
+/// before keying and solving it cannot change
+/// proved/unproven/refuted, a reason, or a method
+/// string; it only stops the solver re-deciding a
+/// statement it has already decided in another shape.
+/// Subexpressions are reused untouched, order is kept,
+/// and an already-canonical goal is returned as given.
+
+/// `~expr`, spelled as the search spells a negated
+/// target, so a negation built here matches one built
+/// there. A negated comparison flips to the comparison
+/// the candidate set spells directly (`~(a = 0)` is
+/// `a != 0`, `~(a > 0)` is `a <= 0`): the solver's
+/// interval facts already read the two alike.
+private func negated54(_ expr: Expr) -> Expr {
+    switch expr.kind {
+    case .unary(.not, let inner):
+        return inner
+    case .binary(let op, let left, let right):
+        let flipped: BinaryOperator?
+        switch op {
+        case .less: flipped = .greaterOrEqual
+        case .lessOrEqual: flipped = .greater
+        case .greater: flipped = .lessOrEqual
+        case .greaterOrEqual: flipped = .less
+        case .equal: flipped = .notEqual
+        case .notEqual: flipped = .equal
+        default: flipped = nil
+        }
+        if let flipped {
+            return Expr(
+                .binary(flipped, left, right), line: expr.line)
+        }
+    default:
+        break
+    }
+    return Expr(.unary(.not, expr), line: expr.line)
+}
+
+/// A boolean leaf with a negated comparison flipped to
+/// the direct comparison, labels stripped.
+private func canonicalLeaf54(_ expr: Expr) -> Expr {
+    switch expr.kind {
+    case .label(_, let body):
+        return canonicalLeaf54(body)
+    case .unary(.not, let inner):
+        return negated54(inner)
+    default:
+        return expr
+    }
+}
+
+private func isBoolLiteral54(_ expr: Expr, _ value: Bool) -> Bool {
+    if case .literal(.bool(let literal)) = expr.kind {
+        return literal == value
+    }
+    return false
+}
+
+/// The top-level conjuncts of a predicate, labels
+/// stripped, in order.
+private func conjuncts54(of expr: Expr) -> [Expr] {
+    switch expr.kind {
+    case .label(_, let body):
+        return conjuncts54(of: body)
+    case .binary(.and, let left, let right):
+        return conjuncts54(of: left) + conjuncts54(of: right)
+    default:
+        return [expr]
+    }
+}
+
+/// The top-level disjuncts of a predicate, labels
+/// stripped, in order.
+private func disjuncts54(of expr: Expr) -> [Expr] {
+    switch expr.kind {
+    case .label(_, let body):
+        return disjuncts54(of: body)
+    case .binary(.or, let left, let right):
+        return disjuncts54(of: left) + disjuncts54(of: right)
+    default:
+        return [expr]
+    }
+}
+
+private func deduplicated54(_ exprs: [Expr]) -> [Expr] {
+    var result: [Expr] = []
+    for expr in exprs where !result.contains(expr) {
+        result.append(expr)
+    }
+    return result
+}
+
+/// A left-nested conjunction/disjunction of `parts`
+/// (at least two), the outer node carrying `line`.
+private func joined54(
+    _ op: BinaryOperator, _ parts: [Expr], line: Int
+) -> Expr {
+    parts.dropFirst().reduce(parts[0]) { partial, part in
+        Expr(.binary(op, partial, part), line: line)
+    }
+}
+
+/// The assumption conjuncts of an obligation in
+/// canonical form: flattened, deduplicated, absorbed
+/// against each other, and -- with the model in hand --
+/// stripped of comparison conjuncts the rest already
+/// imply.
+func canonicalAssumptions(
+    _ assumptions: [Expr], model: AnalyzedModel? = nil
+) -> [Expr] {
+    var conjuncts: [Expr] = []
+    func add(_ expr: Expr) {
+        switch expr.kind {
+        case .label(_, let body):
+            add(body)
+        case .binary(.and, let left, let right):
+            add(left)
+            add(right)
+        case .unary(.not, let inner):
+            switch inner.kind {
+            case .label(_, let body):
+                add(negated54(body))
+            case .unary(.not, let innermost):
+                add(innermost)
+            case .binary(.or, let left, let right):
+                // ~(D \/ T) is ~D /\ ~T.
+                add(negated54(left))
+                add(negated54(right))
+            default:
+                conjuncts.append(canonicalLeaf54(expr))
+            }
+        default:
+            conjuncts.append(expr)
+        }
+    }
+    assumptions.forEach(add)
+    // Absorption to a fixed point: a disjunctive
+    // conjunct one of whose disjuncts is already a
+    // conjunct is redundant, and a disjunct whose
+    // negation is a conjunct can never be the one that
+    // holds, so it leaves the disjunction -- the
+    // candidate-or-target pending shape. The dual
+    // rewrites a negated conjunction against a conjunct
+    // it contains.
+    for _ in 0..<8 {
+        conjuncts = deduplicated54(
+            conjuncts.filter { !isBoolLiteral54($0, true) })
+        var changed = false
+        var next: [Expr] = []
+        for conjunct in conjuncts {
+            let others = conjuncts.filter { $0 != conjunct }
+            if case .binary(.or, _, _) = conjunct.kind {
+                var disjuncts = deduplicated54(
+                    disjuncts54(of: conjunct).filter {
+                        !isBoolLiteral54($0, false)
+                    })
+                if disjuncts.contains(where: {
+                    isBoolLiteral54($0, true)
+                }) || disjuncts.contains(where: others.contains) {
+                    changed = true
+                    continue
+                }
+                let kept = disjuncts.filter {
+                    !others.contains(negated54($0))
+                }
+                if kept.count != disjuncts.count {
+                    changed = true
+                    disjuncts = kept
+                }
+                switch disjuncts.count {
+                case 0:
+                    next.append(Expr(
+                        .literal(.bool(false)),
+                        line: conjunct.line))
+                case 1:
+                    next.append(disjuncts[0])
+                default:
+                    next.append(joined54(
+                        .or, disjuncts, line: conjunct.line))
+                }
+            } else if case .unary(.not, let inner) = conjunct.kind,
+                      case .binary(.and, _, _) = inner.kind {
+                var parts = deduplicated54(conjuncts54(of: inner))
+                let kept = parts.filter { !others.contains($0) }
+                if kept.count != parts.count {
+                    changed = true
+                    parts = kept
+                }
+                switch parts.count {
+                case 0:
+                    next.append(Expr(
+                        .literal(.bool(false)),
+                        line: conjunct.line))
+                case 1:
+                    next.append(negated54(parts[0]))
+                default:
+                    next.append(negated54(joined54(
+                        .and, parts, line: inner.line)))
+                }
+            } else {
+                next.append(conjunct)
+            }
+        }
+        conjuncts = next
+        if !changed { break }
+    }
+    conjuncts = deduplicated54(conjuncts)
+    if let model {
+        conjuncts = droppingRedundantComparisonConjuncts(
+            model: model, conjuncts: conjuncts)
+    }
+    return conjuncts
+}
+
+/// A goal predicate in canonical form: a top-level
+/// disjunction (or conjunction) flattened,
+/// deduplicated, and absorbed against its own parts.
+func canonicalGoal(_ goal: Expr) -> Expr {
+    switch goal.kind {
+    case .label(_, let body):
+        return canonicalGoal(body)
+    case .unary(.not, let inner):
+        if case .unary(.not, let innermost) = inner.kind {
+            return canonicalGoal(innermost)
+        }
+        return canonicalLeaf54(goal)
+    case .binary(.or, _, _):
+        var disjuncts = deduplicated54(
+            disjuncts54(of: goal).map(canonicalLeaf54).filter {
+                !isBoolLiteral54($0, false)
+            })
+        if disjuncts.contains(where: { isBoolLiteral54($0, true) }) {
+            return Expr(.literal(.bool(true)), line: goal.line)
+        }
+        // Absorption: a conjunctive disjunct one of whose
+        // conjuncts is itself a disjunct is redundant
+        // (T \/ (T /\ Y) is T), and a disjunctive conjunct
+        // inside it loses any disjunct the goal already
+        // offers (T \/ ((C \/ T) /\ Y) is T \/ (C /\ Y)).
+        for _ in 0..<8 {
+            var changed = false
+            var next: [Expr] = []
+            for disjunct in disjuncts {
+                guard case .binary(.and, _, _) = disjunct.kind
+                else {
+                    next.append(disjunct)
+                    continue
+                }
+                let parts = deduplicated54(
+                    conjuncts54(of: disjunct))
+                if parts.contains(where: disjuncts.contains) {
+                    changed = true
+                    continue
+                }
+                var kept: [Expr] = []
+                var falsified = false
+                for part in parts {
+                    guard case .binary(.or, _, _) = part.kind
+                    else {
+                        kept.append(part)
+                        continue
+                    }
+                    let inner = deduplicated54(
+                        disjuncts54(of: part).filter {
+                            !disjuncts.contains($0)
+                        })
+                    if inner.count
+                        != disjuncts54(of: part).count {
+                        changed = true
+                    }
+                    switch inner.count {
+                    case 0:
+                        falsified = true
+                    case 1:
+                        kept.append(inner[0])
+                    default:
+                        kept.append(joined54(
+                            .or, inner, line: part.line))
+                    }
+                }
+                if falsified {
+                    changed = true
+                    continue
+                }
+                switch kept.count {
+                case 0:
+                    changed = true
+                case 1:
+                    next.append(kept[0])
+                default:
+                    next.append(joined54(
+                        .and, kept, line: disjunct.line))
+                }
+            }
+            disjuncts = deduplicated54(next)
+            if !changed { break }
+        }
+        // No implied-disjunct dropping here, tempting as
+        // it is: a disjunct another disjunct implies
+        // (`count > 0` beside `count >= 0`) still shapes
+        // the solver's case splits, and dropping it was
+        // observed to discharge an edge the unnormalised
+        // statement left unproven, changing the chain
+        // and the method string. Absorption above only
+        // removes a disjunct the goal already spells.
+        switch disjuncts.count {
+        case 0:
+            return Expr(.literal(.bool(false)), line: goal.line)
+        case 1:
+            return disjuncts[0]
+        default:
+            let joined = joined54(.or, disjuncts, line: goal.line)
+            return joined == goal ? goal : joined
+        }
+    case .binary(.and, _, _):
+        // The dual: flatten, deduplicate, drop a
+        // disjunctive conjunct one of whose disjuncts is
+        // itself a conjunct (X /\ (X \/ Y) is X).
+        var conjuncts = deduplicated54(
+            conjuncts54(of: goal).map(canonicalLeaf54).filter {
+                !isBoolLiteral54($0, true)
+            })
+        if conjuncts.contains(where: {
+            isBoolLiteral54($0, false)
+        }) {
+            return Expr(.literal(.bool(false)), line: goal.line)
+        }
+        conjuncts = conjuncts.filter { conjunct in
+            guard case .binary(.or, _, _) = conjunct.kind
+            else { return true }
+            return !disjuncts54(of: conjunct)
+                .contains(where: conjuncts.contains)
+        }
+        switch conjuncts.count {
+        case 0:
+            return Expr(.literal(.bool(true)), line: goal.line)
+        case 1:
+            return conjuncts[0]
+        default:
+            let joined = joined54(
+                .and, conjuncts, line: goal.line)
+            return joined == goal ? goal : joined
+        }
+    default:
+        return goal
+    }
+}
+
 // MARK: - Engine
 
 /// A proved leads-to: the method, for reporting, and the
@@ -629,6 +995,15 @@ struct TemporalProver {
     /// hypothesis, fixed for this engine.
     var syntacticImplicationCache: [SyntacticPair: Bool] = [:]
     var comparisonPredicateCache: [Expr: Bool] = [:]
+    /// Variant-pruning outcomes by canonical pending
+    /// assumptions and ranking: the same pending shape
+    /// recurs across edges and fair instances.
+    var variantPruneCache: [VariantPruneKey: Bool] = [:]
+
+    struct VariantPruneKey: Hashable {
+        let assumptions: [Expr]
+        let variant: Expr
+    }
 
     struct SyntacticPair: Hashable {
         let from: Expr
@@ -663,7 +1038,12 @@ struct TemporalProver {
 
         let assumptions: [Expr]
         let goal: Expr
-        let goalName: String
+        /// The goal's name is not part of the key: it only
+        /// labels a counterexample, which no step caller
+        /// reads (provedness and refutation are what they
+        /// take), and the same canonical goal is asked
+        /// under several names ("target or candidate" and
+        /// "target or candidate or target").
         /// Nil is every action; a list is those instances.
         let instances: [Instance]?
         let includeStuttering: Bool
@@ -735,14 +1115,33 @@ struct TemporalProver {
         assumptions: [Expr], goal: Expr,
         provedOnly: Bool = true
     ) -> ImplicationOutcome {
+        // Normalised before keying and solving, so the
+        // shapes the search asks one obligation in share
+        // a single entry (see the normalisation section).
+        // The exact statement is tried first, so a repeat
+        // in the same shape does not pay for normalising
+        // again; both keys then hold the outcome.
+        let rawKey = ImplicationKey(
+            assumptions: assumptions, goal: goal,
+            provedOnly: provedOnly)
+        if let cached = implicationCache[rawKey] {
+            return cached
+        }
+        let assumptions = canonicalAssumptions(
+            assumptions, model: model)
+        let goal = canonicalGoal(goal)
         let key = ImplicationKey(
             assumptions: assumptions, goal: goal,
             provedOnly: provedOnly)
-        if let cached = implicationCache[key] { return cached }
+        if let cached = implicationCache[key] {
+            implicationCache[rawKey] = cached
+            return cached
+        }
         let outcome = proveImplication(
             model, assumptions: assumptions, goal: goal,
             provedOnly: provedOnly)
         implicationCache[key] = outcome
+        implicationCache[rawKey] = outcome
         return outcome
     }
 
@@ -755,19 +1154,33 @@ struct TemporalProver {
         includeStuttering: Bool = true,
         bindings: [(name: String, before: Expr)] = []
     ) -> StepOutcome {
+        let instancesKey = instances?.map {
+            StepKey.Instance(
+                action: $0.action.name, arguments: $0.arguments)
+        }
+        let bindingsKey = bindings.map {
+            StepKey.Binding(name: $0.name, before: $0.before)
+        }
+        let rawKey = StepKey(
+            assumptions: assumptions, goal: goal,
+            instances: instancesKey,
+            includeStuttering: includeStuttering,
+            bindings: bindingsKey,
+            provedOnly: true)
+        if let cached = stepCache[rawKey] { return cached }
+        let assumptions = canonicalAssumptions(
+            assumptions, model: model)
+        let goal = canonicalGoal(goal)
         let key = StepKey(
             assumptions: assumptions, goal: goal,
-            goalName: goalName,
-            instances: instances?.map {
-                StepKey.Instance(
-                    action: $0.action.name, arguments: $0.arguments)
-            },
+            instances: instancesKey,
             includeStuttering: includeStuttering,
-            bindings: bindings.map {
-                StepKey.Binding(name: $0.name, before: $0.before)
-            },
+            bindings: bindingsKey,
             provedOnly: true)
-        if let cached = stepCache[key] { return cached }
+        if let cached = stepCache[key] {
+            stepCache[rawKey] = cached
+            return cached
+        }
         // Step callers read only provedness (and, for
         // preservation, a refutation found before any
         // undecided branch), so the search stops early.
@@ -777,6 +1190,34 @@ struct TemporalProver {
             includeStuttering: includeStuttering,
             bindings: bindings, provedOnly: true)
         stepCache[key] = outcome
+        stepCache[rawKey] = outcome
+        return outcome
+    }
+
+    /// Whether the pending assumptions already force a
+    /// ranking below zero, by interval facts over the
+    /// canonical pending conjuncts. Cached: the same
+    /// canonical pending recurs across edges whose
+    /// statements differ only in shape.
+    mutating func variantForcedBelowZero(
+        pendingAssumptions: [Expr], variant: Expr
+    ) -> Bool {
+        let key = VariantPruneKey(
+            assumptions: canonicalAssumptions(
+                pendingAssumptions, model: model),
+            variant: variant)
+        if let cached = variantPruneCache[key] {
+            return cached
+        }
+        let outcome = syntacticImplication(
+            model: model,
+            assumptions: key.assumptions,
+            goal: Expr(
+                .binary(
+                    .less, variant,
+                    Expr(.literal(.int(0)), line: 0)),
+                line: variant.line))
+        variantPruneCache[key] = outcome
         return outcome
     }
 
@@ -1492,14 +1933,9 @@ struct TemporalProver {
                 default:
                     plainRanking = false
                 }
-                if plainRanking, syntacticImplication(
-                    model: model,
-                    assumptions: pendingAssumptions,
-                    goal: Expr(
-                        .binary(
-                            .less, variant.expr,
-                            Expr(.literal(.int(0)), line: 0)),
-                        line: variant.expr.line))
+                if plainRanking, variantForcedBelowZero(
+                    pendingAssumptions: pendingAssumptions,
+                    variant: variant.expr)
                 {
                     continue
                 }
