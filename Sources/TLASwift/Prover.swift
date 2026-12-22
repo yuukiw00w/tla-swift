@@ -14,7 +14,11 @@
 /// The step search is exact for the linear integer fragment,
 /// widened with abstract length/cardinality variables for
 /// arrays and sets (append/tail shift them exactly, insert/
-/// remove bound them), dictionary-entry sums, division and
+/// remove bound them), element-sum variables for integer
+/// collections (`queue.reduce(0, +)`: append adds, tail
+/// subtracts the head, insert/remove split on membership,
+/// an update swaps the old element for the value),
+/// dictionary-entry sums, division and
 /// remainder by a constant, and a tangent-bundle lower bound
 /// for squares (nonlinear upper bounds stay undecided):
 /// each action path, parameter combination, and disjunctive
@@ -319,8 +323,9 @@ func proveModelWithSuggestions(
 
 /// An integer-valued reading of the state a candidate lemma
 /// can mention: an integer variable, a dictionary entry
-/// (`balances[.alice]`), or a collection size
-/// (`queue.count`, `pending.count`). Values are taken from
+/// (`balances[.alice]`), a collection size (`queue.count`,
+/// `pending.count`), or an element sum
+/// (`queue.reduce(0, +)`). Values are taken from
 /// every initial state and from the counterexample
 /// before-state; an atom missing or non-integer in any of
 /// them is not generated.
@@ -330,6 +335,11 @@ private struct LemmaAtom {
     let tlaName: String
     let initialValues: [Int]
     let beforeValue: Int
+    /// Whether this atom is a collection element sum,
+    /// whose candidates widen the search budgets (the sum
+    /// atom sits behind the count atom, so its weakest
+    /// bound lands past the usual singles cap).
+    var isElementSum: Bool = false
 }
 
 /// A Bool variable a candidate can guard on or pin.
@@ -372,10 +382,12 @@ private struct LemmaCandidate {
     /// a pair needs only one of the two to fail, since the
     /// other may guard a different action.
     let excludesCounterexample: Bool
-    /// Whether this is a quantified aggregate candidate
-    /// (a dictionary total or all-entries bound), which
-    /// the search budgets widen for.
-    var isAggregate: Bool = false
+    /// Whether the search budgets widen for this candidate:
+    /// a quantified aggregate (a dictionary total or
+    /// all-entries bound) or a form over an element-sum
+    /// atom, both of which sit behind enough cheaper
+    /// shapes to fall past the usual caps.
+    var widensSearchBudget: Bool = false
 
     func rendered(equalitySpelling: String) -> String {
         equalitySpelling == "=" ? tlaRendered : swiftRendered
@@ -594,6 +606,48 @@ private func lemmaAtoms(
                     collectionCount($0)!.0
                 },
                 beforeValue: beforeCount.0))
+            // The element sum of an integer collection, as
+            // its own atom: a missing total over a queue or
+            // a set is a fact no count atom can express.
+            // Typed integer collections only -- a TLA+
+            // module has no element-sum spelling to render.
+            if type == .array(element: .int)
+                || type == .set(element: .int) {
+                func elementSum(_ value: Value) -> Int? {
+                    let elements: [Value]
+                    switch value {
+                    case .array(let values), .set(let values):
+                        elements = values
+                    default:
+                        return nil
+                    }
+                    var terms: [(Int, Int)] = []
+                    for element in elements {
+                        guard case .int(let amount) = element
+                        else { return nil }
+                        terms.append((1, amount))
+                    }
+                    return checkedSum(terms)
+                }
+                let initialSums = initials.map(elementSum)
+                if initialSums.allSatisfy({ $0 != nil }),
+                   let beforeSum = elementSum(before) {
+                    atoms.append(LemmaAtom(
+                        expression: Expr(
+                            .call(
+                                base: Expr(
+                                    .identifier(name), line: 0),
+                                method: "reduce",
+                                arguments: [Expr(
+                                    .literal(.int(0)), line: 0)]),
+                            line: 0),
+                        swiftName: "\(name).reduce(0, +)",
+                        tlaName: "\(name).reduce(0, +)",
+                        initialValues: initialSums.map { $0! },
+                        beforeValue: beforeSum,
+                        isElementSum: true))
+                }
+            }
             continue
         }
         // Plain integer variables.
@@ -625,11 +679,10 @@ private func lemmaAtoms(
 /// still excludes it -- plus the sign facts
 /// `allSatisfy { $0 >= 0 }` / `{ $0 <= 0 }` when the
 /// initial entries have that sign, which pair well with a
-/// total. Array and set element aggregates are not
-/// generated: their length and domain vary, and the
-/// fragment has no element-sum proof variable to decide
-/// them with, so they stay outside the candidate shapes
-/// rather than being guessed at.
+/// total. Array and set element sums are ordinary atoms
+/// (see `lemmaAtoms`), decided by the element-sum proof
+/// variables; all-elements bounds over a varying domain
+/// are not generated.
 private func aggregateLemmaCandidates(
     aggregates: [LemmaAggregate]
 ) -> [LemmaCandidate] {
@@ -646,7 +699,7 @@ private func aggregateLemmaCandidates(
             expression: expression, swiftRendered: swift,
             tlaRendered: tla,
             excludesCounterexample: !beforeHolds,
-            isAggregate: true))
+            widensSearchBudget: true))
     }
     func opString(
         _ comparison: BinaryOperator, tla: Bool
@@ -1018,7 +1071,10 @@ private func synthesizedLemmaCandidates(
             tlaRendered: linearRendered(
                 terms, comparison, bound, tla: true),
             excludesCounterexample: !comparisonHolds(
-                comparison, values.before, bound)))
+                comparison, values.before, bound),
+            widensSearchBudget: terms.contains {
+                $0.0.isElementSum
+            }))
     }
 
     let pairs: [(LemmaAtom, LemmaAtom)] = atoms.indices
@@ -1328,18 +1384,20 @@ private func synthesizedLemmas(
             smt: smt, provedOnly: true))?
             .isProved == true
     }
+    let widens = candidates.contains(where: \.widensSearchBudget)
     let singles = candidates.filter(\.excludesCounterexample)
-    for candidate in singles.prefix(24) where proves([candidate]) {
+    for candidate in singles.prefix(widens ? 48 : 24)
+    where proves([candidate]) {
         return [candidate.rendered(
             equalitySpelling: equalitySpelling)]
     }
     // Quantified aggregates sit at the front of the
-    // candidate list; widen the pair pool and attempt cap
-    // when they are present so they do not crowd out the
+    // candidate list and element-sum forms behind the
+    // count shapes; widen the pair pool and attempt cap
+    // when either is present so they do not crowd out the
     // pair shapes behind them.
-    let hasAggregate = candidates.contains(where: \.isAggregate)
-    let pool = Array(candidates.prefix(hasAggregate ? 18 : 14))
-    let attemptCap = hasAggregate ? 96 : 64
+    let pool = Array(candidates.prefix(widens ? 18 : 14))
+    let attemptCap = widens ? 96 : 64
     var attempts = 0
     for first in pool.indices {
         for second in pool.indices where second > first {
@@ -4540,6 +4598,14 @@ struct ProofVariable {
         case length
         /// The cardinality of a set variable (or entry).
         case cardinality
+        /// The element sum of an integer array or set
+        /// variable (or of a dictionary entry holding one):
+        /// `queue.reduce(0, +)`.
+        case elementSum
+        /// One element of an integer array variable, at
+        /// `elementIndex` (the head a tail subtracts, an
+        /// update's old element).
+        case element
         /// A fresh variable defined only by side constraints
         /// (a quotient, a square, an insert's cardinality):
         /// nothing to reconstruct, exact evaluation decides.
@@ -4551,6 +4617,8 @@ struct ProofVariable {
     let dictionaryKey: Value?
     let after: Bool
     var kind: Kind = .integer
+    /// The array index, for an `.element` variable.
+    var elementIndex: Int? = nil
 }
 
 /// A linear form plus the side constraints that define its
@@ -4576,7 +4644,8 @@ extension Prover {
     /// its dictionary entries.
     func proofKey(
         stateName: String, dictionaryKey: Value? = nil,
-        after: Bool = false, kind: ProofVariable.Kind = .integer
+        after: Bool = false, kind: ProofVariable.Kind = .integer,
+        elementIndex: Int? = nil
     ) -> String {
         var key = stateName
         if let dictionaryKey {
@@ -4586,6 +4655,9 @@ extension Prover {
         case .integer: break
         case .length: key += "\u{3}len"
         case .cardinality: key += "\u{3}card"
+        case .elementSum: key += "\u{3}sum"
+        case .element:
+            key += "\u{3}elem\(elementIndex ?? 0)"
         case .abstract: key += "\u{3}abs"
         }
         if after { key += "\u{2}" }
@@ -4727,13 +4799,51 @@ extension Prover {
             return linearForm(inner, after: true)
         case .label(_, let body):
             return linearForm(body, after: after)
-        case .index(let base, let key), .tlaIndex(let base, let key):
+        case .index(let base, let key):
+            // An integer array element (`queue[0]`) is an
+            // element proof variable, shared with the old
+            // element an update subtracts from the sum;
+            // anything else reads as a dictionary entry.
+            if isIntegerArrayExpression(base) {
+                return elementForm(
+                    base: base, index: key, after: after)
+            }
+            return dictionaryEntryForm(
+                base: base, key: key, after: after)
+        case .tlaIndex(let base, let key):
             return dictionaryEntryForm(
                 base: base, key: key, after: after)
         case .member(let base, "count"):
             return lengthForm(base, after: after)
+        case .member(let base, "first"):
+            // The head element: the same variable a tail's
+            // element sum subtracts, so a consume step's
+            // `received += head` cancels it. Read where the
+            // queue is empty it traps or is nil, and the
+            // hypothetical element only enlarges the system.
+            return elementForm(
+                base: base,
+                index: Expr(.literal(.int(0)), line: expression.line),
+                after: after)
+        case .unwrap(let inner):
+            // The unwrapped head a `guard let` binds.
+            if case .member(let base, "first") = inner.kind {
+                return elementForm(
+                    base: base,
+                    index: Expr(
+                        .literal(.int(0)), line: expression.line),
+                    after: after)
+            }
+            return nil
+        case .call(let base, "reduce", let arguments)
+            where arguments.count == 1:
+            // `queue.reduce(0, +)`: the element sum.
+            guard case .literal(.int(0)) = arguments[0].kind
+            else { return nil }
+            return elementSumForm(base, after: after)
         case .member(let base, let field)
-        where field != "isEmpty" && field != "first":
+        where field != "isEmpty" && field != "first"
+            && field != "values":
             // Record selection `balances.alice` linearises
             // as the dictionary entry it reads, like
             // `balances["alice"]`: the entry variable is the
@@ -4748,94 +4858,107 @@ extension Prover {
                 && arguments.count == 1:
             return lengthForm(arguments[0].value, after: after)
         case .conditional(let condition, let thenExpr, let elseExpr):
-            // A conditional whose branches agree linearly is
-            // that form, whichever way the condition goes.
             guard let thenForm = linearForm(thenExpr, after: after),
                   let elseForm = linearForm(elseExpr, after: after)
             else { return nil }
-            if thenForm.form.coefficients
-                == elseForm.form.coefficients,
-               thenForm.form.constant == elseForm.form.constant,
-               let side = crossSide(thenForm.side, elseForm.side) {
-                return (
-                    thenForm.form,
-                    thenForm.variables.merging(elseForm.variables) {
-                        first, _ in first
-                    },
-                    side)
-            }
-            // Otherwise a fresh variable equal to the taken
-            // branch, split by the condition: the side
-            // alternatives carry the condition's constraints
-            // with the then equation, and its negation's with
-            // the else equation. Two conditionals on the same
-            // condition (the drain's `a'` and `b'`) correlate
-            // through the shared condition constraints; mixed
-            // alternatives are infeasible. A condition outside
-            // the fragment contributes no constraints, which
-            // only weakens the split to "one branch or the
-            // other" -- still sound.
-            let (key, freshVariables) = freshVariable(
-                "conditional", expression, after: after)
-            func equation(
-                _ branch: LinearResult
-            ) -> [LinearConstraint]? {
-                var coefficients = branch.form.coefficients
-                coefficients[key, default: 0] -= 1
-                guard let negated = LinearForm(
-                    coefficients: coefficients,
-                    constant: branch.form.constant
-                ).scaled(by: -1) else { return nil }
-                return [
-                    LinearConstraint(
-                        coefficients: coefficients,
-                        rhs: -branch.form.constant),
-                    LinearConstraint(
-                        coefficients: negated.coefficients,
-                        rhs: -negated.constant),
-                ]
-            }
-            guard let thenEquation = equation(thenForm),
-                  let elseEquation = equation(elseForm)
-            else { return nil }
-            let conditionAlternatives = extractConstraints(condition)
-            let negatedAlternatives = extractConstraints(Expr(
-                .unary(.not, condition), line: condition.line))
-            guard conditionAlternatives.count
-                    * thenForm.side.count
-                    + negatedAlternatives.count
-                    * elseForm.side.count <= 64
-            else { return nil }
-            var side: [[LinearConstraint]] = []
-            var variables = freshVariables
-            for alternative in conditionAlternatives {
-                variables.merge(alternative.variables) {
-                    first, _ in first
-                }
-                for branchSide in thenForm.side {
-                    side.append(
-                        alternative.constraints + branchSide
-                            + thenEquation)
-                }
-            }
-            for alternative in negatedAlternatives {
-                variables.merge(alternative.variables) {
-                    first, _ in first
-                }
-                for branchSide in elseForm.side {
-                    side.append(
-                        alternative.constraints + branchSide
-                            + elseEquation)
-                }
-            }
-            variables.merge(thenForm.variables) { first, _ in first }
-            variables.merge(elseForm.variables) { first, _ in first }
-            return (
-                LinearForm(coefficients: [key: 1], constant: 0),
-                variables, side)
+            return conditionalForm(
+                expression, condition: condition,
+                thenForm: thenForm, elseForm: elseForm,
+                after: after)
         default:
             return nil
         }
+    }
+
+
+    /// A conditional's linear form from its branches': the
+    /// shared form when they agree, whichever way the
+    /// condition goes; otherwise a fresh variable equal to
+    /// the taken branch, split by the condition. The side
+    /// alternatives carry the condition's constraints with
+    /// the then equation, and its negation's with the else
+    /// equation. Two conditionals on the same condition
+    /// (the drain's `a'` and `b'`) correlate through the
+    /// shared condition constraints; mixed alternatives are
+    /// infeasible. A condition outside the fragment
+    /// contributes no constraints, which only weakens the
+    /// split to "one branch or the other" -- still sound.
+    /// Element sums and elements of a conditional
+    /// collection go through the same split.
+    func conditionalForm(
+        _ expression: Expr, condition: Expr,
+        thenForm: LinearResult, elseForm: LinearResult,
+        after: Bool
+    ) -> LinearResult? {
+        if thenForm.form.coefficients
+            == elseForm.form.coefficients,
+           thenForm.form.constant == elseForm.form.constant,
+           let side = crossSide(thenForm.side, elseForm.side) {
+            return (
+                thenForm.form,
+                thenForm.variables.merging(elseForm.variables) {
+                    first, _ in first
+                },
+                side)
+        }
+        let (key, freshVariables) = freshVariable(
+            "conditional", expression, after: after)
+        func equation(
+            _ branch: LinearResult
+        ) -> [LinearConstraint]? {
+            var coefficients = branch.form.coefficients
+            coefficients[key, default: 0] -= 1
+            guard let negated = LinearForm(
+                coefficients: coefficients,
+                constant: branch.form.constant
+            ).scaled(by: -1) else { return nil }
+            return [
+                LinearConstraint(
+                    coefficients: coefficients,
+                    rhs: -branch.form.constant),
+                LinearConstraint(
+                    coefficients: negated.coefficients,
+                    rhs: -negated.constant),
+            ]
+        }
+        guard let thenEquation = equation(thenForm),
+              let elseEquation = equation(elseForm)
+        else { return nil }
+        let conditionAlternatives = extractConstraints(condition)
+        let negatedAlternatives = extractConstraints(Expr(
+            .unary(.not, condition), line: condition.line))
+        guard conditionAlternatives.count
+                * thenForm.side.count
+                + negatedAlternatives.count
+                * elseForm.side.count <= 64
+        else { return nil }
+        var side: [[LinearConstraint]] = []
+        var variables = freshVariables
+        for alternative in conditionAlternatives {
+            variables.merge(alternative.variables) {
+                first, _ in first
+            }
+            for branchSide in thenForm.side {
+                side.append(
+                    alternative.constraints + branchSide
+                        + thenEquation)
+            }
+        }
+        for alternative in negatedAlternatives {
+            variables.merge(alternative.variables) {
+                first, _ in first
+            }
+            for branchSide in elseForm.side {
+                side.append(
+                    alternative.constraints + branchSide
+                        + elseEquation)
+            }
+        }
+        variables.merge(thenForm.variables) { first, _ in first }
+        variables.merge(elseForm.variables) { first, _ in first }
+        return (
+            LinearForm(coefficients: [key: 1], constant: 0),
+            variables, side)
     }
 
     /// Division and remainder by a nonzero constant, through
@@ -5312,6 +5435,599 @@ extension Prover {
             default:
                 return nil
             }
+        default:
+            return nil
+        }
+    }
+
+    /// Whether an expression is known to hold an integer
+    /// array, so its elements can be proof variables. An
+    /// untyped variable whose initial value is an integer
+    /// array counts; anything else (an enum array's head)
+    /// stays outside the fragment.
+    func isIntegerArrayExpression(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .identifier(let name):
+            switch model.variableTypes[name] {
+            case .array(.int):
+                return true
+            case .int, nil:
+                guard let index = variableIndexByName[name],
+                      index < model.initialValues.count,
+                      case .array(let elements) =
+                        model.initialValues[index]
+                else { return false }
+                return elements.allSatisfy {
+                    if case .int = $0 { return true }
+                    return false
+                }
+            default:
+                return false
+            }
+        case .prime(let inner), .label(_, let inner),
+             .tail(let inner):
+            return isIntegerArrayExpression(inner)
+        case .append(let base, let element),
+             .arrayUpdate(let base, _, let element):
+            return isIntegerArrayExpression(base)
+                && linearForm(element) != nil
+        case .arrayLiteral(let elements):
+            return elements.allSatisfy {
+                linearForm($0) != nil
+            }
+        case .conditional(_, let thenExpr, let elseExpr):
+            return isIntegerArrayExpression(thenExpr)
+                && isIntegerArrayExpression(elseExpr)
+        case .binary(.concat, let left, let right):
+            return isIntegerArrayExpression(left)
+                && isIntegerArrayExpression(right)
+        case .index(let base, _), .tlaIndex(let base, _):
+            guard case .identifier(let name) = base.kind,
+                  case .dictionary(_, .array(.int), _) =
+                    model.variableTypes[name]
+            else { return false }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// One element of an integer array expression as a
+    /// linear form. A state variable's element at a literal
+    /// index is an element proof variable -- the same key
+    /// the old element of an update and the head a tail
+    /// subtracts produce, so those readings cancel. A tail's
+    /// element is the base's next element, an update's
+    /// matching element is its value; shapes that cannot
+    /// share a key get a fresh abstract variable, which
+    /// only enlarges the system.
+    func elementForm(
+        base: Expr, index: Expr, after: Bool
+    ) -> LinearResult? {
+        guard isIntegerArrayExpression(base) else { return nil }
+        guard case .literal(.int(let position)) = index.kind
+        else {
+            let (key, variables) = freshVariable(
+                "element",
+                Expr(.index(base: base, key: index), line: base.line),
+                after: after)
+            return (
+                LinearForm(coefficients: [key: 1]), variables, [[]])
+        }
+        switch base.kind {
+        case .identifier(let name):
+            if let constant = model.constantValues[name] {
+                guard case .array(let elements) = constant,
+                      elements.indices.contains(position),
+                      case .int(let value) = elements[position]
+                else { return nil }
+                return (LinearForm(constant: value), [:], [[]])
+            }
+            guard variableIndexByName[name] != nil else {
+                return nil
+            }
+            let key = proofKey(
+                stateName: name, after: after, kind: .element,
+                elementIndex: position)
+            var variable = ProofVariable(
+                stateName: name, dictionaryKey: nil, after: after,
+                kind: .element)
+            variable.elementIndex = position
+            return (
+                LinearForm(coefficients: [key: 1]),
+                [key: variable], [[]])
+        case .prime(let inner):
+            return elementForm(base: inner, index: index, after: true)
+        case .label(_, let body):
+            return elementForm(base: body, index: index, after: after)
+        case .arrayLiteral(let elements):
+            guard elements.indices.contains(position) else {
+                return nil
+            }
+            return linearForm(elements[position], after: after)
+        case .tail(let inner):
+            return elementForm(
+                base: inner,
+                index: Expr(
+                    .literal(.int(position + 1)), line: index.line),
+                after: after)
+        case .arrayUpdate(let inner, let updateIndex, let value):
+            if case .literal(.int(let updated)) = updateIndex.kind {
+                if updated == position {
+                    return linearForm(value, after: after)
+                }
+                return elementForm(
+                    base: inner, index: index, after: after)
+            }
+            let (key, variables) = freshVariable(
+                "element",
+                Expr(.index(base: base, key: index), line: base.line),
+                after: after)
+            return (
+                LinearForm(coefficients: [key: 1]), variables, [[]])
+        case .index(let inner, let key):
+            // An element of an array stored in a dictionary
+            // entry.
+            guard case .literal(let keyValue) = key.kind,
+                  case .identifier(let name) = inner.kind,
+                  case .dictionary(_, .array(.int), _) =
+                    model.variableTypes[name]
+            else { return nil }
+            let proofKey = proofKey(
+                stateName: name, dictionaryKey: keyValue,
+                after: after, kind: .element,
+                elementIndex: position)
+            var variable = ProofVariable(
+                stateName: name, dictionaryKey: keyValue,
+                after: after, kind: .element)
+            variable.elementIndex = position
+            return (
+                LinearForm(coefficients: [proofKey: 1]),
+                [proofKey: variable], [[]])
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            guard let thenForm = elementForm(
+                    base: thenExpr, index: index, after: after),
+                  let elseForm = elementForm(
+                    base: elseExpr, index: index, after: after)
+            else { return nil }
+            return conditionalForm(
+                base, condition: condition, thenForm: thenForm,
+                elseForm: elseForm, after: after)
+        default:
+            let (key, variables) = freshVariable(
+                "element",
+                Expr(.index(base: base, key: index), line: base.line),
+                after: after)
+            return (
+                LinearForm(coefficients: [key: 1]), variables, [[]])
+        }
+    }
+
+    /// The sum of several linear results, crossing their
+    /// side alternatives.
+    func summedForms(_ forms: [LinearResult]) -> LinearResult? {
+        var result: LinearResult = (LinearForm(constant: 0), [:], [[]])
+        for form in forms {
+            guard let combined = combined(result, form, sign: 1)
+            else { return nil }
+            result = combined
+        }
+        return result
+    }
+
+    /// Side alternatives pinning a fresh variable to one
+    /// of two forms (a set insert's sum, with or without
+    /// the element), crossed with both forms' sides.
+    func membershipSplitForm(
+        _ expression: Expr, tag: String,
+        unchanged: LinearResult, changed: LinearResult,
+        after: Bool
+    ) -> LinearResult? {
+        let (key, freshVariables) = freshVariable(
+            tag, expression, after: after)
+        func equation(_ branch: LinearResult)
+            -> [LinearConstraint]? {
+            var coefficients = branch.form.coefficients
+            coefficients[key, default: 0] -= 1
+            guard let negated = LinearForm(
+                coefficients: coefficients,
+                constant: branch.form.constant
+            ).scaled(by: -1) else { return nil }
+            return [
+                LinearConstraint(
+                    coefficients: coefficients,
+                    rhs: -branch.form.constant),
+                LinearConstraint(
+                    coefficients: negated.coefficients,
+                    rhs: -negated.constant),
+            ]
+        }
+        guard let unchangedEquation = equation(unchanged),
+              let changedEquation = equation(changed),
+              let crossed = crossSide(
+                unchanged.side, changed.side),
+              let side = crossSide(
+                crossed, [unchangedEquation, changedEquation])
+        else { return nil }
+        return (
+            LinearForm(coefficients: [key: 1]),
+            unchanged.variables
+                .merging(changed.variables) { first, _ in first }
+                .merging(freshVariables) { first, _ in first },
+            side)
+    }
+
+    /// The element sum of a collection expression
+    /// (`queue.reduce(0, +)`) as a linear form. A state
+    /// variable's sum is an element-sum proof variable;
+    /// append adds the element exactly, tail subtracts the
+    /// head element variable, insert and remove split on
+    /// membership (already present keeps the sum, absent
+    /// adds or subtracts the element), an array update
+    /// subtracts the old element and adds the value, and
+    /// concatenation adds. A set literal with a repeated
+    /// non-literal element, a union/intersection/
+    /// difference, and other shapes whose sum the fragment
+    /// cannot relate stay outside (nil), so the obligation
+    /// is undecided rather than guessed.
+    func elementSumForm(
+        _ expression: Expr, after: Bool
+    ) -> LinearResult? {
+        switch expression.kind {
+        case .identifier(let name):
+            if let constant = model.constantValues[name] {
+                switch constant {
+                case .array(let elements), .set(let elements):
+                    var total = 0
+                    for element in elements {
+                        guard case .int(let value) = element
+                        else { return nil }
+                        let (next, overflow) = total
+                            .addingReportingOverflow(value)
+                        guard !overflow else { return nil }
+                        total = next
+                    }
+                    return (LinearForm(constant: total), [:], [[]])
+                default:
+                    return nil
+                }
+            }
+            guard variableIndexByName[name] != nil else {
+                return nil
+            }
+            switch model.variableTypes[name] {
+            case .array(.int), .set(.int):
+                break
+            case .int, nil:
+                // An untyped variable whose initial value is
+                // an integer array or set, as `lengthForm`
+                // reads it.
+                guard let index = variableIndexByName[name],
+                      index < model.initialValues.count
+                else { return nil }
+                switch model.initialValues[index] {
+                case .array(let elements), .set(let elements):
+                    guard elements.allSatisfy({
+                        if case .int = $0 { return true }
+                        return false
+                    }) else { return nil }
+                default:
+                    return nil
+                }
+            default:
+                return nil
+            }
+            let key = proofKey(
+                stateName: name, after: after, kind: .elementSum)
+            return (
+                LinearForm(coefficients: [key: 1]),
+                [key: ProofVariable(
+                    stateName: name, dictionaryKey: nil,
+                    after: after, kind: .elementSum)],
+                [[]])
+        case .prime(let inner):
+            return elementSumForm(inner, after: true)
+        case .label(_, let body):
+            return elementSumForm(body, after: after)
+        case .member(let inner, "values"):
+            return dictionaryTotalForm(inner, after: after)
+        case .append(let base, let element):
+            guard let baseSum = elementSumForm(base, after: after),
+                  let elementForm = linearForm(element, after: after)
+            else { return nil }
+            return combined(baseSum, elementForm, sign: 1)
+        case .tail(let base):
+            guard let baseSum = elementSumForm(base, after: after),
+                  let head = elementForm(
+                    base: base,
+                    index: Expr(
+                        .literal(.int(0)), line: expression.line),
+                    after: after)
+            else { return nil }
+            return combined(baseSum, head, sign: -1)
+        case .setInsert(let base, let element),
+             .setRemove(let base, let element):
+            guard let baseSum = elementSumForm(base, after: after),
+                  let elementForm = linearForm(element, after: after),
+                  let changed = combined(
+                    baseSum, elementForm,
+                    sign: {
+                        if case .setInsert = expression.kind {
+                            return 1
+                        }
+                        return -1
+                    }())
+            else { return nil }
+            return membershipSplitForm(
+                expression,
+                tag: {
+                    if case .setInsert = expression.kind {
+                        return "insertSum"
+                    }
+                    return "removeSum"
+                }(),
+                unchanged: baseSum, changed: changed, after: after)
+        case .arrayUpdate(let base, let index, let value):
+            guard let baseSum = elementSumForm(base, after: after),
+                  let old = elementForm(
+                    base: base, index: index, after: after),
+                  let valueForm = linearForm(value, after: after),
+                  let withoutOld = combined(baseSum, old, sign: -1)
+            else { return nil }
+            return combined(withoutOld, valueForm, sign: 1)
+        case .arrayLiteral(let elements):
+            var forms: [LinearResult] = []
+            for element in elements {
+                guard let form = linearForm(element, after: after)
+                else { return nil }
+                forms.append(form)
+            }
+            return summedForms(forms)
+        case .setLiteral(let elements):
+            // Exact when every element is a distinct literal
+            // (or the single element, repeated or not);
+            // a repeated non-literal collapses, and its sum
+            // is not the sum of the spellings.
+            if elements.count == 1 {
+                return linearForm(elements[0], after: after)
+            }
+            var seen: [Int] = []
+            for element in elements {
+                guard case .literal(.int(let value)) = element.kind,
+                      !seen.contains(value)
+                else { return nil }
+                seen.append(value)
+            }
+            return (
+                LinearForm(constant: seen.reduce(0, +)), [:], [[]])
+        case .binary(.concat, let left, let right):
+            guard let leftSum = elementSumForm(left, after: after),
+                  let rightSum = elementSumForm(right, after: after)
+            else { return nil }
+            return combined(leftSum, rightSum, sign: 1)
+        case .index(let base, let key):
+            // The sum of a collection stored in a dictionary
+            // entry, through updates like dictionary entries.
+            guard case .literal(let keyValue) = key.kind
+            else { return nil }
+            switch base.kind {
+            case .identifier(let name):
+                guard case .dictionary(_, let valueType, _) =
+                        model.variableTypes[name]
+                else { return nil }
+                switch valueType {
+                case .array(.int), .set(.int):
+                    break
+                default:
+                    return nil
+                }
+                let proofKey = proofKey(
+                    stateName: name, dictionaryKey: keyValue,
+                    after: after, kind: .elementSum)
+                return (
+                    LinearForm(coefficients: [proofKey: 1]),
+                    [proofKey: ProofVariable(
+                        stateName: name, dictionaryKey: keyValue,
+                        after: after, kind: .elementSum)],
+                    [[]])
+            case .prime(let inner):
+                return elementSumForm(
+                    Expr(.index(base: inner, key: key),
+                         line: expression.line),
+                    after: true)
+            case .dictionaryUpdate(
+                let innerBase, let updateKey, let value):
+                guard case .literal(let updateKeyValue) =
+                        updateKey.kind
+                else { return nil }
+                if updateKeyValue == keyValue {
+                    return elementSumForm(value, after: after)
+                }
+                return elementSumForm(
+                    Expr(.index(base: innerBase, key: key),
+                         line: expression.line),
+                    after: after)
+            case .except(let innerBase, let updates):
+                for update in updates.reversed() {
+                    guard update.path.count == 1 else { return nil }
+                    let updateKeyValue: Value
+                    switch update.path[0] {
+                    case .key(let updateKey):
+                        guard case .literal(let value) =
+                                updateKey.kind
+                        else { return nil }
+                        updateKeyValue = value
+                    case .field(let field):
+                        updateKeyValue = .string(field)
+                    }
+                    if updateKeyValue == keyValue {
+                        let oldEntry = Expr(
+                            .index(base: innerBase, key: key),
+                            line: update.value.line)
+                        return elementSumForm(
+                            substitutingAtSign(
+                                in: update.value, with: oldEntry),
+                            after: after)
+                    }
+                }
+                return elementSumForm(
+                    Expr(.index(base: innerBase, key: key),
+                         line: expression.line),
+                    after: after)
+            case .dictionaryLiteral(let entries):
+                for entry in entries {
+                    if case .literal(let entryKey) = entry.key.kind,
+                       entryKey == keyValue {
+                        return elementSumForm(
+                            entry.value, after: after)
+                    }
+                }
+                return nil
+            default:
+                return nil
+            }
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            guard let thenSum = elementSumForm(
+                    thenExpr, after: after),
+                  let elseSum = elementSumForm(
+                    elseExpr, after: after)
+            else { return nil }
+            return conditionalForm(
+                expression, condition: condition,
+                thenForm: thenSum, elseForm: elseSum, after: after)
+        default:
+            return nil
+        }
+    }
+
+    /// A dictionary's total (`balances.values.reduce(0, +)`)
+    /// as a linear form: the expanded sum of its entry
+    /// variables over the known key domain, through updates
+    /// (subtract the old entry, add the value). A domain
+    /// the prover cannot enumerate stays outside.
+    func dictionaryTotalForm(
+        _ expression: Expr, after: Bool
+    ) -> LinearResult? {
+        switch expression.kind {
+        case .identifier(let name):
+            if let constant = model.constantValues[name] {
+                guard case .dictionary(let entries) = constant
+                else { return nil }
+                var total = 0
+                for entry in entries {
+                    guard case .int(let value) = entry.value
+                    else { return nil }
+                    let (next, overflow) = total
+                        .addingReportingOverflow(value)
+                    guard !overflow else { return nil }
+                    total = next
+                }
+                return (LinearForm(constant: total), [:], [[]])
+            }
+            let keys: [Value]
+            if case .dictionary(_, .int, let typedKeys) =
+                model.variableTypes[name] {
+                keys = typedKeys
+            } else if model.variableTypes[name] == nil
+                || model.variableTypes[name] == .int,
+                let index = variableIndexByName[name],
+                index < model.initialValues.count,
+                case .dictionary(let entries) =
+                    model.initialValues[index],
+                entries.allSatisfy({
+                    if case .int = $0.value { return true }
+                    return false
+                }) {
+                keys = entries.map(\.key)
+            } else {
+                return nil
+            }
+            guard keys.count <= 64 else { return nil }
+            var forms: [LinearResult] = []
+            for key in keys {
+                guard let form = dictionaryEntryForm(
+                    base: expression,
+                    key: Expr(.literal(key), line: expression.line),
+                    after: after)
+                else { return nil }
+                forms.append(form)
+            }
+            return summedForms(forms)
+        case .prime(let inner):
+            return dictionaryTotalForm(inner, after: true)
+        case .label(_, let body):
+            return dictionaryTotalForm(body, after: after)
+        case .dictionaryUpdate(let base, let key, let value):
+            guard let total = dictionaryTotalForm(base, after: after),
+                  let old = dictionaryEntryForm(
+                    base: base, key: key, after: after),
+                  let valueForm = linearForm(value, after: after),
+                  let withoutOld = combined(total, old, sign: -1)
+            else { return nil }
+            return combined(withoutOld, valueForm, sign: 1)
+        case .except(let base, let updates):
+            var total = dictionaryTotalForm(base, after: after)
+            for update in updates {
+                guard let current = total,
+                      update.path.count == 1
+                else { return nil }
+                let key: Expr
+                switch update.path[0] {
+                case .key(let updateKey):
+                    key = updateKey
+                case .field(let field):
+                    key = Expr(
+                        .literal(.string(field)),
+                        line: update.value.line)
+                }
+                let oldEntry = Expr(
+                    .index(base: base, key: key),
+                    line: update.value.line)
+                guard let old = dictionaryEntryForm(
+                        base: base, key: key, after: after),
+                      let valueForm = linearForm(
+                        substitutingAtSign(
+                            in: update.value, with: oldEntry),
+                        after: after),
+                      let withoutOld = combined(
+                        current, old, sign: -1)
+                else { return nil }
+                total = combined(withoutOld, valueForm, sign: 1)
+            }
+            return total
+        case .dictionaryLiteral(let entries):
+            var seen: [Value] = []
+            var forms: [LinearResult] = []
+            for entry in entries {
+                guard case .literal(let key) = entry.key.kind,
+                      !seen.contains(key),
+                      let form = linearForm(entry.value, after: after)
+                else { return nil }
+                seen.append(key)
+                forms.append(form)
+            }
+            return summedForms(forms)
+        case .literal(.dictionary(let entries)):
+            var total = 0
+            for entry in entries {
+                guard case .int(let value) = entry.value
+                else { return nil }
+                let (next, overflow) = total
+                    .addingReportingOverflow(value)
+                guard !overflow else { return nil }
+                total = next
+            }
+            return (LinearForm(constant: total), [:], [[]])
+        case .conditional(let condition, let thenExpr, let elseExpr):
+            guard let thenTotal = dictionaryTotalForm(
+                    thenExpr, after: after),
+                  let elseTotal = dictionaryTotalForm(
+                    elseExpr, after: after)
+            else { return nil }
+            return conditionalForm(
+                expression, condition: condition,
+                thenForm: thenTotal, elseForm: elseTotal,
+                after: after)
         default:
             return nil
         }
@@ -5989,7 +6705,8 @@ extension Prover {
            variables: [String: ProofVariable])] {
         // A relational step constraint between collections
         // (`queue' = Append(queue, 1)`, `UNCHANGED active`)
-        // links their lengths/cardinalities; a dictionary
+        // links their lengths/cardinalities and, for integer
+        // collections, their element sums; a dictionary
         // equality (`balances' = [balances EXCEPT ...]`)
         // links every entry.
         if op == .equal || op == .notEqual,
@@ -5998,11 +6715,49 @@ extension Prover {
                 op: op, left: left, right: right) {
                 return entries
             }
+            var readings: [[(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )]] = []
             if let leftLength = lengthForm(left, after: false),
                let rightLength = lengthForm(right, after: false) {
-                return formComparisonConstraints(
+                readings.append(formComparisonConstraints(
                     op: op, leftForm: leftLength,
-                    rightForm: rightLength)
+                    rightForm: rightLength))
+            }
+            if let leftSum = elementSumForm(left, after: false),
+               let rightSum = elementSumForm(right, after: false) {
+                readings.append(formComparisonConstraints(
+                    op: op, leftForm: leftSum,
+                    rightForm: rightSum))
+            }
+            if readings.count == 1 {
+                return readings[0]
+            }
+            if readings.count == 2 {
+                if op == .notEqual {
+                    // Either reading differs.
+                    return readings[0] + readings[1]
+                }
+                // Both readings agree: cross the alternatives.
+                var combined: [(
+                    constraints: [LinearConstraint],
+                    variables: [String: ProofVariable]
+                )] = []
+                for first in readings[0] {
+                    for second in readings[1] {
+                        combined.append((
+                            first.constraints + second.constraints,
+                            first.variables.merging(
+                                second.variables) {
+                                    first, _ in first
+                                }))
+                    }
+                }
+                if combined.count <= 256 {
+                    return combined
+                }
+                return readings[0]
             }
         }
         guard let leftForm = linearForm(left),
@@ -7047,9 +7802,14 @@ extension Prover {
     }
 
     /// A concrete state from a witness: integer variables and
-    /// dictionary entries from the witness, finite variables
-    /// from the combination, everything else at its initial
-    /// value.
+    /// dictionary entries from the witness, collections
+    /// rebuilt to the witnessed length/cardinality, element
+    /// sum, and elements together, finite variables from the
+    /// combination, everything else at its initial value.
+    /// Lengths are capped; a witness beyond the cap (or one
+    /// no concrete collection satisfies, an empty array with
+    /// a nonzero sum) simply fails exact verification and
+    /// the branch is undecided.
     func concreteState(
         witness: [String: Int],
         proofVariables: [String: ProofVariable],
@@ -7060,71 +7820,11 @@ extension Prover {
         if state.count != model.variables.count {
             state = model.variables.map { _ in .int(0) }
         }
-        for (key, value) in witness {
-            guard let proofVariable = proofVariables[key],
-                  proofVariable.after == after,
-                  proofVariable.kind != .abstract,
-                  let index = variableIndexByName[
-                      proofVariable.stateName]
-            else { continue }
-            // The concrete value this proof variable stands
-            // for: the integer itself, an array of the
-            // witnessed length, or a set of the witnessed
-            // cardinality. Lengths are capped; a witness
-            // beyond the cap simply fails exact verification
-            // and the branch is undecided.
-            let concrete: Value
-            switch proofVariable.kind {
-            case .integer, .abstract:
-                concrete = .int(value)
-            case .length:
-                let elementType: ValueType?
-                if proofVariable.dictionaryKey != nil {
-                    if case .dictionary(_, .array(let element), _) =
-                        model.variableTypes[proofVariable.stateName] {
-                        elementType = element
-                    } else {
-                        elementType = nil
-                    }
-                } else if case .array(let element) =
-                    model.variableTypes[proofVariable.stateName] {
-                    elementType = element
-                } else {
-                    elementType = nil
-                }
-                let existing: [Value]
-                if proofVariable.dictionaryKey == nil,
-                   case .array(let elements) = state[index] {
-                    existing = elements
-                } else {
-                    existing = []
-                }
-                let count = min(max(value, 0), 4096)
-                concrete = .array((0..<count).map { position in
-                    existing.isEmpty
-                        ? defaultElement(of: elementType)
-                        : existing[position % existing.count]
-                })
-            case .cardinality:
-                let elementType: ValueType?
-                if proofVariable.dictionaryKey != nil {
-                    if case .dictionary(_, .set(let element), _) =
-                        model.variableTypes[proofVariable.stateName] {
-                        elementType = element
-                    } else {
-                        elementType = nil
-                    }
-                } else if case .set(let element) =
-                    model.variableTypes[proofVariable.stateName] {
-                    elementType = element
-                } else {
-                    elementType = nil
-                }
-                let count = min(max(value, 0), 4096)
-                concrete = .set(canonicalSetElements(
-                    distinctElements(count: count, of: elementType)))
-            }
-            if let dictionaryKey = proofVariable.dictionaryKey {
+        func place(
+            _ concrete: Value, at index: Int,
+            dictionaryKey: Value?
+        ) {
+            if let dictionaryKey {
                 var entries: [DictionaryEntry] = []
                 if case .dictionary(let existing) = state[index] {
                     entries = existing
@@ -7141,6 +7841,206 @@ extension Prover {
             } else {
                 state[index] = concrete
             }
+        }
+        // Collection readings of one variable (or entry),
+        // grouped so length, sum, and elements are rebuilt
+        // together instead of overwriting each other.
+        struct CollectionReadings {
+            var index: Int
+            var dictionaryKey: Value?
+            var length: Int?
+            var cardinality: Int?
+            var elementSum: Int?
+            var elements: [Int: Int] = [:]
+        }
+        var collections: [String: CollectionReadings] = [:]
+        var collectionOrder: [String] = []
+        for (key, value) in witness {
+            guard let proofVariable = proofVariables[key],
+                  proofVariable.after == after,
+                  proofVariable.kind != .abstract,
+                  let index = variableIndexByName[
+                      proofVariable.stateName]
+            else { continue }
+            if proofVariable.kind == .integer {
+                place(
+                    .int(value), at: index,
+                    dictionaryKey: proofVariable.dictionaryKey)
+                continue
+            }
+            let groupKey = "\(index)\u{1}"
+                + "\(String(describing: proofVariable.dictionaryKey))"
+            if collections[groupKey] == nil {
+                collections[groupKey] = CollectionReadings(
+                    index: index,
+                    dictionaryKey: proofVariable.dictionaryKey)
+                collectionOrder.append(groupKey)
+            }
+            switch proofVariable.kind {
+            case .length:
+                collections[groupKey]?.length = value
+            case .cardinality:
+                collections[groupKey]?.cardinality = value
+            case .elementSum:
+                collections[groupKey]?.elementSum = value
+            case .element:
+                if let position = proofVariable.elementIndex {
+                    collections[groupKey]?.elements[position] = value
+                }
+            case .integer, .abstract:
+                break
+            }
+        }
+        for groupKey in collectionOrder {
+            guard let readings = collections[groupKey] else {
+                continue
+            }
+            let index = readings.index
+            let stateName = model.variables[index].name
+            // The element type and the existing collection,
+            // for filler elements.
+            let elementType: ValueType?
+            if readings.dictionaryKey != nil {
+                if case .dictionary(_, let valueType, _) =
+                    model.variableTypes[stateName] {
+                    switch valueType {
+                    case .array(let element), .set(let element):
+                        elementType = element
+                    default:
+                        elementType = nil
+                    }
+                } else {
+                    elementType = nil
+                }
+            } else {
+                switch model.variableTypes[stateName] {
+                case .array(let element), .set(let element):
+                    elementType = element
+                default:
+                    elementType = nil
+                }
+            }
+            let existingValue: Value?
+            if let dictionaryKey = readings.dictionaryKey {
+                if case .dictionary(let entries) = state[index] {
+                    existingValue = entries.first {
+                        $0.key == dictionaryKey
+                    }?.value
+                } else {
+                    existingValue = nil
+                }
+            } else {
+                existingValue = state[index]
+            }
+            let isSet = readings.cardinality != nil
+                || {
+                    if case .set = existingValue { return true }
+                    if case .set = model.variableTypes[stateName] {
+                        return readings.dictionaryKey == nil
+                    }
+                    return false
+                }()
+            if isSet {
+                let existingCount: Int
+                if case .set(let elements) = existingValue {
+                    existingCount = elements.count
+                } else {
+                    existingCount = 0
+                }
+                var count = readings.cardinality ?? existingCount
+                if readings.elementSum != nil, count == 0 {
+                    count = 1
+                }
+                count = min(max(count, 0), 4096)
+                if let sum = readings.elementSum {
+                    // Distinct integers summing to the
+                    // witnessed total: a shifted run plus a
+                    // balancing element far below it.
+                    if count == 0 {
+                        place(
+                            .set([]), at: index,
+                            dictionaryKey: readings.dictionaryKey)
+                    } else if count == 1 {
+                        place(
+                            .set([.int(sum)]), at: index,
+                            dictionaryKey: readings.dictionaryKey)
+                    } else {
+                        let shift = count + 1
+                        let run = (0..<(count - 1)).map {
+                            shift + $0
+                        }
+                        guard let runTotal = checkedSum(
+                                run.map { (1, $0) }),
+                              let balancing = checkedSum(
+                                [(1, sum), (-1, runTotal)])
+                        else { continue }
+                        let elements = run + [balancing]
+                        if Set(elements).count == count {
+                            place(
+                                .set(canonicalSetElements(
+                                    elements.map(Value.int))),
+                                at: index,
+                                dictionaryKey:
+                                    readings.dictionaryKey)
+                        }
+                    }
+                } else {
+                    place(
+                        .set(canonicalSetElements(
+                            distinctElements(
+                                count: count, of: elementType))),
+                        at: index,
+                        dictionaryKey: readings.dictionaryKey)
+                }
+                continue
+            }
+            let existing: [Value]
+            if case .array(let elements) = existingValue {
+                existing = elements
+            } else {
+                existing = []
+            }
+            var count = readings.length ?? existing.count
+            if let highest = readings.elements.keys.max() {
+                count = max(count, highest + 1)
+            }
+            if readings.elementSum != nil, count == 0 {
+                count = 1
+            }
+            count = min(max(count, 0), 4096)
+            var elements: [Value] = (0..<count).map { position in
+                existing.isEmpty
+                    ? defaultElement(of: elementType)
+                    : existing[position % existing.count]
+            }
+            for (position, value) in readings.elements
+            where elements.indices.contains(position) {
+                elements[position] = .int(value)
+            }
+            if let sum = readings.elementSum {
+                // Adjust one unspecified position so the
+                // elements sum to the witnessed total; the
+                // rest become zero.
+                guard let specified = checkedSum(
+                    readings.elements.values.map { (1, $0) })
+                else { continue }
+                var adjusted = false
+                for position in elements.indices
+                where readings.elements[position] == nil {
+                    guard let adjustment = checkedSum(
+                        [(1, sum), (-1, specified)])
+                    else { continue }
+                    elements[position] = .int(
+                        adjusted ? 0 : adjustment)
+                    adjusted = true
+                }
+                if !adjusted, specified != sum {
+                    continue
+                }
+            }
+            place(
+                .array(elements), at: index,
+                dictionaryKey: readings.dictionaryKey)
         }
         for (name, value) in finiteValues {
             if let index = variableIndexByName[name] {

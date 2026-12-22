@@ -378,6 +378,8 @@ private let reservedNames: Set<String> = [
     "Init", "Next", "Spec", "vars", "TRUE", "FALSE",
     "MODULE", "EXTENDS", "VARIABLES", "CONSTANTS", "UNCHANGED",
     "IF", "THEN", "ELSE", "LET", "IN", "CASE", "OTHER", "Null",
+    // The element-sum helpers code generation emits.
+    "ElementSumSeq", "ElementSumSet", "ElementSumValues",
 ]
 
 func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
@@ -4544,6 +4546,12 @@ func inferType(
                 message: "'.\(name)' requires \(name == "first" ? "an array" : "an array or set"), "
                     + "found \(baseType?.swiftName ?? "an unknown type")"
             )
+        case ("values", _):
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "'.values' is only supported as the base of "
+                    + "'reduce(0, +)' (the dictionary total)"
+            )
         default:
             throw TLAError.semantic(
                 line: expression.line,
@@ -4552,6 +4560,48 @@ func inferType(
             )
         }
     case .call(let base, let method, let arguments):
+        if method == "reduce" {
+            // `queue.reduce(0, +)` / `pending.reduce(0, +)` /
+            // `balances.values.reduce(0, +)`: the element sum.
+            guard arguments.count == 1,
+                  case .literal(.int(0)) = arguments[0].kind
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "only 'reduce(0, +)' is supported "
+                        + "(the element sum)"
+                )
+            }
+            if case .member(let inner, "values") = base.kind {
+                let innerType = try inferType(
+                    of: inner, types: types, enums: enums,
+                    operators: operators)
+                guard case .dictionary(_, .int, _) = innerType
+                else {
+                    throw TLAError.semantic(
+                        line: expression.line,
+                        message: "'values.reduce(0, +)' requires a "
+                            + "dictionary with Int values, found "
+                            + "\(innerType?.swiftName ?? "an unknown type")"
+                    )
+                }
+                return .int
+            }
+            let baseType = try inferType(
+                of: base, types: types, enums: enums,
+                operators: operators)
+            switch baseType {
+            case .array(.int), .set(.int):
+                return .int
+            default:
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'reduce(0, +)' requires an [Int] or "
+                        + "Set<Int>, found "
+                        + "\(baseType?.swiftName ?? "an unknown type")"
+                )
+            }
+        }
         let baseType = try inferType(of: base, types: types, enums: enums, operators: operators)
         switch method {
         case "contains":
@@ -4592,7 +4642,8 @@ func inferType(
             throw TLAError.semantic(
                 line: expression.line,
                 message: "method '\(method)' is not supported; collections support "
-                    + "append, removeFirst, insert, remove, and contains"
+                    + "append, removeFirst, insert, remove, contains, "
+                    + "and reduce(0, +)"
             )
         }
     case .append(let base, _), .tail(let base), .arrayUpdate(let base, _, _),
@@ -5011,6 +5062,57 @@ private func evaluatePrimary(
             throw TLAError.evaluation(message: "member '.\(name)' on \(baseValue)")
         }
     case .call(let base, let method, let arguments):
+        if method == "reduce" {
+            // The element sum. Overflow traps, as Swift's
+            // `reduce(0, +)` does.
+            guard arguments.count == 1 else {
+                throw TLAError.evaluation(
+                    message: "'reduce' is not an expression here")
+            }
+            let elements: [Value]
+            if case .member(let inner, "values") = base.kind {
+                let innerValue = try evaluate(
+                    inner, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+                guard case .dictionary(let entries) = innerValue
+                else {
+                    throw TLAError.evaluation(
+                        message: "'values.reduce(0, +)' on "
+                            + "\(innerValue)")
+                }
+                elements = entries.map(\.value)
+            } else {
+                let baseValue = try evaluate(
+                    base, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+                switch baseValue {
+                case .array(let values), .set(let values):
+                    elements = values
+                default:
+                    throw TLAError.evaluation(
+                        message: "'reduce(0, +)' on \(baseValue)")
+                }
+            }
+            var total = 0
+            for element in elements {
+                guard case .int(let value) = element else {
+                    throw TLAError.evaluation(
+                        message: "'reduce(0, +)' over a "
+                            + "non-integer element \(element)")
+                }
+                let (next, overflow) = total
+                    .addingReportingOverflow(value)
+                guard !overflow else {
+                    throw TLAError.evaluation(
+                        message: "integer overflow in "
+                            + "'reduce(0, +)' (Swift traps here)")
+                }
+                total = next
+            }
+            return .int(total)
+        }
         guard method == "contains", arguments.count == 1 else {
             throw TLAError.evaluation(message: "method '\(method)' is not an expression")
         }

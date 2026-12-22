@@ -1312,7 +1312,8 @@ private struct SMTTranslator {
 /// fragment (see `Prover.proofKey`).
 func proofKeyForSMT(
     stateName: String, dictionaryKey: Value? = nil,
-    after: Bool = false, kind: ProofVariable.Kind = .integer
+    after: Bool = false, kind: ProofVariable.Kind = .integer,
+    elementIndex: Int? = nil
 ) -> String {
     var key = stateName
     if let dictionaryKey {
@@ -1322,6 +1323,9 @@ func proofKeyForSMT(
     case .integer: break
     case .length: key += "\u{3}len"
     case .cardinality: key += "\u{3}card"
+    case .elementSum: key += "\u{3}sum"
+    case .element:
+        key += "\u{3}elem\(elementIndex ?? 0)"
     case .abstract: key += "\u{3}abs"
     }
     if after { key += "\u{2}" }

@@ -1207,7 +1207,7 @@ struct Parser {
                     memberName = nil
                 }
                 let isValueMember = memberName.map {
-                    ["count", "isEmpty", "first"].contains($0)
+                    ["count", "isEmpty", "first", "values"].contains($0)
                 } ?? false
                 if !isValueMember, !isSymbol("(", at: 2) {
                     index += 1
@@ -1279,7 +1279,27 @@ struct Parser {
                 if isSymbol("(") {
                     index += 1
                     var arguments: [Expr] = []
-                    if !isSymbol(")") {
+                    if member == "reduce" {
+                        // `queue.reduce(0, +)` is the element
+                        // sum; the operator argument is syntax,
+                        // not an expression, so it is consumed
+                        // here and the call keeps only the
+                        // initial value. Other initial values
+                        // and combining operators are refused
+                        // in analysis with a named message.
+                        arguments.append(try parseExpression())
+                        try expectSymbol(",")
+                        guard isSymbol("+") else {
+                            throw TLAError.parse(
+                                line: current.line,
+                                message: "only 'reduce(0, +)' is "
+                                    + "supported (the element sum); "
+                                    + "found '\(current.description)' "
+                                    + "as the combining operator"
+                            )
+                        }
+                        index += 1
+                    } else if !isSymbol(")") {
                         arguments.append(try parseExpression())
                         while isSymbol(",") {
                             index += 1

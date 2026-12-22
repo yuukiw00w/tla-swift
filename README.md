@@ -204,7 +204,9 @@ bound that still excludes the counterexample, and
 single-variable bounds, over integer variables, dictionary
 entries (`balances[.alice] + balances[.bob] == 6`,
 `Examples/prove-synthesized-dict.swift`), and collection
-sizes (`queue.count + received.count <= 3`), plus Bool facts
+sizes (`queue.count + received.count <= 3`) and element sums
+(`queue.reduce(0, +) + received <= 10`,
+`Examples/prove-element-sum.swift`), plus Bool facts
 (a pinned flag, a pair equivalence, guarded bounds such as
 `!open || x <= 2`), coefficient forms (`a == 2 * b`), and
 quantified aggregates over a dictionary's entries — the
@@ -232,8 +234,16 @@ action path, parameter combination, and disjunctive branch of
 (dictionary entries such as `balances[.alice]` are variables,
 as are array lengths and set cardinalities — `queue.count`,
 `Len(queue)`, `Cardinality(active)` — with append/tail shifting
-them exactly and insert/remove bounding them; dictionary
-totals written as entry sums, quantified facts over finite
+them exactly and insert/remove bounding them; element sums
+(`queue.reduce(0, +)`, `pending.reduce(0, +)`,
+`balances.values.reduce(0, +)`) are variables too — append
+adds the element, tail subtracts the head (the same variable
+a `queue.first` read is), insert/remove split on membership,
+an array update swaps the old element for the value, and a
+shape the fragment cannot relate (a set literal with a
+repeated non-literal element, a union) stays undecided;
+dictionary totals written as entry sums, quantified facts
+over finite
 domains such as `\A a \in DOMAIN balances`, and division or
 remainder by a constant are in the fragment, and a square
 gets a tangent-bundle lower bound; typed Bool variables are
@@ -479,7 +489,8 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   dictionary is a total function over its key domain: an enum-keyed one
   must initialise every case, reads are `balances[from]` /
   `balances[.alice]`, writes are `balances[from] -= amount` or
-  `= expr`, and equality and whole-dictionary assignment work. In TLA+
+  `= expr`, the total `balances.values.reduce(0, +)` on Int values,
+  and equality and whole-dictionary assignment work. In TLA+
   it is a record (`[alice |-> 2, bob |-> 2]`, as tla-ts prints an
   object) updated with `EXCEPT`. Deviation from Swift: subscript reads
   the value type, not an Optional, because the function is total over
@@ -495,12 +506,16 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - Arrays: `var queue: [Int] = []` / `[1, 2]`, `append(x)`,
   `removeFirst()` as a statement (read `queue.first` for the value),
   subscript read/write `queue[i]`, `queue.count`, `queue.isEmpty`,
-  `queue.first`, and equality. In TLA+ an array is a sequence
+  `queue.first`, the element sum `queue.reduce(0, +)` on `[Int]`
+  (printed through a recursive `ElementSumSeq` operator; the DSL
+  spells it `queue.sum`), and equality. In TLA+ an array is a sequence
   (`<<1, 2>>`, `Append`, `Tail`, `Head`, `Len`, `queue[i + 1]`). An
   array parameter ranges over every array up to 3 long, the tla-ts
   bound for `T[]` (15 values for `[Bool]`, 400 for `[Int]`).
 - Sets: `var seen: Set<Account> = []`, `insert(x)`, `remove(x)`,
-  `contains(x)`, `seen.count`, `seen.isEmpty`, and equality, printed
+  `contains(x)`, `seen.count`, `seen.isEmpty`, the element sum
+  `pending.reduce(0, +)` on `Set<Int>` (a recursive
+  `ElementSumSet` operator; DSL `pending.sum`), and equality, printed
   as a TLA+ set (`seen \cup {x}`, `x \in seen`, `Cardinality`). A set
   parameter ranges over every subset when that is at most 1024 subsets.
 - Crashes: an out-of-bounds subscript, `removeFirst()` on an empty

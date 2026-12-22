@@ -604,6 +604,26 @@ extension Term where T: ArrayModelValue {
     }
 }
 
+extension Term where T == [Int] {
+    /// The element sum, `queue.reduce(0, +)` in the source
+    /// frontend.
+    public var sum: Term<Int> {
+        map(.call(
+            base: expr, method: "reduce",
+            arguments: [Expr(.literal(.int(0)), line: 1)]))
+    }
+}
+
+extension Term where T == Set<Int> {
+    /// The element sum, `pending.reduce(0, +)` in the
+    /// source frontend.
+    public var sum: Term<Int> {
+        map(.call(
+            base: expr, method: "reduce",
+            arguments: [Expr(.literal(.int(0)), line: 1)]))
+    }
+}
+
 extension Term where T: SetModelValue {
     public var count: Term<Int> { map(.member(base: expr, name: "count")) }
     public var isEmpty: Term<Bool> { map(.member(base: expr, name: "isEmpty")) }
@@ -661,6 +681,14 @@ extension Var where T: ArrayModelValue {
     public func contains(_ element: Term<T.Element>) -> Term<Bool> {
         term.contains(element)
     }
+}
+
+extension Var where T == [Int] {
+    public var sum: Term<Int> { term.sum }
+}
+
+extension Var where T == Set<Int> {
+    public var sum: Term<Int> { term.sum }
 }
 
 extension Var where T: SetModelValue {

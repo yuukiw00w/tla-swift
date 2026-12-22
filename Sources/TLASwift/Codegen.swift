@@ -27,6 +27,31 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         lines.append("VARIABLES \(variableNames.joined(separator: ", "))")
     }
     lines.append("vars == <<\(variableNames.joined(separator: ", "))>>")
+    // Element-sum helpers, emitted only for the shapes the
+    // model reads (`reduce(0, +)` over a sequence, a set,
+    // or a dictionary's values). The names are reserved in
+    // analysis, so they cannot collide with a declaration.
+    let sumShapes = elementSumShapes(model)
+    if sumShapes.contains(.sequence) {
+        lines.append("RECURSIVE ElementSumSeq(_)")
+        lines.append(
+            "ElementSumSeq(seq) == IF seq = <<>> THEN 0 "
+                + "ELSE Head(seq) + ElementSumSeq(Tail(seq))")
+    }
+    if sumShapes.contains(.set) {
+        lines.append("RECURSIVE ElementSumSet(_)")
+        lines.append(
+            "ElementSumSet(set) == IF set = {} THEN 0 ELSE "
+                + "LET element == CHOOSE element \\in set : TRUE "
+                + "IN element + ElementSumSet(set \\ {element})")
+    }
+    if sumShapes.contains(.values) {
+        lines.append("RECURSIVE ElementSumValues(_, _)")
+        lines.append(
+            "ElementSumValues(fun, keys) == IF keys = {} THEN 0 "
+                + "ELSE LET key == CHOOSE key \\in keys : TRUE "
+                + "IN fun[key] + ElementSumValues(fun, keys \\ {key})")
+    }
     for constant in model.constants {
         lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types, symmetric: symmetric))")
     }
@@ -415,9 +440,29 @@ private func print(
         default:
             return baseText
         }
-    case .call(let base, _, let arguments):
-        // Only contains reaches code generation; mutating calls were
-        // lowered to assignments during analysis.
+    case .call(let base, let method, let arguments):
+        // Only contains and reduce reach code generation;
+        // mutating calls were lowered to assignments during
+        // analysis.
+        if method == "reduce" {
+            // The element sum, through the recursive helper
+            // operators `generateTLA` emits when a model
+            // reads one.
+            if case .member(let inner, "values") = base.kind {
+                let innerText = print(
+                    inner, types: types, parentPrecedence: 8,
+                    isRightChild: false, symmetric: symmetric)
+                return "ElementSumValues(\(innerText), "
+                    + "DOMAIN \(innerText))"
+            }
+            let baseText = print(
+                base, types: types, parentPrecedence: 8,
+                isRightChild: false, symmetric: symmetric)
+            if case .set = inferredType(of: base, types: types) {
+                return "ElementSumSet(\(baseText))"
+            }
+            return "ElementSumSeq(\(baseText))"
+        }
         let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
         let argumentText = arguments.first.map {
             print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
@@ -768,6 +813,72 @@ private func tlaArrayIndex(
 private func isTLAIdentifier(_ name: String) -> Bool {
     guard let first = name.first, first.isLetter || first == "_" else { return false }
     return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+}
+
+/// The element-sum shapes the model reads, so `generateTLA`
+/// emits exactly the recursive helpers its `reduce(0, +)`
+/// calls print through.
+private enum ElementSumShape: Hashable {
+    case sequence, set, values
+}
+
+private func elementSumShapes(
+    _ model: AnalyzedModel
+) -> Set<ElementSumShape> {
+    var contexts: [(Expr, [String: ValueType])] = []
+    let baseTypes = modelTypes(model)
+    for constant in model.constants {
+        contexts.append((constant.value, baseTypes))
+    }
+    for variable in model.variables {
+        contexts.append((variable.initial, baseTypes))
+    }
+    for analyzedOperator in model.allOperators {
+        let types = baseTypes.merging(
+            Dictionary(uniqueKeysWithValues:
+                analyzedOperator.parameters.map {
+                    ($0.name, $0.type)
+                })
+        ) { _, parameter in parameter }
+        contexts.append((analyzedOperator.expression, types))
+    }
+    for action in model.actions {
+        let types = baseTypes.merging(
+            Dictionary(uniqueKeysWithValues:
+                action.parameters.map { ($0.name, $0.type) })
+        ) { _, parameter in parameter }
+        for path in action.paths {
+            for expression in path.guards + path.primeConstraints
+                + path.assignments.map(\.value) {
+                contexts.append((expression, types))
+            }
+        }
+    }
+    for refinement in model.refinements {
+        for field in refinement.fields {
+            contexts.append((field.expression, baseTypes))
+        }
+    }
+    var shapes: Set<ElementSumShape> = []
+    func scan(_ expression: Expr, _ types: [String: ValueType]) {
+        if case .call(let base, "reduce", _) = expression.kind {
+            if case .member(_, "values") = base.kind {
+                shapes.insert(.values)
+            } else if case .set = inferredType(
+                of: base, types: types) {
+                shapes.insert(.set)
+            } else {
+                shapes.insert(.sequence)
+            }
+        }
+        for child in expressionChildren(of: expression) {
+            scan(child, types)
+        }
+    }
+    for (expression, types) in contexts {
+        scan(expression, types)
+    }
+    return shapes
 }
 
 /// Whether the module mentions nil anywhere, and so must declare the

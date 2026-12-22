@@ -339,6 +339,30 @@ private func exampleSource(_ name: String) throws -> String {
         "balances.values.allSatisfy { $0 >= 0 }"])
 }
 
+@Test func proveElementSumExampleSynthesisesTheTotal() throws {
+    let source = try exampleSource("prove-element-sum.swift")
+    let attempt = try proveWithSuggestions(
+        source: source, moduleName: "ProveElementSum")
+    guard case .refuted = attempt.result else {
+        Issue.record("expected refuted alone, got \(attempt.result)")
+        return
+    }
+    #expect(attempt.suggestedLemmas.isEmpty)
+    #expect(attempt.synthesizedLemmas == [
+        "queue.reduce(0, +) + received <= 10"])
+    // The synthesised lemma is model syntax: adding it as
+    // an invariant proves.
+    let strengthened = try prove(
+        source: source + """
+
+            func total() -> Bool {
+                queue.reduce(0, +) + received <= 10
+            }
+            """,
+        moduleName: "ProveElementSum")
+    #expect(strengthened.isProved)
+}
+
 @Test func proveSynthesizedCegisExampleSynthesisesThreeLemmas() throws {
     let source = try exampleSource("prove-synthesized-cegis.swift")
     let attempt = try proveWithSuggestions(
