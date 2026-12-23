@@ -2870,3 +2870,48 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-subset-product.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Seventy-third slice: sequence membership closure
+
+- [x] A `s \in Seq(S)` leaf reads as an abstract 0/1
+      proposition keyed structurally by the sequence
+      and element-set expressions. The decomposition
+      is the sound direction only: a negated closure
+      shape splits over the premises that would close
+      it (Append/Tail/concat/SubSeq/element update,
+      `@` read as the old element in the set), a
+      holding tuple literal bounds each element (the
+      empty tuple is in every `Seq(S)`), a conditional
+      splits over its sides, and a holding membership
+      widens along `Seq(Nat)` <= `Seq(Int)` and
+      constant integer ranges/set literals (dual
+      narrowing pin on a negated `Seq(Int)`). The
+      converse is not claimed -- `Len` of a
+      non-sequence is unspecified, so a holding
+      closure shape pins its own proposition only
+- [x] Set-algebra membership (`\cup`/`\cap`/`\` on the
+      right) decomposes over its sides in either
+      polarity
+- [x] Branch post-processing links `Seq(S)` readings
+      across an equality conjunct (`queue = <<>>`,
+      relational `queue' = Append(queue, 1)`),
+      re-extracting each reading on the other side,
+      chained under the usual cap, so a
+      `TypeOK == queue \in Seq(Int)` invariant
+      preserves through append/tail steps
+- [x] Library lemmas gain six Sequences entries
+      (44 total): `EmptySeq`, `AppendSeq`, `TailSeq`,
+      `ConcatSeq`, `SubSeqSeq`, `SeqNatSubsetInt`
+- [x] Example `Examples/prove-seq-closure.tla`;
+      Slice73Tests (6 tests). README (registry table),
+      website CLI page, and docs/modeling.md updated
+- [x] VM full suite 855 tests pass (849 + 6); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-seq-closure.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)

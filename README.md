@@ -473,7 +473,7 @@ fact in context now is. The registry
 |---|---|
 | Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`), `NatDivClosed` (`a \div b \in Nat` for `b > 0`), `NatModClosed`, `NatModLt` (`a % b < b` for `b > 0`), `NatMulClosed` (`a * b \in Nat`) |
 | Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive`, `DivModIdentity` (`a = b * (a \div b) + (a % b)` for `b # 0`), `ModBounds` (`0 <= a % b < b` for `b > 0`), `ModBoundsNegative`, `DivInInt`, `ModInInt`, `DivNonnegative`, `DivLeDividend`, `IntMulClosed`, `MulNonnegative`, `MulNonpositive` |
-| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen` |
+| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen`, `EmptySeq` (`<<>> \in Seq(Int)`), `AppendSeq`, `TailSeq`, `ConcatSeq`, `SubSeqSeq` (membership closure: the element type is preserved), `SeqNatSubsetInt` (`Seq(Nat)` into `Seq(Int)`) |
 | FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe`, `SubsetFinite`, `SubsetCardinalityLe` (both under `IsFiniteSet(T)` for `S \subseteq T`) |
 
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
@@ -484,8 +484,9 @@ fact in context now is. The registry
 `Examples/prove-use-hide.tla`,
 `Examples/prove-nested-assume.tla`, and
 `Examples/prove-library-lemmas.tla`,
-`Examples/prove-div-mod.tla`, and
-`Examples/prove-subset-product.tla` are the shapes. The
+`Examples/prove-div-mod.tla`,
+`Examples/prove-subset-product.tla`, and
+`Examples/prove-seq-closure.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation

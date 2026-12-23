@@ -3604,3 +3604,70 @@ TLAPM gap that remains, stated plainly: no
 Isabelle/Zenon/PTL backends, definitions usable by
 default (unlike TLAPM), and no liveness proof script
 language.
+
+## Seventy-third slice: sequence membership closure
+
+The last fact the library registry named as absent
+for want of a fragment reading joins it. A
+`s \in Seq(S)` leaf was read as no constraint at all;
+it now reads as an abstract 0/1 proposition keyed
+structurally by the sequence and element-set
+expressions, like `IsFiniteSet`. The decomposition is
+the sound direction only: a negated closure shape
+splits over the premises that would close it --
+`~(Append(s, x) \in Seq(S))` is `s` out or `x` out,
+`~(Tail(s) \in Seq(S))` is `s` out, concat and an
+element update (`[s EXCEPT ![i] = v]`, with `@` read
+as the old element in the set) split over their
+parts, and `SubSeq(s, m, n)` over `s` and the integer
+bounds. A holding tuple literal bounds each element
+(the empty tuple is in every `Seq(S)`, so its
+negation is infeasible; a non-sequence literal is
+never in one), a conditional splits over its sides,
+and a holding membership widens along the element
+sets the fragment can order -- `Seq(Nat)` into
+`Seq(Int)`, a constant integer range or set literal
+into `Nat`/`Int` as its values allow -- with the dual
+narrowing pin on a negated `Seq(Int)`. Set-algebra
+membership (`\cup`/`\cap`/`\` on the right) now
+decomposes over its sides in either polarity, which
+is what an element set written as a union needs. The
+converse is not claimed: `Append(s, x) \in Seq(S)`
+holding proves neither part, because `Len` of a
+non-sequence is unspecified in TLA+, so a closure
+shape pins its own proposition and says nothing more
+-- the same reason no converse lemma is registered.
+Extraction is conjunct-local, so a branch
+post-processing pass links readings across an
+equality conjunct (`queue = <<>>` beside the negated
+goal, a relational `queue' = Append(queue, 1)` beside
+`queue' \notin Seq(Int)`), re-extracting each reading
+on the other side, chained through further
+equalities under the usual cap.
+
+The registry gains six Sequences lemmas (44 total):
+`EmptySeq`, `AppendSeq`, `TailSeq`, `ConcatSeq`,
+`SubSeqSeq`, and `SeqNatSubsetInt` -- membership
+closure and element-type widening, each discharged
+outright and by citation under the usual contract.
+
+`Examples/prove-seq-closure.tla` is the shape (the
+`TypeOK == queue \in Seq(Int)` invariant preserved
+by append/tail steps, closure outright, Nat
+preservation and widening, closure cited), and
+Slice73Tests (6 tests) pins the contract: closure
+shapes proving, composition through nesting and
+conditionals, missing premises and a wrong element
+type staying unproven, the converse staying
+unproven, the TypeOK preservation, and the example.
+Existing assertions unchanged. VM full suite 855
+tests pass (849 + 6); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5
+verdict-differences; site generation succeeds
+(9 pages + llms.txt). macOS verification stays
+pending (Mac permission not obtained), as does real
+TLC/SANY re-verification including the new example
+(no Java in the VM). The TLAPM gap that remains,
+stated plainly: no Isabelle/Zenon/PTL backends,
+definitions usable by default (unlike TLAPM), and no
+liveness proof script language.

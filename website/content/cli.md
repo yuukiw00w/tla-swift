@@ -107,7 +107,8 @@ set or a set of tuples); a structurally invalid step
 is unproven with
 the problem named and proves nothing. The standard
 modules carry library lemmas (`LenInNat`, `AppendLen`,
-`CardinalityInNat`, `UnionFinite`, `NatSubsetInt`,
+`AppendSeq`, `TailSeq`, `CardinalityInNat`,
+`UnionFinite`, `NatSubsetInt`,
 `DivModIdentity`, `ModBounds`, `NatMulClosed`,
 `SubsetCardinalityLe`, and kin; the full
 registry is in the README), citable as
