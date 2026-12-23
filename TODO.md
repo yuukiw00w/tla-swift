@@ -734,6 +734,55 @@ domain-inference scope and caps).
       its generated `Next` quantifies over `{1, 2}`, the shape
       slice 77 verified for the DSL and macro spellings)
 
+## Eighty-second slice: multiple `if` and `guard` conditions
+
+- [x] Several conditions in one `if` in the source and macros
+      frontends, closing the slice-78 parity table's "multiple
+      `if` conditions are unsupported everywhere" row: Bool
+      conditions and optional bindings interleaved in either
+      order (`if open, let value = pending, value > 0`), applied
+      left to right with Swift's short-circuit order, so a later
+      condition may read an earlier binding and is only evaluated
+      where the earlier ones held -- the nil path never evaluates
+      it. The spelling lowers to the nested `if` / `if let` the
+      IR already has, the else body riding each failing path; the
+      DSL writes that nested form
+- [x] Mixed `guard` conditions in the source frontend
+      (`guard open, let value = pending, value > 0 else
+      { return }`), as the sequential guards the macros already
+      generated; previously only all-Bool and single-binding
+      guards spelled there
+- [x] Two silent misreadings fixed: the macros generated the
+      guard form for an `if let` without an else, disabling the
+      action on the nil path where the source `if let` stutters
+      (the generated code now spells the else, empty when the
+      source has none, and the DSL gained an `IfLet` overload
+      with an explicit `else` whose empty `else: { }` is that
+      stuttering form, the else-less overload keeping its guard
+      meaning); `if var` / `guard var`, which the macros read as
+      `let`, are diagnostics naming the fix in every frontend,
+      as the shorthand binding and a non-Bool or
+      duplicate-binding condition are clear errors
+- [x] Equivalence pinned (`Slice82Tests`, 7 tests):
+      multi-condition `if` and mixed `guard` against the nested
+      and sequential spellings, the DSL, and the macros; the
+      binding-reading condition exhausting rather than crashing
+      on the nil path; the else-less `if let` stutter; the clear
+      errors; and `Examples/multi-condition.swift` exhausting
+      12 states (CLI exit 0)
+- [x] VM full suite 914 tests pass (907 + 7); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md (parity
+      row updated), and website frontends page updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 45-81)
+- [ ] Real TLC/SANY re-verification including
+      `Examples/multi-condition.swift` (no Java in the VM; its
+      generated paths are the nested spelling's, which slice 77
+      verified)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct

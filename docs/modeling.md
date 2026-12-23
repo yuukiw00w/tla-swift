@@ -192,7 +192,7 @@ spelled). What still differs, and why:
 | A macro stored property's initial value cannot read another member (`var count = limit`) | Real Swift forbids it; source and DSL spell it. |
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | A record view has no readable handle in the DSL/macros | Its fields are heterogeneous; the source frontend reads it as a computed operator. |
-| Multiple `guard` conditions: source/macros spell them, the DSL writes several `Guard`s; multiple `if` conditions are unsupported everywhere | Statement-builder shape, not semantics. |
+| Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | `if` / `switch` / `for` statements inside a predicate or helper body are unsupported everywhere | A predicate body is local bindings plus one expression in all three. |
 | Dictionary parameters, dynamic-array iteration, `while`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
 
@@ -4149,3 +4149,53 @@ does real TLC/SANY re-verification including the new example
 (no Java in the VM; its generated `Next` quantifies over
 `{1, 2}`, the shape slice 77 verified for the DSL and macro
 spellings).
+
+## Eighty-second slice: multiple `if` and `guard` conditions
+
+Several conditions in one `if` are supported in the source
+and macros frontends, closing the slice-78 parity table's
+"multiple `if` conditions are unsupported everywhere" row:
+`if open, count < 2`, `if let value = pending, value > 0`,
+and interleavings in either order, with a second binding
+reading the first. Conditions apply left to right with
+Swift's short-circuit order -- a later condition is only
+evaluated on the path where every earlier one held, so it may
+read an optional binding an earlier condition introduced
+without the nil path ever evaluating it. The spelling lowers
+to the nested `if` / `if let` the IR already has, the else
+body riding each failing path, so the same model written
+with several conditions, nested, in the DSL (nested `If` /
+`IfLet`), or with the macros generates byte-identical TLA+
+and identical check results. No new IR concept was needed.
+
+A mixed `guard` (`guard open, let value = pending, value > 0
+else { return }`) is the sequential guards it means, which
+is the form the macros already generated and the DSL writes
+as several `Guard`s around an else-less `IfLet`; the source
+frontend previously spelled only all-Bool and single-binding
+guards. Two silent misreadings surfaced and are fixed: the
+macros generated the guard form for an `if let` without an
+else, disabling the action on the nil path where the source
+frontend's `if let` stutters -- the generated code now spells
+the else (empty when the source has none), and the DSL gained
+an `IfLet` overload with an explicit `else`, whose empty
+`else: { }` is that stuttering form, the else-less overload
+keeping its guard meaning. And `if var` / `guard var`, which
+the macros read as `let`, are now diagnostics naming the fix
+in every frontend, as the shorthand binding and a non-Bool
+or duplicate-binding condition are clear errors.
+
+Slice82Tests (7 tests) pins multi-condition `if` and mixed
+`guard` against the nested and sequential spellings, the DSL,
+and the macros, the binding-reading condition exhausting
+rather than crashing on the nil path, the else-less `if let`
+stutter, the clear errors, and
+`Examples/multi-condition.swift` exhausting 12 states (CLI
+exit 0). Existing assertions unchanged. VM full suite 914
+tests pass (907 + 7); corpus 900 batch 895/900 (99.4%)
+unchanged, failures still the 5 verdict-differences; site
+generation succeeds (9 pages + llms.txt). macOS verification
+stays pending (Mac permission not obtained), with slices
+45-81, as does real TLC/SANY re-verification including the
+new example (no Java in the VM; its generated paths are the
+nested spelling's, which slice 77 verified).

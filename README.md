@@ -649,7 +649,12 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   clear errors for now.
 - Optionals: `var pending: Int? = nil`, assignment `= 3` / `= nil`,
   `== nil` / `!= nil`, `if let value = pending`, `guard let value =
-  pending else { return }`, and `pending ?? 0`. A parameter
+  pending else { return }`, and `pending ?? 0`. Several conditions
+  in one `if` / `guard` apply left to right (`if let value =
+  pending, value > 0`, `guard open, let value = pending else
+  { return }`): a later condition may read an earlier binding and
+  is only evaluated where the earlier ones held. `if var` /
+  `guard var` are clear errors. A parameter
   `amount: Int?` ranges over nil plus the Int bounds, as tla-ts adds
   null to a union. In TLA+, nil is the model value `Null`
   (`CONSTANTS Null` is declared when a model uses optionals). Force
@@ -695,7 +700,8 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   `if amount <= 0 { return }` are enabling conditions -- the action does
   not fire when they fail, rather than stuttering. `if` / `else` around
   assignments work the same way: `if count < 3 { count += 1 }` is disabled
-  at `count == 3`. A bare `return` ends that execution path. Variables an
+  at `count == 3`; several conditions (`if open, count < 3`) are the
+  nested `if` they mean, with the else body on each failing path. A bare `return` ends that execution path. Variables an
   action does not assign become `UNCHANGED` in the generated TLA+.
 - `switch` in actions: enum cases, `Int` / `Bool` / `String` literal
   patterns, several patterns per case (`case 1, 2:`), and `default`. Each

@@ -18,7 +18,9 @@ enum nested in the struct, spelled plainly or qualified as
 `Job.Phase`), dictionaries as total functions over their key
 domain, arrays as TLA+ sequences, sets, optionals (`nil` is the TLC
 model value `Null`), guards and early returns as enabling
-conditions, `switch`, local bindings, pure helper functions,
+conditions (several in one `if` / `guard`, applied left to
+right, a later one reading an earlier optional binding),
+`switch`, local bindings, pure helper functions,
 computed properties, and bounded `for`-in. Anything outside the
 subset is an explicit error with a line number.
 
