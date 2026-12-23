@@ -22,8 +22,11 @@
 /// shared quotient/remainder pair per division, exact by
 /// a constant and sign-split by a variable divisor, with
 /// a quotient product linearised through the identity),
-/// and a tangent-bundle lower bound
-/// for squares (nonlinear upper bounds stay undecided):
+/// a tangent-bundle lower bound
+/// for squares (nonlinear upper bounds stay undecided),
+/// and abstract `Seq(S)` membership propositions whose
+/// negated closure shapes (append/tail/concat/SubSeq/
+/// update) split over the premises that close them:
 /// each action path, parameter combination, and disjunctive
 /// branch of `Inv /\ guards /\ ~Inv'` becomes a system of
 /// linear integer constraints, decided by Fourier-Motzkin
@@ -8153,6 +8156,301 @@ extension Prover {
         return combined
     }
 
+    /// `s \in Seq(S)` as an abstract 0/1 proposition
+    /// keyed structurally by the sequence and element-set
+    /// expressions, so the same reading in an assumption
+    /// and in the negated goal shares one key. The
+    /// decomposition is the sound direction only. A
+    /// negated closure shape splits over the premises
+    /// that would close it: `~(Append(s, x) \in Seq(S))`
+    /// is `s` out or `x` out, `~(Tail(s) \in Seq(S))` is
+    /// `s` out, concat and an element update split over
+    /// their parts, and `SubSeq(s, m, n)` over `s` and
+    /// the integer bounds. A holding tuple literal bounds
+    /// each element (the empty tuple is in every
+    /// `Seq(S)`, so its negation is infeasible), and a
+    /// holding membership widens along the element sets
+    /// the fragment can order (`Seq(Nat)` into `Seq(Int)`,
+    /// a constant integer range or set literal into
+    /// `Nat`/`Int` as its values allow; dually a negated
+    /// `Seq(Int)` pins `Seq(Nat)` out). The converse is
+    /// not claimed: `Append(s, x) \in Seq(S)` holding
+    /// proves neither part, because `Len` of a
+    /// non-sequence is unspecified in TLA+, so the
+    /// closure shapes pin their own proposition and say
+    /// nothing more. Anything else pins its key the same
+    /// way. Nil when the right side is not `Seq(...)`.
+    func seqMembershipConstraints(
+        negated: Bool, left: Expr, right: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        var domain = right
+        while case .label(_, let body) = domain.kind {
+            domain = body
+        }
+        guard case .functionCall("Seq", let arguments)
+                = domain.kind,
+              arguments.count == 1
+        else { return nil }
+        let elementSet = arguments[0].value
+        let infeasible: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [(
+            [LinearConstraint(coefficients: [:], rhs: -1)],
+            [:])]
+        func pin(
+            _ sequence: Expr, _ set: Expr, holds: Bool
+        ) -> (constraints: [LinearConstraint],
+              variables: [String: ProofVariable]) {
+            let key = "seqMembership\u{3}"
+                + canonicalExpressionKey(sequence)
+                + "\u{3}" + canonicalExpressionKey(set)
+            let value = holds ? 1 : 0
+            let variable = ProofVariable(
+                stateName: "", dictionaryKey: nil,
+                after: false, kind: .abstract)
+            return ([
+                LinearConstraint(
+                    coefficients: [key: 1], rhs: value),
+                LinearConstraint(
+                    coefficients: [key: -1], rhs: -value),
+            ], [key: variable])
+        }
+        func withPins(
+            _ alternatives: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )]
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            var pins = [pin(left, elementSet, holds: !negated)]
+            // Widening (holding) and narrowing (negated)
+            // along the element sets the fragment orders.
+            for set in seqElementSupersets(elementSet)
+            where !negated {
+                pins.append(pin(left, set, holds: true))
+            }
+            if negated,
+               case .identifier("Int") = elementSet.kind {
+                let nat = Expr(
+                    .identifier("Nat"), line: elementSet.line)
+                pins.append(pin(left, nat, holds: false))
+            }
+            let pinConstraints = pins.flatMap(\.constraints)
+            var pinVariables: [String: ProofVariable] = [:]
+            for entry in pins {
+                pinVariables.merge(entry.variables) {
+                    first, _ in first
+                }
+            }
+            return alternatives.map {
+                (
+                    $0.constraints + pinConstraints,
+                    $0.variables.merging(pinVariables) {
+                        first, _ in first
+                    })
+            }
+        }
+        func recurse(
+            _ sequence: Expr, negated: Bool
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            seqMembershipConstraints(
+                negated: negated, left: sequence,
+                right: domain) ?? [([], [:])]
+        }
+        func element(
+            _ value: Expr, negated: Bool
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])] {
+            membershipConstraints(
+                negated: negated, left: value,
+                right: elementSet)
+        }
+        var sequence = left
+        while case .label(_, let body) = sequence.kind {
+            sequence = body
+        }
+        switch sequence.kind {
+        case .arrayLiteral(let elements):
+            if negated {
+                if elements.isEmpty {
+                    return withPins(infeasible)
+                }
+                return withPins(elements.flatMap {
+                    element($0, negated: true)
+                })
+            }
+            return withPins(crossAlternatives(
+                elements.map { element($0, negated: false) })
+                ?? [([], [:])])
+        case .literal(.array(let elements)):
+            let expressions = elements.map {
+                Expr(.literal($0), line: sequence.line)
+            }
+            if negated {
+                if expressions.isEmpty {
+                    return withPins(infeasible)
+                }
+                return withPins(expressions.flatMap {
+                    element($0, negated: true)
+                })
+            }
+            return withPins(crossAlternatives(
+                expressions.map {
+                    element($0, negated: false)
+                }) ?? [([], [:])])
+        case .literal(.int), .literal(.bool),
+             .setLiteral:
+            // Not a sequence at all.
+            return withPins(negated ? [([], [:])] : infeasible)
+        case .append(let base, let value):
+            guard negated else { return withPins([([], [:])]) }
+            return withPins(
+                recurse(base, negated: true)
+                    + element(value, negated: true))
+        case .functionCall("Append", let callArguments)
+            where callArguments.count == 2:
+            guard negated else { return withPins([([], [:])]) }
+            return withPins(
+                recurse(callArguments[0].value, negated: true)
+                    + element(
+                        callArguments[1].value, negated: true))
+        case .tail(let base):
+            guard negated else { return withPins([([], [:])]) }
+            return withPins(recurse(base, negated: true))
+        case .functionCall("Tail", let callArguments)
+            where callArguments.count == 1:
+            guard negated else { return withPins([([], [:])]) }
+            return withPins(
+                recurse(callArguments[0].value, negated: true))
+        case .binary(.concat, let first, let second):
+            guard negated else { return withPins([([], [:])]) }
+            return withPins(
+                recurse(first, negated: true)
+                    + recurse(second, negated: true))
+        case .functionCall("SubSeq", let callArguments)
+            where callArguments.count == 3:
+            // Closure needs integer bounds; bounds the
+            // fragment cannot read as integers leave the
+            // shape pinned but undecomposed.
+            guard negated,
+                  linearForm(callArguments[1].value) != nil,
+                  linearForm(callArguments[2].value) != nil
+            else { return withPins([([], [:])]) }
+            let intSet = Expr(
+                .identifier("Int"), line: sequence.line)
+            return withPins(
+                recurse(callArguments[0].value, negated: true)
+                    + membershipConstraints(
+                        negated: true,
+                        left: callArguments[1].value,
+                        right: intSet)
+                    + membershipConstraints(
+                        negated: true,
+                        left: callArguments[2].value,
+                        right: intSet))
+        case .arrayUpdate(let base, _, let value):
+            guard negated else { return withPins([([], [:])]) }
+            return withPins(
+                recurse(base, negated: true)
+                    + element(value, negated: true))
+        case .except(let base, let updates):
+            guard negated,
+                  updates.allSatisfy({ update in
+                      update.path.count == 1
+                          && update.path.allSatisfy { component in
+                              if case .key = component {
+                                  return true
+                              }
+                              return false
+                          }
+                  })
+            else { return withPins([([], [:])]) }
+            var alternatives = recurse(base, negated: true)
+            for update in updates {
+                guard case .key(let key) = update.path[0]
+                else { continue }
+                // An effective update writes the value
+                // with `@` the old element, itself in the
+                // element set; that case is the value out
+                // with `@` in, which is what lets
+                // `![i] = @ + 1` close over `Seq(Nat)`.
+                let oldElement = Expr(
+                    .tlaIndex(base: base, key: key),
+                    line: update.value.line)
+                let value = substitutingAtSign(
+                    in: update.value, with: oldElement)
+                let cases = crossAlternatives([
+                    recurse(base, negated: false),
+                    element(oldElement, negated: false),
+                    element(value, negated: true),
+                ]) ?? [([], [:])]
+                alternatives += cases
+                if alternatives.count > 256 {
+                    return withPins([([], [:])])
+                }
+            }
+            return withPins(alternatives)
+        case .conditional(let condition, let then, let other):
+            // Either way the chosen side carries the
+            // membership (or its negation).
+            let thenCases = crossAlternatives([
+                extractConstraints(condition),
+                recurse(then, negated: negated),
+            ]) ?? [([], [:])]
+            let elseCases = crossAlternatives([
+                extractNegated(condition),
+                recurse(other, negated: negated),
+            ]) ?? [([], [:])]
+            return withPins(thenCases + elseCases)
+        default:
+            return withPins([([], [:])])
+        }
+    }
+
+    /// The element sets a holding `Seq(S)` membership
+    /// widens to: `Nat` into `Int`, and a constant
+    /// integer range or set literal into `Nat` and/or
+    /// `Int` as its values allow. Anything else widens
+    /// nowhere the fragment can name.
+    func seqElementSupersets(_ elementSet: Expr) -> [Expr] {
+        func named(_ name: String) -> Expr {
+            Expr(.identifier(name), line: elementSet.line)
+        }
+        var set = elementSet
+        while case .label(_, let body) = set.kind {
+            set = body
+        }
+        switch set.kind {
+        case .identifier("Nat"):
+            return [named("Int")]
+        case .binary(.range, let low, let high):
+            guard let lowForm = linearForm(low),
+                  lowForm.form.isConstant,
+                  let highForm = linearForm(high),
+                  highForm.form.isConstant
+            else { return [] }
+            return lowForm.form.constant >= 0
+                ? [named("Nat"), named("Int")]
+                : [named("Int")]
+        case .setLiteral(let elements):
+            var values: [Int] = []
+            for entry in elements {
+                guard case .literal(.int(let value))
+                        = entry.kind
+                else { return [] }
+                values.append(value)
+            }
+            return values.allSatisfy({ $0 >= 0 })
+                ? [named("Nat"), named("Int")]
+                : [named("Int")]
+        default:
+            return []
+        }
+    }
+
     /// Tuple membership, decomposed componentwise:
     /// `<<a, b>> \in S \X T` is `a \in S /\ b \in T`
     /// (its negation, one component out), and
@@ -8347,6 +8645,61 @@ extension Prover {
         if let tuple = tupleMembershipConstraints(
             negated: negated, left: left, right: right) {
             return tuple
+        }
+        if let sequence = seqMembershipConstraints(
+            negated: negated, left: left, right: right) {
+            return sequence
+        }
+        // Set algebra decomposes over its sides, in
+        // whichever polarity the leaf asserts: in a union
+        // is in a side, out of a union is out of both,
+        // and dually for intersection and difference.
+        var set = right
+        while case .label(_, let body) = set.kind {
+            set = body
+        }
+        switch set.kind {
+        case .binary(.union, let first, let second):
+            if negated {
+                return crossAlternatives([
+                    membershipConstraints(
+                        negated: true, left: left, right: first),
+                    membershipConstraints(
+                        negated: true, left: left, right: second),
+                ]) ?? [([], [:])]
+            }
+            return membershipConstraints(
+                    negated: false, left: left, right: first)
+                + membershipConstraints(
+                    negated: false, left: left, right: second)
+        case .binary(.intersect, let first, let second):
+            if negated {
+                return membershipConstraints(
+                        negated: true, left: left, right: first)
+                    + membershipConstraints(
+                        negated: true, left: left, right: second)
+            }
+            return crossAlternatives([
+                membershipConstraints(
+                    negated: false, left: left, right: first),
+                membershipConstraints(
+                    negated: false, left: left, right: second),
+            ]) ?? [([], [:])]
+        case .binary(.setMinus, let first, let second):
+            if negated {
+                return membershipConstraints(
+                        negated: true, left: left, right: first)
+                    + membershipConstraints(
+                        negated: false, left: left, right: second)
+            }
+            return crossAlternatives([
+                membershipConstraints(
+                    negated: false, left: left, right: first),
+                membershipConstraints(
+                    negated: true, left: left, right: second),
+            ]) ?? [([], [:])]
+        default:
+            break
         }
         guard let form = linearForm(left) else { return [([], [:])] }
         func withSide(
@@ -9385,6 +9738,113 @@ extension Prover {
         return result
     }
 
+    /// Links `Seq(S)` readings across an equality
+    /// conjunct: extraction is conjunct-local, so
+    /// `queue = <<>>` beside the negated goal
+    /// `queue \notin Seq(Int)`, or a relational step
+    /// `queue' = Append(queue, 1)` beside
+    /// `queue' \notin Seq(Int)`, would otherwise never
+    /// meet. Equal values have the same membership, so
+    /// each reading is re-extracted on the other side of
+    /// every equality that mentions it (chained through
+    /// further equalities), crossed into the branch
+    /// alternatives under the usual cap.
+    func linkingSeqMembershipEqualities(
+        conjuncts: [Expr],
+        alternatives: [(constraints: [LinearConstraint],
+                        variables: [String: ProofVariable])]
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        func unwrapped(_ expression: Expr) -> Expr {
+            var result = expression
+            while case .label(_, let body) = result.kind {
+                result = body
+            }
+            return result
+        }
+        var equalities: [(Expr, Expr)] = []
+        // A reading is the sequence expression, the
+        // `Seq(...)` domain, and its polarity.
+        var readings: [(Expr, Expr, Bool)] = []
+        for conjunct in conjuncts {
+            let leaf = unwrapped(conjunct)
+            switch leaf.kind {
+            case .binary(.equal, let left, let right):
+                equalities.append((left, right))
+            case .binary(.membership, let left, let right),
+                 .binary(.notMembership, let left, let right):
+                if seqMembershipConstraints(
+                    negated: false, left: left,
+                    right: right) != nil {
+                    let negated: Bool
+                    if case .binary(.notMembership, _, _)
+                        = leaf.kind {
+                        negated = true
+                    } else {
+                        negated = false
+                    }
+                    readings.append((left, right, negated))
+                }
+            case .unary(.not, let inner):
+                let inner = unwrapped(inner)
+                if case .binary(
+                    .membership, let left, let right)
+                    = inner.kind,
+                   seqMembershipConstraints(
+                    negated: false, left: left,
+                    right: right) != nil {
+                    readings.append((left, right, true))
+                }
+            default:
+                break
+            }
+        }
+        guard !equalities.isEmpty, !readings.isEmpty
+        else { return alternatives }
+        func readingKey(_ reading: (Expr, Expr, Bool)) -> String {
+            canonicalExpressionKey(reading.0) + "\u{3}"
+                + canonicalExpressionKey(reading.1)
+                + "\u{3}\(reading.2)"
+        }
+        var known = Set(readings.map(readingKey))
+        var result = alternatives
+        var frontier = readings
+        while !frontier.isEmpty {
+            var derived: [(Expr, Expr, Bool)] = []
+            for reading in frontier {
+                for (left, right) in equalities {
+                    let other: Expr?
+                    if canonicalExpressionKey(left)
+                        == canonicalExpressionKey(reading.0) {
+                        other = right
+                    } else if canonicalExpressionKey(right)
+                        == canonicalExpressionKey(reading.0) {
+                        other = left
+                    } else {
+                        other = nil
+                    }
+                    guard let other else { continue }
+                    let candidate = (other, reading.1, reading.2)
+                    if known.insert(readingKey(candidate))
+                        .inserted {
+                        derived.append(candidate)
+                    }
+                }
+            }
+            for reading in derived {
+                guard let extracted = seqMembershipConstraints(
+                    negated: reading.2, left: reading.0,
+                    right: reading.1)
+                else { continue }
+                guard result.count * extracted.count <= 256
+                else { return nil }
+                result = crossAlternatives(result, extracted)
+            }
+            frontier = derived
+        }
+        return result
+    }
+
     /// The extraction alternatives of one branch's
     /// conjuncts, or nil past the product cap. Duplicate
     /// conjuncts (an assumption repeated as a guard, say)
@@ -9415,9 +9875,12 @@ extension Prover {
                     first, _ in first
                 }
             }
-            return boundingAllSatisfyElements(
+            guard let bounded = boundingAllSatisfyElements(
                 conjuncts: unique,
                 alternatives: [(constraints, variables)])
+            else { return nil }
+            return linkingSeqMembershipEqualities(
+                conjuncts: unique, alternatives: bounded)
         }
         var alternatives: [(
             constraints: [LinearConstraint],
@@ -9458,8 +9921,11 @@ extension Prover {
             alternatives = next
             if alternatives.count > 256 { return nil }
         }
-        return boundingAllSatisfyElements(
+        guard let bounded = boundingAllSatisfyElements(
             conjuncts: unique, alternatives: alternatives)
+        else { return nil }
+        return linkingSeqMembershipEqualities(
+            conjuncts: unique, alternatives: bounded)
     }
 
     /// One disjunctive branch of `Inv /\ guards /\ ~Inv'`:

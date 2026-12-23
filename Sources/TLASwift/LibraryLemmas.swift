@@ -22,10 +22,8 @@
 /// fragment can actually prove -- every entry is pinned
 /// by a test that discharges it outright (`PROOF
 /// OBVIOUS`) and by citation. Facts the fragment cannot
-/// discharge are deliberately absent, however standard:
-/// sequence membership closure is not a library lemma
-/// here, because citing it would only ever report
-/// unproven. (The div/mod identity and remainder bounds
+/// discharge are deliberately absent, however standard.
+/// (The div/mod identity and remainder bounds
 /// joined the registry once a div/mod pair shared one
 /// quotient/remainder pair in the fragment and a
 /// variable divisor split on signs; note TLA+ `%` binds
@@ -35,7 +33,12 @@
 /// product split on the factors' signs and a subset leaf
 /// split on the right side's finiteness -- the subset
 /// lemmas keep that finiteness premise, since the
-/// cardinality of an infinite set is unspecified.)
+/// cardinality of an infinite set is unspecified.
+/// Sequence membership closure joined once a
+/// `s \in Seq(S)` leaf read as an abstract proposition
+/// whose negated closure shapes split over their
+/// premises; the converse direction is not a lemma,
+/// because `Len` of a non-sequence is unspecified.)
 ///
 /// A cited universal lemma is instantiated at the terms
 /// the context gives memberships for (a bounded binder),
@@ -166,6 +169,28 @@ public let libraryLemmas: [LibraryLemma] = [
     LibraryLemma(
         name: "EmptySeqLen", module: "Sequences",
         statement: #"Len(<<>>) = 0"#),
+    LibraryLemma(
+        name: "EmptySeq", module: "Sequences",
+        statement: #"<<>> \in Seq(Int)"#),
+    LibraryLemma(
+        name: "AppendSeq", module: "Sequences",
+        statement: #"\A s \in Seq(Int), x \in Int : "#
+            + #"Append(s, x) \in Seq(Int)"#),
+    LibraryLemma(
+        name: "TailSeq", module: "Sequences",
+        statement: #"\A s \in Seq(Int) : "#
+            + #"Tail(s) \in Seq(Int)"#),
+    LibraryLemma(
+        name: "ConcatSeq", module: "Sequences",
+        statement: #"\A s \in Seq(Int), t \in Seq(Int) : "#
+            + #"s \o t \in Seq(Int)"#),
+    LibraryLemma(
+        name: "SubSeqSeq", module: "Sequences",
+        statement: #"\A s \in Seq(Int), m \in Int, "#
+            + #"n \in Int : SubSeq(s, m, n) \in Seq(Int)"#),
+    LibraryLemma(
+        name: "SeqNatSubsetInt", module: "Sequences",
+        statement: #"\A s \in Seq(Nat) : s \in Seq(Int)"#),
     // FiniteSets. The set binders are unbounded; the
     // finiteness premise is part of each statement.
     LibraryLemma(
