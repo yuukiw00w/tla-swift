@@ -59,8 +59,8 @@ There are three frontends, because they serve different purposes:
    The DSL surface: `Var` / `Constant` handles (each also in a
    term form, `Var("count", initialTerm: limit.term)` and
    `Constant("limit", term: Term(1) + Term(1))`, for the source
-   frontend's expression initial values); `Action` (up to eight
-   `Param`s, optional fairness) with a statement builder
+   frontend's expression initial values); `Action` (any number
+   of `Param`s, optional fairness) with a statement builder
    (`Guard`, `Assign` including dictionary/array subscript
    assignment and optional promotion, `Append` / `RemoveFirst` /
    `Insert` / `Remove`, `If`, `IfLet`, `Local`, `Switch`,
@@ -69,7 +69,7 @@ There are three frontends, because they serve different purposes:
    `LeadsTo` (each also over a `Derived<Bool>` handle, so the
    derived operator itself carries the tag, as a tagged computed
    property does), step predicates `Always` / `ActionConstraint`,
-   `Helper` handles (one to four parameters), `Computed`,
+   `Helper` handles (any parameter count), `Computed`,
    `Derived`, `View` (a term, or record fields), `Symmetric`,
    `Refines`, and `Declare` to pin a declaration's place.
    Expressions are the operators (`+ - * / %`, comparisons,
@@ -186,7 +186,6 @@ spelled). What still differs, and why:
 
 | Difference | Reason |
 |---|---|
-| Helper parameters: any count in source, 1–4 in DSL/macros; action parameters: any count in source, up to 8 in DSL/macros | The DSL spells arity with overloads; the analyser's combination cap is common to all three. Raising the caps is mechanical, not semantic. |
 | Explicit parameter domains (`Param(in:)`, `@Bounded`) have no source spelling | The source frontend's bounds table is the tla-ts contract; narrowing there would fork it. |
 | A macro stored property's initial value cannot read another member (`var count = limit`) | Real Swift forbids it; source and DSL spell it. |
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
@@ -3952,3 +3951,47 @@ example (no Java in the VM). The TLAPM gap that
 remains, stated plainly: no Isabelle/Zenon/PTL
 backends, definitions usable by default (unlike
 TLAPM), and no liveness proof script language.
+
+
+## Seventy-ninth slice: parameter-pack arity
+
+The DSL spelled helper and action arity with overloads
+(helpers one to four parameters, actions up to eight) and the
+macros diagnosed past those caps, while the source frontend
+has no cap. Parameter packs spell every arity in one
+declaration, so the caps are gone: `Action` takes
+`repeat Param<each A>` and hands the body
+`repeat Term<each A>`, `Helper<each A, R>` is one handle type
+whose initializer and `callAsFunction` are pack-generic (the
+same-type constraint `repeat (each X).ModelValueType == each A`
+keeps calls type-checked per argument), and `Declare` takes
+any helper. The macro guards are deleted and the generated
+handle type is `Helper<...>` at every arity. Call sites are
+unchanged; the public `Helper1`...`Helper4` type names are
+the one break, replaced by `Helper<...>`.
+
+One inference hazard came with the packs: a wide helper body
+of generic-operator additions (`a + b + ... + g` over seven
+parameters) timed out type-checking, because the closure
+parameters' types arrive through the pack expansion and the
+solver explored the generic operator space per operator.
+Concrete `Term<Int>` / `Term<Bool>` / `Term<String>` /
+`Term<T>` equality overloads beside the generic ones (same
+lowering) collapse that search; a seven-parameter sum and a
+twelve-parameter action guard now type-check immediately.
+
+The only remaining bound is the analyser's
+argument-combination limit (1,000,000), common to all three
+frontends: twelve `Bool` action parameters are fine, twelve
+`Int` parameters are the same semantic error in every
+frontend. Slice79Tests (3 tests) pins a seven-parameter DSL
+helper with a twelve-parameter fair action, a declared
+six-parameter mixed-type helper with labels, and a
+six-parameter macro helper with a ten-parameter fair action,
+each byte-identical TLA+ and identical check results against
+the source frontend. Existing assertions unchanged. VM full
+suite 888 tests pass (885 + 3); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5 verdict-differences;
+site generation succeeds (9 pages + llms.txt). macOS
+verification stays pending (Mac permission not obtained),
+with slices 45-78.

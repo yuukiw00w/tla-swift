@@ -605,6 +605,37 @@ domain-inference scope and caps).
       not obtained; bundle-sync and run the full suite
       there when permitted, with slices 45-77)
 
+## Seventy-ninth slice: parameter-pack arity
+
+- [x] Helper/action arity caps removed: the DSL spells any
+      arity with parameter packs (`Action` over
+      `repeat Param<each A>`, one `Helper<each A, R>` handle
+      with pack initializer and `callAsFunction`, pack
+      `Declare`), replacing the overload sets (helpers 1-4,
+      actions 0-8) and the `Helper1`...`Helper4` type names;
+      macro guards deleted, generated handle type is
+      `Helper<...>` at every arity. The analyser's
+      argument-combination limit (1,000,000) is the only
+      remaining bound, common to all three frontends
+- [x] Concrete `Term` operator overloads beside the generic
+      ones, so wide pack closures type-check (a
+      seven-parameter helper body of additions timed out
+      through the generic operator space; same lowering)
+- [x] Equivalence pinned (`Slice79Tests`, 3 tests):
+      seven-parameter DSL helper + twelve-parameter fair
+      action, declared six-parameter mixed-type helper with
+      labels, six-parameter macro helper + ten-parameter
+      fair action; byte-identical TLA+ and identical check
+      results against the source frontend
+- [x] VM full suite 888 tests pass (885 + 3); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md parity
+      table, and website frontends page updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 45-78)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct

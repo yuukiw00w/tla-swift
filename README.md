@@ -784,8 +784,8 @@ domain, and `Param<Int>("amount", in: 1...2)` narrows a parameter to
 an explicit domain the source frontend cannot spell. Names are still
 strings, so duplicate or unknown names are semantic errors. Step
 predicates (`Always` / `ActionConstraint` with a `before` reader),
-pure helpers (`Helper`, one to four parameters), actions of up to
-eight parameters, `Switch`, bounded `ForEach`, collection literal
+pure helpers (`Helper`, any parameter count), actions of any
+parameter count, `Switch`, bounded `ForEach`, collection literal
 terms (`Term([a, b])`, `Term(setElements:)`,
 `Term(dictionaryEntries:)`), term-form constants and initial
 values, record views (`View("view", fields:)`), predicate

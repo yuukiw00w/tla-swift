@@ -64,10 +64,11 @@ The macro frontend is the only part that depends on swift-syntax
 (pinned to the toolchain's major version); the library and CLI do not
 link it beyond the plugin.
 
-The remaining differences between the frontends are arity caps in
-the DSL/macros (helpers 1–4 parameters, actions up to 8; the source
-frontend has no cap), explicit parameter domains with no source
-spelling, and real-Swift constraints on macro code (a stored
-property's initial value cannot read another member, dictionary
-reads need `default:`). Everything else in the model subset is
-spelled in all three.
+The remaining differences between the frontends are explicit
+parameter domains with no source spelling, and real-Swift
+constraints on macro code (a stored property's initial value
+cannot read another member, dictionary reads need `default:`).
+Helper and action arity is uncapped in all three frontends (the
+DSL spells it with parameter packs); the analyser's
+argument-combination limit is the only bound. Everything else in
+the model subset is spelled in all three.
