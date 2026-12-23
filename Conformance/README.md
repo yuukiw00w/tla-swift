@@ -858,6 +858,51 @@ point `TMPDIR` and `-Djava.io.tmpdir` (via `JAVA_TOOL_OPTIONS`)
 at disk-backed storage first. Harness logic is pinned by
 `Conformance/test_verify_with_tlc.py` (7 tests).
 
+Re-run again in the seventy-seventh slice (2026-12-24, same
+tla2tools v1.8.0 / Temurin JRE 21) over all Examples, including
+every prover module added since the sixty-second slice
+(`prove-by-fact`, `prove-use-hide`, `prove-nested-assume`,
+`prove-step-structure`, `prove-tuple-binders`,
+`prove-library-lemmas`, `prove-div-mod`, `prove-subset-product`,
+`prove-seq-closure`, `prove-seq-elements`, `prove-seq-decompose`):
+**57/57 models agree** (39 generated Swift models + 18 hand-written
+`.tla` modules), and the liveness differential below still agrees
+46/46. No generated-TLA+ defect surfaced; every finding was in
+the harness, which now:
+
+- classifies definitions after `Spec` before deriving the cfg:
+  a temporal definition (`FairSpec == Spec /\ WF_vars(Finish)`)
+  or a set/value definition (`Pairs == Nat \X Nat`) is not an
+  INVARIANT (both checkers reject such a cfg), while a bare alias
+  of a Bool predicate (`staysSmall == small`) still is — dropping
+  that one left TLC exploring an unbounded counter;
+- accepts the three documented proof-syntax extensions SANY
+  cannot parse — `BY SMTT`, bare library-lemma citations
+  (`BY AppendLen`, qualified `Sequences!LenInNat`, and the HIDE
+  fact-form error hiding one draws; names are read from the
+  registry in `Sources/TLASwift/LibraryLemmas.swift`, so an
+  unknown operator outside the registry still fails), and an
+  ASSUME/PROVE statement as a BY/USE fact (a SANY parse error,
+  accepted only when the module contains such a fact and a
+  proof-stripped copy parses cleanly). TLC runs extension modules
+  on a copy with proof bodies replaced by `PROOF OMITTED`
+  (theorem statements and the appended PROPERTY definitions
+  stay; our checker always runs on the original);
+- caps the hand-written examples at 2,000 states before calling
+  one unbounded (the finite ones exhaust in tens; the previous
+  1,000,000 cap made our checker grind through a million
+  ever-longer queues on `prove-library-lemmas.tla` before
+  reporting the cutoff; the opt-in benchmarks keep 1,000,000);
+- reports a hung checker as that model's FAIL (timeout) instead
+  of aborting the run; and
+- treats a runtime evaluation crash as its own verdict category:
+  `prove-seq-closure.tla` offers `Tail(queue)` at the empty
+  queue, and both checkers crash on it (2 states each) — agreement,
+  distinct from a parse/semantic error.
+
+Harness logic is now pinned by `Conformance/test_verify_with_tlc.py`
+(15 tests).
+
 `verify_liveness_with_tlc.py` differential-tests liveness verdicts
 specifically, comparing the verdict category (ok / invariant /
 temporal / deadlock) rather than just ok-vs-violation: the 18

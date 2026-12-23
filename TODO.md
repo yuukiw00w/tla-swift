@@ -2453,7 +2453,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-by-fact.tla` example (no Java in the VM;
       the slice-62 count of 42/42 predates it)
 
@@ -2501,7 +2501,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-by-fact.tla` and `prove-use-hide.tla`
       examples (no Java in the VM; the slice-62 count
       of 42/42 predates them)
@@ -2578,7 +2578,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-nested-assume.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -2648,7 +2648,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-step-structure.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -2690,7 +2690,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-tuple-binders.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -2750,7 +2750,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-library-lemmas.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -2811,7 +2811,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-div-mod.tla` example (no Java in the VM;
       the slice-62 count of 42/42 predates it)
 
@@ -2867,7 +2867,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-subset-product.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -2912,7 +2912,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-seq-closure.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -2958,7 +2958,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-seq-elements.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -3005,7 +3005,7 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the new
+- [x] Real TLC/SANY re-verification (done in slice 77) including the new
       `prove-seq-decompose.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
 
@@ -3051,7 +3051,49 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
-- [ ] Real TLC/SANY re-verification including the
+- [x] Real TLC/SANY re-verification (done in slice 77) including the
       updated `prove-seq-decompose.tla` example (no
       Java in the VM; the slice-62 count of 42/42
       predates it)
+
+## Seventy-seventh slice: real TLC/SANY re-verification
+
+- [x] Re-ran `Conformance/verify_with_tlc.py` against official
+      tla2tools v1.8.0 / Temurin JRE 21 (fetched to temp, not
+      committed) over all Examples, including every prover
+      module added since slice 62: **57/57 models agree**
+      (39 generated Swift + 18 hand-written `.tla`; SANY
+      acceptance, verdict, and distinct-state count wherever
+      both exhaust; unbounded prover examples depth-bounded
+      `-dfid 8`). Liveness differential re-run: 46/46.
+      No generated-TLA+ defect surfaced
+- [x] Harness fixes, each pinned by a test first
+      (`Conformance/test_verify_with_tlc.py`, 7 -> 15 tests):
+      cfg derivation classifies definitions after `Spec`
+      (temporal `FairSpec` and set/value `Pairs` are not
+      INVARIANTs; a bare Bool alias `staysSmall == small`
+      still is); the three documented proof-syntax
+      extensions SANY cannot parse are accepted only as
+      extensions (`BY SMTT`, bare/qualified library-lemma
+      citations with names read from the registry plus the
+      HIDE fact-form error, ASSUME/PROVE as a BY/USE fact
+      gated on a clean proof-stripped parse; TLC runs
+      extension modules proof-stripped, our checker on the
+      original); hand-written examples cap at 2,000 states
+      before the unbounded/dfid path (benchmarks keep
+      1,000,000); a hung checker is that model's FAIL, not
+      a run abort; a runtime evaluation crash is its own
+      verdict category (`prove-seq-closure.tla` crashes
+      both checkers on `Tail` of the empty queue, 2 states
+      each)
+- [x] VM full suite 873 tests pass (unchanged count; no
+      Swift code changed); corpus 900 batch 895/900
+      (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). Conformance/README,
+      docs/modeling.md, and website conformance page
+      updated (57/57); the twelve accumulated
+      re-verification TODO items checked off
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)

@@ -1365,10 +1365,20 @@ slice over every example added since (temporal, variant/via,
 synthesized lemmas, element-sum, allSatisfy): 42/42 models agree
 (35 generated + 7 hand-written, the latter with THEOREM statements
 checked by TLC as PROPERTY definitions), liveness still 46/46.
-Unbounded prover examples are cross-checked depth-bounded
-(`-dfid 8`) rather than exhausted, and `BY SMTT` in
-`Examples/prove-smt.tla` is a documented extension SANY rejects
-as an unknown operator. Two findings were fixed:
+Re-run again in the seventy-seventh slice over all Examples,
+including every prover module added since (BY facts, USE/HIDE,
+nested ASSUME, step structure, tuple binders, library lemmas,
+div/mod, subset/product, Seq closure/elements/decomposition):
+57/57 models agree (39 generated + 18 hand-written), liveness
+still 46/46, no generated-TLA+ defect. Unbounded prover examples
+are cross-checked depth-bounded (`-dfid 8`) rather than exhausted.
+Three proof-syntax extensions are unknown to SANY and accepted
+only as documented extensions: `BY SMTT`, bare library-lemma
+citations (names read from the registry; TLC then runs a
+proof-stripped copy), and an ASSUME/PROVE statement as a BY/USE
+fact. `prove-seq-closure.tla` crashes both checkers identically
+(`Tail` of the empty queue), which the harness records as a
+crash-verdict agreement. Two findings were fixed:
 a `@symmetric` enum's cases now print as model-value `CONSTANTS`
 (TLC rejects a `SYMMETRY` set over strings; dictionaries over a
 symmetric enum print in CASE-function form, and a case name
