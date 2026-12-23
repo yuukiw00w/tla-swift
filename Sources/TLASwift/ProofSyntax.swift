@@ -51,13 +51,19 @@
 /// default, unlike TLAPM), so `USE DEF` is what undoes
 /// a `HIDE DEF`. A `BY SMTT(...)` step requests the SMT
 /// backend (SMTBackend.swift), discovering a solver when
-/// none was configured. Everything else -- `OMITTED`, a
+/// none was configured. A `BY`/`USE`/`HIDE` name may also
+/// cite a library lemma of an `EXTENDS`-ed standard
+/// module (LibraryLemmas.swift): its statement is
+/// discharged from no context before it may be assumed,
+/// and a universal fact in context -- lemma or not -- is
+/// instantiated at the terms the context gives
+/// memberships for. Everything else -- `OMITTED`, a
 /// `BY` naming
 /// another backend or an unknown fact, a step form outside
 /// the fragment -- is reported as an unproven obligation
 /// with a reason, never as proved. This is deliberately far
-/// from TLAPM: no Isabelle/Zenon/PTL backends, no library
-/// lemmas, no liveness proof script language, and no proof
+/// from TLAPM: no Isabelle/Zenon/PTL backends, no liveness
+/// proof script language, and no proof
 /// checking of the step structure beyond the obligations
 /// each step generates.
 
@@ -161,6 +167,8 @@ public func proveTheoremsTLA(
         let (module, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
         var engine = TheoremEngine(model: model, smt: smt)
+        engine.extendedModules = libraryModulesInScope(
+            extends: module.extends)
         engine.variantOverride = try variant.map {
             text throws(TLAError) in
             try resolveAPIVariant(text, model: model, tla: true)
@@ -1127,6 +1135,15 @@ private struct TheoremEngine {
     /// arguments override source tags.
     var variantOverride: (name: String, expression: Expr)?
     var viaOverride: [ViaPredicate]?
+    /// The standard modules in scope for library lemmas:
+    /// the module's `EXTENDS` list (as lowering augmented
+    /// it with what sibling modules bring) plus the
+    /// standard hierarchy. See LibraryLemmas.swift.
+    var extendedModules: Set<String> = []
+    /// Library lemma statements already discharged in
+    /// this module, by lemma name: a citation discharges
+    /// the statement from no context once, then reuses it.
+    var dischargedLemmas: [String: Expr] = [:]
 
     mutating func prove(_ theorem: TLATheorem) -> TheoremProofResult {
         let name = theorem.name
@@ -2246,6 +2263,64 @@ private struct TheoremEngine {
             + "unproven, not refuted"
     }
 
+    /// Resolves a `BY`/`USE`/`HIDE` name citation against
+    /// the library lemmas (LibraryLemmas.swift), after the
+    /// caller has given a proved theorem and a definition
+    /// of the same name their precedence. Nil when the
+    /// citation names no library lemma at all. A lemma
+    /// whose module is not `EXTENDS`-ed fails naming the
+    /// module to add. An in-scope lemma's statement is
+    /// discharged from no context -- the citation is not
+    /// trusted -- and only then returned as a fact; a
+    /// statement the engine cannot discharge fails with
+    /// the lemma named, never assumed. Discharged
+    /// statements are cached for the module.
+    mutating func libraryLemmaFact(
+        _ citation: String,
+        keyword: String,
+        name: String,
+        line: Int
+    ) -> (fact: Expr?, failure: String?)? {
+        guard let resolved = resolveLibraryLemma(
+            citation, extendedModules: extendedModules)
+        else { return nil }
+        let lemma = resolved.lemma
+        guard resolved.inScope else {
+            return (nil, "\(keyword) \(citation): library "
+                + "lemma of \(lemma.module), which is not "
+                + "EXTENDS-ed; add EXTENDS \(lemma.module) "
+                + "to cite it")
+        }
+        if let cached = dischargedLemmas[lemma.name] {
+            return (cached, nil)
+        }
+        let statement: Expr
+        do {
+            statement = try parseHintExpression(
+                lemma.statement, tla: true,
+                what: "library lemma")
+        } catch {
+            return (nil, "\(keyword) \(citation): library "
+                + "lemma statement did not parse (\(error)); "
+                + "it is not assumed")
+        }
+        let obligation = dischargeGoal(
+            statement, facts: [], context: ProofContext(),
+            name: name, line: line, smt: smt)
+        switch obligation.status {
+        case .proved:
+            dischargedLemmas[lemma.name] = statement
+            return (statement, nil)
+        case .unproven(let reason):
+            return (nil, "\(keyword) \(citation): library "
+                + "lemma was not discharged (\(reason)); "
+                + "it is not assumed")
+        case .refuted, .refutedState:
+            return (nil, "\(keyword) \(citation): library "
+                + "lemma was refuted; it is not assumed")
+        }
+    }
+
     /// Applies one USE or HIDE step to the context,
     /// atomically: if any named fact or definition
     /// cannot be brought in or taken out, the context is
@@ -2340,6 +2415,15 @@ private struct TheoremEngine {
                         // as a fact is written parenthesised.
                         tentative.hiddenDefinitions
                             .remove(factName)
+                    } else if let lemma = libraryLemmaFact(
+                        factName, keyword: "USE", name: name,
+                        line: step.line) {
+                        if let failure = lemma.failure {
+                            return unproven(failure)
+                        }
+                        if let fact = lemma.fact {
+                            additions.append(fact)
+                        }
                     } else if TLAParser.proofBackendNames
                         .contains(
                             String(
@@ -2353,7 +2437,8 @@ private struct TheoremEngine {
                         return unproven(
                             "USE \(factName): unknown fact "
                                 + "(not a proved step, "
-                                + "theorem, or definition)")
+                                + "theorem, definition, or "
+                                + "library lemma)")
                     }
                 case .expression(let expression, let text):
                     let definitions =
@@ -2419,6 +2504,30 @@ private struct TheoremEngine {
                         factName, context: context) {
                         tentative.hiddenDefinitions
                             .insert(factName)
+                    } else if let lemma = libraryLemmaFact(
+                        factName, keyword: "HIDE", name: name,
+                        line: step.line) {
+                        if let failure = lemma.failure {
+                            return unproven(failure)
+                        }
+                        guard let fact = lemma.fact,
+                              context.facts.contains(where: {
+                                  factsMatch(
+                                      $0, fact, context: context)
+                              }) || context.hiddenFacts
+                                .contains(where: {
+                                    factsMatch(
+                                        $0, fact,
+                                        context: context)
+                                })
+                        else {
+                            return unproven(
+                                "HIDE \(factName): no such "
+                                    + "fact in context (the "
+                                    + "library lemma was not "
+                                    + "USEd)")
+                        }
+                        removals.append(fact)
                     } else if TLAParser.proofBackendNames
                         .contains(
                             String(
@@ -2431,8 +2540,9 @@ private struct TheoremEngine {
                     } else {
                         return unproven(
                             "HIDE \(factName): unknown fact "
-                                + "(not a step, theorem, or "
-                                + "definition)")
+                                + "(not a step, theorem, "
+                                + "definition, or library "
+                                + "lemma)")
                     }
                 case .expression(let expression, let text):
                     let known = context.facts.contains {
@@ -2574,6 +2684,21 @@ private struct TheoremEngine {
                         // definition used as a fact is
                         // written parenthesised.
                         continue
+                    } else if let lemma = libraryLemmaFact(
+                        factName, keyword: "BY", name: name,
+                        line: line) {
+                        if let failure = lemma.failure {
+                            return unproven(failure)
+                        }
+                        if let fact = lemma.fact {
+                            facts.append(fact)
+                            effectiveContext.hiddenFacts
+                                .removeAll {
+                                    factsMatch(
+                                        $0, fact,
+                                        context: context)
+                                }
+                        }
                     } else if factName == "SMTT"
                         || factName.hasPrefix("SMTT(")
                         || factName == "SMT"
@@ -2600,7 +2725,8 @@ private struct TheoremEngine {
                         return unproven(
                             "BY \(factName): unknown fact "
                                 + "(not a proved step, "
-                                + "theorem, or definition)")
+                                + "theorem, definition, or "
+                                + "library lemma)")
                     }
                 case .expression(let expression, let text):
                     let definitions =
@@ -2719,6 +2845,192 @@ private struct TheoremEngine {
             replace: { definitions[$0] }) ?? expression
     }
 
+    /// Alpha-renames plain binders that collide with a
+    /// taken name (or repeat an earlier binder) to fresh
+    /// names, substituting through later binder domains
+    /// and the body. Nil for tuple binders, which keep
+    /// the caller's no-introduction path when they
+    /// shadow. Renaming is what lets a universal goal
+    /// introduce its binders without the outer name's
+    /// facts leaking in.
+    func alphaRenamingBinders(
+        _ binders: [TLABinder], body: Expr,
+        taken: Set<String>
+    ) -> ([TLABinder], Expr)? {
+        guard binders.allSatisfy({ $0.tupleNames == nil })
+        else { return nil }
+        var used = taken
+            .union(freeIdentifiers(body))
+            .union(binders.flatMap {
+                freeIdentifiers($0.domain)
+            })
+        var mapping: [String: Expr] = [:]
+        var renamed: [TLABinder] = []
+        for binder in binders {
+            guard let domain = substituting(
+                binder.domain,
+                replacementFreeNames: Set(
+                    mapping.values.flatMap {
+                        freeIdentifiers($0)
+                    }),
+                replace: { mapping[$0] })
+            else { return nil }
+            if taken.contains(binder.name)
+                || renamed.contains(where: {
+                    $0.name == binder.name
+                }) {
+                var fresh = binder.name + "__bound"
+                while used.contains(fresh) {
+                    fresh += "_"
+                }
+                used.insert(fresh)
+                mapping[binder.name] = Expr(
+                    .identifier(fresh), line: binder.domain.line)
+                renamed.append(TLABinder(
+                    name: fresh, domain: domain))
+            } else {
+                used.insert(binder.name)
+                renamed.append(TLABinder(
+                    name: binder.name, domain: domain))
+            }
+        }
+        guard let renamedBody = substituting(
+            body,
+            replacementFreeNames: Set(
+                mapping.values.flatMap {
+                    freeIdentifiers($0)
+                }),
+            replace: { mapping[$0] })
+        else { return nil }
+        return (renamed, renamedBody)
+    }
+
+    /// Instances of the universal facts in context, for
+    /// one goal. A bounded binder instantiates only at a
+    /// term the facts give a membership in the binder's
+    /// domain for (`s \in Seq(Int)` for
+    /// `\A s \in Seq(Int) : ...`), so the instance body
+    /// follows from the fact and that membership alone.
+    /// An unbounded binder (`\A S : ...`) instantiates at
+    /// every name the goal and facts read, definitions
+    /// and operators excluded: any value may stand for
+    /// the binder. Nested universals peel one layer per
+    /// pass (`UnionFinite`'s `\A S : \A T : ...` reaches
+    /// a pair), to a bounded total. Tuple binders do not
+    /// instantiate here. Instances already in context are
+    /// not repeated, so the recursive discharge calls
+    /// (a conjunction goal's halves) do not grow the
+    /// fact list.
+    func universalInstances(
+        facts: [Expr], goal: Expr, context: ProofContext
+    ) -> [Expr] {
+        let instanceCap = 128
+        var instances: [Expr] = []
+        var known = facts
+        var grew = true
+        while grew, instances.count < instanceCap {
+            grew = false
+            // Memberships the context states, by domain.
+            var memberships: [(term: Expr, domain: Expr)] = []
+            for fact in known {
+                for part in conjunctionParts(fact) {
+                    if case .binary(
+                        .membership, let term, let domain)
+                        = part.kind {
+                        memberships.append((term, domain))
+                    }
+                }
+            }
+            var candidateNames = Set(
+                freeIdentifiers(goal))
+            for fact in known {
+                candidateNames.formUnion(
+                    freeIdentifiers(fact))
+            }
+            candidateNames.subtract(
+                model.operatorsByName.keys)
+            candidateNames.subtract(context.definitions.keys)
+            for fact in known {
+                guard case .quantified(
+                    let isUniversal, let binders, let body)
+                    = fact.kind, isUniversal,
+                    binders.allSatisfy({ $0.tupleNames == nil }),
+                    Set(binders.map(\.name)).count
+                        == binders.count
+                else { continue }
+                var perBinder: [[Expr]] = []
+                for binder in binders {
+                    if case .identifier("Any")
+                        = binder.domain.kind {
+                        perBinder.append(
+                            candidateNames
+                                .subtracting([binder.name])
+                                .sorted()
+                                .map {
+                                    Expr(
+                                        .identifier($0),
+                                        line: goal.line)
+                                })
+                    } else {
+                        var terms: [Expr] = []
+                        for membership in memberships
+                        where exprsEqual(
+                            normalized(
+                                membership.domain,
+                                context: context),
+                            normalized(
+                                binder.domain,
+                                context: context))
+                            && !terms.contains(where: {
+                                exprsEqual($0, membership.term)
+                            }) {
+                            terms.append(membership.term)
+                        }
+                        perBinder.append(terms)
+                    }
+                }
+                guard perBinder.allSatisfy({ !$0.isEmpty })
+                else { continue }
+                var combinations: [[Expr]] = [[]]
+                for terms in perBinder {
+                    combinations = combinations.flatMap {
+                        existing in
+                        terms.map { existing + [$0] }
+                    }
+                    if combinations.count > 64 {
+                        combinations = Array(
+                            combinations.prefix(64))
+                        break
+                    }
+                }
+                for combination in combinations {
+                    guard instances.count < instanceCap
+                    else { break }
+                    var mapping: [String: Expr] = [:]
+                    for (binder, term) in zip(
+                        binders, combination) {
+                        mapping[binder.name] = term
+                    }
+                    guard let instance = substituting(
+                        body,
+                        replacementFreeNames: Set(
+                            combination.flatMap {
+                                freeIdentifiers($0)
+                            }),
+                        replace: { mapping[$0] }),
+                        !known.contains(where: {
+                            exprsEqual($0, instance)
+                        })
+                    else { continue }
+                    instances.append(instance)
+                    known.append(instance)
+                    grew = true
+                }
+            }
+        }
+        return instances
+    }
+
     /// Classifies and discharges a leaf goal: invariant
     /// induction for `Spec => []Inv` and step-preservation
     /// shapes, linear implication otherwise.
@@ -2737,6 +3049,14 @@ private struct TheoremEngine {
         // Definitions hidden by HIDE DEF stay folded in
         // every expansion below.
         let operators = usableOperators(context)
+        // Universal facts in context -- a cited library
+        // lemma, a proved universal theorem, a discharged
+        // universal BY expression -- are instantiated at
+        // the terms the context gives memberships for, so
+        // they reach the concrete goal instead of sitting
+        // outside the fragment as a quantified leaf.
+        let facts = facts + universalInstances(
+            facts: facts, goal: goal, context: context)
         if case .literal(.bool(true)) = goal.kind {
             return obligation(.proved)
         }
@@ -3127,12 +3447,15 @@ private struct TheoremEngine {
         // `NEW CONSTANT n \in S` desugars to -- is
         // discharged by introducing its binders: fresh
         // names with their domain memberships, scoped
-        // to this obligation. A binder that shadows a
-        // model name, an introduced name, or a name the
-        // context facts read is not introduced: facts
-        // about the outer name must not leak into the
-        // universal, so that goal stays with the linear
-        // fragment (unproven there) rather than proved
+        // to this obligation. A plain binder that
+        // shadows a model name, an introduced name, or a
+        // name the context facts read is alpha-renamed
+        // first, so facts about the outer name cannot
+        // leak into the universal (a library lemma over
+        // `x \in Int` discharges in a module whose state
+        // variable is also `x`). A tuple binder that
+        // shadows is not introduced: that goal stays
+        // with the linear fragment rather than proved
         // from a contradictory context.
         if case .quantified(
             let isUniversal, let binders, let body)
@@ -3144,6 +3467,23 @@ private struct TheoremEngine {
                 .union(context.extraNames)
                 .union(context.definitions.keys)
                 .union(facts.flatMap { freeIdentifiers($0) })
+            let renamed = alphaRenamingBinders(
+                binders, body: body, taken: taken)
+            if let renamed {
+                let (binders, body) = renamed
+                var innerContext = context
+                innerContext.extraNames.formUnion(
+                    binders.flatMap(\.boundNames))
+                let memberships = binders.map { binder in
+                    binderMembershipFact(
+                        binder, domain: binder.domain,
+                        line: goal.line)
+                }
+                return dischargeGoal(
+                    body, facts: facts + memberships,
+                    context: innerContext, name: name,
+                    line: line, smt: smt)
+            }
             if Set(binderNames).count == binderNames.count,
                binderNames.allSatisfy({ !taken.contains($0) }) {
                 var innerContext = context

@@ -5376,7 +5376,33 @@ extension Prover {
                     return nil
                 }
             }
-            guard variableIndexByName[name] != nil else { return nil }
+            if variableIndexByName[name] == nil {
+                // A proof-introduced name (`NEW CONSTANT s`,
+                // a TAKE/PICK binder, a universal goal's
+                // binder): its length/cardinality is a
+                // nonnegative integer when it evaluates, the
+                // same reading an untyped state variable
+                // gets below. This is what lets a library
+                // lemma over `s \in Seq(Int)` or an
+                // unbounded set binder discharge: the
+                // binder is not a state variable, but
+                // `Len(s)` / `Cardinality(S)` still read
+                // linearly. The witness reconstruction
+                // leaves such a key unassigned (it is no
+                // state variable), so a refutation resting
+                // on it still has to verify exactly.
+                guard extraIntegerNames.contains(name)
+                else { return nil }
+                let key = proofKey(
+                    stateName: name, after: after, kind: .length)
+                return (
+                    LinearForm(coefficients: [key: 1]),
+                    [key: ProofVariable(
+                        stateName: name, dictionaryKey: nil,
+                        after: after, kind: .length)],
+                    [[LinearConstraint(
+                        coefficients: [key: -1], rhs: 0)]])
+            }
             let kind: ProofVariable.Kind
             var upperBound: Int?
             switch model.variableTypes[name] {
@@ -6519,6 +6545,99 @@ extension Prover {
         ], [found.key: found.variable])]
     }
 
+    /// `IsFiniteSet(S)` as an abstract 0/1 proposition
+    /// keyed structurally by its argument (line-insensitive
+    /// for the shapes a proof writes: a name, a union, a
+    /// set literal, a range), so the same set read in an
+    /// assumption and in the negated goal shares one key.
+    /// A union is finite exactly when both sides are, so
+    /// the positive reading decomposes to both sides and
+    /// the negated reading splits; a set literal and an
+    /// integer range are finite outright. Anything else
+    /// pins its key and says nothing more -- in
+    /// particular a finite intersection or difference
+    /// does not make its left side finite, so those do
+    /// not decompose. This is what the FiniteSets library
+    /// lemmas (`UnionFinite`, `SingletonFinite`, ...)
+    /// discharge through.
+    func finiteSetConstraints(
+        _ argument: Expr, holds: Bool
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        switch argument.kind {
+        case .label(_, let body):
+            return finiteSetConstraints(body, holds: holds)
+        case .binary(.union, let left, let right):
+            if holds {
+                let leftAlternatives = finiteSetConstraints(
+                    left, holds: true)
+                let rightAlternatives = finiteSetConstraints(
+                    right, holds: true)
+                return leftAlternatives.flatMap { leftOption in
+                    rightAlternatives.map { rightOption in
+                        (
+                            leftOption.constraints
+                                + rightOption.constraints,
+                            leftOption.variables.merging(
+                                rightOption.variables) {
+                                    first, _ in first
+                                })
+                    }
+                }
+            }
+            return finiteSetConstraints(left, holds: false)
+                + finiteSetConstraints(right, holds: false)
+        case .setLiteral, .binary(.range, _, _):
+            // Finite outright: the positive reading is no
+            // constraint, the negated branch infeasible.
+            return holds
+                ? [([], [:])]
+                : [([LinearConstraint(
+                    coefficients: [:], rhs: -1)], [:])]
+        default:
+            let key = "isFiniteSet\u{3}"
+                + finiteSetKey(argument)
+            let value = holds ? 1 : 0
+            let variable = ProofVariable(
+                stateName: "", dictionaryKey: nil,
+                after: false, kind: .abstract)
+            return [([
+                LinearConstraint(
+                    coefficients: [key: 1], rhs: value),
+                LinearConstraint(
+                    coefficients: [key: -1], rhs: -value),
+            ], [key: variable])]
+        }
+    }
+
+    /// A line-insensitive structural key for the set
+    /// expressions `IsFiniteSet` is read over in a proof.
+    /// Shapes outside the list fall back to the kind's
+    /// description, which only loses key sharing between
+    /// readings at different lines, never soundness.
+    func finiteSetKey(_ expression: Expr) -> String {
+        switch expression.kind {
+        case .identifier(let name):
+            return name
+        case .prime(let inner):
+            return finiteSetKey(inner) + "'"
+        case .label(_, let body):
+            return finiteSetKey(body)
+        case .binary(let op, let left, let right):
+            return "(\(finiteSetKey(left)) \(op) "
+                + "\(finiteSetKey(right)))"
+        case .setLiteral(let elements):
+            return "{"
+                + elements.map(finiteSetKey)
+                    .joined(separator: ",")
+                + "}"
+        case .literal(let value):
+            return "\(value)"
+        default:
+            return "\(expression.kind)"
+        }
+    }
+
     /// `a == b`, `a != false`, `!a == b` and kin as linear
     /// constraints over the 0/1 keys. Nil when neither side
     /// is a Bool form.
@@ -6608,6 +6727,10 @@ extension Prover {
         case .quantified(let isUniversal, let binders, let body):
             return quantifiedConstraints(
                 isUniversal: isUniversal, binders: binders, body: body)
+        case .functionCall("IsFiniteSet", let arguments)
+            where arguments.count == 1:
+            return finiteSetConstraints(
+                arguments[0].value, holds: true)
         case .binary(let op, let left, let right):
             switch op {
             case .less, .lessOrEqual, .greater, .greaterOrEqual,
@@ -6966,6 +7089,10 @@ extension Prover {
                 op: flipped, left: left, right: right)
         case .label(_, let body):
             return extractNegated(body)
+        case .functionCall("IsFiniteSet", let arguments)
+            where arguments.count == 1:
+            return finiteSetConstraints(
+                arguments[0].value, holds: false)
         case .allSatisfy(let base, let predicate):
             return allSatisfyConstraints(
                 base: base, predicate: predicate,

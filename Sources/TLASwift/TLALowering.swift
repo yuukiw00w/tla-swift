@@ -332,7 +332,12 @@ func lowerTLAModule(
     let module = try parser.parseModule()
     var lowering = TLALowering(
         module: module, config: config, moduleSources: modules)
-    return (module, try lowering.lower())
+    let model = try lowering.lower()
+    // The lowered module, not the parsed one: merging
+    // EXTENDS/INSTANCE has augmented its `extends` with
+    // the standard modules sibling modules bring in,
+    // which is what library-lemma scoping reads.
+    return (lowering.module, model)
 }
 
 struct TLALowering {
