@@ -773,13 +773,108 @@ struct Parser {
                     )
                 }
             } else {
-                statements.append(try parseStatement())
+                statements.append(contentsOf: try parseStatement())
             }
         }
         return statements
     }
 
-    private mutating func parseStatement() throws(TLAError) -> Stmt {
+    /// One clause of an `if` / `guard` condition list: a Bool
+    /// expression, or an optional binding a later clause may
+    /// read. Clauses apply left to right, as in Swift.
+    private enum ConditionClause {
+        case expression(Expr)
+        case binding(name: String, value: Expr, line: Int)
+    }
+
+    /// The condition list after `if` / `guard`, up to the `{`
+    /// or `else` that follows it: `open, let value = pending,
+    /// value > 0`. A binding's value stops at the comma, as an
+    /// expression does; commas inside a call or literal are
+    /// the expression parser's.
+    private mutating func parseConditionClauses(
+        keyword: String
+    ) throws(TLAError) -> [ConditionClause] {
+        var clauses: [ConditionClause] = []
+        while true {
+            let line = current.line
+            if isKeyword("let") {
+                index += 1
+                let (name, _) = try expectIdentifier(
+                    what: "a binding name after '\(keyword) let'")
+                guard isSymbol("=") else {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'\(keyword) let \(name)' shorthand is "
+                            + "not supported; write "
+                            + "'\(keyword) let value = \(name)'"
+                            + (keyword == "guard" ? " else { return }" : "")
+                    )
+                }
+                index += 1
+                let value = try parseExpression()
+                clauses.append(.binding(name: name, value: value, line: line))
+            } else if isKeyword("var") {
+                throw TLAError.parse(
+                    line: line,
+                    message: "'\(keyword) var' is not supported; use "
+                        + "'\(keyword) let'"
+                        + (keyword == "if"
+                            ? " and a local 'var' inside the block" : "")
+                )
+            } else {
+                clauses.append(.expression(try parseExpression()))
+            }
+            guard isSymbol(",") else { break }
+            index += 1
+        }
+        return clauses
+    }
+
+    /// A statement as a list: a mixed `guard` is several
+    /// sequential guards, everything else is one statement.
+    private mutating func parseStatement() throws(TLAError) -> [Stmt] {
+        if isKeyword("guard") {
+            return try parseGuard()
+        }
+        return [try parseSingleStatement()]
+    }
+
+    /// `guard open, let value = pending, value > 0 else
+    /// { return }`, as the sequential guards it means: each
+    /// clause guards the rest of the block, in order, so a
+    /// later clause reads an earlier binding and is only
+    /// evaluated where the earlier clauses held.
+    private mutating func parseGuard() throws(TLAError) -> [Stmt] {
+        let line = current.line
+        index += 1 // guard
+        let clauses = try parseConditionClauses(keyword: "guard")
+        guard isKeyword("else") else {
+            throw TLAError.parse(
+                line: current.line,
+                message: "expected 'else' after 'guard' condition, "
+                    + "found \(current.description)"
+            )
+        }
+        index += 1
+        try expectSymbol("{")
+        let elseBody = try parseStatements()
+        try expectSymbol("}")
+        return clauses.map { clause in
+            switch clause {
+            case .expression(let condition):
+                return Stmt(
+                    .guardElse(conditions: [condition], elseBody: elseBody),
+                    line: line)
+            case .binding(let name, let value, _):
+                return Stmt(
+                    .guardLet(name: name, value: value, elseBody: elseBody),
+                    line: line)
+            }
+        }
+    }
+
+    private mutating func parseSingleStatement() throws(TLAError) -> Stmt {
         let line = current.line
         if isKeyword("let") || isKeyword("var") {
             let isMutable = isKeyword("var")
@@ -840,34 +935,7 @@ struct Parser {
         }
         if isKeyword("if") {
             index += 1
-            if isKeyword("let") {
-                index += 1
-                let (name, _) = try expectIdentifier(what: "a binding name after 'if let'")
-                guard isSymbol("=") else {
-                    throw TLAError.parse(
-                        line: current.line,
-                        message: "'if let \(name)' shorthand is not supported; "
-                            + "write 'if let value = \(name)'"
-                    )
-                }
-                index += 1
-                let value = try parseExpression()
-                try expectSymbol("{")
-                let thenBody = try parseStatements()
-                try expectSymbol("}")
-                var elseBody: [Stmt] = []
-                if isKeyword("else") {
-                    index += 1
-                    try expectSymbol("{")
-                    elseBody = try parseStatements()
-                    try expectSymbol("}")
-                }
-                return Stmt(
-                    .ifLet(name: name, value: value, thenBody: thenBody, elseBody: elseBody),
-                    line: line
-                )
-            }
-            let condition = try parseExpression()
+            let clauses = try parseConditionClauses(keyword: "if")
             try expectSymbol("{")
             let thenBody = try parseStatements()
             try expectSymbol("}")
@@ -875,63 +943,35 @@ struct Parser {
             if isKeyword("else") {
                 index += 1
                 if isKeyword("if") {
-                    elseBody = [try parseStatement()]
+                    elseBody = try parseStatement()
                 } else {
                     try expectSymbol("{")
                     elseBody = try parseStatements()
                     try expectSymbol("}")
                 }
             }
-            return Stmt(.ifElse(condition: condition, thenBody: thenBody, elseBody: elseBody), line: line)
-        }
-        if isKeyword("guard") {
-            index += 1
-            if isKeyword("let") {
-                index += 1
-                let (name, _) = try expectIdentifier(what: "a binding name after 'guard let'")
-                guard isSymbol("=") else {
-                    throw TLAError.parse(
-                        line: current.line,
-                        message: "'guard let \(name)' shorthand is not supported; "
-                            + "write 'guard let value = \(name) else { return }'"
-                    )
+            // Several conditions are the nested `if` they mean:
+            // each clause is only evaluated where the earlier
+            // ones held (so it may read an earlier binding),
+            // and the else body rides each failing path.
+            var body = thenBody
+            for clause in clauses.reversed() {
+                switch clause {
+                case .expression(let condition):
+                    body = [Stmt(
+                        .ifElse(
+                            condition: condition, thenBody: body,
+                            elseBody: elseBody),
+                        line: line)]
+                case .binding(let name, let value, _):
+                    body = [Stmt(
+                        .ifLet(
+                            name: name, value: value, thenBody: body,
+                            elseBody: elseBody),
+                        line: line)]
                 }
-                index += 1
-                let value = try parseExpression()
-                guard isKeyword("else") else {
-                    throw TLAError.parse(
-                        line: current.line,
-                        message: "expected 'else' after 'guard let' binding, found \(current.description)"
-                    )
-                }
-                index += 1
-                try expectSymbol("{")
-                let elseBody = try parseStatements()
-                try expectSymbol("}")
-                return Stmt(.guardLet(name: name, value: value, elseBody: elseBody), line: line)
             }
-            if isKeyword("var") {
-                throw TLAError.parse(
-                    line: line,
-                    message: "'guard var' is not supported; use 'guard let'"
-                )
-            }
-            var conditions = [try parseExpression()]
-            while isSymbol(",") {
-                index += 1
-                conditions.append(try parseExpression())
-            }
-            guard isKeyword("else") else {
-                throw TLAError.parse(
-                    line: current.line,
-                    message: "expected 'else' after 'guard' condition, found \(current.description)"
-                )
-            }
-            index += 1
-            try expectSymbol("{")
-            let elseBody = try parseStatements()
-            try expectSymbol("}")
-            return Stmt(.guardElse(conditions: conditions, elseBody: elseBody), line: line)
+            return body[0]
         }
         if isKeyword("switch") {
             return try parseSwitch()

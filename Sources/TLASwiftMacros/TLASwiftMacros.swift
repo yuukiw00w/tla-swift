@@ -2374,6 +2374,12 @@ func translateGuard(
             return ["TLASwift.Guard(\(try translateExpr(expr, context: context)))"]
                 + (try apply(Array(conditions.dropFirst()), context: context))
         case .optionalBinding(let binding):
+            guard binding.bindingSpecifier.text == "let" else {
+                throw unsupported(
+                    binding,
+                    "a 'guard var' binding (use 'guard let' and a "
+                        + "local 'var')")
+            }
             guard let name = binding.pattern
                     .as(IdentifierPatternSyntax.self)?.identifier.text,
                   let value = binding.initializer?.value
@@ -2411,52 +2417,67 @@ func translateIf(
             elseLines = try translateIf(nested, context: context)
         }
     }
-    guard ifExpr.conditions.count == 1,
-          let condition = ifExpr.conditions.first
-    else {
-        throw unsupported(ifExpr, "an if with several conditions")
-    }
-    switch condition.condition {
-    case .expression(let expr):
-        var lines = [
-            "TLASwift.If(\(try translateExpr(expr, context: context))) {"
-        ]
-        lines += try translateStatements(thenStatements, context: context)
-            .map { "    \($0)" }
-        if elseLines.isEmpty {
-            lines.append("}")
-        } else {
+    // Several conditions are the nested `if` they mean, as in
+    // the source frontend: each clause is only evaluated
+    // where the earlier ones held (so it may read an earlier
+    // binding), and the else body rides each failing path.
+    func apply(
+        _ conditions: [ConditionElementSyntax], context: ExprContext
+    ) throws -> [String] {
+        guard let first = conditions.first else {
+            return try translateStatements(thenStatements, context: context)
+        }
+        let rest = Array(conditions.dropFirst())
+        switch first.condition {
+        case .expression(let expr):
+            var lines = [
+                "TLASwift.If(\(try translateExpr(expr, context: context))) {"
+            ]
+            lines += try apply(rest, context: context)
+                .map { "    \($0)" }
+            if elseLines.isEmpty {
+                lines.append("}")
+            } else {
+                lines.append("} else: {")
+                lines += elseLines.map { "    \($0)" }
+                lines.append("}")
+            }
+            return lines
+        case .optionalBinding(let binding):
+            guard binding.bindingSpecifier.text == "let" else {
+                throw unsupported(
+                    binding,
+                    "an 'if var' binding (use 'if let' and a local "
+                        + "'var' inside the block)")
+            }
+            guard let name = binding.pattern
+                    .as(IdentifierPatternSyntax.self)?.identifier.text,
+                  let value = binding.initializer?.value
+            else {
+                throw unsupported(binding, "this if binding")
+            }
+            var inner = context
+            inner.locals.insert(name)
+            var lines = [
+                "TLASwift.IfLet(\"\(name)\", "
+                    + "\(try translateExpr(value, context: context))) "
+                    + "{ \(name) in"
+            ]
+            lines += try apply(rest, context: inner)
+                .map { "    \($0)" }
+            // The else is always spelled, even when empty: an
+            // `if let` without one stutters on the nil path,
+            // where the DSL's else-less `IfLet` is the guard
+            // form that disables the action.
             lines.append("} else: {")
             lines += elseLines.map { "    \($0)" }
             lines.append("}")
+            return lines
+        default:
+            throw unsupported(first, "this if condition")
         }
-        return lines
-    case .optionalBinding(let binding):
-        guard let name = binding.pattern
-                .as(IdentifierPatternSyntax.self)?.identifier.text,
-              let value = binding.initializer?.value
-        else {
-            throw unsupported(binding, "this if binding")
-        }
-        var inner = context
-        inner.locals.insert(name)
-        var lines = [
-            "TLASwift.IfLet(\"\(name)\", "
-                + "\(try translateExpr(value, context: context))) { \(name) in"
-        ]
-        lines += try translateStatements(thenStatements, context: inner)
-            .map { "    \($0)" }
-        if elseLines.isEmpty {
-            lines.append("}")
-        } else {
-            lines.append("} else: {")
-            lines += elseLines.map { "    \($0)" }
-            lines.append("}")
-        }
-        return lines
-    default:
-        throw unsupported(condition, "this if condition")
     }
+    return try apply(Array(ifExpr.conditions), context: context)
 }
 
 /// One action statement that is an expression: an assignment, a

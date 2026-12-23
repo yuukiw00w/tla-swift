@@ -1109,32 +1109,42 @@ public func If(
     )
 }
 
-/// `if let name = optional { ... }`. Without an `else`, a nil
-/// value disables the action on this path, as `guard let` does in
-/// the source frontend.
+/// `if let name = optional { ... }` with no `else`: a nil
+/// value disables the action on this path, as `guard let` does
+/// in the source frontend. The overload with an `else` is the
+/// conditional form; an explicitly empty `else: { }` there is
+/// the source frontend's `if let` without an else, where a nil
+/// value does nothing and the action stutters on this path.
+public func IfLet<T: ModelValue>(
+    _ name: String, _ optional: Term<T?>, line: Int = #line,
+    @ActionBuilder then thenBody: (Term<T>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<T>(expr: Expr(.identifier(name), line: line), refs: [])
+    let thenStatements = thenBody(bound)
+    let stmt = Stmt(
+        .guardLet(
+            name: name, value: optional.expr,
+            elseBody: [Stmt(.returnVoid, line: line)]
+        ),
+        line: line
+    )
+    return ActionStatement(
+        stmts: [stmt] + thenStatements.flatMap(\.stmts),
+        refs: mergedRefs([optional.refs] + thenStatements.map(\.refs))
+    )
+}
+
+/// `if let name = optional { ... } else { ... }`: each branch
+/// is a path, as in the source frontend.
 public func IfLet<T: ModelValue>(
     _ name: String, _ optional: Term<T?>, line: Int = #line,
     @ActionBuilder then thenBody: (Term<T>) -> [ActionStatement],
-    @ActionBuilder else elseBody: () -> [ActionStatement] = { [] }
+    @ActionBuilder else elseBody: () -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<T>(expr: Expr(.identifier(name), line: line), refs: [])
     let thenStatements = thenBody(bound)
     let elseStatements = elseBody()
-    let stmt: Stmt
-    if elseStatements.isEmpty {
-        stmt = Stmt(
-            .guardLet(
-                name: name, value: optional.expr,
-                elseBody: [Stmt(.returnVoid, line: line)]
-            ),
-            line: line
-        )
-        return ActionStatement(
-            stmts: [stmt] + thenStatements.flatMap(\.stmts),
-            refs: mergedRefs([optional.refs] + thenStatements.map(\.refs))
-        )
-    }
-    stmt = Stmt(
+    let stmt = Stmt(
         .ifLet(
             name: name, value: optional.expr,
             thenBody: thenStatements.flatMap(\.stmts),
