@@ -1523,6 +1523,42 @@ private struct TheoremEngine {
             line: line)
     }
 
+    /// The membership a binder introduction records: a
+    /// plain binder's `n \in S`, or a tuple binder's
+    /// `<<a, b>> \in S` over its component names. The
+    /// fragment decomposes the tuple form over a
+    /// product set or a set of tuples, so the
+    /// components' facts are usable at QED.
+    func binderMembershipFact(
+        _ binder: TLABinder, domain: Expr, line: Int
+    ) -> Expr {
+        guard let tupleNames = binder.tupleNames else {
+            return membershipFact(
+                binder.name, domain: domain, line: line)
+        }
+        return Expr(
+            .binary(
+                .membership,
+                Expr(
+                    .arrayLiteral(tupleNames.map {
+                        Expr(.identifier($0), line: line)
+                    }),
+                    line: line),
+                domain),
+            line: line)
+    }
+
+    /// Whether two binders have the same shape: both
+    /// plain, or both tuple binders of the same arity.
+    /// A TAKE/PICK binder must match the shape of the
+    /// goal/fact binder it introduces, component by
+    /// component (renaming is allowed).
+    func binderShapesMatch(
+        _ left: TLABinder, _ right: TLABinder
+    ) -> Bool {
+        left.tupleNames?.count == right.tupleNames?.count
+    }
+
     func conjunction(
         _ parts: [Expr], line: Int
     ) -> Expr {
@@ -1654,16 +1690,17 @@ private struct TheoremEngine {
                 "TAKE: more binders than the universal "
                     + "goal has; TAKE introduces nothing")
         }
-        if binders.contains(where: { $0.tupleNames != nil })
-            || goalBinders.prefix(binders.count)
-                .contains(where: { $0.tupleNames != nil }) {
-            return unproven(
-                "TAKE: tuple binders are outside the "
-                    + "prover fragment; TAKE introduces "
-                    + "nothing")
-        }
         for (binder, goalBinder) in zip(
             binders, goalBinders) {
+            guard binderShapesMatch(binder, goalBinder)
+            else {
+                return unproven(
+                    "TAKE \(binder.name): the binder "
+                        + "does not match the goal "
+                        + "binder's tuple shape (plain "
+                        + "versus tuple, or tuple arity); "
+                        + "TAKE introduces nothing")
+            }
             guard exprsEqual(
                 normalized(binder.domain, context: context),
                 normalized(
@@ -1675,7 +1712,7 @@ private struct TheoremEngine {
                         + "domain; TAKE introduces nothing")
             }
         }
-        let names = binders.map(\.name)
+        let names = binders.flatMap(\.boundNames)
         if let problem = introductionProblem(
             names, context: context, goal: goal) {
             return unproven(
@@ -1688,8 +1725,11 @@ private struct TheoremEngine {
         var mapping: [String: Expr] = [:]
         for (binder, goalBinder) in zip(
             binders, goalBinders) {
-            mapping[goalBinder.name] = Expr(
-                .identifier(binder.name), line: step.line)
+            for (name, goalName) in zip(
+                binder.boundNames, goalBinder.boundNames) {
+                mapping[goalName] = Expr(
+                    .identifier(name), line: step.line)
+            }
         }
         guard let newBody = substitutingNames(
             body, mapping: mapping)
@@ -1717,8 +1757,8 @@ private struct TheoremEngine {
         context.extraNames.formUnion(names)
         for (binder, goalBinder) in zip(
             binders, goalBinders) {
-            context.facts.append(membershipFact(
-                binder.name, domain: goalBinder.domain,
+            context.facts.append(binderMembershipFact(
+                binder, domain: goalBinder.domain,
                 line: step.line))
         }
         context.provedSteps.insert(step.reference)
@@ -1758,14 +1798,7 @@ private struct TheoremEngine {
             unproven("not a PICK step")
             return
         }
-        if binders.contains(where: { $0.tupleNames != nil }) {
-            unproven(
-                "PICK: tuple binders are outside the "
-                    + "prover fragment; PICK introduces "
-                    + "nothing")
-            return
-        }
-        let names = binders.map(\.name)
+        let names = binders.flatMap(\.boundNames)
         if let problem = introductionProblem(
             names, context: context, goal: goal) {
             unproven(
@@ -1781,25 +1814,28 @@ private struct TheoremEngine {
                 let isUniversal, let factBinders, let factBody)
                 = normalized(fact, context: context).kind,
                 !isUniversal,
-                factBinders.count == binders.count,
-                factBinders.allSatisfy({
-                    $0.tupleNames == nil
-                })
+                factBinders.count == binders.count
             else { return false }
             for (binder, factBinder) in zip(
                 binders, factBinders) {
-                guard exprsEqual(
-                    normalized(
-                        binder.domain, context: context),
-                    normalized(
-                        factBinder.domain, context: context))
+                guard binderShapesMatch(binder, factBinder),
+                      exprsEqual(
+                        normalized(
+                            binder.domain, context: context),
+                        normalized(
+                            factBinder.domain,
+                            context: context))
                 else { return false }
             }
             var mapping: [String: Expr] = [:]
             for (binder, factBinder) in zip(
                 binders, factBinders) {
-                mapping[factBinder.name] = Expr(
-                    .identifier(binder.name), line: step.line)
+                for (name, factName) in zip(
+                    binder.boundNames,
+                    factBinder.boundNames) {
+                    mapping[factName] = Expr(
+                        .identifier(name), line: step.line)
+                }
             }
             guard let renamed = substitutingNames(
                 factBody, mapping: mapping)
@@ -1840,8 +1876,8 @@ private struct TheoremEngine {
         }
         context.extraNames.formUnion(names)
         for binder in binders {
-            context.facts.append(membershipFact(
-                binder.name, domain: binder.domain,
+            context.facts.append(binderMembershipFact(
+                binder, domain: binder.domain,
                 line: step.line))
         }
         addFact(body, to: &context)
@@ -1891,13 +1927,6 @@ private struct TheoremEngine {
                     + "existential goal has binders; "
                     + "WITNESS supplies nothing")
         }
-        if goalBinders.prefix(witnesses.count)
-            .contains(where: { $0.tupleNames != nil }) {
-            return unproven(
-                "WITNESS: tuple binders are outside the "
-                    + "prover fragment; WITNESS supplies "
-                    + "nothing")
-        }
         var values: [Expr] = []
         for (witness, goalBinder) in zip(
             witnesses, goalBinders) {
@@ -1936,7 +1965,48 @@ private struct TheoremEngine {
             memberships.append(Expr(
                 .binary(.membership, value, domain),
                 line: step.line))
-            mapping[goalBinder.name] = value
+            if let tupleNames = goalBinder.tupleNames {
+                // A tuple binder's witness is read
+                // componentwise: a tuple literal's
+                // elements (whose arity must match),
+                // or `value[1]`, `value[2]`, ... for
+                // any other expression. The membership
+                // above is still the whole witness in
+                // the binder's domain.
+                let components: [Expr]
+                if case .arrayLiteral(let elements) =
+                    value.kind {
+                    guard elements.count
+                        == tupleNames.count
+                    else {
+                        return unproven(
+                            "WITNESS: the tuple witness "
+                                + "has \(elements.count) "
+                                + "components for a "
+                                + "\(tupleNames.count)"
+                                + "-component tuple "
+                                + "binder; WITNESS "
+                                + "supplies nothing")
+                    }
+                    components = elements
+                } else {
+                    components = tupleNames.indices.map {
+                        Expr(
+                            .tlaIndex(
+                                base: value,
+                                key: Expr(
+                                    .literal(.int($0 + 1)),
+                                    line: step.line)),
+                            line: step.line)
+                    }
+                }
+                for (name, component) in zip(
+                    tupleNames, components) {
+                    mapping[name] = component
+                }
+            } else {
+                mapping[goalBinder.name] = value
+            }
         }
         guard let newBody = substitutingNames(
             body, mapping: mapping)
@@ -3066,9 +3136,8 @@ private struct TheoremEngine {
         // from a contradictory context.
         if case .quantified(
             let isUniversal, let binders, let body)
-            = goal.kind, isUniversal,
-           binders.allSatisfy({ $0.tupleNames == nil }) {
-            let binderNames = binders.map(\.name)
+            = goal.kind, isUniversal {
+            let binderNames = binders.flatMap(\.boundNames)
             let taken = Set(model.variables.map(\.name))
                 .union(model.constants.map(\.name))
                 .union(model.operatorsByName.keys)
@@ -3080,13 +3149,8 @@ private struct TheoremEngine {
                 var innerContext = context
                 innerContext.extraNames.formUnion(binderNames)
                 let memberships = binders.map { binder in
-                    Expr(
-                        .binary(
-                            .membership,
-                            Expr(
-                                .identifier(binder.name),
-                                line: goal.line),
-                            binder.domain),
+                    binderMembershipFact(
+                        binder, domain: binder.domain,
                         line: goal.line)
                 }
                 return dischargeGoal(

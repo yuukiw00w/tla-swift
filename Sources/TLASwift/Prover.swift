@@ -6731,24 +6731,52 @@ extension Prover {
     /// range: universal instances conjoin, existential
     /// instances split. This is how dictionary-wide facts
     /// (`balances[a] >= 0` for every account) enter the
-    /// fragment.
+    /// fragment. A tuple binder enumerates a finite tuple
+    /// domain (a set of tuples, or a product of finite
+    /// factors) componentwise.
     func quantifiedConstraints(
         isUniversal: Bool, binders: [TLABinder], body: Expr
     ) -> [(constraints: [LinearConstraint],
            variables: [String: ProofVariable])] {
-        guard binders.count == 1, binders[0].tupleNames == nil,
-              let domain = finiteDomain(of: binders[0].domain),
-              domain.count <= 64
-        else { return [([], [:])] }
+        guard binders.count == 1 else { return [([], [:])] }
+        let binder = binders[0]
+        let instances: [[String: Expr]]
+        if let tupleNames = binder.tupleNames {
+            guard let tuples = tupleDomainInstances(
+                domain: binder.domain,
+                arity: tupleNames.count),
+                tuples.count <= 64
+            else { return [([], [:])] }
+            instances = tuples.map { components in
+                var mapping: [String: Expr] = [:]
+                for (name, component) in zip(
+                    tupleNames, components) {
+                    mapping[name] = component
+                }
+                return mapping
+            }
+        } else {
+            guard let domain = finiteDomain(
+                of: binder.domain),
+                domain.count <= 64
+            else { return [([], [:])] }
+            instances = domain.map { value in
+                [binder.name: Expr(
+                    .literal(value), line: body.line)]
+            }
+        }
         var perInstance: [[(
             constraints: [LinearConstraint],
             variables: [String: ProofVariable]
         )]] = []
-        for value in domain {
-            let literal = Expr(.literal(value), line: body.line)
+        for mapping in instances {
             guard let instance = substituting(
-                body, replacementFreeNames: [],
-                replace: { $0 == binders[0].name ? literal : nil })
+                body,
+                replacementFreeNames: Set(
+                    mapping.values.flatMap {
+                        freeIdentifiers($0)
+                    }),
+                replace: { mapping[$0] })
             else { return [([], [:])] }
             // The instance may itself be a conjunction or a
             // nested quantifier; go through DNF when it is a
@@ -7245,10 +7273,248 @@ extension Prover {
         }
     }
 
+    /// The factors of a product set `S \X T \X U`,
+    /// flattened left-nested as TLC reads it: a
+    /// parenthesised factor (the parser's label marker)
+    /// stays one factor, so `({1} \X {2}) \X {3}` has
+    /// two factors, the first a set of pairs. Nil when
+    /// the expression is not a product.
+    func productFactors(_ expression: Expr) -> [Expr]? {
+        guard case .binary(.product, let left, let right)
+            = expression.kind
+        else { return nil }
+        if let leftFactors = productFactors(left) {
+            return leftFactors + [right]
+        }
+        return [left, right]
+    }
+
+    /// The product of alternative lists (one per
+    /// conjunct), capped; nil past the cap, where the
+    /// caller drops the constraint instead of guessing.
+    func crossAlternatives(
+        _ lists: [[(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )]]
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        var combined: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [([], [:])]
+        for alternatives in lists {
+            combined = combined.flatMap { existing in
+                alternatives.map { option in
+                    (
+                        existing.constraints
+                            + option.constraints,
+                        existing.variables.merging(
+                            option.variables) {
+                                first, _ in first
+                            })
+                }
+            }
+            if combined.count > 256 { return nil }
+        }
+        return combined
+    }
+
+    /// Tuple membership, decomposed componentwise:
+    /// `<<a, b>> \in S \X T` is `a \in S /\ b \in T`
+    /// (its negation, one component out), and
+    /// `<<a, b>> \in {<<1, 2>>, <<3, 4>>}` splits over
+    /// the tuples. A non-literal witness (`pair \in
+    /// Nat \X Nat`, the membership a WITNESS step
+    /// records) decomposes positively through
+    /// `pair[1]`/`pair[2]`; its negation does not (the
+    /// value may not be a tuple at all), so that form
+    /// is left uninterpreted. Nil when the membership
+    /// is not a tuple shape this handles.
+    func tupleMembershipConstraints(
+        negated: Bool, left: Expr, right: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        let infeasible: [(
+            constraints: [LinearConstraint],
+            variables: [String: ProofVariable]
+        )] = [(
+            [LinearConstraint(coefficients: [:], rhs: -1)],
+            [:])]
+        var domain = right
+        while case .label(_, let body) = domain.kind {
+            domain = body
+        }
+        if let factors = productFactors(domain) {
+            let components: [Expr]
+            if case .arrayLiteral(let elements) = left.kind {
+                guard elements.count == factors.count else {
+                    // A tuple of the wrong arity is
+                    // never in the product.
+                    return negated ? [([], [:])] : infeasible
+                }
+                components = elements
+            } else {
+                guard !negated else { return nil }
+                switch left.kind {
+                case .identifier, .prime, .tlaIndex, .index:
+                    components = factors.indices.map {
+                        Expr(
+                            .tlaIndex(
+                                base: left,
+                                key: Expr(
+                                    .literal(.int($0 + 1)),
+                                    line: left.line)),
+                            line: left.line)
+                    }
+                default:
+                    return nil
+                }
+            }
+            if negated {
+                return components.indices.flatMap {
+                    membershipConstraints(
+                        negated: true,
+                        left: components[$0],
+                        right: factors[$0])
+                }
+            }
+            return crossAlternatives(
+                components.indices.map {
+                    membershipConstraints(
+                        negated: false,
+                        left: components[$0],
+                        right: factors[$0])
+                }) ?? [([], [:])]
+        }
+        guard case .arrayLiteral(let elements) = left.kind
+        else { return nil }
+        switch domain.kind {
+        case .setLiteral(let setElements):
+            var tuples: [[Expr]] = []
+            for element in setElements {
+                guard case .arrayLiteral(let components)
+                    = element.kind
+                else { return nil }
+                tuples.append(components)
+            }
+            if negated {
+                // Not equal to any tuple in the set:
+                // for each, some component differs (a
+                // tuple of another arity differs
+                // automatically).
+                let perTuple = tuples.map { tuple in
+                    tuple.count == elements.count
+                        ? elements.indices.flatMap {
+                            comparisonConstraints(
+                                op: .notEqual,
+                                left: elements[$0],
+                                right: tuple[$0])
+                        }
+                        : [(
+                            constraints: [LinearConstraint](),
+                            variables:
+                                [String: ProofVariable]())]
+                }
+                return crossAlternatives(perTuple)
+                    ?? [([], [:])]
+            }
+            var alternatives: [(
+                constraints: [LinearConstraint],
+                variables: [String: ProofVariable]
+            )] = []
+            for tuple in tuples
+            where tuple.count == elements.count {
+                guard let crossed = crossAlternatives(
+                    elements.indices.map {
+                        comparisonConstraints(
+                            op: .equal,
+                            left: elements[$0],
+                            right: tuple[$0])
+                    })
+                else { return [([], [:])] }
+                alternatives += crossed
+                if alternatives.count > 256 {
+                    return [([], [:])]
+                }
+            }
+            return alternatives.isEmpty
+                ? infeasible : alternatives
+        case .identifier(let name)
+            where ["Nat", "Int"].contains(name):
+            // A tuple is a function, not an integer.
+            return negated ? [([], [:])] : infeasible
+        case .binary(.range, _, _):
+            return negated ? [([], [:])] : infeasible
+        default:
+            return nil
+        }
+    }
+
+    /// The component tuples of a finite tuple-binder
+    /// domain: a set literal of tuples, a product of
+    /// finite factors, or a constant set of tuples.
+    /// Nil when the domain is not finite in that shape
+    /// (the quantified leaf then stays uninterpreted).
+    func tupleDomainInstances(
+        domain: Expr, arity: Int
+    ) -> [[Expr]]? {
+        var domain = domain
+        while case .label(_, let body) = domain.kind {
+            domain = body
+        }
+        switch domain.kind {
+        case .setLiteral(let elements):
+            var tuples: [[Expr]] = []
+            for element in elements {
+                guard case .arrayLiteral(let components)
+                    = element.kind,
+                    components.count == arity
+                else { return nil }
+                tuples.append(components)
+            }
+            return tuples
+        case .binary(.product, _, _):
+            guard let factors = productFactors(domain),
+                  factors.count == arity
+            else { return nil }
+            var tuples: [[Expr]] = [[]]
+            for factor in factors {
+                guard let values = finiteDomain(of: factor)
+                else { return nil }
+                tuples = tuples.flatMap { tuple in
+                    values.map {
+                        tuple + [Expr(
+                            .literal($0), line: domain.line)]
+                    }
+                }
+                if tuples.count > 64 { return nil }
+            }
+            return tuples
+        default:
+            guard let values = finiteDomain(of: domain)
+            else { return nil }
+            var tuples: [[Expr]] = []
+            for value in values {
+                guard case .array(let components) = value,
+                      components.count == arity
+                else { return nil }
+                tuples.append(components.map {
+                    Expr(.literal($0), line: domain.line)
+                })
+            }
+            return tuples
+        }
+    }
+
     func membershipConstraints(
         negated: Bool, left: Expr, right: Expr
     ) -> [(constraints: [LinearConstraint],
            variables: [String: ProofVariable])] {
+        if let tuple = tupleMembershipConstraints(
+            negated: negated, left: left, right: right) {
+            return tuple
+        }
         guard let form = linearForm(left) else { return [([], [:])] }
         func withSide(
             _ alternatives: [[LinearConstraint]]
