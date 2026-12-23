@@ -369,7 +369,20 @@ the obligation unproven with the fact named in the reason.
 A bare name keeps its old meaning (discharged step, earlier
 proved theorem, definition, or backend), so a definition
 used as a fact is written parenthesised, `BY (Inv)`.
-`USE facts [DEF defs]` and `HIDE facts [DEF defs]` steps
+ASSUME/PROVE also appears in the nested positions SANY
+allows -- as an assumption item inside another ASSUME
+list (labelled or not) and as a `SUFFICES ASSUME ...
+PROVE ...` step -- and as a `BY`/`USE`/`HIDE`
+expression fact here; it is not a general expression,
+so a definition body stays a parse error. A nested
+ASSUME/PROVE states the implication (and, for
+`NEW CONSTANT n \in S`, the universal quantification)
+it reads as, so its assumptions and introduced names
+never leak into the enclosing context; a SUFFICES
+ASSUME/PROVE must imply the goal as that statement,
+and its assumptions then scope to the remaining steps
+of the proof sequence. `USE facts [DEF defs]` and
+`HIDE facts [DEF defs]` steps
 (named, anonymous `<1>. USE ...`, or unnamed `<1> USE ...`)
 adjust the context for the rest of the proof sequence: USE
 adds facts under the same contract as BY (an expression
@@ -405,8 +418,9 @@ an unproven obligation naming it, never a silent drop.
 `Examples/prove-temporal.tla`,
 `Examples/prove-theorem-variant.tla`,
 `Examples/prove-theorem-via.tla`,
-`Examples/prove-by-fact.tla`, and
-`Examples/prove-use-hide.tla` are the shapes. The
+`Examples/prove-by-fact.tla`,
+`Examples/prove-use-hide.tla`, and
+`Examples/prove-nested-assume.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation

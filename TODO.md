@@ -2505,3 +2505,79 @@ then implement smallest-first:
       `prove-by-fact.tla` and `prove-use-hide.tla`
       examples (no Java in the VM; the slice-62 count
       of 42/42 predates them)
+
+## Sixty-seventh slice: nested ASSUME/PROVE
+
+- [x] ASSUME/PROVE in the nested positions SANY
+      allows: an assumption item inside another ASSUME
+      list (labelled `lbl :: ASSUME ... PROVE ...` or
+      not) and a `SUFFICES ASSUME ... PROVE ...` step
+      (unnamed step keywords `SUFFICES`/`CASE`/`HAVE`/
+      `PICK`/`TAKE`/`WITNESS`/`DEFINE`/`ASSUME` now
+      parse as steps too). Also accepted as a
+      BY/USE/HIDE expression fact under the
+      discharge-before-assume contract. Not a general
+      expression: a definition body stays a parse
+      error, as in SANY
+- [x] A nested ASSUME/PROVE desugars to the statement
+      it makes: consecutive plain assumptions conjoin
+      as one antecedent (the preservation shape keeps
+      `Inv /\ [Next]_vars => Inv'`), `NEW CONSTANT
+      n \in S` quantifies over its domain, so
+      assumptions and introduced names stay inside
+      and never leak into the enclosing context.
+      `NEW VARIABLE`/`STATE`/`ACTION`/`TEMPORAL` in
+      nested position and new-operator introductions
+      are parse errors naming the limitation; the kind
+      keyword may stand without NEW (`CONSTANT x \in S`)
+- [x] SUFFICES ASSUME/PROVE: the statement
+      `assumptions => goal` must imply the current
+      goal, then the PROVE part becomes the goal with
+      the assumptions and introduced names in context
+      for the remaining steps of the proof sequence
+      only (the step's own proof gets a context copy,
+      so context steps inside it cannot leak either).
+      QED `[]Inv` closes from the assumed Init and
+      [][Next]_vars plus discharged initial and
+      preservation steps; the ASSUME form of the
+      preservation step (`ASSUME Inv, [Next]_vars
+      PROVE Inv'`) discharges as the step half
+- [x] Obligation intro rules: a universal goal is
+      discharged by introducing fresh binders with
+      their domain memberships (a binder shadowing a
+      model/context name is not introduced), and an
+      implication goal outside the induction/temporal
+      shapes by introducing its antecedent conjuncts.
+      Temporal/primed/impure assumption conjuncts are
+      dropped in `proveImplication` (proving from the
+      rest is sound; a refutation under the rest is
+      downgraded to unproven), so state-predicate
+      steps under an assumed [][Next]_vars discharge
+- [x] Soundness fix found on the way:
+      `antecedentCoversSpec` accepted any spec-shaped
+      antecedent, so `(x = 0 - 5 /\ [][Next]_x) =>
+      []Inv` was proved by induction over the model's
+      initial states; likewise a different boxed
+      action counted as the preservation step. Both
+      now require the expanded Init conjuncts and the
+      model's own Next boxed over all variables
+- [x] Example `Examples/prove-nested-assume.tla`;
+      Slice67Tests (14 tests). Two Slice44 SMT tests
+      adjusted with reasons recorded: binder
+      introduction lets the linear fragment refute /
+      prove their quantified goals before the solver
+      is consulted, so the bogus-model and
+      script-shape cases now use obligations that
+      still reach SMT. README, website CLI page, and
+      docs/modeling.md updated; the TLAPM gap no
+      longer includes nested ASSUME/PROVE
+- [x] VM full suite 809 tests pass (795 + 14); site
+      builds (9 pages + llms.txt); corpus 900 batch
+      895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-nested-assume.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)

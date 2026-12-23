@@ -88,6 +88,10 @@ the context before it may be assumed for the goal, and `USE`/`HIDE`
 steps add facts and definitions to the context for the rest of a
 proof sequence or remove them (hiding only narrows the search: a
 narrowed obligation is unproven, never refuted, and a BY citation
-brings a hidden fact or definition back for that leaf). There is no
+brings a hidden fact or definition back for that leaf).
+ASSUME/PROVE may nest as an assumption item or a
+`SUFFICES` step (and as a BY/USE/HIDE fact here), with
+its assumptions scoped to that subproof; it is not a
+general expression. There is no
 Isabelle/Zenon/PTL backend and no library of lemmas: this is the
 minimal TLAPM analogue, not a TLAPM reimplementation.

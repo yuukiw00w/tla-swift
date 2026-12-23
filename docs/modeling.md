@@ -3046,3 +3046,140 @@ usable by default rather than hidden, and
 step-structure checking goes no further than the
 obligations each step generates. BY facts are no longer
 names only, and USE/HIDE adjust the context.
+
+## Sixty-seventh slice: nested ASSUME/PROVE
+
+The nested ASSUME/PROVE gap from the forty-third slice
+closes, scoped to the positions SANY actually allows.
+ASSUME/PROVE is not a general expression -- a
+definition body `A == ASSUME TRUE PROVE TRUE` is a
+parse error in SANY and stays one here -- but it may
+nest as an assumption item inside another ASSUME list
+(labelled `lbl :: ASSUME P PROVE Q` or not, the corpus
+shape `THEOREM ASSUME ASSUME TRUE PROVE FALSE PROVE
+FALSE`) and as a `SUFFICES ASSUME ... PROVE ...` step.
+This prover also accepts it as a BY/USE/HIDE
+expression fact, under the same
+discharge-before-assume contract as other expression
+facts: a false nested fact is refuted, named in the
+reason, and never assumed. Unnamed step keywords
+(`<1> SUFFICES ...`, `<*> ASSUME ...`, and kin) parse
+as steps now, as in SANY. The kind keyword of an
+introduction may stand without NEW (`ASSUME CONSTANT
+x \in S PROVE ...`).
+
+A nested ASSUME/PROVE desugars to the statement it
+makes: consecutive plain assumptions conjoin as one
+antecedent -- so a nested preservation shape keeps the
+`Inv /\ [Next]_vars => Inv'` form QED recognition
+reads -- and `NEW CONSTANT n \in S` (or bare `NEW`)
+quantifies over its domain, the unbounded `Any` when
+none is given. Introduced names are bound by the
+quantification and cannot leak into the enclosing
+context: an outer goal mentioning the same name reads
+the outer name, and the nested assumption alone does
+not prove anything about it. `NEW VARIABLE`/`STATE`/
+`ACTION`/`TEMPORAL` in nested position has no such
+reading and is a parse error naming the limitation,
+as is introducing a new operator; both stay available
+at statement and SUFFICES level, where the names enter
+the proof context directly.
+
+SUFFICES ASSUME/PROVE decomposes into the obligations
+its reading states: the statement `assumptions =>
+goal` must imply the current goal (discharged by the
+step's own proof, against a copy of the context so
+context steps inside it cannot leak assumptions into
+the remaining steps), and then the PROVE part becomes
+the goal with the assumptions and introduced names in
+context for the remaining steps of the proof sequence
+only. The canonical shape -- `SUFFICES ASSUME Init,
+[][Next]_vars PROVE []Inv` under `Spec => []Inv`,
+then initial and preservation steps, then QED --
+closes: the QED goal `[]Inv` is recognised from the
+assumed Init and [][Next]_vars beside discharged
+initial and preservation steps (the initial step's
+antecedent must itself be assumed, so the facts really
+chain), and the ASSUME form of the preservation step
+(`ASSUME Inv, [Next]_vars PROVE Inv'`, goal `Inv'`
+with Inv and the boxed Next among the facts)
+discharges as the step half of induction. A SUFFICES
+whose statement does not imply the goal stays
+unproven however the remaining steps go.
+
+Two intro rules support the desugaring. A universal
+goal -- the form a nested NEW becomes, and a plain
+`\A n \in Nat : P` theorem -- is discharged by
+introducing its binders as fresh names with their
+domain memberships, scoped to the obligation; a
+binder shadowing a model variable, constant,
+operator, introduced name, or a name the context
+facts read is not introduced, so facts about the
+outer name cannot leak into the universal and prove
+it from a contradictory context. An implication goal
+outside the induction and temporal shapes is
+discharged by introducing its antecedent conjuncts as
+facts for the consequent; a refuted consequent under
+them refutes the implication with the same witness.
+And `proveImplication` now drops temporal, primed,
+and impure assumption conjuncts instead of rejecting
+the obligation: proving the goal from the remaining
+state-predicate assumptions is sound (dropping only
+enlarges the system), while a counterexample under
+the remainder is downgraded from refuted to unproven,
+since the dropped conjunct may exclude it. That is
+what lets state-predicate steps discharge under an
+assumed `[][Next]_vars`. The goal itself must still
+be a state predicate there.
+
+A soundness hole found while writing the SUFFICES
+tests is fixed with it. `antecedentCoversSpec`
+accepted any spec-shaped antecedent -- any
+non-temporal conjunct as Init, any boxed action as
+Next -- so `(x = 0 - 5 /\ [][Next]_x) => []Inv` was
+proved by induction over the model's initial states,
+a false theorem proved; a different boxed action
+likewise counted as the preservation step. Both now
+require the antecedent to contain the model's own
+expanded Init conjuncts and its own Next boxed over
+all variables (a subscript covering only some
+variables lets the rest change freely on a stuttering
+step). A stronger initial predicate that still
+contains the Init conjuncts keeps proving; a
+differently-spelled one (`x \in {0}` for `Init == x =
+0`) stays unproven, honestly. Structural expression
+equality now covers every expression kind (EXCEPT,
+record literals, quantifiers, ...), which the
+expanded Init/Next comparison needs.
+
+`Examples/prove-nested-assume.tla` is the shape
+(SUFFICES ASSUME invariant proof, nested assumption
+item, BY nested fact, BY quantified fact), and
+Slice67Tests (14 tests) pins the contract: nested
+assumption with and without its antecedent, labelled
+nesting, NEW non-leakage, SUFFICES canonical and
+must-imply shapes, SUFFICES NEW, BY/USE nested facts
+(true and false), binder introduction and shadowing,
+definition-body parse error, nested NEW VARIABLE
+rejection, kind without NEW, the spec-shaped
+antecedent hole, and the example. Two Slice44 SMT
+tests were adjusted with reasons recorded in place:
+binder introduction lets the linear fragment refute
+or prove their quantified goals before the solver is
+consulted, so the bogus-model and script-shape cases
+now use obligations that still reach SMT; no
+assertion was weakened. Existing assertions otherwise
+unchanged.
+VM full suite 809 tests pass (795 + 14); corpus 900
+batch 895/900 (99.4%) unchanged; site builds.
+macOS verification stays pending (Mac permission not
+obtained), as does real TLC/SANY re-verification
+including the new example (no Java in the VM).
+
+The TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, no library lemmas,
+definitions usable by default rather than hidden, and
+step-structure checking goes no further than the
+obligations each step generates. BY facts are no
+longer names only, USE/HIDE adjust the context, and
+ASSUME/PROVE nests where SANY allows it.
