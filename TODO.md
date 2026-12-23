@@ -2693,3 +2693,63 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-tuple-binders.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Seventieth slice: library lemmas
+
+- [x] Registry of 22 named lemmas for Naturals
+      (`NatSubsetInt`, `NatNonnegative`, `NatAddClosed`),
+      Integers (`IntAddClosed`, `IntSubClosed`,
+      `IntNatOrNeg`, `IntSquareNonnegative`,
+      `IntLeTransitive`), Sequences (`LenInNat`,
+      `AppendLen`, `ConcatLen`, `TailLen`,
+      `EmptySeqLen`), and FiniteSets
+      (`CardinalityInNat`, `EmptySetFinite`,
+      `EmptyCardinality`, `SingletonCardinality`,
+      `SingletonFinite`, `UnionFinite`,
+      `UnionCardinalityLe`, `IntersectCardinalityLe`,
+      `DifferenceCardinalityLe`), citable bare or
+      qualified (`BY Sequences!LenInNat`) as BY/USE/HIDE
+      facts when the owning module is EXTENDS-ed
+      (directly, through a sibling module, or through
+      the standard hierarchy: Integers/Sequences/
+      FiniteSets bring Naturals). Citing one whose
+      module is not extended is unproven naming the
+      module to add; a proved theorem or a definition
+      of the same name wins over the library
+- [x] A citation is not trusted: the statement is
+      discharged from no context before it may be
+      assumed (cached per module), so the registry only
+      holds lemmas the fragment can prove -- every entry
+      pinned outright and by citation. Absent for that
+      reason: div/mod identity and remainder bounds,
+      natural multiplication closure, subset
+      cardinality, sequence membership closure
+- [x] Universal facts in context instantiate before a
+      leaf obligation: bounded binders at membership
+      terms, unbounded binders at names the goal/facts
+      read, nested universals peeling per pass, bounded;
+      tuple binders do not instantiate
+- [x] Fragment: a proof-introduced name's
+      length/cardinality reads linearly (nonnegative),
+      so Append/Tail/concat/union relations recurse
+      through binders; `IsFiniteSet` extracts as an
+      abstract proposition keyed by its argument (union
+      decomposes, set literal/range finite outright,
+      intersection/difference do not decompose); a
+      universal goal's shadowing plain binder is
+      alpha-renamed and introduced instead of staying
+      unproven
+- [x] Example `Examples/prove-library-lemmas.tla`;
+      Slice70Tests (7 tests). README (registry table),
+      website CLI page, and docs/modeling.md updated;
+      the TLAPM gap no longer includes library lemmas
+- [x] VM full suite 835 tests pass (828 + 7); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-library-lemmas.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)

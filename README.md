@@ -436,18 +436,45 @@ proof may instead stage through intermediate leads-to
 steps (`Spec => P ~> Stage`, `Spec => Stage ~> Q`)
 closed at QED by transitivity. A malformed annotation is
 an unproven obligation naming it, never a silent drop.
+The standard modules also carry library lemmas, citable
+as `BY` / `USE` / `HIDE` facts bare (`BY LenInNat`) or
+qualified (`BY Sequences!LenInNat`) when the owning
+module is `EXTENDS`-ed (Integers, Sequences, and
+FiniteSets each bring Naturals); citing one whose module
+is not extended is unproven naming the module to add,
+and a proved theorem or a definition of the same name
+in the module wins over the library. A citation is not
+trusted: the lemma's statement is discharged from no
+context before it may be assumed, so the registry only
+holds lemmas the fragment can actually prove (the
+div/mod identity, natural multiplication closure, and
+subset cardinality are absent for exactly that reason).
+A cited universal lemma is instantiated at the terms
+the context gives memberships for (an unbounded binder
+at the names the goal and facts read), as any universal
+fact in context now is. The registry
+(`libraryLemmas` in the library API):
+
+| Module | Lemmas |
+|---|---|
+| Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`) |
+| Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive` |
+| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen` |
+| FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe` |
+
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
 `Examples/prove-temporal.tla`,
 `Examples/prove-theorem-variant.tla`,
 `Examples/prove-theorem-via.tla`,
 `Examples/prove-by-fact.tla`,
-`Examples/prove-use-hide.tla`, and
-`Examples/prove-nested-assume.tla` are the shapes. The
+`Examples/prove-use-hide.tla`,
+`Examples/prove-nested-assume.tla`, and
+`Examples/prove-library-lemmas.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation
 statuses. TLAPM
-proper — Isabelle/Zenon/PTL backends, library lemmas, a
+proper — Isabelle/Zenon/PTL backends and a
 temporal proof script language — remains out of scope.
 
 ## Temporal properties

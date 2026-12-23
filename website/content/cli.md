@@ -105,6 +105,14 @@ in scope. Tuple binders (`<<a, b>> \in S`) in
 fresh; the tuple membership decomposes over a product
 set or a set of tuples); a structurally invalid step
 is unproven with
-the problem named and proves nothing. There is no
-Isabelle/Zenon/PTL backend and no library of lemmas: this is the
+the problem named and proves nothing. The standard
+modules carry library lemmas (`LenInNat`, `AppendLen`,
+`CardinalityInNat`, `UnionFinite`, `NatSubsetInt`, and
+kin; the full registry is in the README), citable as
+BY/USE/HIDE facts when the owning module is
+`EXTENDS`-ed: the statement is discharged from no
+context before it may be assumed, and a cited universal
+lemma is instantiated at the terms the context gives
+memberships for. There is no
+Isabelle/Zenon/PTL backend: this is the
 minimal TLAPM analogue, not a TLAPM reimplementation.

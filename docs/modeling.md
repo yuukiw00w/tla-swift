@@ -3337,3 +3337,108 @@ verdict-differences. macOS verification stays
 pending (Mac permission not obtained), as does real
 TLC/SANY re-verification including the new example
 (no Java in the VM).
+
+## Seventieth slice: library lemmas
+
+The standard modules carry a registry of named lemmas
+(`libraryLemmas`, `Sources/TLASwift/LibraryLemmas.swift`),
+citable as `BY` / `USE` / `HIDE` facts bare
+(`BY LenInNat`) or qualified (`BY Sequences!LenInNat`)
+when the owning module is `EXTENDS`-ed -- directly,
+through a sibling module (lowering now returns the
+module with its augmented `extends`), or through the
+standard hierarchy (Integers, Sequences, and FiniteSets
+each bring Naturals; Reals brings Integers). Citing a
+lemma whose module is not extended is unproven naming
+the module to add. A proved theorem or a definition of
+the same name in the module wins over the library, so a
+citation never silently changes meaning. `USE` adds the
+lemma for the rest of the proof sequence and `HIDE`
+removes it again (hiding one that was never used is
+unproven naming it), under the same contracts as any
+named fact.
+
+A citation is not trusted: the lemma's statement is
+discharged by the same obligation engine, from no
+context, before it may be assumed, and discharged
+statements are cached per module. The registry
+therefore only holds lemmas the linear fragment can
+actually prove, and Slice70Tests pins every entry both
+ways -- the statement outright (`PROOF OBVIOUS`) and by
+citation, bare and qualified. The 22 lemmas:
+
+- Naturals: `NatSubsetInt`, `NatNonnegative`,
+  `NatAddClosed`
+- Integers: `IntAddClosed`, `IntSubClosed`,
+  `IntNatOrNeg`, `IntSquareNonnegative`,
+  `IntLeTransitive`
+- Sequences: `LenInNat`, `AppendLen`, `ConcatLen`,
+  `TailLen` (under `Len(s) >= 1`), `EmptySeqLen`
+  (element type pinned to `Seq(Int)`, the fragment's
+  sequence reading)
+- FiniteSets: `CardinalityInNat` (under
+  `IsFiniteSet(S)`), `EmptySetFinite`,
+  `EmptyCardinality`, `SingletonCardinality`,
+  `SingletonFinite`, `UnionFinite`,
+  `UnionCardinalityLe`, `IntersectCardinalityLe`,
+  `DifferenceCardinalityLe`
+
+Absent, deliberately, because the fragment cannot
+discharge them and citing them would only ever report
+unproven: the div/mod identity and remainder bounds,
+natural multiplication closure, subset cardinality,
+and sequence membership closure.
+
+Two fragment pieces make the registry dischargeable
+and cited lemmas usable. A proof-introduced name's
+length/cardinality now reads linearly (`Len(s)` for a
+binder `s`, `Cardinality(S)` for an unbounded set
+binder: a nonnegative integer when it evaluates, the
+reading an untyped state variable already got), so
+Append/Tail/concat/union length relations recurse
+through binders as they did through state variables.
+And `IsFiniteSet(S)` extracts as an abstract 0/1
+proposition keyed structurally by its argument: a
+union decomposes to both sides (its negation splits),
+a set literal and an integer range are finite
+outright, and a finite intersection or difference
+does not decompose -- it does not make its left side
+finite.
+
+A cited universal lemma also has to reach a concrete
+goal, so universal facts in context -- lemma, proved
+universal theorem, or discharged universal `BY`
+expression alike -- are instantiated before a leaf
+obligation is discharged: a bounded binder at the
+terms the facts give memberships in its domain for, an
+unbounded binder at the names the goal and facts read
+(definitions and operators excluded), nested
+universals peeling one layer per pass, all bounded.
+Tuple binders do not instantiate. Along the way, a
+universal goal whose plain binder shadows a model or
+context name is now introduced under an alpha-renamed
+binder instead of staying unproven, so a lemma over
+`x \in Int` discharges in a module whose state
+variable is also `x`; a shadowing tuple binder still
+is not introduced.
+
+`Examples/prove-library-lemmas.tla` is the shape
+(AppendLen instantiated, Naturals lemmas through
+Integers, FiniteSets lemmas at assumed finite sets,
+USE/HIDE with a qualified BY citation bringing the
+lemma back), and Slice70Tests (7 tests) pins the
+contract: every registry entry discharges and cites,
+instantiation at context terms, universal expression
+facts instantiating, module gating with the missing
+`EXTENDS` named, module names winning over the
+library, and USE/HIDE. Existing assertions unchanged.
+VM full suite 835 tests pass (828 + 7); corpus 900
+batch 895/900 (99.4%) unchanged, failures still the 5
+verdict-differences; site generation succeeds (9 pages
++ llms.txt). macOS verification stays pending (Mac
+permission not obtained), as does real TLC/SANY
+re-verification including the new example (no Java in
+the VM). The TLAPM gap that remains, stated plainly:
+no Isabelle/Zenon/PTL backends, definitions usable by
+default (unlike TLAPM), and no liveness proof script
+language.
