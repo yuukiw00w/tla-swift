@@ -527,7 +527,10 @@ func finishes() -> Bool { status == .done }
 - `@eventually`, `@alwaysEventually` (`[]<>P`), `@eventuallyAlways`
   (`<>[]P`), and `@leadsTo other` (`P ~> other`) on a Bool predicate
   without parameters (a function or a computed property). The
-  predicate is not also an invariant.
+  predicate is not also an invariant. `@invariant` spells the
+  default classification explicitly, which is how a computed
+  property becomes an invariant instead of a plain derived
+  operator.
 - `@fair` (weak) and `@strongFair` (strong) on an action: runs that
   could call the action forever but never do are ignored. Fairness is
   per argument instance, as tla-ts prints it
@@ -782,8 +785,13 @@ an explicit domain the source frontend cannot spell. Names are still
 strings, so duplicate or unknown names are semantic errors. Step
 predicates (`Always` / `ActionConstraint` with a `before` reader),
 pure helpers (`Helper`, one to four parameters), actions of up to
-eight parameters, `Switch`, and bounded `ForEach` are in the DSL
-too, each pinned equivalent to the source spelling. See
+eight parameters, `Switch`, bounded `ForEach`, collection literal
+terms (`Term([a, b])`, `Term(setElements:)`,
+`Term(dictionaryEntries:)`), term-form constants and initial
+values, record views (`View("view", fields:)`), predicate
+components over a `Derived<Bool>` handle (`Invariant(small)`),
+and `lint(model, moduleName:)` are in the DSL too, each pinned
+equivalent to the source spelling. See
 `Examples/dsl-bank.swift` and [docs/modeling.md](docs/modeling.md).
 
 ## The Swift Macros frontend
@@ -796,10 +804,15 @@ state, `mutating` methods are actions, computed properties are
 derived operators, and `-> Bool` methods are invariants, with
 type-safe tag attributes (`@Fair`, `@Eventually`, `@View`,
 `@Always` / `@ActionConstraint` step predicates taking
-`before: BeforeState`, `@Bounded("amount", 1...2)`,
-`@Model(symmetric: User.self)`) replacing the source frontend's
-comment tags; helper methods, `switch`, and bounded `for` loops
-in actions are part of the subset:
+`before: BeforeState`, `@Bounded("amount", 1...2)` or
+`@Bounded("amount", [1, 3])`, `@Model(symmetric: User.self)`)
+replacing the source frontend's comment tags; helper methods,
+`switch`, and bounded `for` loops in actions are part of the
+subset, as are collection literals, record views, predicate
+tags on computed `Bool` properties, and constant/initial
+expressions (`let limit = 1 + 1` is the model's). A tag in a
+place it cannot mean anything is a macro diagnostic, not
+silently ignored:
 
 ```swift
 import TLASwift

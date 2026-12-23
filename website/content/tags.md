@@ -19,7 +19,9 @@ func finishes() -> Bool { status == .done }
 - `@eventually` (`<>P`), `@alwaysEventually` (`[]<>P`),
   `@eventuallyAlways` (`<>[]P`), and `@leadsTo other` (`P ~> other`)
   on a parameterless `Bool` predicate. The predicate is not also an
-  invariant.
+  invariant. `@invariant` spells the default classification
+  explicitly; on a computed property it is how the derived operator
+  becomes an invariant.
 - `@fair` (weak) and `@strongFair` (strong) on an action: runs that
   could call the action forever but never do are ignored. Fairness is
   per argument instance, and only steps that change a variable count,

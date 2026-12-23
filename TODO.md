@@ -561,6 +561,50 @@ domain-inference scope and caps).
       `String.contains` macOS 13 availability fix is in), together
       with the ninth to twelfth slices' owed verification
 
+## Seventy-eighth slice: frontend parity audit
+
+- [x] Audited source/DSL/macros coverage; closed the
+      one-sided spellings, each pinned by byte-identical
+      TLA+ and identical check results
+      (`Slice78Tests`, 12 tests):
+      DSL collection literal terms (`Term([a, b])`,
+      `Term(setElements:)`, `Term(dictionaryEntries:)`),
+      optional promotion in `Assign`, term-form
+      `Constant`/`Var` initial values, record `View`
+      fields, predicate components over a
+      `Derived<Bool>` handle (`Invariant(small)`,
+      `Eventually(done)`, ...), and `lint(model)`;
+      macro array/dictionary/set literals in assignments,
+      locals, equality, helper arguments and returns
+      (expected type from the annotation or the name
+      beside the literal), record views, predicate tags
+      on computed `Bool` properties, `@Bounded` list
+      domains, `allCases` as a value, and constant/initial
+      expressions (`let limit = 1 + 1` is the model's);
+      source `@invariant` as the explicit spelling of
+      the default classification, so a computed property
+      can be an invariant in all three frontends
+- [x] Misplaced macro tags are diagnostics, never
+      silently ignored: predicate tags on a computed
+      property were previously dropped; now every tag on
+      a stored property, `@Always` on a computed
+      property, and action tags on a computed property
+      name the placement error
+- [x] Parity table with the remaining differences and
+      their reasons (DSL/macros arity caps, explicit
+      domains with no source spelling, real-Swift
+      constraints on macro code, nested enums, record
+      view handles) in docs/modeling.md; README and
+      website frontends/tags pages updated, including
+      stale DSL/macros surface descriptions
+- [x] VM full suite 885 tests pass (873 + 12); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted, with slices 45-77)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct

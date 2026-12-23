@@ -33,6 +33,10 @@ which the source frontend cannot express. This is
 `compile(bankModel(), moduleName: "Bank")` run the same checker and
 code generator as the source frontend. Because a model is a value,
 model families parameterise over constants and fragments compose.
+Collection literal terms, term-form constants and initial values,
+record views, predicate components over a `Derived<Bool>` handle,
+step predicates, helpers, and `lint(model, moduleName:)` are DSL
+spellings of the same subset.
 
 ## Swift Macros
 
@@ -46,8 +50,12 @@ type-checked by the Swift compiler. This is
 Classification matches the source struct sugar: stored `var` is
 state, `let` a constant, computed properties derived operators,
 `mutating` methods actions, `Bool` methods invariants. Type-safe tag
-attributes (`@Fair`, `@Eventually`, `@LeadsTo`, `@Bounded`,
-`@Refines`, ...) replace the doc-comment tags. One spelling differs:
+attributes (`@Fair`, `@Eventually`, `@LeadsTo`, `@Bounded` in range
+or list form, `@Refines`, ...) replace the doc-comment tags, and
+predicate tags go on computed `Bool` properties too. Collection
+literals, record views, and constant/initial expressions are part
+of the subset; a misplaced tag is a macro diagnostic. One spelling
+differs:
 annotated code is real Swift, so dictionary reads need the
 `default:` form, which the macro drops because model dictionaries are
 total.
@@ -55,3 +63,11 @@ total.
 The macro frontend is the only part that depends on swift-syntax
 (pinned to the toolchain's major version); the library and CLI do not
 link it beyond the plugin.
+
+The remaining differences between the frontends are arity caps in
+the DSL/macros (helpers 1–4 parameters, actions up to 8; the source
+frontend has no cap), explicit parameter domains with no source
+spelling, and real-Swift constraints on macro code (a stored
+property's initial value cannot read another member, dictionary
+reads need `default:`). Everything else in the model subset is
+spelled in all three.

@@ -56,27 +56,38 @@ There are three frontends, because they serve different purposes:
      parameter to an explicit finite domain the source frontend cannot
      spell; `Next` quantifies over the set it ranges over.
 
-   The DSL surface, smallest-complete for the examples: `Var` /
-   `Constant` handles; `Action` (up to three `Param`s, optional
-   fairness) with a statement builder (`Guard`, `Assign` including
-   dictionary/array subscript assignment, `Append` / `RemoveFirst` /
-   `Insert` / `Remove`, `If`, `IfLet`, `Return`); `Invariant`,
-   `Constraint`, `Eventually` / `AlwaysEventually` /
-   `EventuallyAlways` / `LeadsTo`, `Computed`, `View`, `Symmetric`,
-   and `Declare` to pin a declaration's place. Expressions are the
-   operators (`+ - * / %`, comparisons, `&& || !`, string `+`),
-   collection members (`count`, `isEmpty`, `first`, `contains`,
-   subscripts), `??`, and `Conditional` for the ternary. Declarations
-   travel with the terms that reference them and are collected in
-   first-reference order, so declaration order in the generated module
-   is the order components first mention each variable.
+   The DSL surface: `Var` / `Constant` handles (each also in a
+   term form, `Var("count", initialTerm: limit.term)` and
+   `Constant("limit", term: Term(1) + Term(1))`, for the source
+   frontend's expression initial values); `Action` (up to eight
+   `Param`s, optional fairness) with a statement builder
+   (`Guard`, `Assign` including dictionary/array subscript
+   assignment and optional promotion, `Append` / `RemoveFirst` /
+   `Insert` / `Remove`, `If`, `IfLet`, `Local`, `Switch`,
+   bounded `ForEach`, `Return`); `Invariant`, `Constraint`,
+   `Eventually` / `AlwaysEventually` / `EventuallyAlways` /
+   `LeadsTo` (each also over a `Derived<Bool>` handle, so the
+   derived operator itself carries the tag, as a tagged computed
+   property does), step predicates `Always` / `ActionConstraint`,
+   `Helper` handles (one to four parameters), `Computed`,
+   `Derived`, `View` (a term, or record fields), `Symmetric`,
+   `Refines`, and `Declare` to pin a declaration's place.
+   Expressions are the operators (`+ - * / %`, comparisons,
+   `&& || !`, string `+`), collection members (`count`,
+   `isEmpty`, `first`, `contains`, subscripts, element sums,
+   `allSatisfy`), collection literal terms (`Term([a, b])`,
+   `Term(setElements:)`, `Term(dictionaryEntries:)`), `AllCases`,
+   `??`, and `Conditional` for the ternary. Declarations travel
+   with the terms that reference them and are collected in
+   first-reference order, so declaration order in the generated
+   module is the order components first mention each variable
+   unless `Declare` pins it. `lint(model, moduleName:)` runs the
+   same lint rules over a DSL model as over a source file.
 
    What the type checker does not buy: names are strings, so a
-   duplicate, reserved, or unknown name (a `LeadsTo` target) is still
-   a semantic error from `analyze`, with the component's `#line`.
-   There are no helper functions, locals, loops, or switch in the DSL
-   yet; a model that needs them is a source-frontend model for now,
-   and closing that gap is a TODO item, not a semantic fork.
+   duplicate, reserved, or unknown name (a `LeadsTo` target) is
+   still a semantic error from `analyze`, with the component's
+   `#line`.
 
 All three frontends lower to the same IR and therefore to the same TLA+ module
 and the same check result. The equivalence test for the DSL slice is
@@ -105,11 +116,24 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    `@Invariant` to force a classification, `@Fair` / `@StrongFair`,
    `@Eventually` / `@AlwaysEventually` / `@EventuallyAlways` /
    `@LeadsTo("target")`, `@Constraint`, `@View` on a computed
-   property, `@Bounded("amount", 1...2)` to narrow a parameter
-   domain, and `@Model(symmetric: User.self)` for interchangeable
-   enum cases. `@Always` and `@actionConstraint` have no DSL
-   spelling yet (no step predicate), so the macro diagnoses them
-   rather than ignoring them.
+   property (including the record form returning
+   `[String: Any]`), `@Bounded("amount", 1...2)` or
+   `@Bounded("amount", [1, 3])` to narrow a parameter domain,
+   `@Always` / `@ActionConstraint` step predicates taking
+   `before: BeforeState`, `@Variant` / `@Via` beside a temporal
+   tag, `@Refines`, and `@Model(symmetric: User.self)` for
+   interchangeable enum cases. Predicate tags also go on a
+   computed `Bool` property (`@Invariant`, `@Eventually`,
+   `@Constraint`, ...), where the derived operator carries the
+   tag, as the source frontend's doc-comment tag on the same
+   property does; a tag in a place it cannot mean anything (on
+   a stored property, `@Always` on a computed property) is a
+   macro diagnostic naming the placement, never silently
+   ignored. A stored property's initial expression in the model
+   subset is the model's (`let limit = 1 + 1` is
+   `limit == 1 + 1`); one outside it (a global constant, string
+   interpolation) keeps its concrete Swift value, which is
+   fixed before the model runs.
 
    Generating DSL code rather than IR directly is deliberate: the
    Swift compiler type-checks the generated construction, so a
@@ -129,8 +153,9 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    Its constraints differ in kind from the other two. A macro
    sees syntax only, with no type information beyond annotation
    spellings, so the supported syntax is the model subset and
-   anything outside it — loops, switch, helper methods, force
-   unwrap, string interpolation — is a macro diagnostic at the
+   anything outside it — `while` loops, value-binding switch
+   patterns, recursive helpers, force unwrap, string
+   interpolation — is a macro diagnostic at the
    offending syntax, never a silent misreading. Annotated code
    must be valid Swift, which forces one spelling difference: a
    dictionary read carries the `default:` Swift requires
@@ -146,6 +171,30 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    `tla file.swift` CLI story. The priority decided on
    2026-12-20 was source-frontend parity first, then the DSL,
    then macros, all over the same IR.
+
+### Frontend parity (audited in the seventy-eighth slice)
+
+The three frontends cover the same model subset; the audit
+closed the remaining one-sided spellings (collection literal
+terms and optional promotion in the DSL, record views and
+computed-property predicate tags in the DSL and macros,
+`@Bounded` list domains, `allCases` as a value, constant and
+initial expressions in the macros, DSL lint, and the source
+frontend's explicit `@invariant` tag, which the macros'
+`@Invariant` and the DSL's `Invariant(derived)` already
+spelled). What still differs, and why:
+
+| Difference | Reason |
+|---|---|
+| Helper parameters: any count in source, 1–4 in DSL/macros; action parameters: any count in source, up to 8 in DSL/macros | The DSL spells arity with overloads; the analyser's combination cap is common to all three. Raising the caps is mechanical, not semantic. |
+| Explicit parameter domains (`Param(in:)`, `@Bounded`) have no source spelling | The source frontend's bounds table is the tla-ts contract; narrowing there would fork it. |
+| A macro stored property's initial value cannot read another member (`var count = limit`) | Real Swift forbids it; source and DSL spell it. |
+| Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
+| Nested enums are unsupported in source structs and macro structs; the DSL uses an external enum | The IR names enums flatly. |
+| A record view has no readable handle in the DSL/macros | Its fields are heterogeneous; the source frontend reads it as a computed operator. |
+| Multiple `guard` conditions: source/macros spell them, the DSL writes several `Guard`s; multiple `if` conditions are unsupported everywhere | Statement-builder shape, not semantics. |
+| `if` / `switch` / `for` statements inside a predicate or helper body are unsupported everywhere | A predicate body is local bindings plus one expression in all three. |
+| Dictionary parameters, dynamic-array iteration, `while`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a
