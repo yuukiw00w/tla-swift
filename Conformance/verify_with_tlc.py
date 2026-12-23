@@ -40,6 +40,21 @@ appended to the copy as a PROPERTY definition so TLC checks the
 theorem statement itself. A module with no Spec (prove-smt.tla)
 gets SANY only.
 
+Three proof-syntax extensions are unknown to SANY and are accepted
+as documented extensions, never silently: `BY SMTT` (the SMT
+backend step), bare library-lemma citations (`BY AppendLen` and
+kin; the names are read from the registry in
+Sources/TLASwift/LibraryLemmas.swift), and an ASSUME/PROVE
+statement as a BY/USE fact. The first two surface as SANY
+"Unknown operator" semantic errors naming only extension
+operators; the third is a SANY parse error, accepted only when
+the module actually contains such a fact and a proof-stripped
+copy parses cleanly. TLC parses the whole module too, so when an
+extension is present TLC runs on a copy with proof bodies
+replaced by PROOF OMITTED (proofs do not affect model checking;
+theorem statements and the appended PROPERTY definitions stay).
+Our checker always runs on the original module.
+
 TLC writes state files under the system temp directory; on a VM
 with a small tmpfs /tmp, point TMPDIR (and -Djava.io.tmpdir via
 JAVA_TOOL_OPTIONS) at disk-backed storage first.
@@ -60,12 +75,32 @@ EXAMPLES = ROOT / "Examples"
 SKIP = {"dsl-bank.swift", "macro-bank.swift"}
 # Depth bound for the TLC cross-check of unbounded models.
 DFID_DEPTH = 8
+# State cap for the hand-written Examples: the finite ones exhaust
+# in tens of states, and the unbounded prover examples (a queue
+# that only grows) are cut off here and cross-checked depth-bounded
+# instead. A cap of 1,000,000 made our checker grind through a
+# million ever-longer queues before reporting the cutoff. The
+# opt-in benchmark specs keep the large cap.
+HANDWRITTEN_MAX_STATES = 2000
+BENCHMARK_MAX_STATES = 1000000
 
 
 def run(cmd, cwd=None, timeout=300):
-    return subprocess.run(
-        cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
-    )
+    try:
+        return subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as expired:
+        # A hung checker is a FAIL for that model, not a crash
+        # that loses every other model's result.
+        return subprocess.CompletedProcess(
+            cmd,
+            124,
+            stdout=expired.stdout or "",
+            stderr=(expired.stderr or "")
+            + f"\nError: timed out after {timeout}s\n",
+        )
 
 
 def theorem_properties(tla: str):
@@ -80,6 +115,131 @@ def theorem_properties(tla: str):
         formula = " ".join(formula.split())
         found.append((f"Verify{name or index}", formula))
     return found
+
+
+def library_lemma_names():
+    """Registry names from Sources/TLASwift/LibraryLemmas.swift."""
+    registry = (
+        ROOT / "Sources" / "TLASwift" / "LibraryLemmas.swift"
+    ).read_text()
+    return set(re.findall(r'^\s+name: "(\w+)"', registry, re.M))
+
+
+def sany_extension_errors(output: str):
+    """Extension operator names if every SANY error is one, else None.
+
+    `BY SMTT` and bare library-lemma citations are this tool's
+    proof-syntax extensions; SANY reports each as an unknown
+    operator. Any other semantic error (or a parse error) is a
+    real failure, not an extension.
+    """
+    if "***Parse Error***" in output or "Semantic errors" not in output:
+        return None
+    unknown = re.findall(r"Unknown operator: `([\w!]+)'", output)
+    if not unknown:
+        return None
+    # Hiding a library lemma also draws SANY's fact-form error;
+    # it is a consequence of the same extension, not a defect.
+    hide_facts = output.count(
+        "The only expression allowed as a fact in a HIDE is"
+    )
+    count = re.search(r"\*\*\* Errors: (\d+)", output)
+    if count and int(count.group(1)) != len(unknown) + hide_facts:
+        return None
+    allowed = library_lemma_names() | {"SMTT"}
+    if any(name.split("!")[-1] not in allowed for name in unknown):
+        return None
+    return unknown
+
+
+def strip_proofs(tla: str) -> str:
+    """Replace every proof body with PROOF OMITTED.
+
+    For the TLC copy of a module whose proofs use an extension
+    SANY/TLC cannot parse. Theorem statements stay; only the
+    proof following each one is dropped.
+    """
+    terminator = re.compile(
+        r"^(THEOREM|LEMMA|PROPOSITION|COROLLARY|EXTENDS|VARIABLES?|"
+        r"CONSTANTS?|INSTANCE|LOCAL|====|----|\w+(\([^)]*\))? ==)"
+    )
+    out = []
+    skipping = False
+    for line in tla.splitlines():
+        if skipping:
+            if terminator.match(line):
+                skipping = False
+            else:
+                continue
+        if re.match(r"^PROOF\b", line):
+            out.append("PROOF OMITTED")
+            skipping = True
+            continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def definition_bodies(tla: str):
+    """Definition name -> body text (continuation lines included)."""
+    bodies = {}
+    name = None
+    for line in tla.splitlines():
+        match = re.match(r"^(\w+)(\([^)]*\))? ==\s?(.*)$", line)
+        if match:
+            name = match.group(1)
+            bodies[name] = match.group(3)
+        elif name is not None and (
+            line[:1] in (" ", "\t") or line.startswith("/\\")
+            or line.startswith("\\/")
+        ):
+            bodies[name] += "\n" + line
+        else:
+            name = None
+    return bodies
+
+
+def _without_strings(body: str) -> str:
+    return re.sub(r'"[^"]*"', '""', body)
+
+
+def _is_temporal(name: str, bodies, seen=frozenset()) -> bool:
+    """Body mentions primes/temporal operators, or a temporal def."""
+    if name == "Spec" or name in seen or name not in bodies:
+        return name == "Spec"
+    body = _without_strings(bodies[name])
+    if re.search(r"\[\]|<>|WF_|SF_|~>|'", body):
+        return True
+    return any(
+        _is_temporal(ref, bodies, seen | {name})
+        for ref in re.findall(r"\b(\w+)\b", body)
+        if ref in bodies
+    )
+
+
+def _is_boolean_shaped(body: str, bodies=None, seen=frozenset()) -> bool:
+    """Body reads as a predicate, not a set/value definition."""
+    body = _without_strings(body).strip()
+    if body.startswith("<<") or (body.startswith("[") and "|->" in body):
+        return False
+    # A bare alias (staysSmall == small in generated code, where
+    # small == count < 3) or a bare Bool variable is a predicate;
+    # dropping it would leave TLC exploring without the invariant
+    # that bounds the model.
+    alias = re.fullmatch(r"~?\(?(\w+)\)?", body)
+    if alias:
+        target = alias.group(1)
+        if bodies and target in bodies and target not in seen:
+            return _is_boolean_shaped(
+                bodies[target], bodies, seen | {target}
+            )
+        return target not in ("Nat", "Int", "STRING", "BOOLEAN")
+    return bool(
+        re.search(
+            r"<=|>=|#|=|<|>|\\in\b|\\notin\b|\\subseteq\b|/\\|\\/|"
+            r"=>|<=>|\\A\b|\\E\b|\bTRUE\b|\bFALSE\b",
+            body,
+        )
+    )
 
 
 def derive_cfg(tla: str) -> str:
@@ -114,6 +274,7 @@ def derive_cfg(tla: str) -> str:
     # invariants (Done in prove-temporal.tla is false initially).
     for _name, formula in theorem_properties(tla):
         bases.update(re.findall(r"\b(\w+)\b", formula))
+    bodies = definition_bodies(tla)
     for name in defs:
         if name in marked:
             lines += [marked[name], name]
@@ -123,6 +284,15 @@ def derive_cfg(tla: str) -> str:
             continue
         elif re.search(rf"^{name} == \[.*\|->", after_spec, re.M):
             continue  # refinement mapping record
+        elif _is_temporal(name, bodies) or not _is_boolean_shaped(
+            bodies.get(name, ""), bodies
+        ):
+            # A fair-spec definition (FairSpec == Spec /\ WF_...)
+            # or a set/value definition (Pairs == Nat \X Nat)
+            # after Spec is not a state predicate; putting it in
+            # the cfg as an INVARIANT makes both checkers reject
+            # the cfg itself.
+            continue
         else:
             lines += ["INVARIANT", name]
     return "\n".join(lines) + "\n"
@@ -153,6 +323,16 @@ def tlc_verdict(output: str, bounded: bool = False):
         return "action", distinct
     if "Deadlock reached" in output:
         return "deadlock", distinct
+    if re.search(
+        r"Error: (Attempted to apply|Evaluating|Division by zero|"
+        r"The exception was a java\.lang\.ArithmeticException)",
+        output,
+    ):
+        # A runtime evaluation crash (Tail of the empty
+        # sequence in prove-seq-closure.tla): our checker
+        # reports the same crash, so it is its own verdict
+        # category, distinct from a parse/semantic error.
+        return "crash", distinct
     if bounded and distinct is not None and "Error:" not in output:
         # A -dfid run that finds nothing prints no success line;
         # finishing the bounded search is the ok verdict.
@@ -212,6 +392,8 @@ def main() -> int:
                 (exit_code == 0 and verdict == "ok")
                 or (exit_code == 1 and verdict in
                     ("invariant", "temporal", "action"))
+                or ("model crashed" in cli.stdout
+                    and verdict == "crash")
             )
             count_note = ""
             if cutoff:
@@ -287,33 +469,58 @@ def main() -> int:
                 [java, "-cp", jar, "tla2sany.SANY", f"{module}.tla"],
                 cwd=copy_dir,
             )
+            sany_out = sany.stdout + sany.stderr
             sany_ok = sany.returncode == 0 and "Semantic errors" not in (
-                sany.stdout + sany.stderr
+                sany_out
+            )
+            # Documented proof-syntax extensions SANY cannot
+            # parse: BY SMTT and bare library-lemma citations
+            # (unknown operators, and nothing else), and an
+            # ASSUME/PROVE statement as a BY/USE fact (a parse
+            # error, accepted only if the module contains such a
+            # fact and the proof-stripped copy parses cleanly).
+            extension = None
+            if not sany_ok:
+                extension = sany_extension_errors(sany_out)
+            if not sany_ok and extension is None and re.search(
+                r"\b(BY|USE) ASSUME\b", tla
+            ):
+                stripped_dir = copy_dir / "stripped"
+                stripped_dir.mkdir(exist_ok=True)
+                for sibling in module_path.parent.glob("*.tla"):
+                    if sibling != module_path:
+                        (stripped_dir / sibling.name).write_text(
+                            sibling.read_text()
+                        )
+                (stripped_dir / f"{module}.tla").write_text(
+                    strip_proofs(augmented)
+                )
+                retry = run(
+                    [java, "-cp", jar, "tla2sany.SANY",
+                     f"{module}.tla"],
+                    cwd=stripped_dir,
+                )
+                if retry.returncode == 0 and "Semantic errors" not in (
+                    retry.stdout + retry.stderr
+                ):
+                    extension = ["ASSUME/PROVE fact"]
+            if extension:
+                sany_ok = True
+            sany_note = (
+                f"extension ({', '.join(sorted(set(extension)))})"
+                if extension
+                else "ok" if sany_ok else "ERROR"
             )
             label = str(module_path.relative_to(ROOT))
             if not re.search(r"^Spec ==", tla, re.M):
-                # prove-smt.tla uses BY SMTT, this tool's SMT-backend
-                # proof step; SANY does not know the operator. That
-                # is a documented extension, not a defect, as long
-                # as it is the only semantic error.
-                sany_out = sany.stdout + sany.stderr
-                extension_only = (
-                    not sany_ok
-                    and "Unknown operator: `SMTT'" in sany_out
-                    and sany_out.count("Unknown operator") ==
-                    sany_out.count("Unknown operator: `SMTT'")
-                )
-                if extension_only:
-                    sany_ok = True
                 print(
                     f"{'OK ' if sany_ok else 'FAIL'} {label:38} "
-                    f"sany={'extension (BY SMTT unknown to SANY)' if extension_only else 'ok' if sany_ok else 'ERROR'} "
-                    "(no Spec; SANY only)",
+                    f"sany={sany_note} (no Spec; SANY only)",
                     flush=True,
                 )
                 if not sany_ok:
                     failures.append(label)
-                    print(sany.stdout + sany.stderr)
+                    print(sany_out)
                 continue
             sibling_cfg = module_path.with_suffix(".cfg")
             cfg = (
@@ -327,8 +534,29 @@ def main() -> int:
             if "CHECK_DEADLOCK" not in cfg:
                 cfg += "CHECK_DEADLOCK FALSE\n"
             (copy_dir / f"{module}.cfg").write_text(cfg)
+            # TLC parses proofs too, so an extension module runs
+            # TLC on a proof-stripped copy (same cfg, same Spec);
+            # our checker always runs on the original.
+            tlc_dir = copy_dir
+            if extension:
+                tlc_dir = copy_dir / "tlc"
+                tlc_dir.mkdir(exist_ok=True)
+                for sibling in module_path.parent.glob("*.tla"):
+                    if sibling != module_path:
+                        (tlc_dir / sibling.name).write_text(
+                            sibling.read_text()
+                        )
+                (tlc_dir / f"{module}.tla").write_text(
+                    strip_proofs(augmented)
+                )
+                (tlc_dir / f"{module}.cfg").write_text(cfg)
+            max_states = (
+                BENCHMARK_MAX_STATES
+                if module_path.parent != EXAMPLES
+                else HANDWRITTEN_MAX_STATES
+            )
             cli = run(
-                [tla_bin, "--max-states", "1000000",
+                [tla_bin, "--max-states", str(max_states),
                  "-config", f"{module}.cfg", f"{module}.tla"],
                 cwd=copy_dir, timeout=900,
             )
@@ -349,7 +577,7 @@ def main() -> int:
                 )
                 tlc_cmd += ["-dfid", str(DFID_DEPTH)]
             tlc = run(
-                tlc_cmd + [f"{module}.tla"], cwd=copy_dir, timeout=900
+                tlc_cmd + [f"{module}.tla"], cwd=tlc_dir, timeout=900
             )
             verdict, distinct = tlc_verdict(
                 tlc.stdout + tlc.stderr, bounded=cutoff
@@ -358,6 +586,8 @@ def main() -> int:
                 (exit_code == 0 and verdict == "ok")
                 or (exit_code == 1 and verdict in
                     ("invariant", "temporal", "action"))
+                or ("model crashed" in cli.stdout
+                    and verdict == "crash")
             )
             count_note = f"states={states} distinct={distinct}"
             if cutoff:
@@ -369,7 +599,7 @@ def main() -> int:
                 agree = False
             print(
                 f"{'OK ' if agree else 'FAIL'} {label:38} "
-                f"sany={'ok' if sany_ok else 'ERROR'} "
+                f"sany={sany_note} "
                 f"ours=exit{exit_code} tlc={verdict} {count_note}",
                 flush=True,
             )
