@@ -44,7 +44,11 @@
 /// canonical element variable, and a holding membership
 /// bounded an element reading split on the index being
 /// in range -- so the element lemmas keep their range
-/// premise, without which the reading is unspecified.)
+/// premise, without which the reading is unspecified.
+/// Concat/SubSeq decomposition joined once those
+/// readings split on where the index lands, so the
+/// decomposition lemmas likewise keep the premise
+/// that puts the index on the side they name.)
 ///
 /// A cited universal lemma is instantiated at the terms
 /// the context gives memberships for (a bounded binder),
@@ -209,6 +213,20 @@ public let libraryLemmas: [LibraryLemma] = [
         name: "SeqElementNat", module: "Sequences",
         statement: #"\A s \in Seq(Nat) : \A i : "#
             + #"i \in 1..Len(s) => s[i] \in Nat"#),
+    LibraryLemma(
+        name: "ConcatHead", module: "Sequences",
+        statement: #"\A s \in Seq(Int), t \in Seq(Int) : "#
+            + #"Len(s) >= 1 => Head(s \o t) = Head(s)"#),
+    LibraryLemma(
+        name: "ConcatHeadEmpty", module: "Sequences",
+        statement: #"\A s \in Seq(Int), t \in Seq(Int) : "#
+            + #"Len(s) = 0 /\ Len(t) >= 1 "#
+            + #"=> Head(s \o t) = Head(t)"#),
+    LibraryLemma(
+        name: "SubSeqHead", module: "Sequences",
+        statement: #"\A s \in Seq(Int), m \in Int, "#
+            + #"n \in Int : m >= 1 /\ m <= n "#
+            + #"=> Head(SubSeq(s, m, n)) = s[m]"#),
     // FiniteSets. The set binders are unbounded; the
     // finiteness premise is part of each statement.
     LibraryLemma(

@@ -7127,8 +7127,17 @@ extension Prover {
     /// at the one length where it lands there, or an
     /// unspecified canonical variable past that (the
     /// out-of-range reading TLA+ leaves unspecified, so
-    /// no bound is invented for it). Anything else is
-    /// the canonical variable for the whole reading.
+    /// no bound is invented for it). A concat's element
+    /// splits on where the index lands -- in the first
+    /// sequence, in the second, or out of range -- so
+    /// `Head(s \o t)` is `Head(s)` only under
+    /// `Len(s) >= 1` and `Head(t)` only under
+    /// `Len(s) = 0` with `t` nonempty. A SubSeq element
+    /// is the base element `s[m + i - 1]` only inside
+    /// its range (`1 <= m`, `1 <= i`, `i <= n - m + 1`);
+    /// outside it is the unspecified canonical variable.
+    /// Anything else is the canonical variable for the
+    /// whole reading.
     /// The form alone carries no element-type bound:
     /// `boundingSeqElements` adds that from a holding
     /// `Seq(S)` membership, split on the index being in
@@ -7198,6 +7207,19 @@ extension Prover {
                 base: inner, value: value,
                 index: index, after: after,
                 canonical: canonical)
+        case .binary(.concat, let first, let second):
+            return concatElementForm(
+                first: first, second: second,
+                index: index, after: after,
+                canonical: canonical)
+        case .functionCall("SubSeq", let arguments)
+            where arguments.count == 3:
+            return subSeqElementForm(
+                base: arguments[0].value,
+                from: arguments[1].value,
+                to: arguments[2].value,
+                index: index, after: after,
+                canonical: canonical)
         case .conditional(let condition, let then, let other):
             guard let thenForm = seqElementForm(
                     base: then, index: index, after: after),
@@ -7222,6 +7244,7 @@ extension Prover {
     /// when literal so `Tail(s)[1]` and `s[2]` are the
     /// same reading.
     func shiftedIndex(_ index: Expr, by amount: Int) -> Expr {
+        if amount == 0 { return index }
         if case .literal(.int(let position)) = index.kind {
             return Expr(
                 .literal(.int(position + amount)),
@@ -7282,6 +7305,238 @@ extension Prover {
             thenForm: baseElement,
             elseForm: landed,
             after: after) ?? canonical()
+    }
+
+    /// An expression read in the after state when the
+    /// whole reading is primed: the components of a
+    /// primed concat/SubSeq are themselves primed, so a
+    /// decomposition condition over `Len(s)` or a bound
+    /// `m` must read `Len(s')` / `m'`, not the
+    /// before-state values.
+    func primedIfAfter(_ expression: Expr, _ after: Bool) -> Expr {
+        after
+            ? Expr(.prime(expression), line: expression.line)
+            : expression
+    }
+
+    /// A concat element `(s \o t)[i]`, split on where
+    /// the index lands: in `s` (`1 <= i <= Len(s)`), in
+    /// `t` (`Len(s) < i <= Len(s) + Len(t)`, reading
+    /// `t[i - Len(s)]`), or out of range, where the
+    /// reading is unspecified and stays the canonical
+    /// variable. A literal index splits on the exact
+    /// first length instead, so `Head(s \o t)` reaches
+    /// `Head(t)` (not `t[1 - Len(s)]`) in the empty
+    /// case, and each side's element is only equated
+    /// when that side is long enough to hold it: with
+    /// `Len(s) = 0` and `t` empty the head is
+    /// unspecified, not `Head(t)`. Shapes whose index
+    /// or lengths do not read linearly do not
+    /// decompose, since a dropped condition conjunct
+    /// would equate the reading under no premise.
+    func concatElementForm(
+        first: Expr, second: Expr, index: Expr,
+        after: Bool, canonical: () -> LinearResult
+    ) -> LinearResult? {
+        let reading = Expr(
+            .tlaIndex(
+                base: Expr(
+                    .binary(.concat, first, second),
+                    line: index.line),
+                key: index),
+            line: index.line)
+        func length(of sequence: Expr) -> Expr {
+            Expr(
+                .functionCall(
+                    name: "Len",
+                    arguments: [CallArgument(
+                        label: nil,
+                        value: primedIfAfter(sequence, after))]),
+                line: index.line)
+        }
+        func comparison(
+            _ op: BinaryOperator, _ left: Expr, _ right: Expr
+        ) -> Expr {
+            Expr(.binary(op, left, right), line: index.line)
+        }
+        func literal(_ value: Int) -> Expr {
+            Expr(.literal(.int(value)), line: index.line)
+        }
+        func conjunction(_ parts: [Expr]) -> Expr {
+            parts.dropFirst().reduce(parts[0]) {
+                Expr(.binary(.and, $0, $1), line: index.line)
+            }
+        }
+        guard lengthForm(first, after: after) != nil,
+              lengthForm(second, after: after) != nil
+        else { return canonical() }
+        if case .literal(.int(let position)) = index.kind {
+            // Past a small literal the exact-length split
+            // multiplies alternatives for a reading no
+            // proof writes; it stays canonical.
+            guard position >= 1, position <= 8,
+                  let firstElement = seqElementForm(
+                    base: first, index: index, after: after)
+            else { return canonical() }
+            var chain = canonical()
+            for firstLength in 0..<position {
+                let secondIndex = position - firstLength
+                guard let secondElement = seqElementForm(
+                    base: second,
+                    index: literal(secondIndex),
+                    after: after)
+                else { return canonical() }
+                chain = conditionalForm(
+                    reading,
+                    condition: conjunction([
+                        comparison(
+                            .equal, length(of: first),
+                            literal(firstLength)),
+                        comparison(
+                            .greaterOrEqual, length(of: second),
+                            literal(secondIndex)),
+                    ]),
+                    thenForm: secondElement,
+                    elseForm: chain,
+                    after: after) ?? canonical()
+            }
+            return conditionalForm(
+                reading,
+                condition: comparison(
+                    .greaterOrEqual, length(of: first),
+                    literal(position)),
+                thenForm: firstElement,
+                elseForm: chain,
+                after: after) ?? canonical()
+        }
+        guard linearForm(index, after: after) != nil,
+              let firstElement = seqElementForm(
+                base: first, index: index, after: after)
+        else { return canonical() }
+        let secondIndex = Expr(
+            .binary(.subtract, index, length(of: first)),
+            line: index.line)
+        guard let secondElement = seqElementForm(
+            base: second, index: secondIndex, after: after)
+        else { return canonical() }
+        let totalLength = Expr(
+            .binary(.add, length(of: first), length(of: second)),
+            line: index.line)
+        let inSecond = conditionalForm(
+            reading,
+            condition: conjunction([
+                comparison(.greaterOrEqual, index, literal(1)),
+                comparison(.greater, index, length(of: first)),
+                comparison(.lessOrEqual, index, totalLength),
+            ]),
+            thenForm: secondElement,
+            elseForm: canonical(),
+            after: after) ?? canonical()
+        return conditionalForm(
+            reading,
+            condition: conjunction([
+                comparison(.greaterOrEqual, index, literal(1)),
+                comparison(
+                    .lessOrEqual, index, length(of: first)),
+            ]),
+            thenForm: firstElement,
+            elseForm: inSecond,
+            after: after) ?? canonical()
+    }
+
+    /// A SubSeq element `SubSeq(s, m, n)[i]`: the base
+    /// element `s[m + i - 1]` inside the SubSeq range
+    /// (`1 <= m`, `1 <= i`, `i <= n - m + 1`, the
+    /// premises of TLAPM's `SeqSubseqApp`), and the
+    /// unspecified canonical variable outside it. The
+    /// base index is normalised so a literal bound
+    /// folds (`SubSeq(s, 2, 3)`'s head is `s[2]`, the
+    /// reading a goal writes). No premise about
+    /// `Len(s)` is needed for the equality itself --
+    /// the SubSeq body is that base reading -- but the
+    /// element-type bound still needs the base index
+    /// in range, which `boundingSeqElements` split
+    /// enforces. Bounds or an index that do not read
+    /// linearly do not decompose.
+    func subSeqElementForm(
+        base: Expr, from: Expr, to: Expr, index: Expr,
+        after: Bool, canonical: () -> LinearResult
+    ) -> LinearResult? {
+        let reading = Expr(
+            .tlaIndex(
+                base: Expr(
+                    .functionCall(
+                        name: "SubSeq",
+                        arguments: [base, from, to].map {
+                            CallArgument(label: nil, value: $0)
+                        }),
+                    line: index.line),
+                key: index),
+            line: index.line)
+        let start = primedIfAfter(from, after)
+        let end = primedIfAfter(to, after)
+        guard linearForm(start, after: after) != nil,
+              linearForm(end, after: after) != nil,
+              linearForm(index, after: after) != nil
+        else { return canonical() }
+        let baseIndex = subSeqBaseIndex(
+            from: start, index: index)
+        guard let baseElement = seqElementForm(
+            base: base, index: baseIndex, after: after)
+        else { return canonical() }
+        func literal(_ value: Int) -> Expr {
+            Expr(.literal(.int(value)), line: index.line)
+        }
+        func comparison(
+            _ op: BinaryOperator, _ left: Expr, _ right: Expr
+        ) -> Expr {
+            Expr(.binary(op, left, right), line: index.line)
+        }
+        // i <= n - m + 1, written so each side reads
+        // linearly however the bounds are spelled.
+        let lastIndex = Expr(
+            .binary(
+                .add,
+                Expr(
+                    .binary(.subtract, end, start),
+                    line: index.line),
+                literal(1)),
+            line: index.line)
+        let condition = [
+            comparison(.greaterOrEqual, start, literal(1)),
+            comparison(.greaterOrEqual, index, literal(1)),
+            comparison(.lessOrEqual, index, lastIndex),
+        ].dropFirst().reduce(
+            comparison(.greaterOrEqual, start, literal(1))
+        ) {
+            Expr(.binary(.and, $0, $1), line: index.line)
+        }
+        return conditionalForm(
+            reading, condition: condition,
+            thenForm: baseElement,
+            elseForm: canonical(),
+            after: after) ?? canonical()
+    }
+
+    /// The base index of a SubSeq element, `m + i - 1`
+    /// normalised: a literal bound or index folds into
+    /// the other side, so `SubSeq(s, 2, n)[i]` reads
+    /// `s[i + 1]` and its head `s[2]`.
+    func subSeqBaseIndex(from: Expr, index: Expr) -> Expr {
+        if case .literal(.int(let start)) = from.kind {
+            return shiftedIndex(index, by: start - 1)
+        }
+        if case .literal(.int(let position)) = index.kind {
+            return shiftedIndex(from, by: position - 1)
+        }
+        return Expr(
+            .binary(
+                .subtract,
+                Expr(
+                    .binary(.add, from, index),
+                    line: index.line),
+                Expr(.literal(.int(1)), line: index.line)),
+            line: index.line)
     }
 
     /// A typed Bool state variable as a 0/1 proof variable:
@@ -7634,6 +7889,22 @@ extension Prover {
                 arguments[0].value, holds: true)
         case .binary(let op, let left, let right):
             switch op {
+            case .and:
+                // A conjunction reached as one leaf -- a
+                // conditional's condition, a decomposition
+                // split -- crosses its parts; branch
+                // conjuncts arrive pre-split and never
+                // take this path. Past the cap the leaf
+                // contributes nothing, which only weakens.
+                return crossAlternatives([
+                    extractConstraints(left),
+                    extractConstraints(right),
+                ]) ?? [([], [:])]
+            case .or:
+                let alternatives = extractConstraints(left)
+                    + extractConstraints(right)
+                return alternatives.count <= 256
+                    ? alternatives : [([], [:])]
             case .less, .lessOrEqual, .greater, .greaterOrEqual,
                  .equal, .notEqual:
                 if let empty = emptyComparison(
@@ -7963,6 +8234,21 @@ extension Prover {
                 isUniversal: !isUniversal, binders: binders,
                 body: negatedBody)
         case .binary(let op, let left, let right):
+            // De Morgan: a negated conjunction splits
+            // over its parts, a negated disjunction
+            // crosses them.
+            if op == .and {
+                let alternatives = extractNegated(left)
+                    + extractNegated(right)
+                return alternatives.count <= 256
+                    ? alternatives : [([], [:])]
+            }
+            if op == .or {
+                return crossAlternatives([
+                    extractNegated(left),
+                    extractNegated(right),
+                ]) ?? [([], [:])]
+            }
             let flipped: BinaryOperator?
             switch op {
             case .less: flipped = .greaterOrEqual
@@ -9982,9 +10268,13 @@ extension Prover {
     /// derived through a closure shape (tail, append
     /// with its element in `S`, concat, SubSeq,
     /// conditional, tuple literal) from memberships the
-    /// branch carries. A sequence whose length the
-    /// fragment cannot read (a SubSeq) gets no bound:
-    /// the split could not state its out-of-range side.
+    /// branch carries. A concat/SubSeq reading also
+    /// records the component readings it decomposes
+    /// into, each bounded under its own range split, so
+    /// `Head(SubSeq(s, 2, 3))` is bounded through `s[2]`
+    /// only when the branch puts 2 inside `s`. Past the
+    /// alternative cap, contradictory combinations are
+    /// pruned instead of giving up.
     func boundingSeqElements(
         conjuncts: [Expr],
         alternatives: [(constraints: [LinearConstraint],
@@ -10027,6 +10317,81 @@ extension Prover {
         // outside a binder that could shadow their names.
         var readings: [(reading: Expr, base: Expr, index: Expr)] = []
         var seenReadings: Set<String> = []
+        // Record a reading, plus the component readings
+        // a concat/SubSeq reading decomposes into
+        // (`seqElementForm`): the bound for `s[2]` is
+        // what bounds `Head(SubSeq(s, 2, 3))` once the
+        // decomposition equates them, and it enters
+        // under its own range split, so a base index
+        // past `Len(s)` still claims nothing.
+        func addReading(
+            _ reading: Expr, _ base: Expr, _ index: Expr
+        ) {
+            let key = canonicalExpressionKey(base)
+                + "\u{3}" + canonicalExpressionKey(index)
+            guard seenReadings.insert(key).inserted else {
+                return
+            }
+            readings.append((reading, base, index))
+            var sequence = unwrapped(base)
+            var primed = false
+            if case .prime(let inner) = sequence.kind {
+                sequence = unwrapped(inner)
+                primed = true
+            }
+            func wrapped(_ component: Expr) -> Expr {
+                primed
+                    ? Expr(.prime(component), line: component.line)
+                    : component
+            }
+            func synthetic(_ component: Expr, _ at: Expr) {
+                let componentBase = wrapped(component)
+                addReading(
+                    Expr(
+                        .tlaIndex(base: componentBase, key: at),
+                        line: index.line),
+                    componentBase, at)
+            }
+            switch sequence.kind {
+            case .binary(.concat, let first, let second):
+                if case .literal(.int(let position)) = index.kind {
+                    guard position >= 1, position <= 8
+                    else { return }
+                    synthetic(first, index)
+                    for firstLength in 0..<position {
+                        synthetic(
+                            second,
+                            Expr(
+                                .literal(.int(
+                                    position - firstLength)),
+                                line: index.line))
+                    }
+                } else {
+                    synthetic(first, index)
+                    let length = Expr(
+                        .functionCall(
+                            name: "Len",
+                            arguments: [CallArgument(
+                                label: nil,
+                                value: wrapped(first))]),
+                        line: index.line)
+                    synthetic(
+                        second,
+                        Expr(
+                            .binary(.subtract, index, length),
+                            line: index.line))
+                }
+            case .functionCall("SubSeq", let arguments)
+                where arguments.count == 3:
+                synthetic(
+                    arguments[0].value,
+                    subSeqBaseIndex(
+                        from: wrapped(arguments[1].value),
+                        index: index))
+            default:
+                break
+            }
+        }
         func collect(_ expression: Expr, bound: Set<String>) {
             let expr = unwrapped(expression)
             switch expr.kind {
@@ -10078,11 +10443,7 @@ extension Prover {
                 let index = Expr(
                     .literal(.int(1)), line: expr.line)
                 if freeIdentifiers(base).isDisjoint(with: bound) {
-                    let key = canonicalExpressionKey(base)
-                        + "\u{3}1"
-                    if seenReadings.insert(key).inserted {
-                        readings.append((expr, base, index))
-                    }
+                    addReading(expr, base, index)
                 }
             case .tlaIndex(let base, let index):
                 var isElementIndex = true
@@ -10094,11 +10455,7 @@ extension Prover {
                 if isElementIndex,
                    freeIdentifiers(base).isDisjoint(with: bound),
                    freeIdentifiers(index).isDisjoint(with: bound) {
-                    let key = canonicalExpressionKey(base)
-                        + "\u{3}" + canonicalExpressionKey(index)
-                    if seenReadings.insert(key).inserted {
-                        readings.append((expr, base, index))
-                    }
+                    addReading(expr, base, index)
                 }
             default:
                 break
@@ -10291,9 +10648,46 @@ extension Prover {
                     + membershipConstraints(
                         negated: false, left: reading.reading,
                         right: set)
-                guard result.count * split.count <= 256
-                else { return nil }
-                result = crossAlternatives(result, split)
+                if result.count * split.count > 256 {
+                    // Past the cap, contradictory
+                    // combinations -- a decomposition case
+                    // the branch premises already exclude,
+                    // crossed with the bound split of the
+                    // same reading -- are pruned instead of
+                    // giving up: they are infeasible
+                    // branches, so dropping them changes
+                    // no outcome.
+                    var pruned: [(
+                        constraints: [LinearConstraint],
+                        variables: [String: ProofVariable]
+                    )] = []
+                    for existing in result
+                    where !constraintsContradictory(
+                        existing.constraints) {
+                        for option in split
+                        where !constraintsContradict(
+                            existing.constraints,
+                            option.constraints) {
+                            let combined = (
+                                constraints: existing.constraints
+                                    + option.constraints,
+                                variables: existing.variables
+                                    .merging(option.variables) {
+                                        first, _ in first
+                                    })
+                            if !constraintsContradictory(
+                                combined.constraints) {
+                                pruned.append(combined)
+                            }
+                            if pruned.count > 256 {
+                                return nil
+                            }
+                        }
+                    }
+                    result = pruned
+                } else {
+                    result = crossAlternatives(result, split)
+                }
             }
         }
         return result
