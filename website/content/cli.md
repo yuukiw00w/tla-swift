@@ -111,6 +111,7 @@ modules carry library lemmas (`LenInNat`, `AppendLen`,
 `UnionFinite`, `NatSubsetInt`,
 `DivModIdentity`, `ModBounds`, `NatMulClosed`,
 `SubsetCardinalityLe`, `HeadNat`, `SeqElementNat`,
+`ConcatHead`, `SubSeqHead`,
 and kin; the full
 registry is in the README), citable as
 BY/USE/HIDE facts when the owning module is

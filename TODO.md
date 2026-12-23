@@ -2961,3 +2961,50 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-seq-elements.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Seventy-fifth slice: concat/SubSeq head decomposition
+
+- [x] A concat element reading splits on where the
+      index lands: in the first sequence
+      (`1 <= i <= Len(s)`), in the second
+      (`Len(s) < i <= Len(s) + Len(t)`, reading
+      `t[i - Len(s)]`), or out of range (the
+      unspecified canonical variable). A literal index
+      splits on the exact first length, so
+      `Head(s \o t)` is `Head(s)` under `Len(s) >= 1`
+      and `Head(t)` under `Len(s) = 0` with `t`
+      nonempty; an empty side's head is not equated
+- [x] A SubSeq element is the base element
+      `s[m + i - 1]` (normalised: `SubSeq(s, 2, 3)`'s
+      head is `s[2]`) only inside its range
+      (`1 <= m`, `1 <= i`, `i <= n - m + 1`); outside
+      it stays canonical. Without the range premise
+      nothing is claimed
+- [x] The bounding pass records the component
+      readings a concat/SubSeq reading decomposes
+      into, each bounded under its own range split;
+      past the alternative cap, contradictory
+      combinations are pruned instead of giving up.
+      A conjunction/disjunction leaf (a conditional's
+      condition, a decomposition split) now extracts
+      over its parts, De Morgan on the negated side
+- [x] Library lemmas gain three Sequences entries
+      (50 total): `ConcatHead`, `ConcatHeadEmpty`,
+      `SubSeqHead`, each keeping its range premise.
+      The indexed forms are not registered: citing
+      them instantiates the nested index binder at
+      every name in scope and splits into too many
+      disjunctive branches
+- [x] Example `Examples/prove-seq-decompose.tla`;
+      Slice75Tests (6 tests). README (registry table),
+      website CLI page, and docs/modeling.md updated
+- [x] VM full suite 868 tests pass (862 + 6); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-seq-decompose.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)

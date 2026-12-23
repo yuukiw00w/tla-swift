@@ -3739,3 +3739,74 @@ TLAPM gap that remains, stated plainly: no
 Isabelle/Zenon/PTL backends, definitions usable by
 default (unlike TLAPM), and no liveness proof script
 language.
+
+## Seventy-fifth slice: concat/SubSeq head decomposition
+
+Slice 74 bounded an element reading from a holding
+`Seq(S)` membership, but a concat or SubSeq reading
+itself stayed a canonical abstract variable unrelated
+to the elements it is built from: `Head(s \o t) =
+Head(s)` under `Len(s) >= 1`, `Head(s \o t) = Head(t)`
+under `Len(s) = 0`, and `SubSeq(s, m, n)[i] =
+s[m + i - 1]` under its range premises could not
+discharge. Now the reading decomposes as a split on
+where the index lands. A concat element is in the
+first sequence (`1 <= i <= Len(s)`), in the second
+(`Len(s) < i <= Len(s) + Len(t)`, reading
+`t[i - Len(s)]`), or out of range, where it stays the
+unspecified canonical variable. A literal index
+splits on the exact first length, so the head reaches
+`Head(t)` -- not `t[1 - Len(s)]` -- in the empty case,
+and each side's element is only equated when that
+side is long enough to hold it: with `Len(s) = 0` and
+`t` empty the head is unspecified, not `Head(t)`. A
+SubSeq element is the base element `s[m + i - 1]`
+(normalised, so `SubSeq(s, 2, 3)`'s head is `s[2]`)
+only inside its range (`1 <= m`, `1 <= i`,
+`i <= n - m + 1`, TLAPM's `SeqSubseqApp` premises);
+outside it is the canonical variable. Without the
+range premise nothing is claimed. The bounding pass
+also records the component readings a concat/SubSeq
+reading decomposes into, each bounded under its own
+range split, so `Head(SubSeq(s, 2, 3)) \in Nat` is
+bounded through `s[2]` only when the branch puts 2
+inside `s`; past the alternative cap, contradictory
+combinations are pruned instead of giving up. A
+conjunction or disjunction reached as one leaf -- a
+conditional's condition, a decomposition split -- now
+extracts over its parts (De Morgan on the negated
+side), where before it contributed no constraints and
+the split could not be killed by the branch premises.
+
+The registry gains three Sequences lemmas (50
+total): `ConcatHead`, `ConcatHeadEmpty`, and
+`SubSeqHead`, each keeping its range premise in the
+statement and discharged outright and by citation
+under the usual contract. The indexed forms
+(`ConcatElement`, `SubSeqElement`) discharge as
+statements but are not registered: citing them in a
+concrete context instantiates the nested index binder
+at every name in scope and the assumptions split into
+too many disjunctive branches, so they would be
+lemmas a proof cannot actually cite; the indexed
+decomposition itself discharges by OBVIOUS.
+
+`Examples/prove-seq-decompose.tla` is the shape (the
+concat head from either side of the seam, its Nat
+bound when either side may supply it, indexed
+elements on each side, a SubSeq element and head, the
+lemmas cited), and Slice75Tests (6 tests) pins the
+contract: concat head and element decomposition,
+SubSeq decomposition, the missing-premise forms
+staying unproven, citation, and the example. Existing
+assertions unchanged. VM full suite 868 tests pass
+(862 + 6); corpus 900 batch 895/900 (99.4%)
+unchanged, failures still the 5 verdict-differences;
+site generation succeeds (9 pages + llms.txt). macOS
+verification stays pending (Mac permission not
+obtained), as does real TLC/SANY re-verification
+including the new example (no Java in the VM). The
+TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, definitions usable by
+default (unlike TLAPM), and no liveness proof script
+language.
