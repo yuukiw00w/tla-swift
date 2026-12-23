@@ -111,13 +111,18 @@ modules carry library lemmas (`LenInNat`, `AppendLen`,
 `UnionFinite`, `NatSubsetInt`,
 `DivModIdentity`, `ModBounds`, `NatMulClosed`,
 `SubsetCardinalityLe`, `HeadNat`, `SeqElementNat`,
-`ConcatHead`, `SubSeqHead`,
+`ConcatHead`, `SubSeqHead`, `ConcatElement`,
+`SubSeqElement`,
 and kin; the full
 registry is in the README), citable as
 BY/USE/HIDE facts when the owning module is
 `EXTENDS`-ed: the statement is discharged from no
 context before it may be assumed, and a cited universal
 lemma is instantiated at the terms the context gives
-memberships for. There is no
+memberships for, keeping only the instances that can
+reach the goal (an antecedent the facts already
+establish, or a consequent the goal or facts already
+read), so irrelevant instances do not split the
+assumption branches. There is no
 Isabelle/Zenon/PTL backend: this is the
 minimal TLAPM analogue, not a TLAPM reimplementation.

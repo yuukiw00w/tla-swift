@@ -3008,3 +3008,50 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-seq-decompose.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Seventy-sixth slice: instantiation pruning
+
+- [x] A universal fact's instances are kept only when
+      they can reach the goal: an antecedent that
+      mentions every binder and already follows from
+      the facts (its consequent chains, read or not),
+      or a compound consequent subterm mentioning
+      every binder that matches a subterm the goal or
+      the facts already read, with each binder
+      standing for its instantiated term and nested
+      quantifiers matching as wildcards (an unbounded
+      binder's wildcard binds only a name). The check
+      runs on the body as a pattern, so a term read
+      in another position cannot make an instance
+      look relevant; definitions unfold on both
+      sides, premise-side subterms staying excluded.
+      A dropped instance is reconsidered on the next
+      pass; combinations enumerate past the kept cap,
+      relevance deciding which are kept
+- [x] An unbounded binder instantiates at its own
+      name when the context reads it (an index binder
+      `i` reaches a context index named `i`)
+- [x] Library lemmas gain the indexed forms (52
+      total): `ConcatElement` (both sides of the
+      seam, each under its range premise) and
+      `SubSeqElement`, citable in a concrete context
+      full of other names; chained (`SubsetFinite`
+      feeding `CardinalityInNat`) and case-split
+      (`DivModIdentity` under no sign premise)
+      citations that died on the branch cap now
+      discharge
+- [x] Example `Examples/prove-seq-decompose.tla`
+      gains the indexed citations; Slice76Tests
+      (5 tests). README (registry table), website
+      CLI page, and docs/modeling.md updated
+- [x] VM full suite 873 tests pass (868 + 5); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the
+      updated `prove-seq-decompose.tla` example (no
+      Java in the VM; the slice-62 count of 42/42
+      predates it)

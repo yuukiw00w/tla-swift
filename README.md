@@ -473,14 +473,21 @@ reading is unspecified and nothing is claimed.
 A cited universal lemma is instantiated at the terms
 the context gives memberships for (an unbounded binder
 at the names the goal and facts read), as any universal
-fact in context now is. The registry
+fact in context now is; only the instances that can
+reach the goal are kept -- an antecedent mentioning
+every binder that the facts already establish, or a
+consequent subterm mentioning every binder that the
+goal or the facts already read, at the instantiated
+terms -- so an irrelevant instance cannot split the
+assumption branches, and an indexed lemma stays
+citable in a context full of other names. The registry
 (`libraryLemmas` in the library API):
 
 | Module | Lemmas |
 |---|---|
 | Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`), `NatDivClosed` (`a \div b \in Nat` for `b > 0`), `NatModClosed`, `NatModLt` (`a % b < b` for `b > 0`), `NatMulClosed` (`a * b \in Nat`) |
 | Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive`, `DivModIdentity` (`a = b * (a \div b) + (a % b)` for `b # 0`), `ModBounds` (`0 <= a % b < b` for `b > 0`), `ModBoundsNegative`, `DivInInt`, `ModInInt`, `DivNonnegative`, `DivLeDividend`, `IntMulClosed`, `MulNonnegative`, `MulNonpositive` |
-| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen`, `EmptySeq` (`<<>> \in Seq(Int)`), `AppendSeq`, `TailSeq`, `ConcatSeq`, `SubSeqSeq` (membership closure: the element type is preserved), `SeqNatSubsetInt` (`Seq(Nat)` into `Seq(Int)`), `HeadNat` (`Head(s) \in Nat` under `Len(s) >= 1`), `TailHeadNat` (under `Len(s) >= 2`), `SeqElementNat` (`s[i] \in Nat` under `i \in 1..Len(s)`), `ConcatHead` (`Head(s \o t) = Head(s)` under `Len(s) >= 1`), `ConcatHeadEmpty` (`Head(s \o t) = Head(t)` under `Len(s) = 0 /\ Len(t) >= 1`), `SubSeqHead` (`Head(SubSeq(s, m, n)) = s[m]` under `1 <= m <= n`) |
+| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen`, `EmptySeq` (`<<>> \in Seq(Int)`), `AppendSeq`, `TailSeq`, `ConcatSeq`, `SubSeqSeq` (membership closure: the element type is preserved), `SeqNatSubsetInt` (`Seq(Nat)` into `Seq(Int)`), `HeadNat` (`Head(s) \in Nat` under `Len(s) >= 1`), `TailHeadNat` (under `Len(s) >= 2`), `SeqElementNat` (`s[i] \in Nat` under `i \in 1..Len(s)`), `ConcatHead` (`Head(s \o t) = Head(s)` under `Len(s) >= 1`), `ConcatHeadEmpty` (`Head(s \o t) = Head(t)` under `Len(s) = 0 /\ Len(t) >= 1`), `SubSeqHead` (`Head(SubSeq(s, m, n)) = s[m]` under `1 <= m <= n`), `ConcatElement` (`(s \o t)[i] = s[i]` for `i \in 1..Len(s)`, `= t[i - Len(s)]` past the seam), `SubSeqElement` (`SubSeq(s, m, n)[i] = s[m + i - 1]` inside its range) |
 | FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe`, `SubsetFinite`, `SubsetCardinalityLe` (both under `IsFiniteSet(T)` for `S \subseteq T`) |
 
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,

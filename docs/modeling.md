@@ -3810,3 +3810,86 @@ TLAPM gap that remains, stated plainly: no
 Isabelle/Zenon/PTL backends, definitions usable by
 default (unlike TLAPM), and no liveness proof script
 language.
+
+## Seventy-sixth slice: instantiation pruning
+
+A universal fact in context -- a cited library lemma, a
+proved universal theorem, a discharged universal `BY`
+expression -- instantiates before a leaf obligation: a
+bounded binder at every term the facts give a membership
+in its domain for, an unbounded binder at every name
+the goal and facts read, nested universals peeling one
+layer per pass. Every kept instance landed among the
+assumptions, where each implication instance splits
+the DNF branch product, so citing an indexed lemma in
+a concrete context instantiated its nested index binder
+at every name in scope and the obligation died on the
+branch cap, however relevant the one instance at the
+goal's index was; the same explosion stopped a chained
+citation (`SubsetFinite` feeding `CardinalityInNat`)
+and a case-split citation (`DivModIdentity` under no
+sign premise) once enough unrelated names were in
+scope. An unbounded binder also never instantiated at
+its own name, so an index binder `i` could not reach a
+context index also named `i` -- the indexed
+decomposition discharged by OBVIOUS alone, and the
+citation only hurt.
+
+Now an instance is kept only when it can reach the
+goal. The check runs on the universal body as a
+pattern, with the binders as placeholders for the
+terms they instantiated at. An instance is kept when
+an antecedent that mentions every binder already
+follows from the facts -- its consequent is then a
+chaining fact, read or not (`SubsetFinite`'s
+`IsFiniteSet(a)` feeding `CardinalityInNat`) -- or
+when a compound consequent subterm mentioning every
+binder matches a subterm the goal or the facts
+already read, with each binder standing for its
+instantiated term and any quantifiers still standing
+matching as wildcards (an unbounded binder's wildcard
+binds only a name, all it will instantiate at).
+Checking the pattern rather than the substituted
+instance matters: a term the context reads in some
+other position -- the `s` in `s \o t`, when `s` is
+also the index an instance chose -- cannot make that
+instance look relevant, and an antecedent that does
+not mention a binder (`i \in 1..Len(s)` for every
+second sequence in `ConcatElement`) distinguishes an
+instance from its siblings only through a consequent
+the goal reads. Definitions unfold on both sides, with
+premise-side subterms staying excluded in unfolded
+form. A dropped instance is reconsidered on the next
+pass, when a kept instance may have made its
+antecedent follow or its consequent read; combinations
+are enumerated past the kept cap, relevance deciding
+which are kept. An unbounded binder now also
+instantiates at its own name when the context reads
+it. Pruning only drops instances of facts already
+discharged, so it cannot prove anything new by itself;
+what changes is that obligations which died on the
+branch cap now discharge, and no previously proved
+obligation in the suite changed outcome.
+
+With that, the indexed forms join the registry (52
+total): `ConcatElement` (both sides of the seam, each
+under its range premise) and `SubSeqElement` (under
+`1 <= m`, `1 <= i`, `i <= n - m + 1`), discharged
+outright and by citation under the usual contract,
+and citable in a concrete context full of other
+sequences and integers. `Examples/prove-seq-decompose.tla`
+gains the two citations, and Slice76Tests (5 tests)
+pins the contract: indexed citation on both sides of
+the seam and for a SubSeq, chained and case-split
+instances surviving pruning, and the missing range
+premise staying unproven. Existing assertions
+unchanged. VM full suite 873 tests pass (868 + 5);
+corpus 900 batch 895/900 (99.4%) unchanged, failures
+still the 5 verdict-differences; site generation
+succeeds (9 pages + llms.txt). macOS verification
+stays pending (Mac permission not obtained), as does
+real TLC/SANY re-verification including the updated
+example (no Java in the VM). The TLAPM gap that
+remains, stated plainly: no Isabelle/Zenon/PTL
+backends, definitions usable by default (unlike
+TLAPM), and no liveness proof script language.
