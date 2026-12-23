@@ -446,9 +446,17 @@ and a proved theorem or a definition of the same name
 in the module wins over the library. A citation is not
 trusted: the lemma's statement is discharged from no
 context before it may be assumed, so the registry only
-holds lemmas the fragment can actually prove (the
-div/mod identity, natural multiplication closure, and
-subset cardinality are absent for exactly that reason).
+holds lemmas the fragment can actually prove (natural
+multiplication closure and subset cardinality are absent
+for exactly that reason). Division and remainder share
+one quotient/remainder pair per division in the fragment
+-- exact by a constant divisor, sign-split by a variable
+one, with a quotient product linearised through the
+identity `a = b * (a \div b) + (a % b)` (the remainder
+parenthesised: TLA+ `%` binds no tighter than `+`) -- so
+the identity and the remainder bounds are lemmas too,
+and the same facts prove outright or as Swift-model
+invariants with a variable divisor held nonzero.
 A cited universal lemma is instantiated at the terms
 the context gives memberships for (an unbounded binder
 at the names the goal and facts read), as any universal
@@ -457,8 +465,8 @@ fact in context now is. The registry
 
 | Module | Lemmas |
 |---|---|
-| Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`) |
-| Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive` |
+| Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`), `NatDivClosed` (`a \div b \in Nat` for `b > 0`), `NatModClosed`, `NatModLt` (`a % b < b` for `b > 0`) |
+| Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive`, `DivModIdentity` (`a = b * (a \div b) + (a % b)` for `b # 0`), `ModBounds` (`0 <= a % b < b` for `b > 0`), `ModBoundsNegative`, `DivInInt`, `ModInInt`, `DivNonnegative`, `DivLeDividend` |
 | Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen` |
 | FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe` |
 
@@ -469,7 +477,8 @@ fact in context now is. The registry
 `Examples/prove-by-fact.tla`,
 `Examples/prove-use-hide.tla`,
 `Examples/prove-nested-assume.tla`, and
-`Examples/prove-library-lemmas.tla` are the shapes. The
+`Examples/prove-library-lemmas.tla`, and
+`Examples/prove-div-mod.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation

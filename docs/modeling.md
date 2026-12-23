@@ -3442,3 +3442,88 @@ the VM). The TLAPM gap that remains, stated plainly:
 no Isabelle/Zenon/PTL backends, definitions usable by
 default (unlike TLAPM), and no liveness proof script
 language.
+
+## Seventy-first slice: div/mod identities
+
+Division and remainder were in the linear fragment only
+by a constant divisor, and each occurrence got its own
+quotient and remainder variables, so even
+`a = 3 * (a \div 3) + (a % 3)` stayed unproven -- the
+identity relates two readings of one division, and the
+fragment held them apart. (The parentheses matter:
+TLA+ `%` binds no tighter than `+`, so the unparenthesised
+spelling is `(3 * (a \div 3) + a) % 3`.) A variable
+divisor was outside the fragment entirely, which kept
+the div/mod identity and the remainder bounds out of the
+library-lemma registry.
+
+A division now introduces one shared quotient/remainder
+pair, keyed by dividend, divisor, and semantics --
+flooring for `\div` / `%`, truncating for Swift's `/` /
+`%` -- so every occurrence of the same division reads
+the same two variables. A constant divisor keeps the
+exact equation `a = d*q + r` with the operator's
+remainder range. A variable divisor cannot carry that
+equation linearly, so the pair splits on the signs of
+dividend and divisor: each case carries the remainder
+range (`0 <= r < b` flooring with a positive divisor,
+`b < r <= 0` with a negative one, the dividend's sign
+truncating) and, when the quotient itself is read, its
+sign and magnitude bound (`|q| <= |a|` once `|b| >= 1`).
+The zero divisor is its own case with both values free:
+TLA+ leaves them undefined and Swift traps, so a goal
+must hold for every value before it proves, and the
+identity and bounds stay unproven -- never refuted --
+without a nonzero premise. Omitting the equation only
+enlarges the system; a product of the quotient with a
+multiple of the divisor, `(k*b + c) * (a \div b)`,
+restores it where the goal needs it, linearising to
+`k*(a - a % b) + c*(a \div b)` in the nonzero cases and
+`c*(a \div b)` in the zero case, where the quotient is
+an undefined value the product still reads. Past the
+alternative caps, contradictory sign-case combinations
+of one division pair read in several places are pruned
+instead of giving up; they are infeasible branches, so
+outcomes are unchanged, and a Swift invariant holding
+the identity and bounds over a variable divisor proves
+by induction.
+
+The registry gains the div/mod facts (32 lemmas total):
+Naturals `NatDivClosed`, `NatModClosed`, `NatModLt`;
+Integers `DivModIdentity`, `ModBounds`,
+`ModBoundsNegative`, `DivInInt`, `ModInInt`,
+`DivNonnegative`, `DivLeDividend` -- each discharged
+from no context before it may be assumed, and pinned
+outright and by citation like every entry. Citing two
+of them instantiates eight implication instances, whose
+DNF split took 14 seconds on the example; modus ponens
+therefore widens syntactically -- the antecedent may
+follow from the facts by interval monotonicity (`b > 0`
+for `b # 0`) and the goal may be a conjunct of the
+consequent -- and the citation closes at once (0.07s).
+Both checks read only comparison facts, so neither can
+borrow the implication itself. The SMT backend also
+translates TLA+ `\div` / `%` as SMT `div`/`mod` for any
+divisor term (both leave a zero divisor unspecified, so
+an `unsat` holds for every value it could take); Swift
+truncating division stays literal-divisor only, where
+the floor adjustment is exact.
+
+`Examples/prove-div-mod.tla` is the shape (constant and
+variable divisor outright, the bounds, and the same
+facts cited as lemmas), and Slice71Tests (8 tests) pins
+the contract: constant and variable identities and
+bounds, quotient products with a divisor multiple, the
+zero divisor staying unproven, false truncating claims
+not proving, the new lemmas citing, and a Swift
+truncating invariant. Existing assertions unchanged.
+VM full suite 843 tests pass (835 + 8), test run 66.7s;
+corpus 900 batch 895/900 (99.4%) unchanged, failures
+still the 5 verdict-differences; site generation
+succeeds (9 pages + llms.txt). macOS verification stays
+pending (Mac permission not obtained), as does real
+TLC/SANY re-verification including the new example (no
+Java in the VM). The TLAPM gap that remains, stated
+plainly: no Isabelle/Zenon/PTL backends, definitions
+usable by default (unlike TLAPM), and no liveness proof
+script language.

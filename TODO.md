@@ -2753,3 +2753,64 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-library-lemmas.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Seventy-first slice: div/mod identities
+
+- [x] One shared quotient/remainder pair per division
+      in the linear fragment, keyed by dividend, divisor,
+      and flooring (`\div` / `%`) vs truncating (Swift
+      `/` / `%`) semantics, so the identity relates the
+      same two variables however it is written. A
+      constant divisor keeps the exact equation
+      `a = d*q + r` with the remainder range (previously
+      each occurrence got its own pair, so even
+      `a = 3 * (a \div 3) + (a % 3)` stayed unproven;
+      the parentheses matter, TLA+ `%` binds no tighter
+      than `+`)
+- [x] A variable divisor splits on the signs of
+      dividend and divisor: each case carries the
+      remainder range and, when the quotient is read,
+      its sign and magnitude bound (`|q| <= |a|` once
+      `|b| >= 1`). The zero divisor is its own case with
+      both values free (TLA+ leaves them undefined,
+      Swift traps), so no identity or bound proves
+      without a nonzero premise, and none refutes
+- [x] A product of the quotient with a multiple of the
+      divisor, `(k*b + c) * (a \div b)`, linearises
+      through the identity (`k*(a - a % b) + c*(a \div b)`,
+      and `c*(a \div b)` in the zero case); a negated
+      quotient flips the result. Past the alternative
+      caps, contradictory sign-case combinations of one
+      division pair read in several places are pruned
+      instead of giving up (infeasible branches only, so
+      outcomes are unchanged)
+- [x] Library lemmas gain the div/mod facts (32 total):
+      Naturals `NatDivClosed`, `NatModClosed`,
+      `NatModLt`; Integers `DivModIdentity`,
+      `ModBounds`, `ModBoundsNegative`, `DivInInt`,
+      `ModInInt`, `DivNonnegative`, `DivLeDividend`.
+      Every entry still pinned outright and by citation
+      (Slice70Tests). Modus ponens widens syntactically
+      (antecedent by interval monotonicity, `b > 0` for
+      `b # 0`; goal as a conjunct of the consequent), so
+      citing `DivModIdentity, ModBounds` closes at once
+      instead of splitting eight instances into 256 DNF
+      branches (14s to 0.07s on the example)
+- [x] SMT backend: TLA+ `\div` / `%` translate as SMT
+      `div`/`mod` for any divisor term (both leave a
+      zero divisor unspecified); Swift truncating stays
+      literal-divisor only
+- [x] Example `Examples/prove-div-mod.tla`;
+      Slice71Tests (8 tests). README (registry table),
+      website CLI page, and docs/modeling.md updated
+- [x] VM full suite 843 tests pass (835 + 8), test run
+      66.7s; corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-div-mod.tla` example (no Java in the VM;
+      the slice-62 count of 42/42 predates it)
