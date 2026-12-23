@@ -702,13 +702,6 @@ struct ModelMembers {
            !tags.fair, !tags.strongFair, !tags.view,
            tags.bounds.isEmpty, tags.variant == nil,
            tags.via.isEmpty {
-            guard parameters.count <= 4 else {
-                throw ModelDiagnostic(
-                    node: Syntax(decl),
-                    message: "helper '\(name)' has more than four "
-                        + "parameters, the DSL's current limit"
-                )
-            }
             var parameterNames: [String] = []
             var parameterDecls: [String] = []
             var parameterTypes: [String] = []
@@ -763,7 +756,7 @@ struct ModelMembers {
             handles.append(Handle(
                 name: name,
                 declaration: "let \(name): "
-                    + "TLASwift.Helper\(parameters.count)<\(generics)> = "
+                    + "TLASwift.Helper<\(generics)> = "
                     + "TLASwift.Helper"
                     + "(\"\(name)\", \(params), line: \(line)) "
                     + "{ \(closureParams) in \(term) }",
@@ -875,13 +868,6 @@ struct ModelMembers {
                 message: "action '\(name)' returns a value; actions "
                     + "return Void in the model (add @Invariant for "
                     + "a Bool predicate)"
-            )
-        }
-        guard parameters.count <= 8 else {
-            throw ModelDiagnostic(
-                node: Syntax(decl),
-                message: "action '\(name)' has more than eight "
-                    + "parameters, the DSL's current limit"
             )
         }
         var parameterNames: [String] = []

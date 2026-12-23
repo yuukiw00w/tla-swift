@@ -504,6 +504,54 @@ private func binary<A: TermConvertible, B: TermConvertible, U: ModelValue>(
     )
 }
 
+// Concrete `Term` overloads beside the generic ones: same
+// lowering, but they keep the type checker from exploring the
+// generic operator space for every operator in a wide
+// parameter-pack closure (a seven-parameter helper body of
+// additions otherwise times out type-checking).
+public func + (lhs: Term<Int>, rhs: Term<Int>) -> Term<Int> {
+    binary(.add, lhs, rhs)
+}
+public func - (lhs: Term<Int>, rhs: Term<Int>) -> Term<Int> {
+    binary(.subtract, lhs, rhs)
+}
+public func * (lhs: Term<Int>, rhs: Term<Int>) -> Term<Int> {
+    binary(.multiply, lhs, rhs)
+}
+public func / (lhs: Term<Int>, rhs: Term<Int>) -> Term<Int> {
+    binary(.divide, lhs, rhs)
+}
+public func % (lhs: Term<Int>, rhs: Term<Int>) -> Term<Int> {
+    binary(.remainder, lhs, rhs)
+}
+public func < (lhs: Term<Int>, rhs: Term<Int>) -> Term<Bool> {
+    binary(.less, lhs, rhs)
+}
+public func <= (lhs: Term<Int>, rhs: Term<Int>) -> Term<Bool> {
+    binary(.lessOrEqual, lhs, rhs)
+}
+public func > (lhs: Term<Int>, rhs: Term<Int>) -> Term<Bool> {
+    binary(.greater, lhs, rhs)
+}
+public func >= (lhs: Term<Int>, rhs: Term<Int>) -> Term<Bool> {
+    binary(.greaterOrEqual, lhs, rhs)
+}
+public func && (lhs: Term<Bool>, rhs: Term<Bool>) -> Term<Bool> {
+    binary(.and, lhs, rhs)
+}
+public func || (lhs: Term<Bool>, rhs: Term<Bool>) -> Term<Bool> {
+    binary(.or, lhs, rhs)
+}
+public func + (lhs: Term<String>, rhs: Term<String>) -> Term<String> {
+    binary(.add, lhs, rhs)
+}
+public func == <T: ModelValue>(lhs: Term<T>, rhs: Term<T>) -> Term<Bool> {
+    binary(.equal, lhs, rhs)
+}
+public func != <T: ModelValue>(lhs: Term<T>, rhs: Term<T>) -> Term<Bool> {
+    binary(.notEqual, lhs, rhs)
+}
+
 public func + <A: TermConvertible, B: TermConvertible>(lhs: A, rhs: B) -> Term<Int>
 where A.ModelValueType == Int, B.ModelValueType == Int {
     binary(.add, lhs, rhs)
@@ -1386,164 +1434,31 @@ private func actionComponent(
     )
 }
 
-public func Action(
-    _ name: String, fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: () -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [], bounds: [], fairness: fairness,
-        statements: body(), parameterRefs: [], line: line
-    )
-}
-
-public func Action<A: ModelValue>(
-    _ name: String, _ a: Param<A>, fairness: ActionFairness? = nil,
-    line: Int = #line,
-    @ActionBuilder body: (Term<A>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl],
-        bounds: a.domain.map { [(a.name, $0)] } ?? [],
-        fairness: fairness, statements: body(a.term),
-        parameterRefs: a.term.refs, line: line
-    )
-}
-
-public func Action<A: ModelValue, B: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>,
+/// An action of any arity: one `Param` per parameter, handed
+/// to the body as terms in order. Parameter packs spell every
+/// arity in this one declaration, so the DSL has no parameter
+/// cap; the analyser's argument-combination limit is the only
+/// bound, as in the source frontend.
+public func Action<each A: ModelValue>(
+    _ name: String, _ params: repeat Param<each A>,
     fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>) -> [ActionStatement]
+    @ActionBuilder body: (repeat Term<each A>) -> [ActionStatement]
 ) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl],
-        bounds: [a.domain.map { (a.name, $0) }, b.domain.map { (b.name, $0) }]
-            .compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term),
-        parameterRefs: mergedRefs([a.term.refs, b.term.refs]), line: line
-    )
-}
-
-public func Action<A: ModelValue, B: ModelValue, C: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
-    fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>, Term<C>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl, c.decl],
-        bounds: [
-            a.domain.map { (a.name, $0) }, b.domain.map { (b.name, $0) },
-            c.domain.map { (c.name, $0) },
-        ].compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term, c.term),
-        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs]),
-        line: line
-    )
-}
-
-public func Action<
-    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue
->(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
-    _ d: Param<D>, fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl, c.decl, d.decl],
-        bounds: [
-            a.domain.map { (a.name, $0) }, b.domain.map { (b.name, $0) },
-            c.domain.map { (c.name, $0) }, d.domain.map { (d.name, $0) },
-        ].compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term, c.term, d.term),
-        parameterRefs: mergedRefs(
-            [a.term.refs, b.term.refs, c.term.refs, d.term.refs]),
-        line: line
-    )
-}
-
-
-public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>,
-    fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl],
-        bounds: [
-            a.domain.map { (a.name, $0) },
-            b.domain.map { (b.name, $0) },
-            c.domain.map { (c.name, $0) },
-            d.domain.map { (d.name, $0) },
-            e.domain.map { (e.name, $0) },
-        ].compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term),
-        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs]),
-        line: line
-    )
-}
-
-public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue, F: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>, _ f: Param<F>,
-    fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>, Term<F>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl, f.decl],
-        bounds: [
-            a.domain.map { (a.name, $0) },
-            b.domain.map { (b.name, $0) },
-            c.domain.map { (c.name, $0) },
-            d.domain.map { (d.name, $0) },
-            e.domain.map { (e.name, $0) },
-            f.domain.map { (f.name, $0) },
-        ].compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term, f.term),
-        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs, f.term.refs]),
-        line: line
-    )
-}
-
-public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue, F: ModelValue, G: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>, _ f: Param<F>, _ g: Param<G>,
-    fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>, Term<F>, Term<G>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl, f.decl, g.decl],
-        bounds: [
-            a.domain.map { (a.name, $0) },
-            b.domain.map { (b.name, $0) },
-            c.domain.map { (c.name, $0) },
-            d.domain.map { (d.name, $0) },
-            e.domain.map { (e.name, $0) },
-            f.domain.map { (f.name, $0) },
-            g.domain.map { (g.name, $0) },
-        ].compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term, f.term, g.term),
-        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs, f.term.refs, g.term.refs]),
-        line: line
-    )
-}
-
-public func Action<A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue, E: ModelValue, F: ModelValue, G: ModelValue, H: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>, _ d: Param<D>, _ e: Param<E>, _ f: Param<F>, _ g: Param<G>, _ h: Param<H>,
-    fairness: ActionFairness? = nil, line: Int = #line,
-    @ActionBuilder body: (Term<A>, Term<B>, Term<C>, Term<D>, Term<E>, Term<F>, Term<G>, Term<H>) -> [ActionStatement]
-) -> ModelComponent {
-    actionComponent(
-        name: name, parameters: [a.decl, b.decl, c.decl, d.decl, e.decl, f.decl, g.decl, h.decl],
-        bounds: [
-            a.domain.map { (a.name, $0) },
-            b.domain.map { (b.name, $0) },
-            c.domain.map { (c.name, $0) },
-            d.domain.map { (d.name, $0) },
-            e.domain.map { (e.name, $0) },
-            f.domain.map { (f.name, $0) },
-            g.domain.map { (g.name, $0) },
-            h.domain.map { (h.name, $0) },
-        ].compactMap { $0 },
-        fairness: fairness, statements: body(a.term, b.term, c.term, d.term, e.term, f.term, g.term, h.term),
-        parameterRefs: mergedRefs([a.term.refs, b.term.refs, c.term.refs, d.term.refs, e.term.refs, f.term.refs, g.term.refs, h.term.refs]),
-        line: line
+    var parameters: [ParameterDecl] = []
+    var bounds: [(String, [Value])] = []
+    var parameterRefs: [DeclRef] = []
+    for param in repeat each params {
+        parameters.append(param.decl)
+        if let domain = param.domain {
+            bounds.append((param.name, domain))
+        }
+        parameterRefs = mergedRefs([parameterRefs, param.term.refs])
+    }
+    return actionComponent(
+        name: name, parameters: parameters, bounds: bounds,
+        fairness: fairness,
+        statements: body(repeat (each params).term),
+        parameterRefs: parameterRefs, line: line
     )
 }
 
@@ -2001,90 +1916,55 @@ private func helperCall<R: ModelValue>(
     )
 }
 
-public struct Helper1<A: ModelValue, R: ModelValue>: HelperHandle {
+public struct Helper<each A: ModelValue, R: ModelValue>: HelperHandle {
     public let name: String
     let helperDecl: FunctionDecl
     let helperRefs: [DeclRef]
     let labels: [String?]
 
-    public func callAsFunction<X: TermConvertible>(_ a: X) -> Term<R>
-    where X.ModelValueType == A {
-        helperCall(
-            name: name, labels: labels, arguments: [a.term.expr],
-            refs: mergedRefs([helperRefs, a.term.refs]))
+    /// A helper of any arity (at least one parameter; a
+    /// parameterless operator is `Derived`). Parameter packs
+    /// spell every arity in this one declaration, so the DSL
+    /// has no parameter cap, as the source frontend has none.
+    public init(
+        _ name: String, _ params: repeat Param<each A>,
+        line: Int = #line,
+        body: (repeat Term<each A>) -> Term<R>
+    ) {
+        let term = body(repeat (each params).term)
+        var parameters: [ParameterDecl] = []
+        var labels: [String?] = []
+        var refs: [DeclRef] = []
+        for param in repeat each params {
+            parameters.append(param.decl)
+            labels.append(param.label)
+            refs = mergedRefs([refs, param.term.refs])
+        }
+        refs = mergedRefs([refs, term.refs])
+        let decl = makeHelperDecl(
+            name: name, parameters: parameters, body: term, line: line)
+        self.name = name
+        helperDecl = decl
+        helperRefs = helperComponentRefs(decl: decl, bodyRefs: refs)
+        self.labels = labels
+    }
+
+    public func callAsFunction<each X: TermConvertible>(
+        _ args: repeat each X
+    ) -> Term<R> where repeat (each X).ModelValueType == each A {
+        var arguments: [Expr] = []
+        var refs: [DeclRef] = helperRefs
+        for arg in repeat each args {
+            arguments.append(arg.term.expr)
+            refs = mergedRefs([refs, arg.term.refs])
+        }
+        return helperCall(
+            name: name, labels: labels, arguments: arguments,
+            refs: refs)
     }
 }
 
-public struct Helper2<A: ModelValue, B: ModelValue, R: ModelValue>:
-    HelperHandle
-{
-    public let name: String
-    let helperDecl: FunctionDecl
-    let helperRefs: [DeclRef]
-    let labels: [String?]
-
-    public func callAsFunction<X: TermConvertible, Y: TermConvertible>(
-        _ a: X, _ b: Y
-    ) -> Term<R> where X.ModelValueType == A, Y.ModelValueType == B {
-        helperCall(
-            name: name, labels: labels,
-            arguments: [a.term.expr, b.term.expr],
-            refs: mergedRefs([helperRefs, a.term.refs, b.term.refs]))
-    }
-}
-
-public struct Helper3<
-    A: ModelValue, B: ModelValue, C: ModelValue, R: ModelValue
->: HelperHandle {
-    public let name: String
-    let helperDecl: FunctionDecl
-    let helperRefs: [DeclRef]
-    let labels: [String?]
-
-    public func callAsFunction<
-        X: TermConvertible, Y: TermConvertible, Z: TermConvertible
-    >(
-        _ a: X, _ b: Y, _ c: Z
-    ) -> Term<R>
-    where X.ModelValueType == A, Y.ModelValueType == B,
-        Z.ModelValueType == C
-    {
-        helperCall(
-            name: name, labels: labels,
-            arguments: [a.term.expr, b.term.expr, c.term.expr],
-            refs: mergedRefs(
-                [helperRefs, a.term.refs, b.term.refs, c.term.refs]))
-    }
-}
-
-public struct Helper4<
-    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue,
-    R: ModelValue
->: HelperHandle {
-    public let name: String
-    let helperDecl: FunctionDecl
-    let helperRefs: [DeclRef]
-    let labels: [String?]
-
-    public func callAsFunction<
-        X: TermConvertible, Y: TermConvertible, Z: TermConvertible,
-        W: TermConvertible
-    >(
-        _ a: X, _ b: Y, _ c: Z, _ d: W
-    ) -> Term<R>
-    where X.ModelValueType == A, Y.ModelValueType == B,
-        Z.ModelValueType == C, W.ModelValueType == D
-    {
-        helperCall(
-            name: name, labels: labels,
-            arguments: [a.term.expr, b.term.expr, c.term.expr, d.term.expr],
-            refs: mergedRefs(
-                [helperRefs, a.term.refs, b.term.refs, c.term.refs,
-                 d.term.refs]))
-    }
-}
-
-private func helperDecl<R: ModelValue>(
+private func makeHelperDecl<R: ModelValue>(
     name: String, parameters: [ParameterDecl], body: Term<R>, line: Int
 ) -> FunctionDecl {
     FunctionDecl(
@@ -2093,75 +1973,6 @@ private func helperDecl<R: ModelValue>(
         isMutating: false, inStruct: false,
         body: [Stmt(.returnValue(body.expr), line: line)],
         line: line, tags: [])
-}
-
-public func Helper<A: ModelValue, R: ModelValue>(
-    _ name: String, _ a: Param<A>, line: Int = #line,
-    body: (Term<A>) -> Term<R>
-) -> Helper1<A, R> {
-    let term = body(a.term)
-    let decl = helperDecl(
-        name: name, parameters: [a.decl], body: term, line: line)
-    return Helper1(
-        name: name, helperDecl: decl,
-        helperRefs: helperComponentRefs(
-            decl: decl, bodyRefs: mergedRefs([a.term.refs, term.refs])),
-        labels: [a.label])
-}
-
-public func Helper<A: ModelValue, B: ModelValue, R: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, line: Int = #line,
-    body: (Term<A>, Term<B>) -> Term<R>
-) -> Helper2<A, B, R> {
-    let term = body(a.term, b.term)
-    let decl = helperDecl(
-        name: name, parameters: [a.decl, b.decl], body: term, line: line)
-    return Helper2(
-        name: name, helperDecl: decl,
-        helperRefs: helperComponentRefs(
-            decl: decl,
-            bodyRefs: mergedRefs([a.term.refs, b.term.refs, term.refs])),
-        labels: [a.label, b.label])
-}
-
-public func Helper<A: ModelValue, B: ModelValue, C: ModelValue, R: ModelValue>(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
-    line: Int = #line,
-    body: (Term<A>, Term<B>, Term<C>) -> Term<R>
-) -> Helper3<A, B, C, R> {
-    let term = body(a.term, b.term, c.term)
-    let decl = helperDecl(
-        name: name, parameters: [a.decl, b.decl, c.decl],
-        body: term, line: line)
-    return Helper3(
-        name: name, helperDecl: decl,
-        helperRefs: helperComponentRefs(
-            decl: decl,
-            bodyRefs: mergedRefs(
-                [a.term.refs, b.term.refs, c.term.refs, term.refs])),
-        labels: [a.label, b.label, c.label])
-}
-
-public func Helper<
-    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue,
-    R: ModelValue
->(
-    _ name: String, _ a: Param<A>, _ b: Param<B>, _ c: Param<C>,
-    _ d: Param<D>, line: Int = #line,
-    body: (Term<A>, Term<B>, Term<C>, Term<D>) -> Term<R>
-) -> Helper4<A, B, C, D, R> {
-    let term = body(a.term, b.term, c.term, d.term)
-    let decl = helperDecl(
-        name: name, parameters: [a.decl, b.decl, c.decl, d.decl],
-        body: term, line: line)
-    return Helper4(
-        name: name, helperDecl: decl,
-        helperRefs: helperComponentRefs(
-            decl: decl,
-            bodyRefs: mergedRefs(
-                [a.term.refs, b.term.refs, c.term.refs, d.term.refs,
-                 term.refs])),
-        labels: [a.label, b.label, c.label, d.label])
 }
 
 /// One field of a `Refines` mapping: an abstract variable's name
@@ -2226,31 +2037,8 @@ public func Declare<T: ModelValue>(_ derived: Derived<T>) -> ModelComponent {
     ModelComponent(kind: .declare, refs: derived.term.refs)
 }
 
-public func Declare<A: ModelValue, R: ModelValue>(
-    _ helper: Helper1<A, R>
-) -> ModelComponent {
-    ModelComponent(kind: .declare, refs: helper.helperRefs)
-}
-
-public func Declare<A: ModelValue, B: ModelValue, R: ModelValue>(
-    _ helper: Helper2<A, B, R>
-) -> ModelComponent {
-    ModelComponent(kind: .declare, refs: helper.helperRefs)
-}
-
-public func Declare<
-    A: ModelValue, B: ModelValue, C: ModelValue, R: ModelValue
->(
-    _ helper: Helper3<A, B, C, R>
-) -> ModelComponent {
-    ModelComponent(kind: .declare, refs: helper.helperRefs)
-}
-
-public func Declare<
-    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue,
-    R: ModelValue
->(
-    _ helper: Helper4<A, B, C, D, R>
+public func Declare<each A: ModelValue, R: ModelValue>(
+    _ helper: Helper<repeat each A, R>
 ) -> ModelComponent {
     ModelComponent(kind: .declare, refs: helper.helperRefs)
 }
