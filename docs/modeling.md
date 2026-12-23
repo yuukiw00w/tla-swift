@@ -3183,3 +3183,98 @@ step-structure checking goes no further than the
 obligations each step generates. BY facts are no
 longer names only, USE/HIDE adjust the context, and
 ASSUME/PROVE nests where SANY allows it.
+
+## Sixty-eighth slice: step-structure checking
+
+The step-structure gap from the forty-third slice
+closes. TAKE, PICK, WITNESS, CASE, and DEFINE steps
+are now checked against the goal and context they
+stand in, instead of being accepted on sight -- two of
+them were unsound as they stood: TAKE introduced its
+names unconditionally, so `THEOREM x = 5` with
+`TAKE x \in {5}` closed at QED from the introduced
+membership, and DEFINE recorded any name, so
+`DEFINE x == 5` rewrote the goal `x = 5` to `5 = 5`.
+
+TAKE introduces only binders of a universal goal: the
+TAKE binders must match the goal's first binders'
+domains (compared modulo local DEFINE substitution
+and operator unfolding, renaming allowed), the
+introduced names must be fresh -- not a variable,
+constant, operator, definition, earlier introduced
+name, or a name the facts or goal read free -- and
+the remaining goal is the body under the introduced
+names, still quantified over any binders not taken.
+WITNESS is the dual: only witnesses for an existential
+goal, an annotated domain (`WITNESS e \in S`) must
+match the binder's, and the memberships are
+discharged -- by the step's proof when it has one --
+before the goal becomes the body under the witnesses.
+A membership that does not hold is unproven, never a
+refutation of the theorem. PICK introduces names only
+from a matching existential already in context
+(assumed or discharged as a step, binders and body
+matching up to renaming) or from its own proof of the
+existential; the memberships and body enter the
+context. Tuple binders stay outside the fragment,
+named as such. A structurally invalid step of any of
+these forms is an unproven obligation naming the
+problem and leaves the goal and context unchanged, so
+it proves nothing however the remaining steps go.
+
+CASE steps now record what they establish:
+`assumption => goal` for the goal the CASE stood
+against (SUFFICES records its implication the same
+way). The goal closes from CASE steps only when the
+assumptions are exhaustive -- a complementary pair, an
+assumption already in context, or a disjunction of
+the assumptions the fragment discharges from the
+facts -- never from one case whose assumption is not
+itself discharged. Hiding a CASE step removes its
+implication from that recognition; a BY citation
+brings it back for that leaf. DEFINE is atomic and
+may not shadow: parameterless definitions only
+(parameterised is unproven naming the limit), a fresh
+name, no duplicate or sibling mention within one
+step. QED/BY reference integrity tightens with it: a
+BY/USE/HIDE citation must name a discharged step that
+established a fact, so citing a TAKE/WITNESS/DEFINE/
+USE/HIDE step (which transform the goal or context),
+a future step, the QED step itself, or an
+undischarged step is unproven naming the reference.
+Step forms are parse errors as theorem statements, as
+in SANY; a theorem states a plain expression or an
+ASSUME/PROVE.
+
+One fragment gap fell out of WITNESS: a membership
+goal `x \in Nat` under `x >= 3` did not discharge,
+because the negated membership constraint was
+dropped. Negated Nat membership is now `form <= -1`
+and negated Int membership infeasible for an integer
+form, in assumptions and goals alike.
+
+`Examples/prove-step-structure.tla` is the shape
+(TAKE renamed, WITNESS from an assumption, PICK then
+WITNESS back, exhaustive CASE, fresh DEFINE), and
+Slice68Tests (11 tests) pins the contract: TAKE
+same-name/renamed/partial and its three invalid
+shapes, WITNESS plain/annotated/partial and its
+invalid shapes, PICK from context and from its own
+proof and without an existential, CASE exhaustive
+versus single, DEFINE fresh versus shadowing, QED
+reference integrity, and step forms as theorem
+statements. Existing assertions unchanged. VM full
+suite 820 tests pass (809 + 11); corpus 900 batch
+895/900 (99.4%) unchanged, failures still the 5
+verdict-differences; site builds. macOS verification
+stays pending (Mac permission not obtained), as does
+real TLC/SANY re-verification including the new
+example (no Java in the VM).
+
+The TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, no library lemmas, and
+definitions usable by default rather than hidden.
+BY facts are arbitrary expressions, USE/HIDE adjust
+the context, ASSUME/PROVE nests where SANY allows it,
+and the step structure is checked against the goal
+and context each step stands in.

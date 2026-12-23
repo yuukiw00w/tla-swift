@@ -2581,3 +2581,73 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-nested-assume.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Sixty-eighth slice: step-structure checking
+
+- [x] TAKE checked against the goal: only binders of a
+      universal goal (domains matching modulo DEFINE /
+      operator unfolding, renaming allowed, partial
+      TAKE leaves the remaining binders quantified),
+      introduced names fresh (no shadowing a variable,
+      constant, operator, definition, or a name the
+      facts/goal read). The remaining goal is the body
+      under the introduced names. Previously TAKE
+      introduced its names unconditionally, so
+      `THEOREM x = 5` with `TAKE x \in {5}` proved
+- [x] WITNESS checked against the goal: only witnesses
+      for an existential goal, annotated domains must
+      match the binders, memberships discharged (by
+      the step's proof when it has one) before the goal
+      becomes the body under the witnesses; a
+      membership that does not hold is unproven, never
+      a refutation of the theorem. Partial WITNESS
+      leaves the remaining binders quantified
+- [x] PICK introduces names only from a matching
+      existential already in context (assumed or
+      discharged, body matching up to renaming) or
+      from its own proof of the existential; fresh
+      names, memberships and body enter the context.
+      PICK/WITNESS are no longer outside the fragment
+- [x] CASE exhaustiveness: a discharged CASE records
+      `assumption => goal` for the goal it stood
+      against, and the goal closes from CASE steps
+      only when the assumptions are exhaustive (a
+      complementary pair, an assumption already in
+      context, or a disjunction the fragment
+      discharges). One case alone closes nothing
+      unless its assumption is itself discharged.
+      HIDE of a CASE step removes its implication; a
+      BY citation brings it back for that leaf.
+      SUFFICES likewise records its implication as the
+      fact it establishes
+- [x] DEFINE may not shadow: parameterless only
+      (parameterised is unproven naming the limit),
+      fresh name, no duplicate or sibling mention in
+      one step, atomic. Previously `DEFINE x == 5`
+      rewrote the goal `x = 5` to `5 = 5` and proved
+- [x] QED/BY reference integrity: a BY/USE/HIDE step
+      citation must name a discharged step that
+      established a fact; citing a TAKE/WITNESS/
+      DEFINE/USE/HIDE step, a future step, the QED
+      step itself, or an undischarged step is unproven
+      naming the reference. Step forms (SUFFICES/CASE/
+      HAVE/PICK/TAKE/WITNESS/DEFINE) are parse errors
+      as theorem statements, as in SANY
+- [x] Membership goals in the fragment: negated
+      `Nat`/`Int` membership constraints (`x \notin
+      Nat` is `x <= -1`, `x \notin Int` infeasible for
+      an integer form), so `x \in Nat` discharges from
+      `x >= 3` -- what WITNESS memberships need
+- [x] Example `Examples/prove-step-structure.tla`;
+      Slice68Tests (11 tests). README, website CLI
+      page, and docs/modeling.md updated; the TLAPM
+      gap no longer includes step-structure checking
+- [x] VM full suite 820 tests pass (809 + 11); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-step-structure.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)

@@ -92,6 +92,14 @@ brings a hidden fact or definition back for that leaf).
 ASSUME/PROVE may nest as an assumption item or a
 `SUFFICES` step (and as a BY/USE/HIDE fact here), with
 its assumptions scoped to that subproof; it is not a
-general expression. There is no
+general expression. The step structure is checked:
+`TAKE` introduces only binders of a universal goal,
+`WITNESS` supplies only witnesses for an existential
+goal (membership discharged), `PICK` introduces names
+only from a discharged or assumed existential, `CASE`
+steps close a goal only when their assumptions are
+exhaustive, and `DEFINE` may not shadow a name already
+in scope; a structurally invalid step is unproven with
+the problem named and proves nothing. There is no
 Isabelle/Zenon/PTL backend and no library of lemmas: this is the
 minimal TLAPM analogue, not a TLAPM reimplementation.

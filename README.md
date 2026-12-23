@@ -395,9 +395,24 @@ back for that leaf. Definitions start usable (the prover
 unfolds operators by default, unlike TLAPM), so `USE DEF`
 is what undoes a `HIDE DEF`. A proved ASSUME/PROVE lemma
 or step establishes the implication, not the bare goal.
-`OMITTED` and unknown `BY` facts are reported as
-unproven obligations (exit 3), never as proved; a refuted
-obligation exits 1. A `BY SMTT(...)` step requests the SMT
+The step structure is checked against the goal and
+context each step stands in: `TAKE` introduces only
+binders of a universal goal (matching domains, fresh
+names, renaming allowed), `WITNESS` supplies only
+witnesses for an existential goal (membership
+discharged first), `PICK` introduces names only from a
+discharged or assumed existential (or its own proof of
+one), `CASE` steps close a goal only when their
+assumptions are exhaustive, and `DEFINE` may not shadow
+a name already in scope. A structurally invalid step is
+an unproven obligation naming the problem and leaves
+the goal and context unchanged, so it proves nothing;
+a `BY`/`USE`/`HIDE` citation must name a discharged
+step that established a fact (TAKE/WITNESS/DEFINE/USE/
+HIDE steps establish none). Step forms are not theorem
+statements. `OMITTED` and unknown `BY` facts are
+reported as unproven obligations (exit 3), never as
+proved; a refuted obligation exits 1. A `BY SMTT(...)` step requests the SMT
 backend explicitly and discovers a solver even without
 `--smt` (other backends stay unproven), and a `SMTT` fact
 anywhere in the list requests it for the expression facts
