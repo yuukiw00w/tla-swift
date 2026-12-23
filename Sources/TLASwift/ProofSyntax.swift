@@ -3070,19 +3070,38 @@ private struct TheoremEngine {
         // BY expression fact `Spec => <>Q` close a goal
         // `<>Q` under `ASSUME Spec`. The antecedent must
         // match a fact exactly, never recursively, so no
-        // circularity is possible.
+        // circularity is possible. Two syntactic widenings
+        // keep a cited lemma's instance from falling
+        // through to the branch product below (eight
+        // div/mod instances would split into 256 DNF
+        // branches): the antecedent may follow from the
+        // facts by interval monotonicity (`b > 0` for
+        // `b # 0`), and the goal may follow from the
+        // consequent the same way (one conjunct of a
+        // bounds consequent). Both checks read only
+        // comparison facts, so neither can borrow the
+        // implication itself.
         for fact in facts {
             guard case .binary(
                 .implies, let antecedent, let consequent)
                 = fact.kind,
                 exprsEqual(consequent, goal)
+                    || conjunctionParts(consequent).contains(
+                        where: { exprsEqual($0, goal) })
+                    || syntacticImplication(
+                        model: model,
+                        assumptions: [consequent], goal: goal,
+                        extraIntegerNames: context.extraNames)
             else { continue }
             if facts.contains(where: {
                 exprsEqual($0, antecedent)
             }) || conjunctionParts(antecedent).allSatisfy({
                 part in
                 facts.contains { exprsEqual($0, part) }
-            }) {
+            }) || syntacticImplication(
+                model: model, assumptions: facts,
+                goal: antecedent,
+                extraIntegerNames: context.extraNames) {
                 return obligation(.proved)
             }
         }

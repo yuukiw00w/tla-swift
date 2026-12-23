@@ -23,11 +23,15 @@
 /// by a test that discharges it outright (`PROOF
 /// OBVIOUS`) and by citation. Facts the fragment cannot
 /// discharge are deliberately absent, however standard:
-/// the div/mod identity and remainder bounds
-/// (`a = b * (a \div b) + a % b`), natural multiplication
-/// closure, subset cardinality, and sequence membership
-/// closure are not library lemmas here, because citing
-/// them would only ever report unproven.
+/// natural multiplication closure, subset cardinality,
+/// and sequence membership closure are not library
+/// lemmas here, because citing them would only ever
+/// report unproven. (The div/mod identity and remainder
+/// bounds joined the registry once a div/mod pair shared
+/// one quotient/remainder pair in the fragment and a
+/// variable divisor split on signs; note TLA+ `%` binds
+/// no tighter than `+`, so the identity is stated with
+/// the remainder parenthesised.)
 ///
 /// A cited universal lemma is instantiated at the terms
 /// the context gives memberships for (a bounded binder),
@@ -66,6 +70,18 @@ public let libraryLemmas: [LibraryLemma] = [
     LibraryLemma(
         name: "NatAddClosed", module: "Naturals",
         statement: #"\A a \in Nat, b \in Nat : a + b \in Nat"#),
+    LibraryLemma(
+        name: "NatDivClosed", module: "Naturals",
+        statement: #"\A a \in Nat, b \in Nat : "#
+            + #"b > 0 => a \div b \in Nat"#),
+    LibraryLemma(
+        name: "NatModClosed", module: "Naturals",
+        statement: #"\A a \in Nat, b \in Nat : "#
+            + #"b > 0 => a % b \in Nat"#),
+    LibraryLemma(
+        name: "NatModLt", module: "Naturals",
+        statement: #"\A a \in Nat, b \in Nat : "#
+            + #"b > 0 => a % b < b"#),
     // Integers
     LibraryLemma(
         name: "IntAddClosed", module: "Integers",
@@ -83,6 +99,34 @@ public let libraryLemmas: [LibraryLemma] = [
         name: "IntLeTransitive", module: "Integers",
         statement: #"\A a \in Int, b \in Int, c \in Int : "#
             + #"a <= b /\ b <= c => a <= c"#),
+    LibraryLemma(
+        name: "DivModIdentity", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"b # 0 => a = b * (a \div b) + (a % b)"#),
+    LibraryLemma(
+        name: "ModBounds", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"b > 0 => a % b >= 0 /\ a % b < b"#),
+    LibraryLemma(
+        name: "ModBoundsNegative", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"b < 0 => a % b <= 0 /\ a % b > b"#),
+    LibraryLemma(
+        name: "DivInInt", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"b # 0 => a \div b \in Int"#),
+    LibraryLemma(
+        name: "ModInInt", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"b # 0 => a % b \in Int"#),
+    LibraryLemma(
+        name: "DivNonnegative", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"a >= 0 /\ b > 0 => a \div b >= 0"#),
+    LibraryLemma(
+        name: "DivLeDividend", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"a >= 0 /\ b > 0 => a \div b <= a"#),
     // Sequences. Element type is pinned to Int, the
     // fragment's sequence reading; the length facts
     // themselves do not depend on it.

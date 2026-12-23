@@ -18,8 +18,11 @@
 /// collections (`queue.reduce(0, +)`: append adds, tail
 /// subtracts the head, insert/remove split on membership,
 /// an update swaps the old element for the value),
-/// dictionary-entry sums, division and
-/// remainder by a constant, and a tangent-bundle lower bound
+/// dictionary-entry sums, division and remainder (one
+/// shared quotient/remainder pair per division, exact by
+/// a constant and sign-split by a variable divisor, with
+/// a quotient product linearised through the identity),
+/// and a tangent-bundle lower bound
 /// for squares (nonlinear upper bounds stay undecided):
 /// each action path, parameter combination, and disjunctive
 /// branch of `Inv /\ guards /\ ~Inv'` becomes a system of
@@ -46,8 +49,10 @@
 /// This is deliberately far from TLAPM: THEOREM/PROOF syntax
 /// is parsed and decomposed into obligations for this prover
 /// (ProofSyntax.swift), temporal properties discharge by
-/// WF1/variant obligations (TemporalProver.swift), but there
-/// is no Isabelle/Zenon/PTL backend and no library lemmas. It
+/// WF1/variant obligations (TemporalProver.swift), and
+/// the standard modules carry library lemmas
+/// (LibraryLemmas.swift), but there is no
+/// Isabelle/Zenon/PTL backend. It
 /// proves safety invariants of the analysed model only, and
 /// without the checker's search pruning: `@constraint` /
 /// `@actionConstraint` / VIEW / SYMMETRY assumptions are not
@@ -4875,11 +4880,86 @@ private typealias LinearResult = (
     side: [[LinearConstraint]]
 )
 
+/// One division's quotient/remainder pair, shared by the
+/// `\div` and `%` readings of the same operands so the
+/// identity relating them is in the system. The side
+/// alternatives are tagged with the zero-divisor case,
+/// where both values stay free (TLA+ leaves them
+/// undefined): a product of the quotient with the divisor
+/// linearises through the identity in every other case
+/// and to zero in that one.
+private struct DivisionPair {
+    var quotientKey: String
+    var remainderKey: String
+    var dividend: LinearResult
+    var divisor: LinearResult
+    var variables: [String: ProofVariable]
+    var alternatives: [(
+        zeroDivisor: Bool, constraints: [LinearConstraint]
+    )]
+}
+
+/// Whether two constraint sets contradict each other on
+/// one form: a constraint and its exact negation whose
+/// bounds sum below zero (`b >= 1` against `b <= -1`, the
+/// sign cases of one division read twice). Only that
+/// cheap shape is recognised; anything subtler stays for
+/// elimination.
+private func constraintsContradict(
+    _ left: [LinearConstraint], _ right: [LinearConstraint]
+) -> Bool {
+    func signature(
+        _ coefficients: [String: Int], negated: Bool
+    ) -> String? {
+        var parts: [String] = []
+        for (name, coefficient) in coefficients
+            .sorted(by: { $0.key < $1.key }) {
+            if coefficient == Int.min { return nil }
+            parts.append(
+                "\(name)=\(negated ? -coefficient : coefficient)")
+        }
+        return parts.joined(separator: ",")
+    }
+    var bounds: [String: Int] = [:]
+    for constraint in left {
+        guard let key = signature(
+            constraint.coefficients, negated: false)
+        else { continue }
+        bounds[key] = min(bounds[key] ?? .max, constraint.rhs)
+    }
+    for constraint in right {
+        guard let key = signature(
+            constraint.coefficients, negated: true),
+              let bound = bounds[key]
+        else { continue }
+        let (sum, overflow) = bound
+            .addingReportingOverflow(constraint.rhs)
+        if !overflow, sum < 0 { return true }
+    }
+    return false
+}
+
 private func crossSide(
     _ left: [[LinearConstraint]], _ right: [[LinearConstraint]]
 ) -> [[LinearConstraint]]? {
-    guard left.count * right.count <= 64 else { return nil }
-    return left.flatMap { l in right.map { l + $0 } }
+    if left.count * right.count <= 64 {
+        return left.flatMap { l in right.map { l + $0 } }
+    }
+    // Past the cap, contradictory combinations -- the
+    // mismatched sign cases of one division pair read in
+    // several places -- are pruned before giving up: they
+    // are infeasible in every system they could join, so
+    // dropping them changes no outcome.
+    guard left.count * right.count <= 4096 else { return nil }
+    var result: [[LinearConstraint]] = []
+    for l in left {
+        for r in right
+        where !constraintsContradict(l, r) {
+            result.append(l + r)
+            if result.count > 64 { return nil }
+        }
+    }
+    return result
 }
 
 extension Prover {
@@ -4998,6 +5078,17 @@ extension Prover {
             else { return nil }
             return combined(leftForm, rightForm, sign: -1)
         case .binary(.multiply, let left, let right):
+            // A multiple of the divisor times the quotient
+            // linearises through the div/mod identity
+            // before the generic product reading.
+            if let product = quotientProduct(
+                expression, factor: left, quotient: right,
+                after: after)
+                ?? quotientProduct(
+                    expression, factor: right, quotient: left,
+                    after: after) {
+                return product
+            }
             guard let leftForm = linearForm(left, after: after),
                   let rightForm = linearForm(right, after: after)
             else { return nil }
@@ -5204,83 +5295,423 @@ extension Prover {
             variables, side)
     }
 
-    /// Division and remainder by a nonzero constant, through
-    /// fresh quotient/remainder variables with
-    /// `x = d*q + r` and the remainder range of the operator:
-    /// flooring for `\div` / `%`, truncating (sign cases) for
-    /// Swift's `/` / `%`.
-    func divisionForm(
-        _ expression: Expr, left: Expr, right: Expr, after: Bool
-    ) -> LinearResult? {
+    /// Division and remainder through one shared
+    /// quotient/remainder pair, keyed by the operands and
+    /// the semantics (flooring for `\div` / `%`, truncating
+    /// for Swift's `/` / `%`), so the identity
+    /// `a = b * (a \div b) + a % b` relates the same two
+    /// variables however the occurrences are written.
+    ///
+    /// A constant divisor keeps the exact equation
+    /// `a = d*q + r` with the operator's remainder range.
+    /// A variable divisor cannot carry that equation
+    /// linearly, so the pair splits on the signs of
+    /// dividend and divisor: each case carries the
+    /// remainder range (`0 <= r < b` for flooring with a
+    /// positive divisor, the dividend's sign for
+    /// truncating) and, when the quotient itself is read,
+    /// its sign and magnitude bound (`|q| <= |a|` once
+    /// `|b| >= 1`). The zero divisor is its own case with
+    /// both values free: TLA+ leaves them undefined and
+    /// Swift traps, so a goal must hold for every value
+    /// before it proves. Omitting the equation only
+    /// enlarges the system; the product reading below
+    /// restores it where the goal multiplies the quotient
+    /// back by the divisor.
+    func divisionPair(
+        left: Expr, right: Expr, flooring: Bool,
+        forQuotient: Bool, after: Bool
+    ) -> DivisionPair? {
         guard let dividend = linearForm(left, after: after),
-              let divisor = linearForm(right, after: after),
-              divisor.form.isConstant, divisor.form.constant != 0
+              let divisor = linearForm(right, after: after)
         else { return nil }
-        let d = divisor.form.constant
-        let (quotientKey, quotientVariables) = freshVariable(
-            "quotient", expression, after: after)
-        let (remainderKey, remainderVariables) = freshVariable(
-            "remainder", expression, after: after)
-        // x - d*q - r = 0, as two inequalities.
-        var equation = dividend.form.coefficients
-        equation[quotientKey] = -d
-        equation[remainderKey] = -1
-        let equationConstraints = [
-            LinearConstraint(
-                coefficients: equation, rhs: -dividend.form.constant),
-            LinearConstraint(
-                coefficients: equation.mapValues { -$0 },
-                rhs: dividend.form.constant),
-        ]
-        func remainderRange(_ low: Int, _ high: Int)
-            -> [LinearConstraint] {
-            [
-                LinearConstraint(
-                    coefficients: [remainderKey: 1], rhs: high),
-                LinearConstraint(
-                    coefficients: [remainderKey: -1], rhs: -low),
-            ]
+        if divisor.form.isConstant,
+           divisor.form.constant == 0 {
+            return nil
         }
-        let magnitude = abs(d)
-        let ranges: [[LinearConstraint]]
-        switch expression.kind {
-        case .binary(.tlaDivide, _, _), .binary(.tlaRemainder, _, _):
-            ranges = [d > 0
-                ? remainderRange(0, d - 1)
-                : remainderRange(d + 1, 0)]
-        default:
-            // Truncating: the remainder takes the dividend's
-            // sign (or is zero).
-            let nonnegative = LinearConstraint(
-                coefficients: dividend.form.coefficients
-                    .mapValues { -$0 },
-                rhs: dividend.form.constant)
-            let negative = LinearConstraint(
-                coefficients: dividend.form.coefficients,
-                rhs: -1 - dividend.form.constant)
-            ranges = [
-                [nonnegative] + remainderRange(0, magnitude - 1),
-                [negative] + remainderRange(-(magnitude - 1), 0),
-            ]
+        let pairKey = (flooring ? "floor" : "trunc")
+            + "\u{3}" + canonicalExpressionKey(left)
+            + "\u{3}" + canonicalExpressionKey(right)
+            + "\u{3}\(after)"
+        let quotientKey = "quotient\u{3}" + pairKey
+        let remainderKey = "remainder\u{3}" + pairKey
+        let abstract = ProofVariable(
+            stateName: "", dictionaryKey: nil, after: after,
+            kind: .abstract)
+        let quotientForm = LinearForm(
+            coefficients: [quotientKey: 1])
+        let remainderForm = LinearForm(
+            coefficients: [remainderKey: 1])
+
+        // `form <= bound` as one constraint.
+        func atMost(
+            _ form: LinearForm, _ bound: Int
+        ) -> LinearConstraint? {
+            let (rhs, overflow) = bound
+                .subtractingReportingOverflow(form.constant)
+            guard !overflow else { return nil }
+            return LinearConstraint(
+                coefficients: form.coefficients, rhs: rhs)
         }
-        guard let side = crossSide(
-            dividend.side,
-            ranges.map { equationConstraints + $0 })
+        func difference(
+            _ form: LinearForm, _ other: LinearForm
+        ) -> LinearForm? {
+            guard let negated = other.scaled(by: -1)
+            else { return nil }
+            return form.adding(negated, sign: 1)
+        }
+        // Every constraint in a case, or nil when a form
+        // overflowed on the way.
+        func constraints(
+            _ bounds: [(LinearForm, Int)]
+        ) -> [LinearConstraint]? {
+            var result: [LinearConstraint] = []
+            for (form, bound) in bounds {
+                guard let constraint = atMost(form, bound)
+                else { return nil }
+                result.append(constraint)
+            }
+            return result
+        }
+
+        let a = dividend.form
+        let b = divisor.form
+        guard let negA = a.scaled(by: -1),
+              let negB = b.scaled(by: -1),
+              let negQ = quotientForm.scaled(by: -1),
+              let negR = remainderForm.scaled(by: -1),
+              let rMinusB = difference(remainderForm, b),
+              let bMinusR = difference(b, remainderForm),
+              let rPlusB = remainderForm.adding(b, sign: 1),
+              let negRPlusB = negR.adding(b, sign: 1),
+              let negRMinusB = difference(negR, b),
+              let qMinusA = difference(quotientForm, a),
+              let negQMinusA = difference(negQ, a),
+              let aMinusQ = difference(a, quotientForm),
+              let qPlusA = quotientForm.adding(a, sign: 1),
+              let negQPlusA = negQ.adding(a, sign: 1)
         else { return nil }
-        let variables = dividend.variables
-            .merging(quotientVariables) { first, _ in first }
-            .merging(remainderVariables) { first, _ in first }
+
+        typealias Case = (
+            zeroDivisor: Bool, constraints: [LinearConstraint])
+        let cases: [Case]
+        if b.isConstant {
+            let d = b.constant
+            // a - d*q - r = 0, as two inequalities.
+            var equation = a.coefficients
+            equation[quotientKey] = -d
+            equation[remainderKey] = -1
+            let equationConstraints = [
+                LinearConstraint(
+                    coefficients: equation, rhs: -a.constant),
+                LinearConstraint(
+                    coefficients: equation.mapValues { -$0 },
+                    rhs: a.constant),
+            ]
+            func remainderRange(
+                _ low: Int, _ high: Int
+            ) -> [LinearConstraint] {
+                [
+                    LinearConstraint(
+                        coefficients: [remainderKey: 1],
+                        rhs: high),
+                    LinearConstraint(
+                        coefficients: [remainderKey: -1],
+                        rhs: -low),
+                ]
+            }
+            let magnitude = abs(d)
+            let ranges: [[LinearConstraint]]
+            if flooring {
+                ranges = [d > 0
+                    ? remainderRange(0, d - 1)
+                    : remainderRange(d + 1, 0)]
+            } else {
+                // Truncating: the remainder takes the
+                // dividend's sign (or is zero).
+                guard let nonnegative = atMost(negA, 0),
+                      let negative = atMost(a, -1)
+                else { return nil }
+                ranges = [
+                    [nonnegative]
+                        + remainderRange(0, magnitude - 1),
+                    [negative]
+                        + remainderRange(-(magnitude - 1), 0),
+                ]
+            }
+            cases = ranges.map {
+                (false, equationConstraints + $0)
+            }
+        } else if flooring {
+            // Remainder range by the divisor's sign; the
+            // quotient's sign and magnitude split further
+            // on the dividend's sign.
+            var split: [(Bool, [(LinearForm, Int)])] = [
+                (false, [(negB, -1), (negR, 0),
+                         (rMinusB, -1)]),
+                (false, [(b, -1), (remainderForm, 0),
+                         (bMinusR, -1)]),
+                (true, [(b, 0), (negB, 0)]),
+            ]
+            if forQuotient {
+                split = [
+                    (false, [(negB, -1), (negA, 0),
+                             (negR, 0), (rMinusB, -1),
+                             (negQ, 0), (qMinusA, 0)]),
+                    (false, [(negB, -1), (a, -1),
+                             (negR, 0), (rMinusB, -1),
+                             (quotientForm, -1),
+                             (aMinusQ, 0)]),
+                    (false, [(b, -1), (negA, -1),
+                             (remainderForm, 0),
+                             (bMinusR, -1),
+                             (quotientForm, -1),
+                             (negQMinusA, 0)]),
+                    (false, [(b, -1), (a, 0),
+                             (remainderForm, 0),
+                             (bMinusR, -1), (negQ, 0),
+                             (qPlusA, 0)]),
+                    (true, [(b, 0), (negB, 0)]),
+                ]
+            }
+            var built: [Case] = []
+            for (zero, bounds) in split {
+                guard let made = constraints(bounds)
+                else { return nil }
+                built.append((zero, made))
+            }
+            cases = built
+        } else {
+            // Truncating: the remainder takes the
+            // dividend's sign and stays below the divisor's
+            // magnitude; the quotient's sign is the signs'
+            // agreement.
+            var split: [(Bool, [(LinearForm, Int)])] = [
+                (false, [(negA, 0), (negB, -1),
+                         (negR, 0), (rMinusB, -1)]),
+                (false, [(negA, 0), (b, -1),
+                         (negR, 0), (rPlusB, -1)]),
+                (false, [(a, -1), (negB, -1),
+                         (remainderForm, 0),
+                         (negRMinusB, -1)]),
+                (false, [(a, -1), (b, -1),
+                         (remainderForm, 0),
+                         (negRPlusB, -1)]),
+                (true, [(b, 0), (negB, 0)]),
+            ]
+            if forQuotient {
+                split = [
+                    (false, [(negA, 0), (negB, -1),
+                             (negR, 0), (rMinusB, -1),
+                             (negQ, 0), (qMinusA, 0)]),
+                    (false, [(negA, 0), (b, -1),
+                             (negR, 0), (rPlusB, -1),
+                             (quotientForm, 0),
+                             (negQMinusA, 0)]),
+                    (false, [(a, -1), (negB, -1),
+                             (remainderForm, 0),
+                             (negRMinusB, -1),
+                             (quotientForm, 0),
+                             (negQPlusA, 0)]),
+                    (false, [(a, -1), (b, -1),
+                             (remainderForm, 0),
+                             (negRPlusB, -1), (negQ, 0),
+                             (qPlusA, 0)]),
+                    (true, [(b, 0), (negB, 0)]),
+                ]
+            }
+            var built: [Case] = []
+            for (zero, bounds) in split {
+                guard let made = constraints(bounds)
+                else { return nil }
+                built.append((zero, made))
+            }
+            cases = built
+        }
+
+        guard let baseSide = crossSide(
+            dividend.side, divisor.side),
+              baseSide.count * cases.count <= 64
+        else { return nil }
+        var alternatives: [Case] = []
+        for base in baseSide {
+            for entry in cases {
+                alternatives.append(
+                    (entry.zeroDivisor,
+                     base + entry.constraints))
+            }
+        }
+        var variables = dividend.variables
+            .merging(divisor.variables) { first, _ in first }
+        variables[quotientKey] = abstract
+        variables[remainderKey] = abstract
+        return DivisionPair(
+            quotientKey: quotientKey,
+            remainderKey: remainderKey,
+            dividend: dividend, divisor: divisor,
+            variables: variables, alternatives: alternatives)
+    }
+
+    func divisionForm(
+        _ expression: Expr, left: Expr, right: Expr,
+        after: Bool
+    ) -> LinearResult? {
+        let flooring: Bool
         let isRemainder: Bool
         switch expression.kind {
-        case .binary(.remainder, _, _),
-             .binary(.tlaRemainder, _, _):
+        case .binary(.tlaDivide, _, _):
+            flooring = true
+            isRemainder = false
+        case .binary(.tlaRemainder, _, _):
+            flooring = true
+            isRemainder = true
+        case .binary(.remainder, _, _):
+            flooring = false
             isRemainder = true
         default:
+            flooring = false
             isRemainder = false
         }
+        guard let pair = divisionPair(
+            left: left, right: right, flooring: flooring,
+            forQuotient: !isRemainder, after: after)
+        else { return nil }
         return (
             LinearForm(coefficients: [
-                isRemainder ? remainderKey : quotientKey: 1]),
+                isRemainder
+                    ? pair.remainderKey : pair.quotientKey: 1]),
+            pair.variables,
+            pair.alternatives.map(\.constraints))
+    }
+
+    /// A product of a quotient with a multiple of its
+    /// divisor, `(k*b + c) * (a \div b)`, linearised
+    /// through the identity: `k*(a - a % b) + c*(a \div b)`
+    /// in every nonzero-divisor case, and `c*(a \div b)`
+    /// in the zero case, where the quotient is an
+    /// undefined value the product still reads. A negated
+    /// quotient flips the result. Anything else is the
+    /// generic product reading's business.
+    func quotientProduct(
+        _ expression: Expr, factor factorExpression: Expr,
+        quotient quotientExpression: Expr, after: Bool
+    ) -> LinearResult? {
+        var sign = 1
+        var quotient = quotientExpression
+        while true {
+            switch quotient.kind {
+            case .label(_, let body):
+                quotient = body
+            case .unary(.negate, let inner):
+                sign = -sign
+                quotient = inner
+            default:
+                break
+            }
+            if case .label = quotient.kind { continue }
+            if case .unary(.negate, _) = quotient.kind {
+                continue
+            }
+            break
+        }
+        let flooring: Bool
+        let left: Expr
+        let right: Expr
+        switch quotient.kind {
+        case .binary(.tlaDivide, let dividend, let divisor):
+            flooring = true
+            left = dividend
+            right = divisor
+        case .binary(.divide, let dividend, let divisor):
+            flooring = false
+            left = dividend
+            right = divisor
+        default:
+            return nil
+        }
+        guard let pair = divisionPair(
+            left: left, right: right, flooring: flooring,
+            forQuotient: true, after: after),
+              let factor = linearForm(
+                factorExpression, after: after),
+              !factor.form.isConstant,
+              !pair.divisor.form.isConstant
+        else { return nil }
+        // factor = k * divisor + c, exactly.
+        let divisorForm = pair.divisor.form
+        guard let pivot = divisorForm.coefficients
+            .keys.sorted().first,
+              let pivotCoefficient =
+                divisorForm.coefficients[pivot],
+              pivotCoefficient != 0
+        else { return nil }
+        let factorCoefficient =
+            factor.form.coefficients[pivot] ?? 0
+        guard factorCoefficient % pivotCoefficient == 0
+        else { return nil }
+        let k = factorCoefficient / pivotCoefficient
+        guard k != 0,
+              let scaledDivisor = divisorForm.scaled(by: k),
+              scaledDivisor.coefficients
+                == factor.form.coefficients
+        else { return nil }
+        let (scaledConstant, multiplyOverflow) =
+            k.multipliedReportingOverflow(
+                by: divisorForm.constant)
+        let (c, subtractOverflow) = factor.form.constant
+            .subtractingReportingOverflow(scaledConstant)
+        guard !multiplyOverflow, !subtractOverflow
+        else { return nil }
+
+        let (productKey, productVariables) = freshVariable(
+            "quotientProduct", expression, after: after)
+        let quotientForm = LinearForm(
+            coefficients: [pair.quotientKey: 1])
+        let remainderForm = LinearForm(
+            coefficients: [pair.remainderKey: 1])
+        guard let negRemainder = remainderForm.scaled(by: -1),
+              let dividendMinusRemainder = pair.dividend.form
+                .adding(negRemainder, sign: 1),
+              let scaledDifference = dividendMinusRemainder
+                .scaled(by: k),
+              let scaledQuotient = quotientForm.scaled(by: c),
+              let nonzeroTarget = scaledDifference
+                .adding(scaledQuotient, sign: 1)
+        else { return nil }
+
+        guard pair.alternatives.count * factor.side.count
+                <= 64
+        else { return nil }
+        var side: [[LinearConstraint]] = []
+        for alternative in pair.alternatives {
+            let target = alternative.zeroDivisor
+                ? scaledQuotient : nonzeroTarget
+            // product - target = 0, as two inequalities.
+            guard let negTarget = target.scaled(by: -1)
+            else { return nil }
+            var equation = negTarget.coefficients
+            equation[productKey, default: 0] += 1
+            if equation[productKey] == 0 {
+                equation[productKey] = nil
+            }
+            let equationConstraints = [
+                LinearConstraint(
+                    coefficients: equation, rhs: target.constant),
+                LinearConstraint(
+                    coefficients: equation.mapValues { -$0 },
+                    rhs: -target.constant),
+            ]
+            for factorSide in factor.side {
+                side.append(
+                    alternative.constraints + factorSide
+                        + equationConstraints)
+            }
+        }
+        let variables = pair.variables
+            .merging(factor.variables) { first, _ in first }
+            .merging(productVariables) { first, _ in first }
+        return (
+            LinearForm(coefficients: [productKey: sign]),
             variables, side)
     }
 
@@ -8718,12 +9149,30 @@ extension Prover {
             variables: [String: ProofVariable]
         )] = [([], [:])]
         for options in extracted {
+            // Past the cap, contradictory combinations --
+            // mismatched sign cases of one division pair
+            // across conjuncts, or a case the hypotheses
+            // already exclude -- are pruned instead of
+            // giving up: they are infeasible branches, so
+            // dropping them changes no outcome.
+            let prune = alternatives.count * options.count > 256
             var next: [(
                 constraints: [LinearConstraint],
                 variables: [String: ProofVariable]
             )] = []
             for existing in alternatives {
+                if prune,
+                   constraintsContradictory(
+                    existing.constraints) {
+                    continue
+                }
                 for option in options {
+                    if prune,
+                       constraintsContradict(
+                        existing.constraints,
+                        option.constraints) {
+                        continue
+                    }
                     next.append((
                         existing.constraints + option.constraints,
                         existing.variables.merging(option.variables) {

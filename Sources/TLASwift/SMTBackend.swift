@@ -26,10 +26,12 @@ import Darwin
 ///   with the reason named.
 ///
 /// Integers are mathematical (SMT `Int`), as in the linear
-/// fragment; division and remainder translate only with a
-/// nonzero literal divisor, where the TLA+ floor semantics
-/// (`\div`, `%`) and the Swift truncating semantics (`/`,
-/// `%`) are both encoded exactly. An untyped TLA+ variable
+/// fragment; the TLA+ floor semantics (`\div`, `%`) is
+/// SMT `div`/`mod` directly, with any divisor (both leave
+/// a zero divisor unspecified), while the Swift truncating
+/// semantics (`/`, `%`) translates only with a nonzero
+/// literal divisor, where the floor adjustment is exact.
+/// An untyped TLA+ variable
 /// read arithmetically is declared `Int` (a variable read
 /// both arithmetically and as another sort makes the whole
 /// attempt untranslatable rather than guessed).
@@ -897,14 +899,26 @@ private struct SMTTranslator {
         }
     }
 
-    /// Division/remainder with a nonzero literal divisor,
-    /// where both semantics encode exactly: TLA+ floors
-    /// (SMT `div`/`mod` directly), Swift truncates (the
-    /// floor quotient adjusted when the signs differ and
-    /// the remainder is nonzero).
+    /// Division/remainder. TLA+ floors, which is SMT
+    /// `div`/`mod` directly for any divisor term (both
+    /// leave a zero divisor unspecified, so an `unsat`
+    /// holds for every value it could take). Swift
+    /// truncates and translates only with a nonzero
+    /// literal divisor: the floor quotient adjusted when
+    /// the signs differ and the remainder is nonzero.
     mutating func divisionTerm(
         op: BinaryOperator, left: Expr, right: Expr
     ) -> (term: String, sort: SMTSort)? {
+        if op == .tlaDivide || op == .tlaRemainder {
+            guard let dividend = translate(
+                    left, expected: .int),
+                  let divisor = translate(
+                    right, expected: .int)
+            else { return nil }
+            let symbol = op == .tlaDivide ? "div" : "mod"
+            return (
+                "(\(symbol) \(dividend) \(divisor))", .int)
+        }
         guard case .literal(.int(let divisor)) = right.kind,
               divisor != 0,
               let dividend = translate(left, expected: .int)
