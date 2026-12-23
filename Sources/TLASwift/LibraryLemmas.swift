@@ -48,15 +48,26 @@
 /// Concat/SubSeq decomposition joined once those
 /// readings split on where the index lands, so the
 /// decomposition lemmas likewise keep the premise
-/// that puts the index on the side they name.)
+/// that puts the index on the side they name. The
+/// indexed forms joined once instantiation pruned
+/// to the instances that can reach the goal: before
+/// that, citing one in a concrete context
+/// instantiated the nested index binder at every
+/// name in scope and the assumptions split past the
+/// branch cap.)
 ///
 /// A cited universal lemma is instantiated at the terms
 /// the context gives memberships for (a bounded binder),
 /// or at the names the goal and facts read (an unbounded
 /// binder), so `BY AppendLen` reaches a concrete
 /// `Len(Append(s, n))` goal under `s \in Seq(Int)` and
-/// `n \in Int`. The same instantiation applies to any
-/// universal fact in context, lemma or not.
+/// `n \in Int`. Only the instances that can reach the
+/// goal are kept -- an antecedent the facts already
+/// establish, or a consequent subterm the goal or the
+/// facts already read -- so an irrelevant instance
+/// cannot split the assumption branches. The same
+/// instantiation applies to any universal fact in
+/// context, lemma or not.
 public struct LibraryLemma: Equatable, Sendable {
     /// The citable name, e.g. `LenInNat`.
     public let name: String
@@ -227,6 +238,20 @@ public let libraryLemmas: [LibraryLemma] = [
         statement: #"\A s \in Seq(Int), m \in Int, "#
             + #"n \in Int : m >= 1 /\ m <= n "#
             + #"=> Head(SubSeq(s, m, n)) = s[m]"#),
+    LibraryLemma(
+        name: "ConcatElement", module: "Sequences",
+        statement: #"\A s \in Seq(Int), t \in Seq(Int) : "#
+            + #"\A i : (i \in 1..Len(s) "#
+            + #"=> (s \o t)[i] = s[i]) "#
+            + #"/\ (i > Len(s) "#
+            + #"/\ i <= Len(s) + Len(t) "#
+            + #"=> (s \o t)[i] = t[i - Len(s)])"#),
+    LibraryLemma(
+        name: "SubSeqElement", module: "Sequences",
+        statement: #"\A s \in Seq(Int), m \in Int, "#
+            + #"n \in Int : \A i : "#
+            + #"m >= 1 /\ i >= 1 /\ i <= n - m + 1 "#
+            + #"=> SubSeq(s, m, n)[i] = s[m + i - 1]"#),
     // FiniteSets. The set binders are unbounded; the
     // finiteness premise is part of each statement.
     LibraryLemma(

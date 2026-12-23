@@ -2921,12 +2921,65 @@ private struct TheoremEngine {
     /// not repeated, so the recursive discharge calls
     /// (a conjunction goal's halves) do not grow the
     /// fact list.
+    ///
+    /// Not every generated instance is kept. Each kept
+    /// implication instance splits the assumption DNF
+    /// product, so instantiating a nested index binder
+    /// at every name in scope drowned the one instance
+    /// at the goal's index in branches (the indexed
+    /// decomposition lemmas were unusable in a concrete
+    /// context for exactly this reason). An instance is
+    /// kept only when it can reach the goal: an
+    /// antecedent of its body that mentions every
+    /// binder already follows from the facts, so its
+    /// consequent is a fact the proof may chain
+    /// through whether or not the goal reads it yet,
+    /// or a compound subterm of a consequent -- under
+    /// any quantifiers still standing, whose binders
+    /// match as wildcards -- mentioning every binder
+    /// matches a subterm the goal or the facts
+    /// already read, with each binder standing for
+    /// the term it instantiated at (definitions
+    /// unfolded on both sides). A dropped instance is
+    /// reconsidered on the next pass, when a kept
+    /// instance may have made its antecedent follow or
+    /// its consequent read.
     func universalInstances(
         facts: [Expr], goal: Expr, context: ProofContext
     ) -> [Expr] {
+        func isUniversalFact(_ fact: Expr) -> Bool {
+            guard case .quantified(
+                let isUniversal, let binders, _) = fact.kind
+            else { return false }
+            return isUniversal
+                && binders.allSatisfy { $0.tupleNames == nil }
+        }
+        guard facts.contains(where: isUniversalFact)
+        else { return [] }
         let instanceCap = 128
         var instances: [Expr] = []
         var known = facts
+        // Subterms the goal and the non-universal facts
+        // read, by head shape, for the relevance check.
+        // The universal facts themselves are excluded:
+        // their bodies would make every instance of
+        // themselves look read.
+        var readIndex: [String: [Expr]] = [:]
+        func indexReadTerms(of expression: Expr) {
+            for term in readSubterms(
+                expression, context: context) {
+                let key = expressionHeadKey(term)
+                if !(readIndex[key]?.contains(where: {
+                    exprsEqual($0, term)
+                }) ?? false) {
+                    readIndex[key, default: []].append(term)
+                }
+            }
+        }
+        indexReadTerms(of: goal)
+        for fact in facts where !isUniversalFact(fact) {
+            indexReadTerms(of: fact)
+        }
         var grew = true
         while grew, instances.count < instanceCap {
             grew = false
@@ -2962,9 +3015,16 @@ private struct TheoremEngine {
                 for binder in binders {
                     if case .identifier("Any")
                         = binder.domain.kind {
+                        // The binder's own name is a
+                        // candidate too: a context index
+                        // named `i` is exactly where an
+                        // index binder `i` must
+                        // instantiate, and the instance
+                        // at that name is a consequence
+                        // of the universal fact like any
+                        // other.
                         perBinder.append(
                             candidateNames
-                                .subtracting([binder.name])
                                 .sorted()
                                 .map {
                                     Expr(
@@ -2991,21 +3051,32 @@ private struct TheoremEngine {
                 }
                 guard perBinder.allSatisfy({ !$0.isEmpty })
                 else { continue }
-                var combinations: [[Expr]] = [[]]
-                for terms in perBinder {
-                    combinations = combinations.flatMap {
-                        existing in
-                        terms.map { existing + [$0] }
+                // Combinations are enumerated in the
+                // order the per-binder terms were offered
+                // (the last binder varying fastest), up
+                // to a generated bound; relevance, not
+                // enumeration order, decides which of
+                // them are kept, so the bound can sit
+                // past the kept cap without the kept
+                // instances crowding the branch product.
+                func combination(at index: Int) -> [Expr]? {
+                    var remainder = index
+                    var result: [Expr] = []
+                    for terms in perBinder.reversed() {
+                        result.append(
+                            terms[remainder % terms.count])
+                        remainder /= terms.count
                     }
-                    if combinations.count > 64 {
-                        combinations = Array(
-                            combinations.prefix(64))
-                        break
-                    }
+                    guard remainder == 0 else { return nil }
+                    return result.reversed()
                 }
-                for combination in combinations {
-                    guard instances.count < instanceCap
-                    else { break }
+                var generated = 0
+                var keptForFact = 0
+                while generated < 512, keptForFact < 64,
+                      instances.count < instanceCap,
+                      let combination = combination(
+                        at: generated) {
+                    generated += 1
                     var mapping: [String: Expr] = [:]
                     for (binder, term) in zip(
                         binders, combination) {
@@ -3020,16 +3091,489 @@ private struct TheoremEngine {
                         replace: { mapping[$0] }),
                         !known.contains(where: {
                             exprsEqual($0, instance)
-                        })
+                        }),
+                        instanceIsRelevant(
+                            body: body, binders: binders,
+                            combination: combination,
+                            known: known, readIndex: readIndex,
+                            context: context)
                     else { continue }
                     instances.append(instance)
                     known.append(instance)
+                    indexReadTerms(of: instance)
+                    keptForFact += 1
                     grew = true
                 }
             }
         }
         return instances
     }
+
+    /// Every subterm of an expression, itself first.
+    func subterms(of expression: Expr) -> [Expr] {
+        [expression] + expressionChildren(of: expression)
+            .flatMap { subterms(of: $0) }
+    }
+
+    /// The subterms an expression reads, raw and with
+    /// definitions unfolded, so a goal stated through a
+    /// definition still reads the terms an instance
+    /// consequent mentions in unfolded form.
+    func readSubterms(
+        _ expression: Expr, context: ProofContext
+    ) -> [Expr] {
+        var result = subterms(of: expression)
+        let expanded = normalized(
+            expression, context: context)
+        if !exprsEqual(expanded, expression) {
+            result += subterms(of: expanded)
+        }
+        return result
+    }
+
+    /// A coarse shape key for indexing read subterms:
+    /// two expressions that could match share it. It
+    /// carries the operator and payload names but no
+    /// child structure, so it only ever narrows the
+    /// candidates `patternMatches` then checks.
+    func expressionHeadKey(_ expression: Expr) -> String {
+        switch expression.kind {
+        case .literal:
+            return "literal"
+        case .identifier(let name):
+            return "identifier:\(name)"
+        case .memberAccess(let typeName, let caseName):
+            return "memberAccess:\(typeName ?? ""):\(caseName)"
+        case .unary(let op, _):
+            return "unary:\(op)"
+        case .binary(let op, _, _):
+            return "binary:\(op)"
+        case .dictionaryLiteral(let entries):
+            return "dictionaryLiteral:\(entries.count)"
+        case .index:
+            return "index"
+        case .tlaIndex:
+            return "tlaIndex"
+        case .dictionaryUpdate:
+            return "dictionaryUpdate"
+        case .nilLiteral:
+            return "nilLiteral"
+        case .coalesce:
+            return "coalesce"
+        case .unwrap:
+            return "unwrap"
+        case .arrayLiteral(let elements):
+            return "arrayLiteral:\(elements.count)"
+        case .setLiteral(let elements):
+            return "setLiteral:\(elements.count)"
+        case .member(_, let name):
+            return "member:\(name)"
+        case .call(_, let method, let arguments):
+            return "call:\(method):\(arguments.count)"
+        case .allSatisfy:
+            return "allSatisfy"
+        case .append:
+            return "append"
+        case .tail:
+            return "tail"
+        case .arrayUpdate:
+            return "arrayUpdate"
+        case .setInsert:
+            return "setInsert"
+        case .setRemove:
+            return "setRemove"
+        case .conditional:
+            return "conditional"
+        case .functionCall(let name, let arguments):
+            return "functionCall:\(name):\(arguments.count)"
+        case .quantified(let isUniversal, let binders, _):
+            return "quantified:\(isUniversal):\(binders.count)"
+        case .setBuilder(_, let binders, let predicate):
+            return "setBuilder:\(binders.count)"
+                + ":\(predicate != nil)"
+        case .functionConstructor(let binders, _):
+            return "functionConstructor:\(binders.count)"
+        case .functionSet:
+            return "functionSet"
+        case .recordSet(let fields):
+            return "recordSet:"
+                + fields.map(\.name).joined(separator: ",")
+        case .except(_, let updates):
+            return "except:\(updates.count)"
+        case .choose:
+            return "choose"
+        case .letIn(let bindings, _):
+            return "letIn:\(bindings.count)"
+        case .prime:
+            return "prime"
+        case .unchanged:
+            return "unchanged"
+        case .always:
+            return "always"
+        case .eventually:
+            return "eventually"
+        case .leadsTo:
+            return "leadsTo"
+        case .actionBox(_, _, let isAlways):
+            return "actionBox:\(isAlways)"
+        case .actionDiamond:
+            return "actionDiamond"
+        case .fairness(let isStrong, _, _):
+            return "fairness:\(isStrong)"
+        case .enabled:
+            return "enabled"
+        case .trap(let message):
+            return "trap:\(message)"
+        case .lambda(let parameters, _):
+            return "lambda:\(parameters.count)"
+        case .label(_, let body):
+            return expressionHeadKey(body)
+        case .subexpression(_, let selector):
+            return "subexpression:\(selector)"
+        }
+    }
+
+    /// Whether a pattern subterm matches a read term,
+    /// with the still-bound names as wildcards bound
+    /// consistently across the match. A wildcard from
+    /// an unbounded binder binds only a name, since
+    /// that is all the binder will instantiate at; a
+    /// bounded binder's wildcard may bind a compound
+    /// membership term. The match is deliberately
+    /// coarse below the head shape -- binder domains,
+    /// except paths, and the like are compared as
+    /// children without alpha-renaming -- because a
+    /// false match only keeps an instance that could
+    /// have been dropped, while a missed match drops
+    /// one the proof may need.
+    func patternMatches(
+        _ pattern: Expr, _ term: Expr,
+        wildcards: [String: Bool],
+        bindings: inout [String: Expr]
+    ) -> Bool {
+        if case .label(_, let body) = pattern.kind {
+            return patternMatches(
+                body, term, wildcards: wildcards,
+                bindings: &bindings)
+        }
+        if case .label(_, let body) = term.kind {
+            return patternMatches(
+                pattern, body, wildcards: wildcards,
+                bindings: &bindings)
+        }
+        if case .identifier(let name) = pattern.kind,
+           let identifierOnly = wildcards[name] {
+            if identifierOnly {
+                guard case .identifier = term.kind
+                else { return false }
+            }
+            if let bound = bindings[name] {
+                return exprsEqual(bound, term)
+            }
+            bindings[name] = term
+            return true
+        }
+        guard expressionHeadKey(pattern)
+                == expressionHeadKey(term)
+        else { return false }
+        if case .literal(let left) = pattern.kind,
+           case .literal(let right) = term.kind {
+            return left == right
+        }
+        let patternChildren = expressionChildren(of: pattern)
+        let termChildren = expressionChildren(of: term)
+        guard patternChildren.count == termChildren.count
+        else { return false }
+        var childWildcards = wildcards
+        switch pattern.kind {
+        case .quantified(_, let binders, _),
+             .functionConstructor(let binders, _),
+             .setBuilder(_, let binders, _):
+            for binder in binders {
+                for name in binder.boundNames {
+                    childWildcards[name] = false
+                }
+            }
+        case .choose(let binder, _):
+            for name in binder.boundNames {
+                childWildcards[name] = false
+            }
+        case .lambda(let parameters, _):
+            for name in parameters {
+                childWildcards[name] = false
+            }
+        case .allSatisfy:
+            childWildcards["$0"] = false
+        case .letIn(let bindings, _):
+            for binding in bindings {
+                childWildcards[binding.name] = false
+            }
+        default:
+            break
+        }
+        return zip(patternChildren, termChildren)
+            .allSatisfy { patternChild, termChild in
+                patternMatches(
+                    patternChild, termChild,
+                    wildcards: childWildcards,
+                    bindings: &bindings)
+            }
+    }
+
+    /// Whether a generated instance can reach the
+    /// goal, by the criteria on `universalInstances`.
+    /// The check runs on the universal body as a
+    /// pattern, with the binders as placeholders for
+    /// the terms they instantiated at: a consequent
+    /// subterm counts only when it mentions every
+    /// binder and matches a read subterm with each
+    /// binder standing for its instantiated term, so
+    /// a term the context reads in some other
+    /// position (the `s` in `s \o t`, when `s` is
+    /// also the index an instance chose) cannot make
+    /// the instance look relevant. The folded form
+    /// is tried first, then the unfolded form when
+    /// the body mentions a definition, so an instance
+    /// stated through a definition still reaches a
+    /// goal stated unfolded.
+    func instanceIsRelevant(
+        body: Expr, binders: [TLABinder],
+        combination: [Expr], known: [Expr],
+        readIndex: [String: [Expr]],
+        context: ProofContext
+    ) -> Bool {
+        if instanceFormIsRelevant(
+            body, binders: binders,
+            combination: combination, known: known,
+            readIndex: readIndex, context: context) {
+            return true
+        }
+        let names = freeIdentifiers(body)
+        let mentionsDefinition = !names.intersection(
+            usableOperators(context).keys).isEmpty
+            || !names.intersection(
+                context.definitions.keys).isEmpty
+        guard mentionsDefinition else { return false }
+        // Unfolding introduces subterms the folded
+        // antecedent already read in folded form (a
+        // `Len(t)` inside the unfolded concat, say);
+        // those stay excluded as premise-side, or
+        // every instance mentioning a read length
+        // would look relevant in unfolded form.
+        return instanceFormIsRelevant(
+            normalized(body, context: context),
+            binders: binders, combination: combination,
+            known: known, readIndex: readIndex,
+            context: context,
+            extraExcludedSubterms: antecedentSubterms(
+                of: body))
+    }
+
+    /// The subterms of every antecedent in a body,
+    /// through quantifiers and conjunctions.
+    func antecedentSubterms(of body: Expr) -> [Expr] {
+        switch body.kind {
+        case .quantified(_, _, let inner),
+             .label(_, let inner):
+            return antecedentSubterms(of: inner)
+        case .binary(.and, let left, let right):
+            return antecedentSubterms(of: left)
+                + antecedentSubterms(of: right)
+        case .binary(.implies, let antecedent, let consequent):
+            return subterms(of: antecedent)
+                + antecedentSubterms(of: consequent)
+        default:
+            return []
+        }
+    }
+
+    func instanceFormIsRelevant(
+        _ body: Expr, binders: [TLABinder],
+        combination: [Expr], known: [Expr],
+        readIndex: [String: [Expr]],
+        context: ProofContext,
+        extraExcludedSubterms: [Expr] = []
+    ) -> Bool {
+        var mapping: [String: Expr] = [:]
+        for (binder, term) in zip(binders, combination) {
+            mapping[binder.name] = term
+        }
+        // Antecedents and consequent targets in the
+        // body, through quantifiers still standing
+        // (their binders are wildcards, and one that
+        // shadows an instantiated binder makes that
+        // binder's occurrences in its scope the
+        // nested binder's, not the instance's).
+        struct Part {
+            let expression: Expr
+            let shadowed: Set<String>
+            let nestedWildcards: [String: Bool]
+        }
+        var antecedents: [Part] = []
+        var targets: [Part] = []
+        func collect(
+            _ expression: Expr, shadowed: Set<String>,
+            nestedWildcards: [String: Bool]
+        ) {
+            switch expression.kind {
+            case .quantified(_, let nested, let inner):
+                var shadowed = shadowed
+                var nestedWildcards = nestedWildcards
+                for binder in nested {
+                    let identifierOnly: Bool
+                    if case .identifier("Any")
+                        = binder.domain.kind {
+                        identifierOnly = true
+                    } else {
+                        identifierOnly = false
+                    }
+                    for name in binder.boundNames {
+                        shadowed.insert(name)
+                        nestedWildcards[name] = identifierOnly
+                            && (nestedWildcards[name] ?? true)
+                    }
+                }
+                collect(
+                    inner, shadowed: shadowed,
+                    nestedWildcards: nestedWildcards)
+            case .binary(.and, let left, let right):
+                collect(
+                    left, shadowed: shadowed,
+                    nestedWildcards: nestedWildcards)
+                collect(
+                    right, shadowed: shadowed,
+                    nestedWildcards: nestedWildcards)
+            case .binary(.implies, let antecedent, let consequent):
+                antecedents.append(Part(
+                    expression: antecedent,
+                    shadowed: shadowed,
+                    nestedWildcards: nestedWildcards))
+                collect(
+                    consequent, shadowed: shadowed,
+                    nestedWildcards: nestedWildcards)
+            case .label(_, let inner):
+                collect(
+                    inner, shadowed: shadowed,
+                    nestedWildcards: nestedWildcards)
+            default:
+                targets.append(Part(
+                    expression: expression,
+                    shadowed: shadowed,
+                    nestedWildcards: nestedWildcards))
+            }
+        }
+        collect(body, shadowed: [], nestedWildcards: [:])
+        func mentions(
+            _ expression: Expr, _ names: Set<String>
+        ) -> Bool {
+            subterms(of: expression).contains { part in
+                if case .identifier(let name) = part.kind {
+                    return names.contains(name)
+                }
+                return false
+            }
+        }
+        // An antecedent the facts already establish
+        // makes the consequent a chaining fact, read
+        // or not -- provided the antecedent mentions
+        // every binder. An antecedent that does not
+        // mention a binder holds for that binder
+        // arbitrarily (`i \in 1..Len(s)` for every
+        // second sequence in `ConcatElement`), so the
+        // instance is distinguished from its siblings
+        // only by a consequent the goal reads, which
+        // the check below decides.
+        let assumptions = known.filter { fact in
+            if case .quantified = fact.kind { return false }
+            return true
+        }
+        for antecedent in antecedents {
+            let activeBinders = Set(binders.map(\.name))
+                .subtracting(antecedent.shadowed)
+            guard activeBinders.allSatisfy({
+                mentions(antecedent.expression, [$0])
+            }), targets.contains(where: { target in
+                mentions(
+                    target.expression,
+                    Set(binders.map(\.name))
+                        .subtracting(target.shadowed))
+            }) || binders.isEmpty
+            else { continue }
+            guard let instantiated = substituting(
+                antecedent.expression,
+                replacementFreeNames: Set(
+                    combination.flatMap {
+                        freeIdentifiers($0)
+                    }),
+                replace: { mapping[$0] })
+            else { continue }
+            if conjunctionParts(instantiated).allSatisfy({
+                part in
+                known.contains { exprsEqual($0, part) }
+            }) || syntacticImplication(
+                model: model, assumptions: assumptions,
+                goal: instantiated,
+                extraIntegerNames: context.extraNames) {
+                return true
+            }
+        }
+        // A consequent subterm the goal or the facts
+        // read, mentioning every binder and matching
+        // with each binder standing for its
+        // instantiated term. Subterms of an antecedent
+        // do not count: the premise side is read
+        // through the premise facts already, and
+        // counting it would keep every instance whose
+        // premise mentions a read length.
+        let excludedSubterms = antecedents
+            .flatMap { subterms(of: $0.expression) }
+            + extraExcludedSubterms
+        func isCompound(_ expression: Expr) -> Bool {
+            switch expression.kind {
+            case .literal, .identifier, .memberAccess,
+                 .nilLiteral, .trap:
+                return false
+            case .label(_, let inner):
+                return isCompound(inner)
+            default:
+                return true
+            }
+        }
+        for target in targets {
+            let activeBinders = Set(binders.map(\.name))
+                .subtracting(target.shadowed)
+            for part in subterms(of: target.expression)
+            where isCompound(part) {
+                if excludedSubterms.contains(where: {
+                    exprsEqual($0, part)
+                }) {
+                    continue
+                }
+                guard activeBinders.allSatisfy({
+                    mentions(part, [$0])
+                }) else { continue }
+                guard let candidates = readIndex[
+                    expressionHeadKey(part)]
+                else { continue }
+                var wildcards = target.nestedWildcards
+                var expected: [String: Expr] = [:]
+                for name in activeBinders {
+                    wildcards[name] = false
+                    expected[name] = mapping[name]
+                }
+                for read in candidates {
+                    var bindings = expected
+                    if patternMatches(
+                        part, read, wildcards: wildcards,
+                        bindings: &bindings) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
 
     /// Classifies and discharges a leaf goal: invariant
     /// induction for `Spec => []Inv` and step-preservation

@@ -13,9 +13,13 @@
 \* an abstract variable, so without the range premise
 \* nothing is claimed. The facts are also library
 \* lemmas (`ConcatHead`, `ConcatHeadEmpty`,
-\* `SubSeqHead`),
-\* citable as BY facts; a citation is discharged from
-\* no context before it may be assumed.
+\* `SubSeqHead`, and the indexed `ConcatElement` and
+\* `SubSeqElement`), citable as BY facts; a citation
+\* is discharged from no context before it may be
+\* assumed, and only the instances that can reach
+\* the goal are kept, so citing an indexed lemma in
+\* a context full of other names does not split the
+\* assumptions into branches for every name.
 ---- MODULE ProveSeqDecompose ----
 EXTENDS Integers, Sequences
 VARIABLE queue
@@ -85,4 +89,34 @@ THEOREM ASSUME NEW CONSTANT s, NEW CONSTANT t,
         PROVE Head(s \o t) = Head(s)
               /\ Head(SubSeq(s, m, n)) = s[m]
 PROOF BY ConcatHead, SubSeqHead
+
+\* The indexed lemmas cited in a concrete context,
+\* with other sequences and integers in scope whose
+\* instances cannot reach the goal.
+THEOREM ASSUME NEW CONSTANT s, NEW CONSTANT t,
+               NEW CONSTANT u, NEW CONSTANT v,
+               NEW CONSTANT i,
+               NEW CONSTANT a, NEW CONSTANT b,
+               NEW CONSTANT c, NEW CONSTANT d,
+               s \in Seq(Int), t \in Seq(Int),
+               u \in Seq(Int), v \in Seq(Int),
+               a \in Int, b \in Int,
+               c \in Int, d \in Int,
+               s[i] >= 5, i \in 1..Len(s)
+        PROVE (s \o t)[i] >= 5
+PROOF BY ConcatElement
+
+THEOREM ASSUME NEW CONSTANT s, NEW CONSTANT u,
+               NEW CONSTANT m, NEW CONSTANT n,
+               NEW CONSTANT i,
+               NEW CONSTANT a, NEW CONSTANT b,
+               NEW CONSTANT c, NEW CONSTANT d,
+               s \in Seq(Int), u \in Seq(Int),
+               m \in Int, n \in Int, i \in Int,
+               a \in Int, b \in Int,
+               c \in Int, d \in Int,
+               s[m + i - 1] >= 5,
+               m >= 1, i >= 1, i <= n - m + 1
+        PROVE SubSeq(s, m, n)[i] >= 5
+PROOF BY SubSeqElement
 ====
