@@ -8141,11 +8141,13 @@ extension Prover {
         switch domain.kind {
         case .memberAccess(let typeName, "allCases"):
             guard let typeName,
-                  let decl = model.enums.first(
-                      where: { $0.name == typeName })
+                  let decl = model.enums.first(where: {
+                      $0.name == typeName
+                          || $0.qualifiedName == typeName
+                  })
             else { return nil }
             return decl.cases.map {
-                .enumeration(typeName: typeName, caseName: $0)
+                .enumeration(typeName: decl.name, caseName: $0)
             }
         case .identifier(let name):
             if let decl = model.enums.first(where: { $0.name == name }) {

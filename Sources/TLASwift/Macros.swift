@@ -141,6 +141,16 @@ public macro Constraint() =
 public macro View() =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
+/// Marks a nested enum's cases interchangeable (`@symmetric`),
+/// beside `@ModelEnum` inside a `@Model` struct: the checker
+/// keeps one representative per permutation orbit. An external
+/// enum is marked through `@Model(symmetric: User.self)`
+/// instead, since the attribute argument cannot name a type
+/// nested in the struct it annotates.
+@attached(peer)
+public macro Symmetric() =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
 /// Marks a method or computed property returning the refinement
 /// mapping (`[String: Any]`, one field per abstract variable) as
 /// refining the abstract contract in the named `.tla` or `.swift`

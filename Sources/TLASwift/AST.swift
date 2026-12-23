@@ -567,15 +567,26 @@ struct ParameterDecl: Equatable, Sendable {
     let line: Int
 }
 
-/// A top-level `enum` declaration. `unsupported` records a raw type, raw
-/// values, or associated values so analysis can reject them as a semantic
-/// error with a precise message.
+/// An `enum` declaration, at top level or nested in the model
+/// struct. `unsupported` records a raw type, raw values, or
+/// associated values so analysis can reject them as a semantic
+/// error with a precise message. The IR names enums flatly
+/// (`name` is the identity, so a nested `Phase` and a top-level
+/// `Phase` collide); `parentName` only records the struct a
+/// nested enum was declared in, so the qualified spelling
+/// (`Job.Phase`) resolves to the same declaration.
 struct EnumDecl: Equatable, Sendable {
     let name: String
     let cases: [String]
     let unsupported: String?
     let line: Int
     var tags: [DeclTag] = []
+    var parentName: String? = nil
+
+    /// `Job.Phase` for a nested enum, `Phase` at top level.
+    var qualifiedName: String {
+        parentName.map { "\($0).\(name)" } ?? name
+    }
 }
 
 struct FunctionDecl: Equatable, Sendable {

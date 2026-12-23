@@ -430,6 +430,14 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             )
         }
         enums[enumDecl.name] = enumDecl
+        // A nested enum also resolves under its qualified
+        // spellings (`Job.Phase`, `Self.Phase` inside the
+        // struct); the flat name stays the identity, so the
+        // spellings are one domain.
+        if enumDecl.parentName != nil {
+            enums[enumDecl.qualifiedName] = enumDecl
+            enums["Self.\(enumDecl.name)"] = enumDecl
+        }
     }
 
     // Constants may refer to earlier constants only.
@@ -3168,8 +3176,14 @@ private func expandForIn(
                 return nil
             }
             if !unqualified.isEmpty {
+                // A nested enum sits in the table under both
+                // spellings; it is one candidate, not two.
+                var seenNames: Set<String> = []
                 let candidates = enums.values.filter { enumDecl in
-                    unqualified.allSatisfy { enumDecl.cases.contains($0) }
+                    seenNames.insert(enumDecl.name).inserted
+                        && unqualified.allSatisfy {
+                            enumDecl.cases.contains($0)
+                        }
                 }
                 if candidates.count == 1, let only = candidates.first {
                     expectedElement = .enumeration(name: only.name, cases: only.cases)
@@ -4677,6 +4691,21 @@ func inferType(
         var accumulated: ValueType?
         for element in elements {
             let elementType = try inferType(of: element, types: types, enums: enums, operators: operators)
+            // Enum literals inferred without the declaration
+            // carry only their own case (`allCases` resolves
+            // to exactly such a literal); same-name enums are
+            // one element type, cases unioned.
+            if case .enumeration(let name, let cases) = accumulated,
+               case .enumeration(let otherName, let otherCases)
+                = elementType,
+               name == otherName {
+                accumulated = .enumeration(
+                    name: name,
+                    cases: cases + otherCases.filter {
+                        !cases.contains($0)
+                    })
+                continue
+            }
             if let accumulated, let elementType,
                !equalityCompatible(accumulated, elementType) {
                 throw TLAError.semantic(

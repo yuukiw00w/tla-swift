@@ -422,7 +422,17 @@ private func print(
         return "{\(body)}"
     case .member(let base, let name):
         let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+        // A literal's shape decides even when its element
+        // type does not infer (`allCases` resolves to an
+        // array literal of enum cases).
+        let literalType: ValueType?
+        switch base.kind {
+        case .arrayLiteral: literalType = .array(element: .int)
+        case .setLiteral: literalType = .set(element: .int)
+        default: literalType = nil
+        }
         let baseType = inferredType(of: base, types: types)
+            ?? literalType
         switch (name, baseType) {
         case ("count", .array):
             return "Len(\(baseText))"

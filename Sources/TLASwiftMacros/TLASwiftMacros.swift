@@ -40,7 +40,11 @@ public struct TagMacro: PeerMacro {
     }
 }
 
-/// `@ModelEnum`: the `ModelEnum` conformance for a plain enum.
+/// `@ModelEnum`: the `ModelEnum` conformance for a plain enum,
+/// at top level or nested in a `@Model` struct. The domain is
+/// the cases, so a raw type, raw values, and associated values
+/// are diagnosed here, as the source frontend rejects them,
+/// rather than silently dropped from the domain.
 public struct ModelEnumMacro: ExtensionMacro {
     public static func expansion(
         of node: AttributeSyntax,
@@ -49,15 +53,75 @@ public struct ModelEnumMacro: ExtensionMacro {
         conformingTo protocols: [TypeSyntax],
         in context: some MacroExpansionContext
     ) throws -> [ExtensionDeclSyntax] {
-        guard declaration.is(EnumDeclSyntax.self) else {
+        guard let enumDecl = declaration.as(EnumDeclSyntax.self) else {
             throw ModelDiagnostic(
                 node: Syntax(node),
                 message: "@ModelEnum can only be applied to an enum"
             )
         }
+        try validateModelEnum(enumDecl)
         return [try ExtensionDeclSyntax(
             "extension \(type.trimmed): TLASwift.ModelEnum {}"
         )]
+    }
+}
+
+/// A model enum is plain cases only: no raw type (the
+/// `CaseIterable` conformance the domain reads is accepted),
+/// no raw or associated values, at least one case, no case
+/// declared twice.
+func validateModelEnum(_ decl: EnumDeclSyntax) throws {
+    let name = decl.name.text
+    if decl.genericParameterClause != nil {
+        throw unsupported(decl, "a generic model enum")
+    }
+    for inherited in decl.inheritanceClause?.inheritedTypes ?? [] {
+        let typeName = inherited.type.trimmedDescription
+        guard typeName == "CaseIterable" else {
+            throw ModelDiagnostic(
+                node: Syntax(decl.enumKeyword),
+                message: "enum '\(name)' has raw type '\(typeName)'; "
+                    + "raw values are not supported yet"
+            )
+        }
+    }
+    var cases: [String] = []
+    for member in decl.memberBlock.members {
+        guard let caseDecl = member.decl.as(EnumCaseDeclSyntax.self)
+        else { continue }
+        for element in caseDecl.elements {
+            if element.parameterClause != nil {
+                throw ModelDiagnostic(
+                    node: Syntax(decl.enumKeyword),
+                    message: "enum case '\(element.name.text)' has "
+                        + "associated values; associated values "
+                        + "are not supported yet"
+                )
+            }
+            if element.rawValue != nil {
+                throw ModelDiagnostic(
+                    node: Syntax(decl.enumKeyword),
+                    message: "enum case '\(element.name.text)' has "
+                        + "a raw value; raw values are not "
+                        + "supported yet"
+                )
+            }
+            cases.append(element.name.text)
+        }
+    }
+    if cases.isEmpty {
+        throw ModelDiagnostic(
+            node: Syntax(decl.enumKeyword),
+            message: "enum '\(name)' has no cases; its domain "
+                + "would be empty"
+        )
+    }
+    var seen: Set<String> = []
+    for caseName in cases where !seen.insert(caseName).inserted {
+        throw ModelDiagnostic(
+            node: Syntax(decl.enumKeyword),
+            message: "enum '\(name)' declares case '\(caseName)' twice"
+        )
     }
 }
 
@@ -288,6 +352,8 @@ struct ModelMembers {
             try collectVariable(variable)
         } else if let function = decl.as(FunctionDeclSyntax.self) {
             try collectFunction(function)
+        } else if let enumDecl = decl.as(EnumDeclSyntax.self) {
+            try collectNestedEnum(enumDecl)
         } else if decl.is(InitializerDeclSyntax.self) {
             // The model reads initial values from property
             // defaults; an explicit initializer is real-code
@@ -302,6 +368,56 @@ struct ModelMembers {
             ))
         } else {
             throw unsupported(decl, "this declaration")
+        }
+    }
+
+    /// A nested enum is a finite domain declared inside the
+    /// struct, as in the source frontend. It generates no
+    /// handle: its declaration reaches the model through the
+    /// terms that reference it (the DSL collects it from the
+    /// `ModelEnum` conformance), so this only checks the
+    /// annotation is there and no tag is misplaced on it.
+    /// `@Model(symmetric: Phase.self)` marks its cases
+    /// interchangeable, as a top-level enum's does.
+    mutating func collectNestedEnum(_ decl: EnumDeclSyntax) throws {
+        order += 1
+        let name = decl.name.text
+        var attributeNames: [String] = []
+        for element in decl.attributes {
+            guard case .attribute(let attribute) = element,
+                  let attributeName = attribute.attributeName
+                      .as(IdentifierTypeSyntax.self)?.name.text
+            else { continue }
+            attributeNames.append(attributeName)
+        }
+        let tags = try Tags(decl.attributes)
+        if let tag = tags.names.first(where: { $0 != "Symmetric" }) {
+            throw ModelDiagnostic(
+                node: Syntax(decl.enumKeyword),
+                message: "@\(tag) cannot annotate an enum; only "
+                    + "@ModelEnum and @Symmetric go on a nested enum"
+            )
+        }
+        guard attributeNames.contains("ModelEnum") else {
+            throw ModelDiagnostic(
+                node: Syntax(decl.enumKeyword),
+                message: "nested enum '\(name)' needs '@ModelEnum' so "
+                    + "it conforms to ModelEnum, as a top-level "
+                    + "model enum does"
+            )
+        }
+        if tags.names.filter({ $0 == "Symmetric" }).count > 1 {
+            throw ModelDiagnostic(
+                node: Syntax(decl.enumKeyword),
+                message: "duplicate tag '@Symmetric' on '\(name)'"
+            )
+        }
+        if tags.symmetric {
+            // The attribute argument of `@Model(symmetric:)`
+            // cannot name a type nested in the struct it
+            // annotates, so the tag on the enum itself is the
+            // spelling; it generates the same component.
+            components.append(["TLASwift.Symmetric(\(name).self)"])
         }
     }
 
@@ -416,6 +532,12 @@ struct ModelMembers {
                 message: "@\(tag) can only annotate an action; "
                     + "'\(name)' is a computed property")
         }
+        if tags.symmetric {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@Symmetric can only annotate a nested "
+                    + "enum; '\(name)' is a computed property")
+        }
         let predicateTags = (tags.invariant ? 1 : 0)
             + (tags.predicateKind == nil ? 0 : 1)
             + (tags.actionConstraint ? 1 : 0)
@@ -464,6 +586,9 @@ struct ModelMembers {
         case "Variant", "Via":
             return "@\(tag) goes beside a temporal predicate "
                 + "tag, not on a stored property"
+        case "Symmetric":
+            return "@Symmetric can only annotate a nested enum; "
+                + "'\(name)' is a stored property"
         default:
             return "@\(tag) can only annotate a Bool predicate; "
                 + "'\(name)' is a stored property"
@@ -589,6 +714,13 @@ struct ModelMembers {
             throw unsupported(decl, "a method without a body")
         }
         let name = decl.name.text
+        if tags.symmetric {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@Symmetric can only annotate a nested "
+                    + "enum; '\(name)' is a method"
+            )
+        }
         let isMutating = decl.modifiers.contains { $0.name.text == "mutating" }
         let returnType = decl.signature.returnClause?.type.trimmedDescription
         let parameters = Array(decl.signature.parameterClause.parameters)
@@ -989,6 +1121,7 @@ struct Tags {
     var fair = false
     var strongFair = false
     var view = false
+    var symmetric = false
     var always = false
     var actionConstraint = false
     var predicateKind: PredicateKind?
@@ -1016,7 +1149,8 @@ struct Tags {
             if ["Action", "Invariant", "Fair", "StrongFair", "View",
                 "Always", "ActionConstraint", "Eventually",
                 "AlwaysEventually", "EventuallyAlways", "Constraint",
-                "LeadsTo", "Refines", "Variant", "Via", "Bounded"]
+                "LeadsTo", "Refines", "Variant", "Via", "Bounded",
+                "Symmetric"]
                 .contains(name) {
                 names.append(name)
             }
@@ -1026,6 +1160,7 @@ struct Tags {
             case "Fair": fair = true
             case "StrongFair": strongFair = true
             case "View": view = true
+            case "Symmetric": symmetric = true
             case "Always": always = true
             case "ActionConstraint": actionConstraint = true
             case "Eventually": predicateKind = .eventually
@@ -1444,6 +1579,29 @@ func translateMember(
                 return "TLASwift.AllCases(\(base.trimmedDescription).self)"
             }
             // `Account.alice`: an enum case literal.
+            return "TLASwift.Term(\(member.trimmedDescription))"
+        }
+    }
+    if let baseMember = base.as(MemberAccessExprSyntax.self),
+       let root = baseMember.base?.as(DeclReferenceExprSyntax.self) {
+        // `Job.Phase.running`: a nested enum's case, qualified
+        // by its struct. The root is a type name, not a value,
+        // when it is no handle, parameter, or local.
+        let rootName = root.baseName.text
+        // `Account.allCases.count` is a member of the
+        // allCases array, not a case named `count`.
+        let isAllCasesMember = baseMember.declName.baseName.text
+            == "allCases"
+            && ["count", "isEmpty", "first"].contains(name)
+        if !isAllCasesMember
+            && !context.isHandle(rootName)
+            && !context.parameters.contains(rootName)
+            && !context.locals.contains(rootName)
+            && context.substitutions[rootName] == nil
+            && rootName != "self" {
+            if name == "allCases" {
+                return "TLASwift.AllCases(\(base.trimmedDescription).self)"
+            }
             return "TLASwift.Term(\(member.trimmedDescription))"
         }
     }

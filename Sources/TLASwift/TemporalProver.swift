@@ -356,8 +356,15 @@ private func hintTypes(
             types[op.name] = op.returnType
         }
     }
-    let enums = Dictionary(
+    var enums = Dictionary(
         uniqueKeysWithValues: model.enums.map { ($0.name, $0) })
+    // A nested enum's qualified spellings (`Job.Phase`,
+    // `Self.Phase`) name the same declaration in a hint, as
+    // in the model.
+    for enumDecl in model.enums where enumDecl.parentName != nil {
+        enums[enumDecl.qualifiedName] = enumDecl
+        enums["Self.\(enumDecl.name)"] = enumDecl
+    }
     return (types, signatures, enums)
 }
 

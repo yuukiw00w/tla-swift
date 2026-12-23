@@ -379,11 +379,14 @@ struct Parser {
                 )
             }
             if isKeyword("enum") {
-                throw TLAError.parse(
-                    line: current.line,
-                    message: "nested enums are not supported yet; "
-                        + "declare the enum at top level, next to '\(name)'"
-                )
+                if modifiers.isMutating {
+                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to an enum")
+                }
+                var enumDecl = try parseEnum()
+                enumDecl.tags = tags
+                enumDecl.parentName = name
+                model.enums.append(enumDecl)
+                continue
             }
             if isKeyword("init") {
                 throw TLAError.parse(
@@ -534,7 +537,15 @@ struct Parser {
                 base = .array(element: first)
             }
         } else {
-            let (name, _) = try expectIdentifier(what: "a type name")
+            var (name, _) = try expectIdentifier(what: "a type name")
+            // A nested enum's qualified spelling: `Job.Phase`.
+            // Analysis resolves it against the enum's parent;
+            // any other qualifier is an unknown type there.
+            if isSymbol("."), case .identifier = peek(1).kind {
+                index += 1
+                let (member, _) = try expectIdentifier(what: "a type name after '.'")
+                name = "\(name).\(member)"
+            }
             if isSymbol("<"), ["Optional", "Array", "Set"].contains(name) {
                 index += 1
                 let wrapped = try parseType()
@@ -1197,29 +1208,53 @@ struct Parser {
                 ))
             }
             if isSymbol(".") {
-                // `Account.alice` is an enum case; `queue.count`,
-                // `queue.append(x)` are members of a value. The member
-                // names and call shape decide, since the parser does not
+                // `Account.alice` is an enum case, and so is a
+                // nested enum's `Job.Phase.running` (the type
+                // name keeps its qualifier for analysis to
+                // resolve); `queue.count`, `queue.append(x)`
+                // are members of a value. The member names and
+                // call shape decide, since the parser does not
                 // know which identifiers are enum types.
-                let memberName: String?
-                if case .identifier(let candidate) = peek(1).kind {
-                    memberName = candidate
-                } else {
-                    memberName = nil
+                // `Phase.allCases.count` stops at `allCases`:
+                // the count is a member of the array value.
+                var components = [name]
+                var offset = 0
+                while isSymbol(".", at: offset),
+                      case .identifier(let component) = peek(offset + 1).kind,
+                      components.count < 3 {
+                    if components.count == 2,
+                       components[1] == "allCases" {
+                        break
+                    }
+                    components.append(component)
+                    offset += 2
                 }
-                let isValueMember = memberName.map {
-                    // `allSatisfy` takes a trailing closure, so
-                    // no '(' follows it to mark it a value
-                    // member the way `contains(` does.
-                    ["count", "isEmpty", "first", "values",
-                     "allSatisfy"].contains($0)
-                } ?? false
-                if !isValueMember, !isSymbol("(", at: 2) {
-                    index += 1
-                    let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
-                    return try parsePostfix(
-                        Expr(.memberAccess(typeName: name, caseName: caseName), line: token.line)
-                    )
+                // `allSatisfy` takes a trailing closure, so
+                // no '(' follows it to mark it a value
+                // member the way `contains(` does. The last
+                // component decides too: `before.queue.count`
+                // reads a field's count, so a nested case
+                // named like a collection member stays
+                // unwritable qualified, as it already is
+                // plainly (`Phase.count`).
+                let valueMembers = [
+                    "count", "isEmpty", "first", "values",
+                    "allSatisfy",
+                ]
+                let isValueMember = components.count >= 2
+                    && (valueMembers.contains(components[1])
+                        || valueMembers.contains(
+                            components[components.count - 1]))
+                if components.count >= 2, !isValueMember,
+                   !isSymbol("(", at: offset) {
+                    index += offset
+                    return try parsePostfix(Expr(
+                        .memberAccess(
+                            typeName: components.dropLast()
+                                .joined(separator: "."),
+                            caseName: components[components.count - 1]),
+                        line: token.line
+                    ))
                 }
             }
             return try parsePostfix(Expr(.identifier(name), line: token.line))
