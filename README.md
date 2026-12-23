@@ -538,6 +538,15 @@ func finishes() -> Bool { status == .done }
   that change a variable count, as in `WF_vars` / `SF_vars`.
 - `@constraint` on a Bool predicate cuts the search: states where it
   is false are not explored, and invariants are not checked there.
+- `@bounded <parameter> <domain>` on an action narrows a parameter to
+  an explicit finite domain -- a closed range (`/// @bounded amount
+  1...2`) or a list of values (`/// @bounded amount [0, 5, 100]`,
+  reaching outside the Int bounds), once per parameter, beside
+  `@fair` / `@strongFair` if wanted. The domain is a constant
+  expression (it may read the model's constants, not its state);
+  `Next` and fairness quantify over exactly the values written, as
+  the DSL's `Param(..., in:)` and the macros' `@Bounded` do. Without
+  the tag the tla-ts bounds table is the domain, unchanged.
 - `@always` is a rule about each step. It takes the state before the
   step as a labelled tuple of state variables, and plain names read
   the state after it, mirroring tla-ts's
@@ -784,7 +793,7 @@ model (`Term<Bool>` cannot be assigned to a `Var<Int>`), models are
 values a function can parameterise (a limit passed through a
 `Constant`) or compose from fragments, an enum's cases are its finite
 domain, and `Param<Int>("amount", in: 1...2)` narrows a parameter to
-an explicit domain the source frontend cannot spell. Names are still
+an explicit domain (the source frontend's `@bounded` tag). Names are still
 strings, so duplicate or unknown names are semantic errors. Step
 predicates (`Always` / `ActionConstraint` with a `before` reader),
 pure helpers (`Helper`, any parameter count), actions of any

@@ -26,7 +26,7 @@ subset is an explicit error with a line number.
 
 Models as values, with the Swift compiler type-checking assignments,
 comparisons, and subscripts. Bounds can be narrowed in the type,
-which the source frontend cannot express. This is
+which the source frontend spells with its `@bounded` tag. This is
 `Examples/dsl-bank.swift`:
 
 {{example:dsl-bank.swift}}
@@ -69,10 +69,12 @@ The macro frontend is the only part that depends on swift-syntax
 (pinned to the toolchain's major version); the library and CLI do not
 link it beyond the plugin.
 
-The remaining differences between the frontends are explicit
-parameter domains with no source spelling, and real-Swift
-constraints on macro code (a stored property's initial value
-cannot read another member, dictionary reads need `default:`).
+Explicit parameter domains are spelled in all three frontends
+(the source `@bounded` tag, the DSL's `Param(..., in:)`, the
+macros' `@Bounded`). The remaining differences between the
+frontends are real-Swift constraints on macro code (a stored
+property's initial value cannot read another member,
+dictionary reads need `default:`).
 Helper and action arity is uncapped in all three frontends (the
 DSL spells it with parameter packs); the analyser's
 argument-combination limit is the only bound. Everything else in

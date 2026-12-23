@@ -53,8 +53,8 @@ There are three frontends, because they serve different purposes:
      are its finite domain (`allCases`), the Swift-native analogue of
      tla-ts's literal unions for narrowing a parameter (see "Narrowing a
      domain" below), and `Param<Int>("amount", in: 1...2)` narrows a
-     parameter to an explicit finite domain the source frontend cannot
-     spell; `Next` quantifies over the set it ranges over.
+     parameter to an explicit finite domain (the source frontend's
+     `@bounded` tag); `Next` quantifies over the set it ranges over.
 
    The DSL surface: `Var` / `Constant` handles (each also in a
    term form, `Var("count", initialTerm: limit.term)` and
@@ -189,7 +189,6 @@ spelled). What still differs, and why:
 
 | Difference | Reason |
 |---|---|
-| Explicit parameter domains (`Param(in:)`, `@Bounded`) have no source spelling | The source frontend's bounds table is the tla-ts contract; narrowing there would fork it. |
 | A macro stored property's initial value cannot read another member (`var count = limit`) | Real Swift forbids it; source and DSL spell it. |
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | A record view has no readable handle in the DSL/macros | Its fields are heterogeneous; the source frontend reads it as a computed operator. |
@@ -291,8 +290,36 @@ associated values are a semantic error for now. (In the DSL frontend
 the same narrowing is a `ModelEnum` conformance — an enum's
 `allCases` are the domain — over the same IR.)
 
-Reaching values outside the Int bounds (`0 | 5 | 100` in tla-ts) has no
-Swift spelling yet; that stays a TODO item.
+An explicit domain is also spelled directly, as the DSL's
+`Param(..., in:)` and the macros' `@Bounded` spell it: a
+`@bounded` doc-comment tag above the action, once per parameter,
+combinable with `@fair` / `@strongFair`:
+
+```swift
+/// @bounded amount 1...2
+func deposit(amount: Int) { ... }
+
+/// @bounded amount [0, 5, 100]
+func deposit(amount: Int) { ... }
+```
+
+The domain is a closed integer range (an `Int` parameter only)
+or a list of values of the parameter's type -- enum cases,
+strings, collections -- either reading the model's constants
+(`1...limit + 1`), never its state. It lands on the same
+explicit domain in the IR, so `Next` and the fairness
+quantification range over exactly the values written
+(`\E amount \in {0, 5, 100} : deposit(amount)`), reaching
+outside the Int bounds as tla-ts's `0 | 5 | 100` does. The
+default bounds table is untouched: no tag, no narrowing, so
+the tla-ts contract is the default and the tag is the opt-in
+the other frontends already had. A tag naming no parameter,
+bounding one twice, holding a value of the wrong type, a
+reversed or half-open range, or sitting above anything but an
+action is a semantic error. An explicit domain also narrows a
+wide `Set<T>` parameter past the subset cap, which counts the
+written domain instead. `Examples/bounded-deposit.swift`
+exhausts 4 states.
 
 ## Guards and early return
 
@@ -4074,3 +4101,51 @@ stays pending (Mac permission not obtained), with slices
 new example (no Java in the VM; its generated TLA+ is
 byte-identical to the top-level spelling's, which slice 77
 verified).
+
+## Eighty-first slice: explicit domains in the source frontend
+
+The slice-78 parity table's last one-sided spelling is closed:
+an explicit parameter domain, spelled `Param(..., in:)` in
+the DSL and `@Bounded` in the macros, is now a doc-comment tag
+in the source frontend -- `/// @bounded amount 1...2` or
+`/// @bounded amount [0, 5, 100]` above the action, repeatable
+once per parameter and combinable with `@fair` /
+`@strongFair`. The earlier reason for withholding it was that
+the source frontend's bounds table is the tla-ts contract and
+narrowing there would fork it; the tag does not fork it,
+because the table stays the default and the tag is the
+explicit opt-in the other frontends already had, landing on
+the same `domainOverride` in the IR. Checker, `Next`, and the
+fairness quantification all range over exactly the values
+written, so the same model in the three spellings generates
+byte-identical TLA+ and identical check results.
+
+The domain is a constant expression: a closed integer range
+(an `Int` parameter only, as `Param(in: ClosedRange)` and
+`@Bounded(_:_: ClosedRange)` are) or a list of values of the
+parameter's type -- enum cases, strings, collections -- either
+reading the model's constants (`1...limit + 1`), never its
+state. It is evaluated once in analysis, so a value of the
+wrong type, a reversed or half-open range, a tag naming no
+parameter, a second tag for one parameter, and a tag above
+anything but an action are semantic errors with the parameter
+named, never silently ignored. The argument-combination cap
+counts the written domain, and an explicit domain narrows a
+wide `Set<T>` parameter past the subset cap, which is the
+narrowing that cap's error message now asks for.
+
+Slice81Tests (8 tests) pins source against DSL and macros on
+the range spelling, the list spelling reaching outside the
+Int bounds, fairness over two narrowed parameters, enum and
+string domains, constant-reading domains, the wide-set
+narrowing, the semantic errors, and
+`Examples/bounded-deposit.swift` exhausting 4 states.
+Existing assertions unchanged. VM full suite 907 tests pass
+(899 + 8); corpus 900 batch 895/900 (99.4%) unchanged,
+failures still the 5 verdict-differences; site generation
+succeeds (9 pages + llms.txt). macOS verification stays
+pending (Mac permission not obtained), with slices 45-80, as
+does real TLC/SANY re-verification including the new example
+(no Java in the VM; its generated `Next` quantifies over
+`{1, 2}`, the shape slice 77 verified for the DSL and macro
+spellings).

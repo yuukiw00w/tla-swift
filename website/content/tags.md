@@ -36,6 +36,19 @@ func finishes() -> Bool { status == .done }
 strong fairness of `Examples/flap-strong-fair.swift`, and
 `Examples/signal.swift` repeats but never settles.
 
+## Parameter domains
+
+- `@bounded <parameter> <domain>` on an action narrows a parameter
+  to an explicit finite domain: a closed range
+  (`/// @bounded amount 1...2`) or a list of values of the
+  parameter's type (`/// @bounded amount [0, 5, 100]`, reaching
+  outside the default Int bounds), once per parameter and
+  combinable with `@fair` / `@strongFair`. The domain is a constant
+  expression -- it may read the model's constants, not its state --
+  and `Next` and fairness quantify over exactly the values written.
+  The DSL spells it `Param(..., in:)`, the macros `@Bounded`.
+  `Examples/bounded-deposit.swift` exhausts 4 states.
+
 ## Step rules and pruning
 
 - `@always` is a rule about each step. It takes the state before the

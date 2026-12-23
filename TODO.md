@@ -694,6 +694,46 @@ domain-inference scope and caps).
       generated TLA+ is byte-identical to the top-level
       spelling's, which slice 77 verified)
 
+## Eighty-first slice: explicit domains in the source frontend
+
+- [x] `@bounded <parameter> <domain>` doc-comment tag above an
+      action, closing the slice-78 parity table's last
+      one-sided spelling: a closed range (`/// @bounded amount
+      1...2`) or a list of values (`/// @bounded amount
+      [0, 5, 100]`, reaching outside the Int bounds),
+      repeatable once per parameter, combinable with fairness,
+      landing on the same `domainOverride` as the DSL's
+      `Param(..., in:)` and the macros' `@Bounded`. The
+      default bounds table is unchanged -- no tag, no
+      narrowing -- so the tla-ts contract stays the default
+- [x] The domain is a constant expression (model constants
+      readable, state not), evaluated in analysis: unknown or
+      duplicated parameter, wrong-typed value, reversed or
+      half-open range, and a tag above anything but an action
+      are semantic errors naming the parameter. The
+      combination cap counts the written domain, and an
+      explicit domain narrows a wide `Set<T>` parameter past
+      the subset cap
+- [x] Equivalence pinned (`Slice81Tests`, 8 tests): source
+      against DSL and macros on the range spelling, list
+      spelling outside the bounds, fairness over two narrowed
+      parameters, enum/string domains, constant-reading
+      domains, wide-set narrowing, semantic errors, and
+      `Examples/bounded-deposit.swift` exhausting 4 states
+      (CLI exit 0)
+- [x] VM full suite 907 tests pass (899 + 8); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md (parity
+      row removed), and website frontends/tags pages updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 45-80)
+- [ ] Real TLC/SANY re-verification including
+      `Examples/bounded-deposit.swift` (no Java in the VM;
+      its generated `Next` quantifies over `{1, 2}`, the shape
+      slice 77 verified for the DSL and macro spellings)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct
@@ -797,8 +837,10 @@ then implement smallest-first:
 - [ ] Full type checking of the subset (today: lightweight inference only)
 - [x] Narrowing a parameter domain: an enum parameter ranges over exactly
       its cases, the Swift analogue of a tla-ts literal union (third
-      slice). Reaching values outside the Int bounds (`0 | 5 | 100`) has
-      no spelling yet. The tla-ts bounds themselves (Int -3..3, Bool,
+      slice), and an explicit domain is spelled in every frontend
+      (source `@bounded`, DSL `Param(in:)`, macros `@Bounded`;
+      eighty-first slice), reaching values outside the Int bounds
+      (`0 | 5 | 100`). The tla-ts bounds themselves (Int -3..3, Bool,
       String {"", "a", "b"}) landed with action parameters; no CLI flag
       changes them
 - [ ] Match tla-ts's skip report for an action over the 1,000,000
