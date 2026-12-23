@@ -38,7 +38,13 @@
 /// `s \in Seq(S)` leaf read as an abstract proposition
 /// whose negated closure shapes split over their
 /// premises; the converse direction is not a lemma,
-/// because `Len` of a non-sequence is unspecified.)
+/// because `Len` of a non-sequence is unspecified.
+/// Element readings joined once `Head(s)` read as the
+/// first element, a variable-index read `s[i]` as a
+/// canonical element variable, and a holding membership
+/// bounded an element reading split on the index being
+/// in range -- so the element lemmas keep their range
+/// premise, without which the reading is unspecified.)
 ///
 /// A cited universal lemma is instantiated at the terms
 /// the context gives memberships for (a bounded binder),
@@ -191,6 +197,18 @@ public let libraryLemmas: [LibraryLemma] = [
     LibraryLemma(
         name: "SeqNatSubsetInt", module: "Sequences",
         statement: #"\A s \in Seq(Nat) : s \in Seq(Int)"#),
+    LibraryLemma(
+        name: "HeadNat", module: "Sequences",
+        statement: #"\A s \in Seq(Nat) : "#
+            + #"Len(s) >= 1 => Head(s) \in Nat"#),
+    LibraryLemma(
+        name: "TailHeadNat", module: "Sequences",
+        statement: #"\A s \in Seq(Nat) : "#
+            + #"Len(s) >= 2 => Head(Tail(s)) \in Nat"#),
+    LibraryLemma(
+        name: "SeqElementNat", module: "Sequences",
+        statement: #"\A s \in Seq(Nat) : \A i : "#
+            + #"i \in 1..Len(s) => s[i] \in Nat"#),
     // FiniteSets. The set binders are unbounded; the
     // finiteness premise is part of each statement.
     LibraryLemma(

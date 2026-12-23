@@ -26,7 +26,10 @@
 /// for squares (nonlinear upper bounds stay undecided),
 /// and abstract `Seq(S)` membership propositions whose
 /// negated closure shapes (append/tail/concat/SubSeq/
-/// update) split over the premises that close them:
+/// update) split over the premises that close them,
+/// with element readings (`Head(s)`, `s[i]`) bounded
+/// from a holding membership split on the index being
+/// in range, so the bound needs its range premise:
 /// each action path, parameter combination, and disjunctive
 /// branch of `Inv /\ guards /\ ~Inv'` becomes a system of
 /// linear integer constraints, decided by Fourier-Motzkin
@@ -5199,8 +5202,18 @@ extension Prover {
             return dictionaryEntryForm(
                 base: base, key: key, after: after)
         case .tlaIndex(let base, let key):
-            return dictionaryEntryForm(
-                base: base, key: key, after: after)
+            return seqElementForm(
+                base: base, index: key, after: after)
+        case .functionCall("Head", let arguments)
+            where arguments.count == 1:
+            // The head is the first element: the same
+            // reading `s[1]` produces, decomposed through
+            // the sequence shapes below.
+            return seqElementForm(
+                base: arguments[0].value,
+                index: Expr(
+                    .literal(.int(1)), line: expression.line),
+                after: after)
         case .member(let base, "count"):
             return lengthForm(base, after: after)
         case .member(let base, "first"):
@@ -6210,6 +6223,14 @@ extension Prover {
              .arrayUpdate(let base, _, _),
              .except(let base, _):
             return lengthForm(base, after: after)
+        case .conditional(let condition, let then, let other):
+            guard let thenForm = lengthForm(then, after: after),
+                  let elseForm = lengthForm(other, after: after)
+            else { return nil }
+            return conditionalForm(
+                expression, condition: condition,
+                thenForm: thenForm, elseForm: elseForm,
+                after: after)
         case .binary(.concat, let left, let right):
             guard let leftForm = lengthForm(left, after: after),
                   let rightForm = lengthForm(right, after: after)
@@ -7088,6 +7109,179 @@ extension Prover {
         default:
             return nil
         }
+    }
+
+    /// One element of a TLA+ sequence reading, `s[i]` or
+    /// `Head(s)` (the index-1 reading), as a linear form.
+    /// A literal index into a plain variable is the
+    /// dictionary-entry variable `s[1]` already produced,
+    /// so the two spellings share a key; a variable index
+    /// is a canonical abstract variable keyed by the
+    /// sequence and index expressions, so the same
+    /// reading in an assumption and in the negated goal
+    /// shares one key across lines. Derived sequences
+    /// decompose where the element is determined: a
+    /// tail's element is the base's next, a conditional's
+    /// splits over its sides, an append's literal-index
+    /// element is the base's element, the appended value
+    /// at the one length where it lands there, or an
+    /// unspecified canonical variable past that (the
+    /// out-of-range reading TLA+ leaves unspecified, so
+    /// no bound is invented for it). Anything else is
+    /// the canonical variable for the whole reading.
+    /// The form alone carries no element-type bound:
+    /// `boundingSeqElements` adds that from a holding
+    /// `Seq(S)` membership, split on the index being in
+    /// range, so a bound is only usable under a range
+    /// premise the branch carries.
+    func seqElementForm(
+        base: Expr, index: Expr, after: Bool
+    ) -> LinearResult? {
+        func canonical() -> LinearResult {
+            let key = "seqElement\u{3}"
+                + canonicalExpressionKey(base)
+                + "\u{3}" + canonicalExpressionKey(index)
+                + "\u{3}\(after)"
+            return (
+                LinearForm(coefficients: [key: 1]),
+                [key: ProofVariable(
+                    stateName: "", dictionaryKey: nil,
+                    after: after, kind: .abstract)],
+                [[]])
+        }
+        // A non-integer key is a dictionary/record entry,
+        // never a sequence element.
+        if case .literal(let keyValue) = index.kind {
+            var isInt = false
+            if case .int = keyValue { isInt = true }
+            if !isInt {
+                return dictionaryEntryForm(
+                    base: base, key: index, after: after)
+            }
+        }
+        var sequence = base
+        while case .label(_, let body) = sequence.kind {
+            sequence = body
+        }
+        switch sequence.kind {
+        case .prime(let inner):
+            return seqElementForm(
+                base: inner, index: index, after: true)
+        case .arrayLiteral(let elements):
+            if case .literal(.int(let position)) = index.kind {
+                guard elements.indices.contains(position - 1)
+                else { return canonical() }
+                return linearForm(
+                    elements[position - 1], after: after)
+            }
+            return canonical()
+        case .functionCall("Tail", let arguments)
+            where arguments.count == 1:
+            return seqElementForm(
+                base: arguments[0].value,
+                index: shiftedIndex(index, by: 1),
+                after: after)
+        case .tail(let inner):
+            return seqElementForm(
+                base: inner,
+                index: shiftedIndex(index, by: 1),
+                after: after)
+        case .functionCall("Append", let arguments)
+            where arguments.count == 2:
+            return appendElementForm(
+                base: arguments[0].value,
+                value: arguments[1].value,
+                index: index, after: after,
+                canonical: canonical)
+        case .append(let inner, let value):
+            return appendElementForm(
+                base: inner, value: value,
+                index: index, after: after,
+                canonical: canonical)
+        case .conditional(let condition, let then, let other):
+            guard let thenForm = seqElementForm(
+                    base: then, index: index, after: after),
+                  let elseForm = seqElementForm(
+                    base: other, index: index, after: after)
+            else { return canonical() }
+            return conditionalForm(
+                base, condition: condition,
+                thenForm: thenForm, elseForm: elseForm,
+                after: after) ?? canonical()
+        default:
+            if case .literal = index.kind,
+               let entry = dictionaryEntryForm(
+                base: base, key: index, after: after) {
+                return entry
+            }
+            return canonical()
+        }
+    }
+
+    /// An index expression shifted by a constant, folded
+    /// when literal so `Tail(s)[1]` and `s[2]` are the
+    /// same reading.
+    func shiftedIndex(_ index: Expr, by amount: Int) -> Expr {
+        if case .literal(.int(let position)) = index.kind {
+            return Expr(
+                .literal(.int(position + amount)),
+                line: index.line)
+        }
+        return Expr(
+            .binary(
+                .add, index,
+                Expr(.literal(.int(amount)), line: index.line)),
+            line: index.line)
+    }
+
+    /// A literal-index element of an append: the base's
+    /// element when the base is long enough, the appended
+    /// value at the one length where it lands at this
+    /// index, and an unspecified canonical variable when
+    /// the base is shorter than that. A variable index
+    /// does not decompose (which side it lands on depends
+    /// on the length, and past the append it is
+    /// unspecified).
+    func appendElementForm(
+        base: Expr, value: Expr, index: Expr, after: Bool,
+        canonical: () -> LinearResult
+    ) -> LinearResult? {
+        guard case .literal(.int(let position)) = index.kind,
+              position >= 1,
+              let baseElement = seqElementForm(
+                base: base, index: index, after: after),
+              let valueForm = linearForm(value, after: after)
+        else { return canonical() }
+        let length = Expr(
+            .functionCall(
+                name: "Len",
+                arguments: [CallArgument(label: nil, value: base)]),
+            line: index.line)
+        func comparison(
+            _ op: BinaryOperator, _ bound: Int
+        ) -> Expr {
+            Expr(
+                .binary(
+                    op, length,
+                    Expr(
+                        .literal(.int(bound)),
+                        line: index.line)),
+                line: index.line)
+        }
+        let landed = position == 1
+            ? valueForm
+            : conditionalForm(
+                base,
+                condition: comparison(.equal, position - 1),
+                thenForm: valueForm,
+                elseForm: canonical(),
+                after: after) ?? canonical()
+        return conditionalForm(
+            base,
+            condition: comparison(.greaterOrEqual, position),
+            thenForm: baseElement,
+            elseForm: landed,
+            after: after) ?? canonical()
     }
 
     /// A typed Bool state variable as a 0/1 proof variable:
@@ -8712,34 +8906,65 @@ extension Prover {
         }
         switch right.kind {
         case .binary(.range, let low, let high):
+            // Linear bounds, not just constants: the
+            // range premise an element reading needs is
+            // `i \in 1..Len(s)`, whose high bound is a
+            // length form.
             guard let lowForm = linearForm(low),
-                  lowForm.form.isConstant,
                   let highForm = linearForm(high),
-                  highForm.form.isConstant
+                  let aboveLow = combined(form, lowForm, sign: -1),
+                  let belowHigh = combined(
+                    form, highForm, sign: -1)
             else { return [([], [:])] }
-            let lowValue = lowForm.form.constant
-            let highValue = highForm.form.constant
+            func alternative(
+                _ constraints: [LinearConstraint],
+                _ sides: [[[LinearConstraint]]]
+            ) -> [(constraints: [LinearConstraint],
+                   variables: [String: ProofVariable])] {
+                var crossed: [[LinearConstraint]]? = [[]]
+                for side in sides {
+                    crossed = crossed.flatMap {
+                        crossSide($0, side)
+                    }
+                }
+                guard let crossed else { return [([], [:])] }
+                let variables = form.variables
+                    .merging(lowForm.variables) {
+                        first, _ in first
+                    }
+                    .merging(highForm.variables) {
+                        first, _ in first
+                    }
+                return crossed.map {
+                    ($0 + constraints, variables)
+                }
+            }
             if negated {
                 // form < low  or  form > high
-                return withSide([
+                return alternative(
                     [LinearConstraint(
-                        coefficients: form.form.coefficients,
-                        rhs: lowValue - 1 - form.form.constant)],
-                    [LinearConstraint(
-                        coefficients: form.form.coefficients
-                            .mapValues { -$0 },
-                        rhs: form.form.constant - highValue - 1)],
-                ])
+                        coefficients: aboveLow.form.coefficients,
+                        rhs: -1 - aboveLow.form.constant)],
+                    [form.side, lowForm.side])
+                    + alternative(
+                        [LinearConstraint(
+                            coefficients:
+                                belowHigh.form.coefficients
+                                .mapValues { -$0 },
+                            rhs: belowHigh.form.constant - 1)],
+                        [form.side, highForm.side])
             }
-            return withSide([[
-                LinearConstraint(
-                    coefficients: form.form.coefficients,
-                    rhs: highValue - form.form.constant),
-                LinearConstraint(
-                    coefficients: form.form.coefficients
-                        .mapValues { -$0 },
-                    rhs: form.form.constant - lowValue),
-            ]])
+            return alternative(
+                [
+                    LinearConstraint(
+                        coefficients: belowHigh.form.coefficients,
+                        rhs: -belowHigh.form.constant),
+                    LinearConstraint(
+                        coefficients: aboveLow.form.coefficients
+                            .mapValues { -$0 },
+                        rhs: aboveLow.form.constant),
+                ],
+                [form.side, lowForm.side, highForm.side])
         case .setLiteral(let elements):
             var values: [Int] = []
             for element in elements {
@@ -9738,6 +9963,342 @@ extension Prover {
         return result
     }
 
+    /// Bounds element readings (`Head(s)`, `s[i]`) from
+    /// a holding `Seq(S)` membership of their sequence.
+    /// Extraction is conjunct-local, so without this
+    /// pass `s \in Seq(Nat)` beside `Len(s) >= 1` could
+    /// not bound the head a consume step adds to a
+    /// total, and `i \in 1..Len(s)` could not bound
+    /// `s[i]`. The bound enters as a split -- the index
+    /// is below the sequence, past its end, or the
+    /// element is in `S` -- so it is only usable under
+    /// a range premise the branch actually carries:
+    /// without one the out-of-range alternatives stay
+    /// feasible and nothing is claimed, which is the
+    /// honest reading of TLA+'s unspecified out-of-range
+    /// element. The membership may be a conjunct
+    /// outright, transferred across an equality, widened
+    /// along the element sets the fragment orders, or
+    /// derived through a closure shape (tail, append
+    /// with its element in `S`, concat, SubSeq,
+    /// conditional, tuple literal) from memberships the
+    /// branch carries. A sequence whose length the
+    /// fragment cannot read (a SubSeq) gets no bound:
+    /// the split could not state its out-of-range side.
+    func boundingSeqElements(
+        conjuncts: [Expr],
+        alternatives: [(constraints: [LinearConstraint],
+                        variables: [String: ProofVariable])]
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])]? {
+        func unwrapped(_ expression: Expr) -> Expr {
+            var result = expression
+            while case .label(_, let body) = result.kind {
+                result = body
+            }
+            return result
+        }
+        // Holding memberships: sequence memberships for
+        // the bound, every membership for an append's
+        // element premise, and equalities for transfer.
+        var seqMemberships: [(base: Expr, elementSet: Expr)] = []
+        var memberships: [(value: Expr, set: Expr)] = []
+        var equalities: [(Expr, Expr)] = []
+        for conjunct in conjuncts {
+            let leaf = unwrapped(conjunct)
+            switch leaf.kind {
+            case .binary(.equal, let left, let right):
+                equalities.append((left, right))
+            case .binary(.membership, let left, let right):
+                memberships.append((left, right))
+                let domain = unwrapped(right)
+                if case .functionCall("Seq", let arguments)
+                        = domain.kind,
+                   arguments.count == 1 {
+                    seqMemberships.append(
+                        (left, arguments[0].value))
+                }
+            default:
+                break
+            }
+        }
+        guard !seqMemberships.isEmpty else { return alternatives }
+        // Element readings anywhere in the conjuncts,
+        // outside a binder that could shadow their names.
+        var readings: [(reading: Expr, base: Expr, index: Expr)] = []
+        var seenReadings: Set<String> = []
+        func collect(_ expression: Expr, bound: Set<String>) {
+            let expr = unwrapped(expression)
+            switch expr.kind {
+            case .quantified(_, let binders, let body),
+                 .functionConstructor(let binders, let body):
+                for binder in binders {
+                    collect(binder.domain, bound: bound)
+                }
+                collect(
+                    body,
+                    bound: bound.union(
+                        binders.flatMap(\.boundNames)))
+                return
+            case .setBuilder(let element, let binders, let predicate):
+                for binder in binders {
+                    collect(binder.domain, bound: bound)
+                }
+                let inner = bound.union(
+                    binders.flatMap(\.boundNames))
+                collect(element, bound: inner)
+                if let predicate { collect(predicate, bound: inner) }
+                return
+            case .choose(let binder, let body):
+                collect(binder.domain, bound: bound)
+                collect(
+                    body,
+                    bound: bound.union(binder.boundNames))
+                return
+            case .lambda(let parameters, let body):
+                collect(body, bound: bound.union(parameters))
+                return
+            case .letIn(let bindings, let body):
+                for binding in bindings {
+                    collect(
+                        binding.value,
+                        bound: bound.union(binding.parameters))
+                }
+                collect(
+                    body,
+                    bound: bound.union(bindings.map(\.name)))
+                return
+            case .allSatisfy(let base, let predicate):
+                collect(base, bound: bound)
+                collect(predicate, bound: bound.union(["$0"]))
+                return
+            case .functionCall("Head", let arguments)
+                where arguments.count == 1:
+                let base = arguments[0].value
+                let index = Expr(
+                    .literal(.int(1)), line: expr.line)
+                if freeIdentifiers(base).isDisjoint(with: bound) {
+                    let key = canonicalExpressionKey(base)
+                        + "\u{3}1"
+                    if seenReadings.insert(key).inserted {
+                        readings.append((expr, base, index))
+                    }
+                }
+            case .tlaIndex(let base, let index):
+                var isElementIndex = true
+                if case .literal(let keyValue) = index.kind {
+                    if case .int = keyValue {} else {
+                        isElementIndex = false
+                    }
+                }
+                if isElementIndex,
+                   freeIdentifiers(base).isDisjoint(with: bound),
+                   freeIdentifiers(index).isDisjoint(with: bound) {
+                    let key = canonicalExpressionKey(base)
+                        + "\u{3}" + canonicalExpressionKey(index)
+                    if seenReadings.insert(key).inserted {
+                        readings.append((expr, base, index))
+                    }
+                }
+            default:
+                break
+            }
+            for child in expressionChildren(of: expr) {
+                collect(child, bound: bound)
+            }
+        }
+        for conjunct in conjuncts { collect(conjunct, bound: []) }
+        guard !readings.isEmpty else { return alternatives }
+
+        func elementInSet(_ value: Expr, _ set: Expr) -> Bool {
+            for membership in memberships
+            where canonicalExpressionKey(membership.value)
+                    == canonicalExpressionKey(value) {
+                if canonicalExpressionKey(membership.set)
+                        == canonicalExpressionKey(set) {
+                    return true
+                }
+                if seqElementSupersets(membership.set).contains(
+                    where: {
+                        canonicalExpressionKey($0)
+                            == canonicalExpressionKey(set)
+                    }) {
+                    return true
+                }
+            }
+            // A constant element in a set the fragment
+            // can decide outright.
+            guard let form = linearForm(value),
+                  form.form.isConstant
+            else { return false }
+            let constant = form.form.constant
+            switch unwrapped(set).kind {
+            case .identifier("Nat"):
+                return constant >= 0
+            case .identifier("Int"):
+                return true
+            case .binary(.range, let low, let high):
+                guard let lowForm = linearForm(low),
+                      lowForm.form.isConstant,
+                      let highForm = linearForm(high),
+                      highForm.form.isConstant
+                else { return false }
+                return constant >= lowForm.form.constant
+                    && constant <= highForm.form.constant
+            case .setLiteral(let elements):
+                return elements.contains {
+                    if case .literal(.int(let element)) = $0.kind {
+                        return element == constant
+                    }
+                    return false
+                }
+            default:
+                return false
+            }
+        }
+        func derived(
+            _ base: Expr, _ set: Expr, depth: Int
+        ) -> Bool {
+            guard depth <= 6 else { return false }
+            let sequence = unwrapped(base)
+            for membership in seqMemberships
+            where canonicalExpressionKey(membership.base)
+                    == canonicalExpressionKey(sequence) {
+                if canonicalExpressionKey(membership.elementSet)
+                        == canonicalExpressionKey(set) {
+                    return true
+                }
+                if seqElementSupersets(membership.elementSet)
+                    .contains(where: {
+                        canonicalExpressionKey($0)
+                            == canonicalExpressionKey(set)
+                    }) {
+                    return true
+                }
+            }
+            for (left, right) in equalities {
+                if canonicalExpressionKey(left)
+                        == canonicalExpressionKey(sequence),
+                   derived(right, set, depth: depth + 1) {
+                    return true
+                }
+                if canonicalExpressionKey(right)
+                        == canonicalExpressionKey(sequence),
+                   derived(left, set, depth: depth + 1) {
+                    return true
+                }
+            }
+            switch sequence.kind {
+            case .functionCall("Tail", let arguments)
+                where arguments.count == 1:
+                return derived(
+                    arguments[0].value, set, depth: depth + 1)
+            case .tail(let inner):
+                return derived(inner, set, depth: depth + 1)
+            case .functionCall("Append", let arguments)
+                where arguments.count == 2:
+                return derived(
+                        arguments[0].value, set,
+                        depth: depth + 1)
+                    && elementInSet(arguments[1].value, set)
+            case .append(let inner, let value):
+                return derived(inner, set, depth: depth + 1)
+                    && elementInSet(value, set)
+            case .binary(.concat, let first, let second):
+                return derived(first, set, depth: depth + 1)
+                    && derived(second, set, depth: depth + 1)
+            case .functionCall("SubSeq", let arguments)
+                where arguments.count == 3:
+                return derived(
+                        arguments[0].value, set,
+                        depth: depth + 1)
+                    && linearForm(arguments[1].value) != nil
+                    && linearForm(arguments[2].value) != nil
+            case .conditional(_, let then, let other):
+                return derived(then, set, depth: depth + 1)
+                    && derived(other, set, depth: depth + 1)
+            case .arrayLiteral(let elements):
+                return elements.allSatisfy {
+                    elementInSet($0, set)
+                }
+            case .arrayUpdate(let inner, _, let value):
+                return derived(inner, set, depth: depth + 1)
+                    && elementInSet(value, set)
+            default:
+                return false
+            }
+        }
+        func readable(_ set: Expr) -> Bool {
+            switch unwrapped(set).kind {
+            case .identifier(let name):
+                return ["Nat", "Int"].contains(name)
+            case .binary(.range, let low, let high):
+                return linearForm(low) != nil
+                    && linearForm(high) != nil
+            case .setLiteral(let elements):
+                return elements.allSatisfy {
+                    if case .literal(.int) = $0.kind {
+                        return true
+                    }
+                    return false
+                }
+            case .binary(.union, let first, let second),
+                 .binary(.intersect, let first, let second),
+                 .binary(.setMinus, let first, let second):
+                return readable(first) && readable(second)
+            default:
+                return false
+            }
+        }
+        var elementSets: [Expr] = []
+        var seenSets: Set<String> = []
+        for membership in seqMemberships
+        where seenSets.insert(
+            canonicalExpressionKey(membership.elementSet)).inserted {
+            elementSets.append(membership.elementSet)
+        }
+        var result = alternatives
+        for reading in readings {
+            for set in elementSets where readable(set)
+                && derived(reading.base, set, depth: 0) {
+                guard let indexForm = linearForm(reading.index),
+                      let length = lengthForm(
+                        reading.base, after: false),
+                      let pastEnd = combined(
+                        indexForm, length, sign: -1)
+                else { continue }
+                func splitAlternative(
+                    _ constraint: LinearConstraint,
+                    _ form: LinearResult
+                ) -> [(constraints: [LinearConstraint],
+                       variables: [String: ProofVariable])] {
+                    form.side.map {
+                        ($0 + [constraint], form.variables)
+                    }
+                }
+                let split = splitAlternative(
+                        LinearConstraint(
+                            coefficients:
+                                indexForm.form.coefficients,
+                            rhs: -indexForm.form.constant),
+                        indexForm)
+                    + splitAlternative(
+                        LinearConstraint(
+                            coefficients: pastEnd.form.coefficients
+                                .mapValues { -$0 },
+                            rhs: pastEnd.form.constant - 1),
+                        pastEnd)
+                    + membershipConstraints(
+                        negated: false, left: reading.reading,
+                        right: set)
+                guard result.count * split.count <= 256
+                else { return nil }
+                result = crossAlternatives(result, split)
+            }
+        }
+        return result
+    }
+
     /// Links `Seq(S)` readings across an equality
     /// conjunct: extraction is conjunct-local, so
     /// `queue = <<>>` beside the negated goal
@@ -9876,11 +10437,13 @@ extension Prover {
                 }
             }
             guard let bounded = boundingAllSatisfyElements(
-                conjuncts: unique,
-                alternatives: [(constraints, variables)])
+                    conjuncts: unique,
+                    alternatives: [(constraints, variables)]),
+                  let seqBounded = boundingSeqElements(
+                    conjuncts: unique, alternatives: bounded)
             else { return nil }
             return linkingSeqMembershipEqualities(
-                conjuncts: unique, alternatives: bounded)
+                conjuncts: unique, alternatives: seqBounded)
         }
         var alternatives: [(
             constraints: [LinearConstraint],
@@ -9922,10 +10485,12 @@ extension Prover {
             if alternatives.count > 256 { return nil }
         }
         guard let bounded = boundingAllSatisfyElements(
-            conjuncts: unique, alternatives: alternatives)
+                conjuncts: unique, alternatives: alternatives),
+              let seqBounded = boundingSeqElements(
+                conjuncts: unique, alternatives: bounded)
         else { return nil }
         return linkingSeqMembershipEqualities(
-            conjuncts: unique, alternatives: bounded)
+            conjuncts: unique, alternatives: seqBounded)
     }
 
     /// One disjunctive branch of `Inv /\ guards /\ ~Inv'`:
