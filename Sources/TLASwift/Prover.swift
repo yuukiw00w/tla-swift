@@ -7323,13 +7323,26 @@ extension Prover {
                 ]
             })
         case .identifier(let name)
-            where ["Nat", "Int"].contains(name) && !negated:
-            // An integer variable is in Int; Nat adds form >= 0.
+            where ["Nat", "Int"].contains(name):
+            // An integer form is in Int; Nat adds
+            // form >= 0. The negated forms are what a
+            // membership goal (`x \in Nat` under
+            // `x >= 3`, a WITNESS membership) negates
+            // to: form <= -1, and infeasible for Int.
             if name == "Nat" {
+                if negated {
+                    return withSide([[LinearConstraint(
+                        coefficients: form.form.coefficients,
+                        rhs: -1 - form.form.constant)]])
+                }
                 return withSide([[LinearConstraint(
                     coefficients: form.form.coefficients
                         .mapValues { -$0 },
                     rhs: form.form.constant)]])
+            }
+            if negated {
+                return withSide([[LinearConstraint(
+                    coefficients: [:], rhs: -1)]])
             }
             return withSide([[]])
         default:

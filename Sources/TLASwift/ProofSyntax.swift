@@ -337,7 +337,8 @@ extension TLAParser {
             advance()
             advance()
         }
-        let statement = try parseProofStatement()
+        let statement = try parseProofStatement(
+            allowStepForms: false)
         var proof: TLAProof?
         if isKeyword("PROOF") {
             proof = try parseProof()
@@ -355,8 +356,22 @@ extension TLAParser {
     /// USE/HIDE inside a proof), or a plain asserted
     /// expression.
     mutating func parseProofStatement(
-        allowContextSteps: Bool = false
+        allowContextSteps: Bool = false,
+        allowStepForms: Bool = true
     ) throws(TLAError) -> TLAProofStatement {
+        // SUFFICES/CASE/HAVE/PICK/TAKE/WITNESS/DEFINE are
+        // proof steps, not theorem statements (SANY): a
+        // theorem states a plain expression or an
+        // ASSUME/PROVE.
+        func requireStepForm(
+            _ keyword: String
+        ) throws(TLAError) {
+            guard allowStepForms else {
+                throw error(
+                    "\(keyword) is a proof step, not a "
+                        + "theorem statement")
+            }
+        }
         let line = current.line
         if isKeyword("USE") || isKeyword("HIDE") {
             let keyword = current.text
@@ -384,6 +399,7 @@ extension TLAParser {
                 line: line)
         }
         if isKeyword("SUFFICES") {
+            try requireStepForm("SUFFICES")
             advance()
             // `SUFFICES ASSUME ... PROVE ...`: the
             // ASSUME/PROVE statement is what must imply
@@ -405,6 +421,7 @@ extension TLAParser {
         }
         if isKeyword("CASE") || isKeyword("HAVE") {
             let keyword = current.text
+            try requireStepForm(keyword)
             advance()
             let goal = try parseExpr(minPrecedence: 0, bullet: nil)
             return TLAProofStatement(
@@ -413,6 +430,7 @@ extension TLAParser {
                 goal: goal, line: line)
         }
         if isKeyword("PICK") {
+            try requireStepForm("PICK")
             advance()
             let binders = try parseBinders()
             try expectSymbol(":")
@@ -423,6 +441,7 @@ extension TLAParser {
                 goal: goal, line: line)
         }
         if isKeyword("TAKE") {
+            try requireStepForm("TAKE")
             advance()
             let binders = try parseBinders()
             return TLAProofStatement(
@@ -431,6 +450,7 @@ extension TLAParser {
                 goal: nil, line: line)
         }
         if isKeyword("WITNESS") {
+            try requireStepForm("WITNESS")
             advance()
             var witnesses = [try parseExpr(minPrecedence: 0, bullet: nil)]
             while isSymbol(",") {
@@ -443,6 +463,7 @@ extension TLAParser {
                 newNames: [], goal: nil, line: line)
         }
         if isKeyword("DEFINE") {
+            try requireStepForm("DEFINE")
             advance()
             var definitions: [(String, [String], Expr)] = []
             while true {
@@ -1044,6 +1065,19 @@ private struct ProofContext {
     var stepStatements: [String: TLAProofStatement] = [:]
     /// Step references whose obligation was discharged.
     var provedSteps: Set<String> = []
+    /// The fact a discharged step established, when the
+    /// statement alone does not state it: a SUFFICES or
+    /// CASE step establishes `assumption => goal` for
+    /// the goal it stood against, a PICK step the body
+    /// it introduced. TAKE/WITNESS/DEFINE/USE/HIDE steps
+    /// establish no fact and have no entry.
+    var stepFacts: [String: Expr] = [:]
+    /// `assumption => goal` for every discharged CASE
+    /// step in scope. A goal closes from these only
+    /// when the assumptions are exhaustive (their
+    /// disjunction is discharged), never from one case
+    /// alone.
+    var caseImplications: [Expr] = []
     /// Local DEFINEs: name to body (parameterless only;
     /// parameterised defines stay unexpanded).
     var definitions: [String: Expr] = [:]
@@ -1201,6 +1235,7 @@ private struct TheoremEngine {
                 // only -- the enclosing sequence's context
                 // is a copy this one cannot reach.
                 let before = obligations.count
+                var sufficesImplication: Expr?
                 if let sufficesGoal = step.statement.goal,
                    let currentGoal {
                     let suffices: Expr
@@ -1225,6 +1260,7 @@ private struct TheoremEngine {
                     let implication = Expr(
                         .binary(.implies, suffices, currentGoal),
                         line: step.line)
+                    sufficesImplication = implication
                     // The step's own proof gets a copy:
                     // context steps inside it (USE/HIDE, a
                     // nested SUFFICES ASSUME) scope to that
@@ -1243,6 +1279,10 @@ private struct TheoremEngine {
                 }
                 if obligations[before...].allSatisfy(\.isProved) {
                     context.provedSteps.insert(step.reference)
+                    if let sufficesImplication {
+                        context.stepFacts[step.reference] =
+                            sufficesImplication
+                    }
                 }
                 context.facts += step.statement.assumptions
                 context.extraNames.formUnion(
@@ -1253,6 +1293,12 @@ private struct TheoremEngine {
             case .caseStep:
                 // CASE P: the goal under the extra assumption
                 // P; P does not leak into the outer context.
+                // A discharged CASE establishes `P => goal`
+                // for the goal it stood against; the goal
+                // itself closes from CASE steps only when
+                // their assumptions are exhaustive (see
+                // `caseSplitCloses`), never from one case
+                // whose assumption is not itself discharged.
                 var caseContext = context
                 if let assumption = step.statement.goal {
                     caseContext.facts.append(assumption)
@@ -1262,54 +1308,55 @@ private struct TheoremEngine {
                     goal: currentGoal, proof: step.proof,
                     context: &caseContext, name: stepName,
                     line: step.line, into: &obligations)
-                if obligations[before...].allSatisfy(\.isProved) {
+                if obligations[before...].allSatisfy(\.isProved),
+                   let assumption = step.statement.goal,
+                   let currentGoal {
+                    let implication = Expr(
+                        .binary(
+                            .implies, assumption, currentGoal),
+                        line: step.line)
                     context.provedSteps.insert(step.reference)
-                }
-                context.stepStatements[step.reference] =
-                    step.statement
-            case .define(let definitions):
-                for definition in definitions
-                where definition.parameters.isEmpty {
-                    context.definitions[definition.name] =
-                        definition.body
-                }
-                obligations.append(TheoremObligation(
-                    name: stepName, line: step.line,
-                    status: .proved))
-                context.provedSteps.insert(step.reference)
-                context.stepStatements[step.reference] =
-                    step.statement
-            case .take(let binders):
-                // TAKE introduces universally quantified
-                // names; sound only against a quantified or
-                // ASSUME/PROVE goal, which the remaining
-                // steps then prove for those names.
-                context.extraNames.formUnion(
-                    binders.flatMap(\.boundNames))
-                for binder in binders {
-                    for boundName in binder.boundNames {
-                        context.facts.append(Expr(
-                            .binary(
-                                .membership,
-                                Expr(
-                                    .identifier(boundName),
-                                    line: step.line),
-                                binder.domain),
-                            line: step.line))
+                    context.stepFacts[step.reference] =
+                        implication
+                    if !context.caseImplications.contains(
+                        where: { exprsEqual($0, implication) }
+                    ) {
+                        context.caseImplications
+                            .append(implication)
                     }
                 }
-                obligations.append(TheoremObligation(
-                    name: stepName, line: step.line,
-                    status: .proved))
-                context.provedSteps.insert(step.reference)
                 context.stepStatements[step.reference] =
                     step.statement
-            case .pick, .witness:
-                obligations.append(TheoremObligation(
-                    name: stepName, line: step.line,
-                    status: .unproven(
-                        reason: "PICK/WITNESS steps are outside "
-                            + "the prover fragment")))
+            case .define:
+                obligations.append(applyDefine(
+                    step, goal: currentGoal,
+                    context: &context, name: stepName))
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .take:
+                let (outcome, newGoal) = applyTake(
+                    step, goal: currentGoal,
+                    context: &context, name: stepName)
+                obligations.append(outcome)
+                if outcome.isProved {
+                    currentGoal = newGoal
+                }
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .pick:
+                applyPick(
+                    step, goal: currentGoal,
+                    context: &context, name: stepName,
+                    into: &obligations)
+                context.stepStatements[step.reference] =
+                    step.statement
+            case .witness:
+                if let newGoal = applyWitness(
+                    step, goal: currentGoal,
+                    context: &context, name: stepName,
+                    into: &obligations) {
+                    currentGoal = newGoal
+                }
                 context.stepStatements[step.reference] =
                     step.statement
             case .use, .hide:
@@ -1376,13 +1423,15 @@ private struct TheoremEngine {
         }
     }
 
-    /// The fact a proved statement establishes: the goal
-    /// itself, or `assumptions => goal` for ASSUME/PROVE,
-    /// so citing the statement where its assumptions do
-    /// not hold proves nothing. Only plain, HAVE, and
-    /// ASSUME/PROVE statements establish a fact; SUFFICES
-    /// and CASE steps do not (their goals are conditional
-    /// in a way this shape cannot state).
+    /// The fact a proved statement establishes from its
+    /// statement alone: the goal itself, or
+    /// `assumptions => goal` for ASSUME/PROVE, so citing
+    /// the statement where its assumptions do not hold
+    /// proves nothing. SUFFICES, CASE, and PICK steps
+    /// establish the fact recorded in `stepFacts` when
+    /// they were discharged; TAKE, WITNESS, DEFINE, USE,
+    /// and HIDE steps transform the goal or the context
+    /// and establish no fact a citation could use.
     func establishedFact(
         _ statement: TLAProofStatement
     ) -> Expr? {
@@ -1404,6 +1453,612 @@ private struct TheoremEngine {
         return Expr(
             .binary(.implies, antecedent, goal),
             line: statement.line)
+    }
+
+    /// The fact a discharged step established, by
+    /// reference: the recorded `stepFacts` entry when
+    /// there is one, else what its statement states.
+    func establishedFact(
+        for reference: String, context: ProofContext
+    ) -> Expr? {
+        if let recorded = context.stepFacts[reference] {
+            return recorded
+        }
+        guard let statement =
+            context.stepStatements[reference]
+        else { return nil }
+        return establishedFact(statement)
+    }
+
+    // MARK: - Step-structure checking
+
+    /// An expression with local DEFINEs substituted and
+    /// module operators expanded (hidden definitions
+    /// stay folded), for comparing a step against the
+    /// goal or a fact it claims to match.
+    func normalized(
+        _ expression: Expr, context: ProofContext
+    ) -> Expr {
+        expandOperators(
+            substitutingDefinitions(
+                expression,
+                definitions: effectiveDefinitions(context)),
+            operators: usableOperators(context))
+    }
+
+    /// Why an introduced name is not fresh, or nil when
+    /// every name may be introduced: it must not already
+    /// name a variable, constant, operator, definition,
+    /// or earlier introduced name, and must not be read
+    /// free by the context facts or the goal (facts
+    /// about an outer name must not leak onto the
+    /// introduced one).
+    func introductionProblem(
+        _ names: [String], context: ProofContext,
+        goal: Expr?
+    ) -> String? {
+        if Set(names).count != names.count {
+            return "duplicate introduced name"
+        }
+        let taken = Set(model.variables.map(\.name))
+            .union(model.constants.map(\.name))
+            .union(model.operatorsByName.keys)
+            .union(context.extraNames)
+            .union(context.definitions.keys)
+            .union(provedTheorems.keys)
+            .union(context.facts.flatMap {
+                freeIdentifiers($0)
+            })
+            .union(goal.map { freeIdentifiers($0) } ?? [])
+        return names.first { taken.contains($0) }
+    }
+
+    func membershipFact(
+        _ name: String, domain: Expr, line: Int
+    ) -> Expr {
+        Expr(
+            .binary(
+                .membership,
+                Expr(.identifier(name), line: line), domain),
+            line: line)
+    }
+
+    func conjunction(
+        _ parts: [Expr], line: Int
+    ) -> Expr {
+        parts.dropFirst().reduce(parts[0]) {
+            Expr(.binary(.and, $0, $1), line: line)
+        }
+    }
+
+    /// Substitutes binder names through a mapping;
+    /// nil when a binder inside would capture a name a
+    /// replacement mentions.
+    func substitutingNames(
+        _ expression: Expr, mapping: [String: Expr]
+    ) -> Expr? {
+        guard !mapping.isEmpty else { return expression }
+        return substituting(
+            expression,
+            replacementFreeNames: Set(
+                mapping.values.flatMap {
+                    freeIdentifiers($0)
+                }),
+            replace: { mapping[$0] })
+    }
+
+    /// DEFINE: every definition must be parameterless
+    /// (parameterised defines are outside the fragment)
+    /// and introduce a fresh name. Shadowing a variable
+    /// or operator would rewrite the goal and facts
+    /// that read the outer name, so it is unproven and
+    /// records nothing; the step is atomic.
+    mutating func applyDefine(
+        _ step: TLAProofStep, goal: Expr?,
+        context: inout ProofContext, name: String
+    ) -> TheoremObligation {
+        func unproven(_ reason: String) -> TheoremObligation {
+            TheoremObligation(
+                name: name, line: step.line,
+                status: .unproven(reason: reason))
+        }
+        guard case .define(let definitions) =
+            step.statement.form
+        else { return unproven("not a DEFINE step") }
+        if step.proof != nil {
+            return unproven("DEFINE steps take no proof")
+        }
+        let definedNames = definitions.map(\.name)
+        for definition in definitions {
+            if !definition.parameters.isEmpty {
+                return unproven(
+                    "DEFINE \(definition.name): "
+                        + "parameterised definitions are "
+                        + "outside the prover fragment; "
+                        + "nothing was defined")
+            }
+            if let problem = introductionProblem(
+                [definition.name], context: context,
+                goal: goal) {
+                return unproven(
+                    "DEFINE \(problem): the name would "
+                        + "shadow a name already in scope; "
+                        + "nothing was defined")
+            }
+            if definedNames.filter({
+                $0 == definition.name
+            }).count > 1 {
+                return unproven(
+                    "DEFINE \(definition.name): defined "
+                        + "twice in one step; nothing was "
+                        + "defined")
+            }
+            let sibling = freeIdentifiers(definition.body)
+                .intersection(definedNames)
+            if !sibling.isEmpty {
+                return unproven(
+                    "DEFINE \(definition.name): the body "
+                        + "mentions "
+                        + sibling.sorted()
+                            .joined(separator: ", ")
+                        + ", defined in the same step; "
+                        + "nothing was defined")
+            }
+        }
+        for definition in definitions {
+            context.definitions[definition.name] =
+                definition.body
+        }
+        context.provedSteps.insert(step.reference)
+        return TheoremObligation(
+            name: name, line: step.line, status: .proved)
+    }
+
+    /// TAKE: introduces binders of a universal goal.
+    /// The goal must be universally quantified, the
+    /// TAKE binders must match its first binders'
+    /// domains (renaming is allowed), and the introduced
+    /// names must be fresh. The remaining goal is the
+    /// body under the introduced names, still quantified
+    /// over any binders not taken. An invalid TAKE is
+    /// unproven and introduces nothing: the goal and
+    /// context are unchanged.
+    mutating func applyTake(
+        _ step: TLAProofStep, goal: Expr?,
+        context: inout ProofContext, name: String
+    ) -> (TheoremObligation, Expr?) {
+        func unproven(
+            _ reason: String
+        ) -> (TheoremObligation, Expr?) {
+            (TheoremObligation(
+                name: name, line: step.line,
+                status: .unproven(reason: reason)), goal)
+        }
+        guard case .take(let binders) = step.statement.form
+        else { return unproven("not a TAKE step") }
+        if step.proof != nil {
+            return unproven("TAKE steps take no proof")
+        }
+        guard let goal,
+              case .quantified(
+                let isUniversal, let goalBinders, let body)
+                = normalized(goal, context: context).kind,
+              isUniversal
+        else {
+            return unproven(
+                "TAKE: the current goal is not universally "
+                    + "quantified; TAKE introduces nothing")
+        }
+        guard binders.count <= goalBinders.count else {
+            return unproven(
+                "TAKE: more binders than the universal "
+                    + "goal has; TAKE introduces nothing")
+        }
+        if binders.contains(where: { $0.tupleNames != nil })
+            || goalBinders.prefix(binders.count)
+                .contains(where: { $0.tupleNames != nil }) {
+            return unproven(
+                "TAKE: tuple binders are outside the "
+                    + "prover fragment; TAKE introduces "
+                    + "nothing")
+        }
+        for (binder, goalBinder) in zip(
+            binders, goalBinders) {
+            guard exprsEqual(
+                normalized(binder.domain, context: context),
+                normalized(
+                    goalBinder.domain, context: context))
+            else {
+                return unproven(
+                    "TAKE \(binder.name): the domain does "
+                        + "not match the goal binder's "
+                        + "domain; TAKE introduces nothing")
+            }
+        }
+        let names = binders.map(\.name)
+        if let problem = introductionProblem(
+            names, context: context, goal: goal) {
+            return unproven(
+                "TAKE \(problem): the introduced name is "
+                    + "not fresh (it already names a "
+                    + "variable, constant, operator, or "
+                    + "definition, or the context reads "
+                    + "it); TAKE introduces nothing")
+        }
+        var mapping: [String: Expr] = [:]
+        for (binder, goalBinder) in zip(
+            binders, goalBinders) {
+            mapping[goalBinder.name] = Expr(
+                .identifier(binder.name), line: step.line)
+        }
+        guard let newBody = substitutingNames(
+            body, mapping: mapping)
+        else {
+            return unproven(
+                "TAKE: an introduced name would be "
+                    + "captured by a binder in the goal "
+                    + "body; TAKE introduces nothing")
+        }
+        var remaining: [TLABinder] = []
+        for goalBinder in goalBinders.dropFirst(
+            binders.count) {
+            guard let domain = substitutingNames(
+                goalBinder.domain, mapping: mapping)
+            else {
+                return unproven(
+                    "TAKE: an introduced name would be "
+                        + "captured by a remaining binder's "
+                        + "domain; TAKE introduces nothing")
+            }
+            remaining.append(TLABinder(
+                name: goalBinder.name, domain: domain,
+                tupleNames: goalBinder.tupleNames))
+        }
+        context.extraNames.formUnion(names)
+        for (binder, goalBinder) in zip(
+            binders, goalBinders) {
+            context.facts.append(membershipFact(
+                binder.name, domain: goalBinder.domain,
+                line: step.line))
+        }
+        context.provedSteps.insert(step.reference)
+        let newGoal = remaining.isEmpty
+            ? newBody
+            : Expr(
+                .quantified(
+                    isUniversal: true, binders: remaining,
+                    body: newBody),
+                line: step.line)
+        return (TheoremObligation(
+            name: name, line: step.line, status: .proved),
+            newGoal)
+    }
+
+    /// PICK: introduces names from an existential. The
+    /// existential must already be in context (assumed
+    /// or discharged as a step, matching binders and
+    /// body up to renaming), or the step's own proof
+    /// must discharge it. The introduced names must be
+    /// fresh; their memberships and the body enter the
+    /// context. Otherwise the step is unproven and
+    /// introduces nothing.
+    mutating func applyPick(
+        _ step: TLAProofStep, goal: Expr?,
+        context: inout ProofContext, name: String,
+        into obligations: inout [TheoremObligation]
+    ) {
+        func unproven(_ reason: String) {
+            obligations.append(TheoremObligation(
+                name: name, line: step.line,
+                status: .unproven(reason: reason)))
+        }
+        guard case .pick(let binders) = step.statement.form,
+              let body = step.statement.goal
+        else {
+            unproven("not a PICK step")
+            return
+        }
+        if binders.contains(where: { $0.tupleNames != nil }) {
+            unproven(
+                "PICK: tuple binders are outside the "
+                    + "prover fragment; PICK introduces "
+                    + "nothing")
+            return
+        }
+        let names = binders.map(\.name)
+        if let problem = introductionProblem(
+            names, context: context, goal: goal) {
+            unproven(
+                "PICK \(problem): the introduced name is "
+                    + "not fresh (it already names a "
+                    + "variable, constant, operator, or "
+                    + "definition, or the context reads "
+                    + "it); PICK introduces nothing")
+            return
+        }
+        let known = context.facts.contains { fact in
+            guard case .quantified(
+                let isUniversal, let factBinders, let factBody)
+                = normalized(fact, context: context).kind,
+                !isUniversal,
+                factBinders.count == binders.count,
+                factBinders.allSatisfy({
+                    $0.tupleNames == nil
+                })
+            else { return false }
+            for (binder, factBinder) in zip(
+                binders, factBinders) {
+                guard exprsEqual(
+                    normalized(
+                        binder.domain, context: context),
+                    normalized(
+                        factBinder.domain, context: context))
+                else { return false }
+            }
+            var mapping: [String: Expr] = [:]
+            for (binder, factBinder) in zip(
+                binders, factBinders) {
+                mapping[factBinder.name] = Expr(
+                    .identifier(binder.name), line: step.line)
+            }
+            guard let renamed = substitutingNames(
+                factBody, mapping: mapping)
+            else { return false }
+            return exprsEqual(
+                normalized(renamed, context: context),
+                normalized(body, context: context))
+        }
+        if let proof = step.proof {
+            // The step's own proof discharges the
+            // existential it picks from, in a context
+            // copy so nothing inside it leaks out.
+            let existential = Expr(
+                .quantified(
+                    isUniversal: false, binders: binders,
+                    body: body),
+                line: step.line)
+            var proofContext = context
+            let before = obligations.count
+            discharge(
+                goal: existential, proof: proof,
+                context: &proofContext, name: name,
+                line: step.line, into: &obligations)
+            guard obligations[before...]
+                .allSatisfy(\.isProved)
+            else { return }
+        } else if !known {
+            unproven(
+                "PICK: no matching existential fact is in "
+                    + "context (assumed or discharged), "
+                    + "and the step has no proof of one; "
+                    + "PICK introduces nothing")
+            return
+        } else {
+            obligations.append(TheoremObligation(
+                name: name, line: step.line,
+                status: .proved))
+        }
+        context.extraNames.formUnion(names)
+        for binder in binders {
+            context.facts.append(membershipFact(
+                binder.name, domain: binder.domain,
+                line: step.line))
+        }
+        addFact(body, to: &context)
+        context.stepFacts[step.reference] = body
+        context.provedSteps.insert(step.reference)
+    }
+
+    /// WITNESS: supplies witnesses for an existential
+    /// goal. Each witness may be annotated with its
+    /// domain (`WITNESS e \\in S`), which must match the
+    /// goal binder's; the memberships are discharged
+    /// (by the step's proof when it has one) before the
+    /// goal becomes the body under the witnesses, still
+    /// quantified over any binders not witnessed. An
+    /// invalid WITNESS is unproven and leaves the goal
+    /// unchanged; a membership that does not hold is
+    /// unproven, never a refutation of the theorem.
+    /// Returns the new goal when the step discharged.
+    mutating func applyWitness(
+        _ step: TLAProofStep, goal: Expr?,
+        context: inout ProofContext, name: String,
+        into obligations: inout [TheoremObligation]
+    ) -> Expr? {
+        func unproven(_ reason: String) -> Expr? {
+            obligations.append(TheoremObligation(
+                name: name, line: step.line,
+                status: .unproven(reason: reason)))
+            return nil
+        }
+        guard case .witness(let witnesses) =
+            step.statement.form
+        else { return unproven("not a WITNESS step") }
+        guard let goal,
+              case .quantified(
+                let isUniversal, let goalBinders, let body)
+                = normalized(goal, context: context).kind,
+              !isUniversal
+        else {
+            return unproven(
+                "WITNESS: the current goal is not "
+                    + "existentially quantified; WITNESS "
+                    + "supplies nothing")
+        }
+        guard witnesses.count <= goalBinders.count else {
+            return unproven(
+                "WITNESS: more witnesses than the "
+                    + "existential goal has binders; "
+                    + "WITNESS supplies nothing")
+        }
+        if goalBinders.prefix(witnesses.count)
+            .contains(where: { $0.tupleNames != nil }) {
+            return unproven(
+                "WITNESS: tuple binders are outside the "
+                    + "prover fragment; WITNESS supplies "
+                    + "nothing")
+        }
+        var values: [Expr] = []
+        for (witness, goalBinder) in zip(
+            witnesses, goalBinders) {
+            if case .binary(
+                .membership, let value, let domain)
+                = witness.kind {
+                guard exprsEqual(
+                    normalized(domain, context: context),
+                    normalized(
+                        goalBinder.domain,
+                        context: context))
+                else {
+                    return unproven(
+                        "WITNESS: the annotated domain "
+                            + "does not match the goal "
+                            + "binder's domain; WITNESS "
+                            + "supplies nothing")
+                }
+                values.append(value)
+            } else {
+                values.append(witness)
+            }
+        }
+        var mapping: [String: Expr] = [:]
+        var memberships: [Expr] = []
+        for (value, goalBinder) in zip(
+            values, goalBinders) {
+            guard let domain = substitutingNames(
+                goalBinder.domain, mapping: mapping)
+            else {
+                return unproven(
+                    "WITNESS: a witness would be captured "
+                        + "by a binder domain; WITNESS "
+                        + "supplies nothing")
+            }
+            memberships.append(Expr(
+                .binary(.membership, value, domain),
+                line: step.line))
+            mapping[goalBinder.name] = value
+        }
+        guard let newBody = substitutingNames(
+            body, mapping: mapping)
+        else {
+            return unproven(
+                "WITNESS: a witness would be captured by "
+                    + "a binder in the goal body; WITNESS "
+                    + "supplies nothing")
+        }
+        var remaining: [TLABinder] = []
+        for goalBinder in goalBinders.dropFirst(
+            witnesses.count) {
+            guard let domain = substitutingNames(
+                goalBinder.domain, mapping: mapping)
+            else {
+                return unproven(
+                    "WITNESS: a witness would be captured "
+                        + "by a remaining binder's domain; "
+                        + "WITNESS supplies nothing")
+            }
+            remaining.append(TLABinder(
+                name: goalBinder.name, domain: domain,
+                tupleNames: goalBinder.tupleNames))
+        }
+        let membershipGoal = conjunction(
+            memberships, line: step.line)
+        let before = obligations.count
+        if let proof = step.proof {
+            var proofContext = context
+            discharge(
+                goal: membershipGoal, proof: proof,
+                context: &proofContext, name: name,
+                line: step.line, into: &obligations)
+        } else {
+            obligations.append(obligation(
+                goal: membershipGoal, context: context,
+                name: name, line: step.line, byFacts: nil))
+        }
+        // A membership that does not hold refutes the
+        // witness, not the theorem: report it unproven.
+        for index in before..<obligations.count {
+            switch obligations[index].status {
+            case .refuted, .refutedState:
+                obligations[index] = TheoremObligation(
+                    name: obligations[index].name,
+                    line: obligations[index].line,
+                    status: .unproven(
+                        reason: "WITNESS: the witness "
+                            + "membership does not hold; "
+                            + "WITNESS supplies nothing"))
+            case .proved, .unproven:
+                break
+            }
+        }
+        guard obligations[before...]
+            .allSatisfy(\.isProved)
+        else { return nil }
+        context.provedSteps.insert(step.reference)
+        return remaining.isEmpty
+            ? newBody
+            : Expr(
+                .quantified(
+                    isUniversal: false, binders: remaining,
+                    body: newBody),
+                line: step.line)
+    }
+
+    /// Whether discharged CASE steps close a goal: some
+    /// `assumption => goal` implications (recorded CASE
+    /// steps, or cited into the facts by BY/USE) whose
+    /// assumptions are exhaustive -- a complementary
+    /// pair, an assumption already in context, or a
+    /// disjunction the fragment discharges from the
+    /// facts. One case alone closes the goal only when
+    /// its assumption is itself discharged.
+    mutating func caseSplitCloses(
+        goal: Expr, facts: [Expr], context: ProofContext
+    ) -> Bool {
+        let definitions = effectiveDefinitions(context)
+        var antecedents: [Expr] = []
+        let implications = facts
+            + context.caseImplications.map {
+                substitutingDefinitions(
+                    $0, definitions: definitions)
+            }
+        for implication in implications {
+            guard case .binary(
+                .implies, let antecedent, let consequent)
+                = implication.kind,
+                exprsEqual(consequent, goal),
+                !antecedents.contains(where: {
+                    exprsEqual($0, antecedent)
+                })
+            else { continue }
+            antecedents.append(antecedent)
+        }
+        guard !antecedents.isEmpty else { return false }
+        for antecedent in antecedents {
+            if case .literal(.bool(true)) =
+                antecedent.kind {
+                return true
+            }
+            if facts.contains(where: {
+                exprsEqual($0, antecedent)
+            }) {
+                return true
+            }
+            if case .unary(.not, let inner) =
+                antecedent.kind,
+               antecedents.contains(where: {
+                   exprsEqual($0, inner)
+               }) {
+                return true
+            }
+        }
+        let disjunction = antecedents.dropFirst().reduce(
+            antecedents[0]) {
+            Expr(.binary(.or, $0, $1), line: goal.line)
+        }
+        return dischargeGoal(
+            disjunction, facts: facts, context: context,
+            name: "", line: goal.line).isProved
     }
 
     /// Whether two expressions are the same fact, modulo
@@ -1579,8 +2234,8 @@ private struct TheoremEngine {
             for fact in facts {
                 switch fact {
                 case .step(let reference):
-                    guard let statement =
-                        context.stepStatements[reference]
+                    guard context.stepStatements[reference]
+                        != nil
                     else {
                         return unproven(
                             "USE \(reference): unknown step")
@@ -1592,10 +2247,17 @@ private struct TheoremEngine {
                             "USE \(reference): that step was "
                                 + "not discharged")
                     }
-                    if let established =
-                        establishedFact(statement) {
-                        additions.append(established)
+                    guard let established = establishedFact(
+                        for: reference, context: context)
+                    else {
+                        return unproven(
+                            "USE \(reference): that step "
+                                + "established no fact "
+                                + "(TAKE/WITNESS/DEFINE/USE/"
+                                + "HIDE steps transform the "
+                                + "goal or context)")
                     }
+                    additions.append(established)
                 case .name(let factName):
                     if let statement =
                         provedTheorems[factName] {
@@ -1662,16 +2324,23 @@ private struct TheoremEngine {
             for fact in facts {
                 switch fact {
                 case .step(let reference):
-                    guard let statement =
-                        context.stepStatements[reference]
+                    guard context.stepStatements[reference]
+                        != nil
                     else {
                         return unproven(
                             "HIDE \(reference): unknown step")
                     }
-                    if let established =
-                        establishedFact(statement) {
-                        removals.append(established)
+                    guard let established = establishedFact(
+                        for: reference, context: context)
+                    else {
+                        return unproven(
+                            "HIDE \(reference): that step "
+                                + "established no fact to "
+                                + "hide (TAKE/WITNESS/DEFINE/"
+                                + "USE/HIDE steps transform "
+                                + "the goal or context)")
                     }
+                    removals.append(established)
                 case .name(let factName):
                     if let statement =
                         provedTheorems[factName] {
@@ -1715,6 +2384,24 @@ private struct TheoremEngine {
             context.hiddenDefinitions.formUnion(defs)
             for removal in removals {
                 removeFact(removal, from: &context)
+                // A hidden CASE step's implication must
+                // not keep closing the goal; a BY citation
+                // brings it back for that leaf.
+                let snapshot = context
+                let beforeCount =
+                    context.caseImplications.count
+                context.caseImplications.removeAll {
+                    factsMatch(
+                        $0, removal, context: snapshot)
+                }
+                if context.caseImplications.count
+                    != beforeCount,
+                   !context.hiddenFacts.contains(where: {
+                       factsMatch(
+                           $0, removal, context: context)
+                   }) {
+                    context.hiddenFacts.append(removal)
+                }
             }
         }
         return TheoremObligation(
@@ -1777,15 +2464,22 @@ private struct TheoremEngine {
                             "BY \(reference): that step was "
                                 + "not discharged")
                     }
-                    if let statement =
-                        context.stepStatements[reference],
-                       let established =
-                        establishedFact(statement),
-                       !facts.contains(where: {
-                           factsMatch(
-                               $0, established,
-                               context: context)
-                       }) {
+                    guard let established = establishedFact(
+                        for: reference, context: context)
+                    else {
+                        return unproven(
+                            "BY \(reference): that step "
+                                + "established no fact "
+                                + "(TAKE/WITNESS/DEFINE/USE/"
+                                + "HIDE steps transform the "
+                                + "goal or context; cite the "
+                                + "fact they leave, or DEF "
+                                + "for a definition)")
+                    }
+                    if !facts.contains(where: {
+                        factsMatch(
+                            $0, established, context: context)
+                    }) {
                         facts.append(established)
                         effectiveContext.hiddenFacts.removeAll {
                             factsMatch(
@@ -1881,6 +2575,15 @@ private struct TheoremEngine {
             goal, definitions: definitions)
         let substitutedFacts = facts.map {
             substitutingDefinitions($0, definitions: definitions)
+        }
+        // Exhaustive CASE steps close the goal: their
+        // `assumption => goal` implications plus a
+        // discharged disjunction of the assumptions.
+        if caseSplitCloses(
+            goal: substitutedGoal, facts: substitutedFacts,
+            context: effectiveContext) {
+            return TheoremObligation(
+                name: name, line: line, status: .proved)
         }
         let result = dischargeGoal(
             substitutedGoal, facts: substitutedFacts,
