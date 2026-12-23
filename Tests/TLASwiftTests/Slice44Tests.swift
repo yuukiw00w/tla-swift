@@ -92,13 +92,17 @@ private let nonlinearTheorem = """
     #expect(refuted.first?.isRefuted == true)
 
     // A bogus model for a quantified obligation the linear
-    // fragment cannot refute on its own: the model names
+    // fragment cannot decide on its own (the goal is true,
+    // so no exact counterexample exists): the model names
     // no verifiable counterexample state, so the obligation
-    // stays unproven, never refuted.
+    // stays unproven, never refuted. (The false form
+    // `i * i >= i + 1` is now refuted exactly by the
+    // linear fragment after binder introduction, slice
+    // 67, without consulting the solver.)
     let quantifiedSource = """
         ---- MODULE FalseQuantified ----
         EXTENDS Integers
-        THEOREM \\A i \\in Int : i * i >= i + 1
+        THEOREM \\A i \\in Int : i * i * i >= i
         PROOF BY SMTT
         ====
         """
@@ -133,10 +137,16 @@ private let nonlinearTheorem = """
             "tla-smt-capture-\(UUID().uuidString).smt2").path
     let solver = try fakeSolver(
         output: "unsat", capturePath: capture)
+    // The quantifier rides in an assumption: a quantified
+    // goal is discharged by introducing its binder first
+    // (slice 67), so its SMT script no longer carries
+    // the forall.
     let source = """
         ---- MODULE Quantified ----
         EXTENDS Integers
-        THEOREM \\A i \\in Int : i * i >= 0
+        THEOREM ASSUME NEW CONSTANT n,
+                       \\A i \\in Int : i * i >= 0
+                PROVE n * n * n >= n
         PROOF BY SMTT
         ====
         """
@@ -207,7 +217,7 @@ func realSolverProvesQuantifiedAndRefutesFalse() throws {
     let quantified = """
         ---- MODULE QuantifiedReal ----
         EXTENDS Integers
-        THEOREM \\A i \\in Int : i * i >= 0
+        THEOREM \\A i \\in Int : i * i * i >= i
         PROOF BY SMTT
         THEOREM ASSUME NEW CONSTANT n, NEW CONSTANT m
                 PROVE n * n + m * m >= 2 * n * m

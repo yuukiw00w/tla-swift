@@ -2485,32 +2485,58 @@ func proveImplication(
     let operatorsByName = model.operatorsByName.filter {
         !hiddenDefinitions.contains($0.key)
     }
-    let expandedAssumptions = assumptions.map {
-        expandOperators($0, operators: operatorsByName)
+    // Assumption conjuncts outside the state-predicate
+    // fragment -- temporal (`[][Next]_vars` assumed by a
+    // SUFFICES ASSUME step), primed, or reading the TLC
+    // runtime -- are dropped: proving the goal from the
+    // remaining assumptions proves it under all of
+    // them, since dropping only enlarges the system.
+    // A counterexample under the remaining assumptions
+    // does not refute the obligation, though (the
+    // dropped conjunct may exclude that state or
+    // behavior), so a refutation is downgraded to
+    // unproven when anything was dropped. The goal
+    // itself must still be a state predicate.
+    var droppedAssumption = false
+    func assumptionConjuncts(_ expression: Expr) -> [Expr] {
+        if case .binary(.and, let left, let right)
+            = expression.kind {
+            return assumptionConjuncts(left)
+                + assumptionConjuncts(right)
+        }
+        return [expression]
+    }
+    let expandedAssumptions = assumptions.flatMap {
+        assumptionConjuncts(
+            expandOperators($0, operators: operatorsByName))
+    }.filter { conjunct in
+        let usable = firstImpureName(in: conjunct) == nil
+            && !containsTemporalOperator(conjunct)
+            && !containsPrime(conjunct)
+        if !usable { droppedAssumption = true }
+        return usable
     }
     let expandedGoal = expandOperators(
         goal, operators: operatorsByName)
-    for expression in expandedAssumptions + [expandedGoal] {
-        if let impure = firstImpureName(in: expression) {
-            return .unproven(
-                reason: "the statement reads the TLC runtime "
-                    + "('\(impure)'), whose value depends on the "
-                    + "search, not the state")
-        }
-        if containsTemporalOperator(expression) {
-            return .unproven(
-                reason: "temporal statement: only "
-                    + "`Spec => []Inv` (by induction) and the "
-                    + "leads-to/eventually forms (by WF1/variant "
-                    + "obligations) are discharged; this shape "
-                    + "is outside the prover fragment")
-        }
-        if containsPrime(expression) {
-            return .unproven(
-                reason: "primed variables outside an "
-                    + "`Inv /\\ Next => Inv'` step obligation "
-                    + "are outside the prover fragment")
-        }
+    if let impure = firstImpureName(in: expandedGoal) {
+        return .unproven(
+            reason: "the statement reads the TLC runtime "
+                + "('\(impure)'), whose value depends on the "
+                + "search, not the state")
+    }
+    if containsTemporalOperator(expandedGoal) {
+        return .unproven(
+            reason: "temporal statement: only "
+                + "`Spec => []Inv` (by induction) and the "
+                + "leads-to/eventually forms (by WF1/variant "
+                + "obligations) are discharged; this shape "
+                + "is outside the prover fragment")
+    }
+    if containsPrime(expandedGoal) {
+        return .unproven(
+            reason: "primed variables outside an "
+                + "`Inv /\\ Next => Inv'` step obligation "
+                + "are outside the prover fragment")
     }
     // Syntactic fast path: a goal that is already a
     // conjunct of the assumptions, or follows by
@@ -2532,6 +2558,14 @@ func proveImplication(
         goal: expandedGoal,
         extraIntegerNames: extraIntegerNames)
     {
+        if droppedAssumption, case .refutedState = finite {
+            return .unproven(
+                reason: "a counterexample state exists "
+                    + "under the state-predicate assumptions, "
+                    + "but a temporal/primed assumption was "
+                    + "dropped, so the obligation is neither "
+                    + "proved nor refuted")
+        }
         return finite
     }
     var branches: [[Expr]] = [[]]
@@ -2580,6 +2614,15 @@ func proveImplication(
         case .proved:
             continue
         case .refutedState(let state):
+            if droppedAssumption {
+                return .unproven(
+                    reason: "a counterexample state exists "
+                        + "under the state-predicate "
+                        + "assumptions, but a temporal/primed "
+                        + "assumption was dropped, so the "
+                        + "obligation is neither proved nor "
+                        + "refuted")
+            }
             return .refutedState(state)
         case .unproven(let reason):
             // A provedOnly caller reads nothing but

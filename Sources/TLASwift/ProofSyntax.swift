@@ -9,7 +9,20 @@
 /// nested proofs and the TLAPM step forms `SUFFICES`, `CASE`,
 /// `HAVE`, `PICK`, `TAKE`, `WITNESS`, `DEFINE`, and the
 /// context steps `USE` / `HIDE` (named `<1>1. USE ...`,
-/// anonymous `<1>. USE ...`, or unnamed `<1> USE ...`).
+/// anonymous `<1>. USE ...`, or unnamed `<1> USE ...`),
+/// and ASSUME/PROVE in the nested positions SANY allows:
+/// as an assumption item inside another ASSUME list
+/// (labelled or not) and as a `SUFFICES` step. It is
+/// not a general expression -- a definition body stays
+/// a parse error -- but this prover also accepts it as
+/// a `BY`/`USE`/`HIDE` expression fact. A nested
+/// ASSUME/PROVE states the implication (and, for
+/// `NEW CONSTANT n \in S`, the universal
+/// quantification) it reads as, so its assumptions and
+/// introduced names stay inside it; a SUFFICES
+/// ASSUME/PROVE must imply the goal as that statement,
+/// and its assumptions then enter the context for the
+/// remaining steps of the proof sequence only.
 ///
 /// `proveTheoremsTLA` decomposes each proof into obligations
 /// and discharges what it can with the existing prover:
@@ -258,6 +271,7 @@ struct TLAProofStep {
         switch statement.form {
         case .use: return "<\(levelText)>USE"
         case .hide: return "<\(levelText)>HIDE"
+        case .suffices: return "<\(levelText)>SUFFICES"
         default: return "<\(levelText)>"
         }
     }
@@ -266,9 +280,16 @@ struct TLAProofStep {
 // MARK: - Parsing
 
 extension TLAParser {
+    /// Step-form keywords that may stand unnamed after
+    /// the level: `<1> SUFFICES ...`, `<*> ASSUME ...`.
+    static let unnamedStepKeywords: Set<String> = [
+        "QED", "USE", "HIDE", "SUFFICES", "CASE", "HAVE",
+        "PICK", "TAKE", "WITNESS", "DEFINE", "ASSUME",
+    ]
+
     /// Whether the tokens at `offset` start a proof step
     /// `<1>2.` / `<*>QED` / `<2>foo.` / `<1> USE ...` /
-    /// `<1>. HIDE ...`.
+    /// `<1>. HIDE ...` / `<1> SUFFICES ...`.
     func isProofStepStart(at offset: Int) -> Bool {
         guard isSymbol("<", at: offset) else { return false }
         var index = offset + 1
@@ -286,11 +307,11 @@ extension TLAParser {
             return true
         }
         switch peek(index).kind {
-        case .number, .identifier:
+        case .number:
             return isSymbol(".", at: index + 1)
-                || peek(index).kind == .identifier("QED")
-                || peek(index).kind == .identifier("USE")
-                || peek(index).kind == .identifier("HIDE")
+        case .identifier(let name):
+            return isSymbol(".", at: index + 1)
+                || Self.unnamedStepKeywords.contains(name)
         default:
             return false
         }
@@ -355,58 +376,40 @@ extension TLAParser {
                 line: line)
         }
         if isKeyword("ASSUME") {
+            let parts = try parseAssumeProveParts()
+            return TLAProofStatement(
+                form: .assumeProve,
+                assumptions: parts.assumptions,
+                newNames: parts.newNames, goal: parts.goal,
+                line: line)
+        }
+        if isKeyword("SUFFICES") {
             advance()
-            var assumptions: [Expr] = []
-            var newNames: [String] = []
-            while !isKeyword("PROVE") {
-                if isKeyword("NEW") {
-                    advance()
-                    if isKeyword("CONSTANT") || isKeyword("VARIABLE")
-                        || isKeyword("STATE") || isKeyword("ACTION")
-                        || isKeyword("TEMPORAL") {
-                        advance()
-                    }
-                    let introduced = try expectIdentifier().name
-                    newNames.append(introduced)
-                    if isSymbol("\\in") {
-                        advance()
-                        let domain = try parseExpr(
-                            minPrecedence: 5, bullet: nil)
-                        assumptions.append(Expr(
-                            .binary(
-                                .membership,
-                                Expr(
-                                    .identifier(introduced),
-                                    line: line),
-                                domain),
-                            line: line))
-                    }
-                } else {
-                    assumptions.append(
-                        try parseExpr(minPrecedence: 0, bullet: nil))
-                }
-                if isSymbol(",") {
-                    advance()
-                } else {
-                    break
-                }
+            // `SUFFICES ASSUME ... PROVE ...`: the
+            // ASSUME/PROVE statement is what must imply
+            // the goal, and the remaining steps prove its
+            // PROVE part under its assumptions, scoped to
+            // this proof sequence.
+            if isKeyword("ASSUME") {
+                let parts = try parseAssumeProveParts()
+                return TLAProofStatement(
+                    form: .suffices,
+                    assumptions: parts.assumptions,
+                    newNames: parts.newNames,
+                    goal: parts.goal, line: line)
             }
-            try expectKeyword("PROVE")
             let goal = try parseExpr(minPrecedence: 0, bullet: nil)
             return TLAProofStatement(
-                form: .assumeProve, assumptions: assumptions,
-                newNames: newNames, goal: goal, line: line)
+                form: .suffices, assumptions: [], newNames: [],
+                goal: goal, line: line)
         }
-        if isKeyword("SUFFICES") || isKeyword("CASE")
-            || isKeyword("HAVE") {
+        if isKeyword("CASE") || isKeyword("HAVE") {
             let keyword = current.text
             advance()
             let goal = try parseExpr(minPrecedence: 0, bullet: nil)
-            let form: TLAProofStatement.Form =
-                keyword == "SUFFICES" ? .suffices
-                : keyword == "CASE" ? .caseStep : .have
             return TLAProofStatement(
-                form: form, assumptions: [], newNames: [],
+                form: keyword == "CASE" ? .caseStep : .have,
+                assumptions: [], newNames: [],
                 goal: goal, line: line)
         }
         if isKeyword("PICK") {
@@ -468,6 +471,201 @@ extension TLAParser {
         return TLAProofStatement(
             form: .plain, assumptions: [], newNames: [],
             goal: goal, line: line)
+    }
+
+    /// One item of an ASSUME list: a plain assumption
+    /// (a nested ASSUME/PROVE item is already desugared
+    /// to the implication/quantification it states), or
+    /// a `NEW [kind] name [\in domain]` introduction
+    /// (the kind keyword may also stand alone, as in
+    /// SANY's `ASSUME CONSTANT x \in S PROVE ...`).
+    enum TLAAssumeItem {
+        case assumption(Expr)
+        case introduced(
+            name: String, kind: String?, domain: Expr?,
+            line: Int)
+    }
+
+    static let assumeKindKeywords: Set<String> = [
+        "CONSTANT", "VARIABLE", "STATE", "ACTION",
+        "TEMPORAL",
+    ]
+
+    /// The items of an ASSUME list, up to the PROVE
+    /// keyword (not consumed). An item may itself be an
+    /// ASSUME/PROVE, labelled or not -- the nested
+    /// position SANY allows -- whose assumptions and
+    /// introduced names stay inside it.
+    mutating func parseAssumeItems()
+        throws(TLAError) -> [TLAAssumeItem]
+    {
+        var items: [TLAAssumeItem] = []
+        while !isKeyword("PROVE") {
+            let line = current.line
+            if isKeyword("NEW")
+                || Self.assumeKindKeywords.contains(current.text)
+                    && peek(0).kind == .identifier(current.text)
+            {
+                var kind: String?
+                if isKeyword("NEW") {
+                    advance()
+                    if Self.assumeKindKeywords
+                        .contains(current.text),
+                       case .identifier = current.kind {
+                        kind = current.text
+                        advance()
+                    }
+                } else {
+                    kind = current.text
+                    advance()
+                }
+                let introduced = try expectIdentifier().name
+                if isSymbol("(") {
+                    throw error(
+                        "introducing a new operator "
+                            + "'\(introduced)(...)' in an "
+                            + "ASSUME list is not supported")
+                }
+                var domain: Expr?
+                if isSymbol("\\in") {
+                    advance()
+                    domain = try parseExpr(
+                        minPrecedence: 5, bullet: nil)
+                }
+                items.append(.introduced(
+                    name: introduced, kind: kind,
+                    domain: domain, line: line))
+            } else if isKeyword("ASSUME") {
+                items.append(.assumption(
+                    try parseNestedAssumeProve()))
+            } else if case .identifier(let label) = current.kind,
+                      !tlaKeywords.contains(label),
+                      isSymbol(":", at: 1),
+                      isSymbol(":", at: 2),
+                      isKeyword("ASSUME", at: 3) {
+                advance()
+                advance()
+                advance()
+                items.append(.assumption(Expr(
+                    .label(
+                        name: label,
+                        body: try parseNestedAssumeProve()),
+                    line: line)))
+            } else {
+                items.append(.assumption(
+                    try parseExpr(minPrecedence: 0, bullet: nil)))
+            }
+            if isSymbol(",") {
+                advance()
+            } else {
+                break
+            }
+        }
+        return items
+    }
+
+    /// `ASSUME items PROVE goal` as a statement: the
+    /// assumptions (introduced names carry their domain
+    /// membership), the introduced names, and the goal.
+    /// The ASSUME keyword is current.
+    mutating func parseAssumeProveParts() throws(TLAError) -> (
+        assumptions: [Expr], newNames: [String], goal: Expr
+    ) {
+        try expectKeyword("ASSUME")
+        let items = try parseAssumeItems()
+        try expectKeyword("PROVE")
+        let goal = try parseExpr(minPrecedence: 0, bullet: nil)
+        var assumptions: [Expr] = []
+        var newNames: [String] = []
+        for item in items {
+            switch item {
+            case .assumption(let expression):
+                assumptions.append(expression)
+            case .introduced(let name, _, let domain, let line):
+                newNames.append(name)
+                if let domain {
+                    assumptions.append(Expr(
+                        .binary(
+                            .membership,
+                            Expr(.identifier(name), line: line),
+                            domain),
+                        line: line))
+                }
+            }
+        }
+        return (assumptions, newNames, goal)
+    }
+
+    /// `ASSUME items PROVE goal` in nested position (an
+    /// assumption item, or a BY/USE/HIDE expression
+    /// fact), desugared to the statement it makes:
+    /// consecutive plain assumptions conjoin as one
+    /// antecedent -- so a nested preservation shape
+    /// keeps the `Inv /\ [Next]_vars => Inv'` form the
+    /// QED recognition reads -- and a `NEW CONSTANT`
+    /// introduction quantifies over its domain (the
+    /// unbounded `Any` when none is given, as for an
+    /// unbounded binder). Introduced names are bound by
+    /// the quantification and cannot leak into the
+    /// enclosing context. A new VARIABLE/STATE/ACTION/
+    /// TEMPORAL has no such reading and is a parse
+    /// error naming the limitation. ASSUME/PROVE is not
+    /// a general expression (a definition body stays a
+    /// parse error, as in SANY); only these nested
+    /// proof positions accept it. The ASSUME keyword is
+    /// current.
+    mutating func parseNestedAssumeProve()
+        throws(TLAError) -> Expr
+    {
+        let line = current.line
+        try expectKeyword("ASSUME")
+        let items = try parseAssumeItems()
+        try expectKeyword("PROVE")
+        var result = try parseExpr(minPrecedence: 0, bullet: nil)
+        var index = items.count - 1
+        while index >= 0 {
+            switch items[index] {
+            case .introduced(let name, let kind, let domain, _):
+                guard kind == nil || kind == "CONSTANT" else {
+                    throw error(
+                        "NEW \(kind ?? "") \(name) in a "
+                            + "nested ASSUME/PROVE is not "
+                            + "supported (only NEW CONSTANT "
+                            + "quantifies there)",
+                        at: peek(0))
+                }
+                result = Expr(
+                    .quantified(
+                        isUniversal: true,
+                        binders: [TLABinder(
+                            name: name,
+                            domain: domain ?? Expr(
+                                .identifier("Any"),
+                                line: line))],
+                        body: result),
+                    line: line)
+                index -= 1
+            case .assumption:
+                var conjuncts: [Expr] = []
+                while index >= 0,
+                      case .assumption(let expression)
+                        = items[index] {
+                    conjuncts.append(expression)
+                    index -= 1
+                }
+                let ordered = Array(conjuncts.reversed())
+                let antecedent = ordered.dropFirst()
+                    .reduce(ordered[0]) {
+                        Expr(
+                            .binary(.and, $0, $1),
+                            line: line)
+                    }
+                result = Expr(
+                    .binary(.implies, antecedent, result),
+                    line: line)
+            }
+        }
+        return result
     }
 
     /// After the PROOF keyword: OBVIOUS, OMITTED, BY ..., or
@@ -578,6 +776,17 @@ extension TLAParser {
     /// with the ordinary expression parser, which stops
     /// at the comma separator and before a proof step.
     mutating func parseProofFact() throws(TLAError) -> TLAProofFact {
+        // A nested ASSUME/PROVE fact, desugared to the
+        // implication/quantification it states and
+        // discharged from the context before it may be
+        // assumed, like any expression fact.
+        if isKeyword("ASSUME") {
+            let start = position
+            let expression = try parseNestedAssumeProve()
+            return .expression(
+                expression,
+                text: proofFactText(tokens[start..<position]))
+        }
         // `<1>1` is a step reference; `<>P` and `<<x, y>>`
         // start expressions.
         if isSymbol("<"),
@@ -739,14 +948,17 @@ extension TLAParser {
             try expectSymbol(">")
             // A step is named (`<1>1. ...`), anonymous
             // (`<1>. USE ...`), or unnamed (`<1> USE ...`,
-            // `<1> QED`); only a named step can be cited
-            // by a BY/USE/HIDE fact.
+            // `<1> SUFFICES ...`, `<1> QED`); only a named
+            // step can be cited by a BY/USE/HIDE fact.
             let label: String?
             var isQED = false
             if isSymbol(".") {
                 advance()
                 label = nil
-            } else if isKeyword("USE") || isKeyword("HIDE") {
+            } else if Self.unnamedStepKeywords
+                .contains(current.text),
+                      case .identifier = current.kind,
+                      !isSymbol(".", at: 1) {
                 label = nil
             } else {
                 switch current.kind {
@@ -981,15 +1193,47 @@ private struct TheoremEngine {
             case .suffices:
                 // SUFFICES P: P must imply the goal, and P
                 // becomes the goal of the remaining steps.
+                // SUFFICES ASSUME A PROVE B: the statement
+                // `A => B` must imply the goal, B becomes
+                // the goal, and A (with any introduced
+                // names) enters the context for the
+                // remaining steps of this proof sequence
+                // only -- the enclosing sequence's context
+                // is a copy this one cannot reach.
                 let before = obligations.count
-                if let suffices = step.statement.goal,
+                if let sufficesGoal = step.statement.goal,
                    let currentGoal {
+                    let suffices: Expr
+                    if step.statement.assumptions.isEmpty {
+                        suffices = sufficesGoal
+                    } else {
+                        let antecedent = step.statement
+                            .assumptions.dropFirst()
+                            .reduce(
+                                step.statement.assumptions[0]
+                            ) {
+                                Expr(
+                                    .binary(.and, $0, $1),
+                                    line: step.line)
+                            }
+                        suffices = Expr(
+                            .binary(
+                                .implies, antecedent,
+                                sufficesGoal),
+                            line: step.line)
+                    }
                     let implication = Expr(
                         .binary(.implies, suffices, currentGoal),
                         line: step.line)
+                    // The step's own proof gets a copy:
+                    // context steps inside it (USE/HIDE, a
+                    // nested SUFFICES ASSUME) scope to that
+                    // proof and must not leak assumptions
+                    // into the remaining steps here.
+                    var proofContext = context
                     discharge(
                         goal: implication, proof: step.proof,
-                        context: &context, name: stepName,
+                        context: &proofContext, name: stepName,
                         line: step.line, into: &obligations)
                 } else {
                     obligations.append(TheoremObligation(
@@ -1000,6 +1244,9 @@ private struct TheoremEngine {
                 if obligations[before...].allSatisfy(\.isProved) {
                     context.provedSteps.insert(step.reference)
                 }
+                context.facts += step.statement.assumptions
+                context.extraNames.formUnion(
+                    step.statement.newNames)
                 currentGoal = step.statement.goal
                 context.stepStatements[step.reference] =
                     step.statement
@@ -1794,7 +2041,7 @@ private struct TheoremEngine {
                (antecedentParts + facts).contains(where: {
                    isInitialStep($0, invariant: invariant)
                }), (antecedentParts + facts).contains(where: {
-                   isPreservationStep($0, invariant: invariant)
+                   isPreservationStep($0, invariant: invariant, context: context)
                }) {
                 return obligation(.proved)
             }
@@ -2026,7 +2273,7 @@ private struct TheoremEngine {
         if case .binary(.implies, let antecedent, let consequent)
             = goal.kind,
            case .prime(let invariant) = consequent.kind,
-           antecedentIsStep(antecedent, invariant: invariant) {
+           antecedentIsStep(antecedent, invariant: invariant, context: context) {
             let hiddenInvariant = hiddenMentions(
                 in: invariant, context: context)
             guard hiddenInvariant.isEmpty else {
@@ -2050,9 +2297,116 @@ private struct TheoremEngine {
                isInitialStep($0, invariant: invariant)
            }),
            facts.contains(where: {
-               isPreservationStep($0, invariant: invariant)
+               isPreservationStep($0, invariant: invariant, context: context)
            }) {
             return obligation(.proved)
+        }
+        // The ASSUME form of the preservation step:
+        // `ASSUME Inv, [Next]_vars PROVE Inv'` puts Inv
+        // and the boxed Next among the facts and leaves
+        // Inv' as the goal.
+        if case .prime(let invariant) = goal.kind,
+           facts.contains(where: { exprsEqual($0, invariant) }),
+           facts.contains(where: { fact in
+               isModelNextBox(fact, always: false, context: context)
+                   || fact.kind == .identifier("Next")
+           }) {
+            let hiddenInvariant = hiddenMentions(
+                in: invariant, context: context)
+            guard hiddenInvariant.isEmpty else {
+                return obligation(.unproven(
+                    reason: hiddenDefinitionReason(
+                        hiddenInvariant)))
+            }
+            return inductionObligation(
+                invariant: invariant, includeInitial: false,
+                name: name, line: line, smt: smt)
+        }
+        // QED of a SUFFICES ASSUME proof: the goal is
+        // `[]Inv` itself, with the assumed Init and
+        // [][Next]_vars among the facts and discharged
+        // initial and preservation steps beside them.
+        // The initial step's antecedent must itself be
+        // assumed, so the three facts really do chain:
+        // Init, Init => Inv, Inv /\ [Next]_vars => Inv',
+        // and [][Next]_vars give []Inv by induction.
+        if case .always(let invariant) = goal.kind,
+           facts.contains(where: {
+               isModelNextBox($0, always: true, context: context)
+           }),
+           facts.contains(where: {
+               isPreservationStep(
+                   $0, invariant: invariant, context: context)
+           }),
+           facts.contains(where: { fact in
+               guard isInitialStep(fact, invariant: invariant),
+                     case .binary(
+                        .implies, let antecedent, _) = fact.kind
+               else { return false }
+               return conjunctionParts(antecedent).allSatisfy {
+                   part in
+                   facts.contains { exprsEqual($0, part) }
+               }
+           }) {
+            return obligation(.proved)
+        }
+        // A universal goal -- the form a nested
+        // `NEW CONSTANT n \in S` desugars to -- is
+        // discharged by introducing its binders: fresh
+        // names with their domain memberships, scoped
+        // to this obligation. A binder that shadows a
+        // model name, an introduced name, or a name the
+        // context facts read is not introduced: facts
+        // about the outer name must not leak into the
+        // universal, so that goal stays with the linear
+        // fragment (unproven there) rather than proved
+        // from a contradictory context.
+        if case .quantified(
+            let isUniversal, let binders, let body)
+            = goal.kind, isUniversal,
+           binders.allSatisfy({ $0.tupleNames == nil }) {
+            let binderNames = binders.map(\.name)
+            let taken = Set(model.variables.map(\.name))
+                .union(model.constants.map(\.name))
+                .union(model.operatorsByName.keys)
+                .union(context.extraNames)
+                .union(context.definitions.keys)
+                .union(facts.flatMap { freeIdentifiers($0) })
+            if Set(binderNames).count == binderNames.count,
+               binderNames.allSatisfy({ !taken.contains($0) }) {
+                var innerContext = context
+                innerContext.extraNames.formUnion(binderNames)
+                let memberships = binders.map { binder in
+                    Expr(
+                        .binary(
+                            .membership,
+                            Expr(
+                                .identifier(binder.name),
+                                line: goal.line),
+                            binder.domain),
+                        line: goal.line)
+                }
+                return dischargeGoal(
+                    body, facts: facts + memberships,
+                    context: innerContext, name: name,
+                    line: line, smt: smt)
+            }
+        }
+        // An implication goal outside the shapes above
+        // -- a nested ASSUME/PROVE desugared, a SUFFICES
+        // statement implying the goal -- is discharged
+        // by introducing its antecedent: the consequent
+        // under the antecedent's conjuncts as facts,
+        // scoped to this obligation. A refuted
+        // consequent under those facts refutes the
+        // implication with the same witness.
+        if case .binary(.implies, let antecedent, let consequent)
+            = goal.kind {
+            return dischargeGoal(
+                consequent,
+                facts: facts + conjunctionParts(antecedent),
+                context: context, name: name, line: line,
+                smt: smt)
         }
         switch proveImplication(
             model, assumptions: facts, goal: goal,
@@ -2157,32 +2511,101 @@ private struct TheoremEngine {
         return (names, strongNames)
     }
 
+    /// The model's Init definition expanded to its
+    /// conjuncts, when it is usable in this context.
+    /// Induction and the temporal rules prove over the
+    /// model's Init/Next, so an antecedent only covers
+    /// the spec when its initial conjuncts include
+    /// exactly those -- a different initial predicate
+    /// (`x = 0 - 5` for a model starting at 0) is a
+    /// different theorem, however spec-shaped, and
+    /// stays unproven rather than proved by induction
+    /// over the wrong initial states.
+    func expandedModelInitParts(
+        context: ProofContext
+    ) -> [Expr]? {
+        let operators = usableOperators(context)
+        guard let initOperator = operators[
+            model.specInitName ?? "Init"],
+            initOperator.parameters.isEmpty,
+            initOperator.operatorParameters.isEmpty
+        else { return nil }
+        return conjunctionParts(expandOperators(
+            initOperator.expression, operators: operators))
+    }
+
+    /// The model's Next definition expanded, when usable.
+    func expandedModelNext(context: ProofContext) -> Expr? {
+        let operators = usableOperators(context)
+        guard let nextOperator = operators["Next"],
+            nextOperator.parameters.isEmpty,
+            nextOperator.operatorParameters.isEmpty
+        else { return nil }
+        return expandOperators(
+            nextOperator.expression, operators: operators)
+    }
+
+    /// Whether an action subscript mentions every model
+    /// variable: `[Next]_x` in a two-variable model
+    /// lets the other variable change freely on a
+    /// stuttering step, which induction over the model
+    /// does not cover.
+    func subscriptCoversVariables(
+        _ subscriptExpression: Expr, context: ProofContext
+    ) -> Bool {
+        let expanded = expandOperators(
+            subscriptExpression,
+            operators: usableOperators(context))
+        return Set(model.variables.map(\.name))
+            .isSubset(of: freeIdentifiers(expanded))
+    }
+
+    /// Whether an expression is the model's Next action
+    /// boxed over all variables: `[Next]_vars`, with
+    /// Next written out or through definitions.
+    func isModelNextBox(
+        _ expression: Expr, always: Bool,
+        context: ProofContext
+    ) -> Bool {
+        guard case .actionBox(
+            let body, let subscriptExpression, let isAlways)
+            = expression.kind,
+            isAlways == always,
+            let modelNext = expandedModelNext(context: context)
+        else { return false }
+        let expandedBody = expandOperators(
+            body, operators: usableOperators(context))
+        return exprsEqual(expandedBody, modelNext)
+            && subscriptCoversVariables(
+                subscriptExpression, context: context)
+    }
+
     func antecedentCoversSpec(
         _ antecedent: Expr, context: ProofContext
     ) -> Bool {
+        guard let initParts = expandedModelInitParts(
+            context: context)
+        else { return false }
         let expanded = expandOperators(
             antecedent, operators: usableOperators(context))
         let conjuncts = conjunctionParts(expanded)
-        let hasNext = conjuncts.contains { conjunct in
-            if case .actionBox(let body, _, let isAlways)
-                = conjunct.kind, isAlways {
-                if case .identifier(let nextName) = body.kind {
-                    return nextName == "Next"
-                }
-                return true
-            }
-            return false
+        let hasInit = initParts.allSatisfy { part in
+            conjuncts.contains { exprsEqual($0, part) }
         }
-        let hasInit = conjuncts.contains {
-            !containsTemporalOperator($0)
+        let hasNext = conjuncts.contains {
+            isModelNextBox($0, always: true, context: context)
         }
         return hasNext && hasInit
     }
 
     /// Whether an antecedent is `Inv /\ [Next]_vars` or
-    /// `Inv /\ Next` for the same invariant expression.
+    /// `Inv /\ Next` for the same invariant expression,
+    /// with Next the model's own action: a different
+    /// action in the box is a different step obligation
+    /// than the induction step half proves.
     func antecedentIsStep(
-        _ antecedent: Expr, invariant: Expr
+        _ antecedent: Expr, invariant: Expr,
+        context: ProofContext
     ) -> Bool {
         let conjuncts = conjunctionParts(antecedent)
         let hasInvariant = conjuncts.contains {
@@ -2190,13 +2613,12 @@ private struct TheoremEngine {
         }
         let hasNext = conjuncts.contains { conjunct in
             switch conjunct.kind {
-            case .actionBox(let body, _, _):
-                if case .identifier(let nextName) = body.kind {
-                    return nextName == "Next"
-                }
-                return true
+            case .actionBox:
+                return isModelNextBox(
+                    conjunct, always: false, context: context)
             case .identifier(let nextName):
                 return nextName == "Next"
+                    && expandedModelNext(context: context) != nil
             default:
                 return false
             }
@@ -2214,14 +2636,16 @@ private struct TheoremEngine {
     }
 
     func isPreservationStep(
-        _ fact: Expr, invariant: Expr
+        _ fact: Expr, invariant: Expr, context: ProofContext
     ) -> Bool {
         guard case .binary(.implies, let antecedent, let consequent)
             = fact.kind,
               case .prime(let primed) = consequent.kind
         else { return false }
         return exprsEqual(primed, invariant)
-            && antecedentIsStep(antecedent, invariant: invariant)
+            && antecedentIsStep(
+                antecedent, invariant: invariant,
+                context: context)
     }
 
     /// Whether discharged context facts close a temporal
@@ -2301,10 +2725,31 @@ private struct TheoremEngine {
     /// the same assertion written on two proof lines is the
     /// same fact.
     func exprsEqual(_ left: Expr, _ right: Expr) -> Bool {
+        func allEqual(_ xs: [Expr], _ ys: [Expr]) -> Bool {
+            xs.count == ys.count
+                && zip(xs, ys).allSatisfy { exprsEqual($0, $1) }
+        }
+        func bindersEqual(
+            _ xs: [TLABinder], _ ys: [TLABinder]
+        ) -> Bool {
+            xs.count == ys.count
+                && zip(xs, ys).allSatisfy {
+                    $0.name == $1.name
+                        && $0.tupleNames == $1.tupleNames
+                        && exprsEqual($0.domain, $1.domain)
+                }
+        }
         switch (left.kind, right.kind) {
         case (.literal(let a), .literal(let b)):
             return a == b
         case (.identifier(let a), .identifier(let b)):
+            return a == b
+        case (.memberAccess(let a, let x),
+              .memberAccess(let b, let y)):
+            return a == b && x == y
+        case (.nilLiteral, .nilLiteral):
+            return true
+        case (.trap(let a), .trap(let b)):
             return a == b
         case (.unary(let a, let x), .unary(let b, let y)):
             return a == b && exprsEqual(x, y)
@@ -2316,9 +2761,19 @@ private struct TheoremEngine {
              (.always(let x), .always(let y)),
              (.eventually(let x), .eventually(let y)),
              (.unchanged(let x), .unchanged(let y)),
-             (.enabled(let x), .enabled(let y)):
+             (.enabled(let x), .enabled(let y)),
+             (.unwrap(let x), .unwrap(let y)),
+             (.tail(let x), .tail(let y)):
             return exprsEqual(x, y)
-        case (.leadsTo(let x1, let x2), .leadsTo(let y1, let y2)):
+        case (.leadsTo(let x1, let x2), .leadsTo(let y1, let y2)),
+             (.coalesce(let x1, let x2), .coalesce(let y1, let y2)),
+             (.append(let x1, let x2), .append(let y1, let y2)),
+             (.setInsert(let x1, let x2),
+              .setInsert(let y1, let y2)),
+             (.setRemove(let x1, let x2),
+              .setRemove(let y1, let y2)),
+             (.functionSet(let x1, let x2),
+              .functionSet(let y1, let y2)):
             return exprsEqual(x1, y1) && exprsEqual(x2, y2)
         case (.actionBox(let x1, let x2, let a),
               .actionBox(let y1, let y2, let b)):
@@ -2327,6 +2782,10 @@ private struct TheoremEngine {
         case (.actionDiamond(let x1, let x2),
               .actionDiamond(let y1, let y2)):
             return exprsEqual(x1, y1) && exprsEqual(x2, y2)
+        case (.fairness(let a, let x1, let x2),
+              .fairness(let b, let y1, let y2)):
+            return a == b && exprsEqual(x1, y1)
+                && exprsEqual(x2, y2)
         case (.functionCall(let a, let xs),
               .functionCall(let b, let ys)):
             return a == b && xs.count == ys.count
@@ -2337,12 +2796,91 @@ private struct TheoremEngine {
         case (.index(let x1, let x2), .index(let y1, let y2)),
              (.tlaIndex(let x1, let x2), .tlaIndex(let y1, let y2)):
             return exprsEqual(x1, y1) && exprsEqual(x2, y2)
+        case (.dictionaryUpdate(let x1, let x2, let x3),
+              .dictionaryUpdate(let y1, let y2, let y3)),
+             (.arrayUpdate(let x1, let x2, let x3),
+              .arrayUpdate(let y1, let y2, let y3)):
+            return exprsEqual(x1, y1) && exprsEqual(x2, y2)
+                && exprsEqual(x3, y3)
         case (.member(let x, let a), .member(let y, let b)):
             return a == b && exprsEqual(x, y)
+        case (.call(let x, let a, let xs),
+              .call(let y, let b, let ys)):
+            return a == b && exprsEqual(x, y)
+                && allEqual(xs, ys)
+        case (.allSatisfy(let x1, let x2),
+              .allSatisfy(let y1, let y2)):
+            return exprsEqual(x1, y1) && exprsEqual(x2, y2)
         case (.conditional(let c1, let t1, let e1),
               .conditional(let c2, let t2, let e2)):
             return exprsEqual(c1, c2) && exprsEqual(t1, t2)
                 && exprsEqual(e1, e2)
+        case (.arrayLiteral(let xs), .arrayLiteral(let ys)),
+             (.setLiteral(let xs), .setLiteral(let ys)):
+            return allEqual(xs, ys)
+        case (.dictionaryLiteral(let xs),
+              .dictionaryLiteral(let ys)):
+            return xs.count == ys.count
+                && zip(xs, ys).allSatisfy {
+                    exprsEqual($0.key, $1.key)
+                        && exprsEqual($0.value, $1.value)
+                }
+        case (.quantified(let a, let xs, let x),
+              .quantified(let b, let ys, let y)):
+            return a == b && bindersEqual(xs, ys)
+                && exprsEqual(x, y)
+        case (.setBuilder(let x1, let xs, let x2),
+              .setBuilder(let y1, let ys, let y2)):
+            return bindersEqual(xs, ys)
+                && exprsEqual(x1, y1)
+                && ((x2 == nil && y2 == nil)
+                    || (x2 != nil && y2 != nil
+                        && exprsEqual(x2!, y2!)))
+        case (.functionConstructor(let xs, let x),
+              .functionConstructor(let ys, let y)):
+            return bindersEqual(xs, ys) && exprsEqual(x, y)
+        case (.recordSet(let xs), .recordSet(let ys)):
+            return xs.count == ys.count
+                && zip(xs, ys).allSatisfy {
+                    $0.name == $1.name
+                        && exprsEqual($0.domain, $1.domain)
+                }
+        case (.except(let x, let xs), .except(let y, let ys)):
+            return exprsEqual(x, y) && xs.count == ys.count
+                && zip(xs, ys).allSatisfy { update, other in
+                    update.path.count == other.path.count
+                        && zip(update.path, other.path)
+                            .allSatisfy { component, other in
+                                switch (component, other) {
+                                case (.key(let a), .key(let b)):
+                                    return exprsEqual(a, b)
+                                case (.field(let a), .field(let b)):
+                                    return a == b
+                                default:
+                                    return false
+                                }
+                            }
+                        && exprsEqual(update.value, other.value)
+                }
+        case (.choose(let x, let xBody),
+              .choose(let y, let yBody)):
+            return bindersEqual([x], [y])
+                && exprsEqual(xBody, yBody)
+        case (.letIn(let xs, let x), .letIn(let ys, let y)):
+            return xs.count == ys.count
+                && zip(xs, ys).allSatisfy {
+                    $0.name == $1.name
+                        && $0.parameters == $1.parameters
+                        && $0.operatorParameters
+                            == $1.operatorParameters
+                        && exprsEqual($0.value, $1.value)
+                }
+                && exprsEqual(x, y)
+        case (.lambda(let xs, let x), .lambda(let ys, let y)):
+            return xs == ys && exprsEqual(x, y)
+        case (.subexpression(let x, let a),
+              .subexpression(let y, let b)):
+            return a == b && exprsEqual(x, y)
         case (.label(_, let x), _):
             return exprsEqual(x, right)
         case (_, .label(_, let y)):
