@@ -446,9 +446,15 @@ and a proved theorem or a definition of the same name
 in the module wins over the library. A citation is not
 trusted: the lemma's statement is discharged from no
 context before it may be assumed, so the registry only
-holds lemmas the fragment can actually prove (natural
-multiplication closure and subset cardinality are absent
-for exactly that reason). Division and remainder share
+holds lemmas the fragment can actually prove (sequence
+membership closure is absent for exactly that reason).
+A subset leaf splits on the right side's finiteness --
+finite, the subset is finite and no larger; infinite,
+`Cardinality` is unspecified, so the subset lemmas keep
+the finiteness premise -- and a general product splits
+on the factors' signs, carrying the product's sign and
+magnitude bounds, which closes natural multiplication
+and the sign rules. Division and remainder share
 one quotient/remainder pair per division in the fragment
 -- exact by a constant divisor, sign-split by a variable
 one, with a quotient product linearised through the
@@ -465,10 +471,10 @@ fact in context now is. The registry
 
 | Module | Lemmas |
 |---|---|
-| Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`), `NatDivClosed` (`a \div b \in Nat` for `b > 0`), `NatModClosed`, `NatModLt` (`a % b < b` for `b > 0`) |
-| Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive`, `DivModIdentity` (`a = b * (a \div b) + (a % b)` for `b # 0`), `ModBounds` (`0 <= a % b < b` for `b > 0`), `ModBoundsNegative`, `DivInInt`, `ModInInt`, `DivNonnegative`, `DivLeDividend` |
+| Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`), `NatDivClosed` (`a \div b \in Nat` for `b > 0`), `NatModClosed`, `NatModLt` (`a % b < b` for `b > 0`), `NatMulClosed` (`a * b \in Nat`) |
+| Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive`, `DivModIdentity` (`a = b * (a \div b) + (a % b)` for `b # 0`), `ModBounds` (`0 <= a % b < b` for `b > 0`), `ModBoundsNegative`, `DivInInt`, `ModInInt`, `DivNonnegative`, `DivLeDividend`, `IntMulClosed`, `MulNonnegative`, `MulNonpositive` |
 | Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen` |
-| FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe` |
+| FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe`, `SubsetFinite`, `SubsetCardinalityLe` (both under `IsFiniteSet(T)` for `S \subseteq T`) |
 
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
 `Examples/prove-temporal.tla`,
@@ -477,8 +483,9 @@ fact in context now is. The registry
 `Examples/prove-by-fact.tla`,
 `Examples/prove-use-hide.tla`,
 `Examples/prove-nested-assume.tla`, and
-`Examples/prove-library-lemmas.tla`, and
-`Examples/prove-div-mod.tla` are the shapes. The
+`Examples/prove-library-lemmas.tla`,
+`Examples/prove-div-mod.tla`, and
+`Examples/prove-subset-product.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation

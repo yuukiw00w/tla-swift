@@ -2814,3 +2814,59 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-div-mod.tla` example (no Java in the VM;
       the slice-62 count of 42/42 predates it)
+
+## Seventy-second slice: subset cardinality and natural multiplication
+
+- [x] A subset leaf `S \subseteq T` splits on the right
+      side's finiteness, reusing the `IsFiniteSet`
+      abstract keys: finite, the subset is finite and
+      `Cardinality(S) <= Cardinality(T)`; infinite,
+      nothing beyond the infiniteness itself
+      (`Cardinality` of an infinite set is unspecified,
+      so monotonicity without the premise would be
+      unsound). A finiteness assumption kills the
+      infinite alternative; a syntactically finite right
+      side (set literal, range, union of those) makes it
+      infeasible outright. A negated subset claims
+      nothing; a proper subset does not prove a strict
+      cardinality bound (unproven, not guessed)
+- [x] A general product splits on the factors' signs
+      (positive `>= 1`, zero, negative `<= -1`), each
+      case carrying the product's sign and, for nonzero
+      factors, its magnitude bounds (`|p| >= |left|`,
+      `|p| >= |right|`); a zero factor pins the product
+      to zero. Squares keep the tangent bundle and
+      length/cardinality products their single
+      nonnegative alternative. The product variable is
+      keyed by the sorted factor forms, so `a * b` and
+      `b * a` share it. Upper bounds on unbounded
+      products stay undecided
+- [x] Syntactic interval reading takes membership in
+      `Nat`/`Int` as the interval fact it is, and a
+      product/division at the top of a comparison under
+      its shared abstract key (side alternatives dropped,
+      which only loses facts), so citing `NatMulClosed`
+      and `MulNonnegative` together closes by modus
+      ponens instead of splitting every instantiated
+      instance. Slice51Tests' identical-nonlinear-
+      conjunct expectation adjusted with the reason
+      recorded (the solver proved it anyway)
+- [x] Library lemmas gain six entries (38 total):
+      Naturals `NatMulClosed`; Integers `IntMulClosed`,
+      `MulNonnegative`, `MulNonpositive`; FiniteSets
+      `SubsetFinite`, `SubsetCardinalityLe` (finiteness
+      premise kept in the statements). Sequence
+      membership closure remains absent, stated as before
+- [x] Example `Examples/prove-subset-product.tla`;
+      Slice72Tests (6 tests). README (registry table),
+      website CLI page, and docs/modeling.md updated
+- [x] VM full suite 849 tests pass (843 + 6); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-subset-product.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)

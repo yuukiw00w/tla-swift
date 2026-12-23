@@ -3527,3 +3527,80 @@ Java in the VM). The TLAPM gap that remains, stated
 plainly: no Isabelle/Zenon/PTL backends, definitions
 usable by default (unlike TLAPM), and no liveness proof
 script language.
+
+## Seventy-second slice: subset cardinality and natural multiplication
+
+The last two facts the library registry named as absent
+for want of a fragment reading join it. A subset leaf
+`S \subseteq T` was read as no constraint at all; it now
+splits on the right side's finiteness, reusing the
+`IsFiniteSet` abstract keys: finite, the subset is
+finite and `Cardinality(S) <= Cardinality(T)`; infinite,
+nothing is claimed beyond the infiniteness itself,
+because `Cardinality` of an infinite set is unspecified
+in FiniteSets and the monotonicity claim would be
+unsound without the premise. A finiteness assumption
+elsewhere in the branch kills the infinite alternative,
+and a syntactically finite right side (a set literal, a
+range, a union of those) makes it infeasible outright,
+so `S \subseteq {1, 2, 3}` bounds `S` with no premise.
+A negated subset claims nothing, and a proper subset
+does not prove a strict cardinality bound -- the
+disequality leaf carries no cardinality reading, so
+that stays unproven rather than guessed.
+
+A general product splits on the factors' signs --
+positive (`>= 1`), zero, negative (`<= -1`) -- each
+case carrying the product's sign and, for nonzero
+factors, its magnitude bounds (`|p| >= |left|` and
+`|p| >= |right|`); a zero factor pins the product to
+zero. Squares keep their tangent bundle and a product
+of two length/cardinality variables its single
+nonnegative alternative, so existing shapes do not pay
+the nine-way split. The product variable is keyed by
+the factor forms, sorted, so `a * b` and `b * a` share
+it. Upper bounds on products of unbounded factors stay
+undecided. Citing two of the new lemmas at once first
+fell through to the branch product over every
+instantiated instance (the slice-71 failure shape):
+modus ponens could not read `a * b \in Nat` against a
+nonnegativity goal, nor `a \in Int` against `a \in Nat`.
+The syntactic interval reading therefore takes
+membership in `Nat`/`Int` as the interval fact it is,
+and a product or division at the top of a comparison
+under its shared abstract key with side alternatives
+dropped -- dropping them only loses facts, so the
+reading stays sound, and an identical nonlinear
+conjunct is now taken syntactically (the solver proved
+it anyway; Slice51Tests records the change).
+
+The registry gains six lemmas (38 total): Naturals
+`NatMulClosed`; Integers `IntMulClosed`,
+`MulNonnegative`, `MulNonpositive`; FiniteSets
+`SubsetFinite`, `SubsetCardinalityLe` -- the subset
+pair keeping the finiteness premise in their
+statements. Sequence membership closure remains absent
+for the same stated reason as before.
+
+`Examples/prove-subset-product.tla` is the shape (the
+subset facts outright and cited, natural multiplication
+outright and cited, the sign rules), and Slice72Tests
+(6 tests) pins the contract: subset of a finite set
+finite and no larger (literal and transitive shapes
+included), subset without finiteness and the strict
+bound staying unproven, natural multiplication and
+commutativity, the sign and magnitude rules, product
+upper bounds staying unproven, and the example.
+Existing assertions unchanged apart from the Slice51
+syntactic-shape expectation above, adjusted with its
+reason recorded. VM full suite 849 tests pass
+(843 + 6); corpus 900 batch 895/900 (99.4%) unchanged,
+failures still the 5 verdict-differences; site
+generation succeeds (9 pages + llms.txt). macOS
+verification stays pending (Mac permission not
+obtained), as does real TLC/SANY re-verification
+including the new example (no Java in the VM). The
+TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, definitions usable by
+default (unlike TLAPM), and no liveness proof script
+language.
