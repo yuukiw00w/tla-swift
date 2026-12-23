@@ -121,14 +121,25 @@ private func model51() throws -> AnalyzedModel {
 @Test func syntacticFastPathLeavesNonlinearShapesToSolver() throws {
     let model = try model51()
     let a = variable51("a")
-    // An identical nonlinear conjunct is not taken: the
-    // linear fragment drops it and stays unproven, and
-    // the fast path must not change that outcome.
+    // An identical nonlinear conjunct is taken since
+    // slice 72: a product reads under its shared abstract
+    // key, so the interval fact is about that variable.
+    // The outcome is unchanged -- the solver's tangent
+    // bundle proves a square nonnegative anyway -- and
+    // the fast path still invents no bound from a
+    // factor's sign alone.
     let square = comparison51(
         .greaterOrEqual,
         comparison51(.multiply, a, a), int51(0))
-    #expect(!syntacticImplication(
+    #expect(syntacticImplication(
         model: model, assumptions: [square], goal: square))
+    #expect(!syntacticImplication(
+        model: model,
+        assumptions: [comparison51(.greaterOrEqual, a, int51(0))],
+        goal: comparison51(
+            .greaterOrEqual,
+            comparison51(.multiply, a, variable51("b")),
+            int51(0))))
     // A Bool-shaped goal is not a linear comparison.
     #expect(!syntacticImplication(
         model: model,

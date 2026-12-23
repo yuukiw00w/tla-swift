@@ -23,15 +23,19 @@
 /// by a test that discharges it outright (`PROOF
 /// OBVIOUS`) and by citation. Facts the fragment cannot
 /// discharge are deliberately absent, however standard:
-/// natural multiplication closure, subset cardinality,
-/// and sequence membership closure are not library
-/// lemmas here, because citing them would only ever
-/// report unproven. (The div/mod identity and remainder
-/// bounds joined the registry once a div/mod pair shared
-/// one quotient/remainder pair in the fragment and a
+/// sequence membership closure is not a library lemma
+/// here, because citing it would only ever report
+/// unproven. (The div/mod identity and remainder bounds
+/// joined the registry once a div/mod pair shared one
+/// quotient/remainder pair in the fragment and a
 /// variable divisor split on signs; note TLA+ `%` binds
 /// no tighter than `+`, so the identity is stated with
-/// the remainder parenthesised.)
+/// the remainder parenthesised. Natural multiplication
+/// closure and subset cardinality joined once a general
+/// product split on the factors' signs and a subset leaf
+/// split on the right side's finiteness -- the subset
+/// lemmas keep that finiteness premise, since the
+/// cardinality of an infinite set is unspecified.)
 ///
 /// A cited universal lemma is instantiated at the terms
 /// the context gives memberships for (a bounded binder),
@@ -82,6 +86,9 @@ public let libraryLemmas: [LibraryLemma] = [
         name: "NatModLt", module: "Naturals",
         statement: #"\A a \in Nat, b \in Nat : "#
             + #"b > 0 => a % b < b"#),
+    LibraryLemma(
+        name: "NatMulClosed", module: "Naturals",
+        statement: #"\A a \in Nat, b \in Nat : a * b \in Nat"#),
     // Integers
     LibraryLemma(
         name: "IntAddClosed", module: "Integers",
@@ -127,6 +134,17 @@ public let libraryLemmas: [LibraryLemma] = [
         name: "DivLeDividend", module: "Integers",
         statement: #"\A a \in Int, b \in Int : "#
             + #"a >= 0 /\ b > 0 => a \div b <= a"#),
+    LibraryLemma(
+        name: "IntMulClosed", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : a * b \in Int"#),
+    LibraryLemma(
+        name: "MulNonnegative", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"a >= 0 /\ b >= 0 => a * b >= 0"#),
+    LibraryLemma(
+        name: "MulNonpositive", module: "Integers",
+        statement: #"\A a \in Int, b \in Int : "#
+            + #"a >= 0 /\ b <= 0 => a * b <= 0"#),
     // Sequences. Element type is pinned to Int, the
     // fragment's sequence reading; the length facts
     // themselves do not depend on it.
@@ -185,6 +203,16 @@ public let libraryLemmas: [LibraryLemma] = [
         name: "DifferenceCardinalityLe", module: "FiniteSets",
         statement: #"\A S : \A T : IsFiniteSet(S) "#
             + #"=> Cardinality(S \ T) <= Cardinality(S)"#),
+    LibraryLemma(
+        name: "SubsetFinite", module: "FiniteSets",
+        statement: #"\A S : \A T : "#
+            + #"IsFiniteSet(T) /\ S \subseteq T "#
+            + #"=> IsFiniteSet(S)"#),
+    LibraryLemma(
+        name: "SubsetCardinalityLe", module: "FiniteSets",
+        statement: #"\A S : \A T : "#
+            + #"IsFiniteSet(T) /\ S \subseteq T "#
+            + #"=> Cardinality(S) <= Cardinality(T)"#),
 ]
 
 /// The standard modules an `EXTENDS` of the key module

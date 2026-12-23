@@ -1980,11 +1980,32 @@ extension Prover {
                 effective = .equal
             case (.notEqual, false), (.equal, true):
                 effective = .notEqual
+            case (.membership, _), (.notMembership, _):
+                // `form \in Nat` is `form >= 0` and
+                // `form \in Int` is a constant truth for an
+                // integer form, the same reading extraction
+                // gives them; this is what lets a cited
+                // lemma's antecedent (`a \in Int /\ a >= 0`)
+                // follow syntactically from `a \in Nat`
+                // instead of falling through to the branch
+                // product over every instantiated instance.
+                let inside = (op == .membership) != negated
+                guard case .identifier(let domain) = right.kind,
+                      domain == "Nat" || domain == "Int",
+                      let form = syntacticForm(left)
+                else { return nil }
+                if domain == "Int" {
+                    return .constant(inside)
+                }
+                return differenceFact(
+                    coefficients: form.coefficients,
+                    constant: form.constant,
+                    op: inside ? .greaterOrEqual : .less)
             default:
                 return nil
             }
-            guard let leftForm = sideFreeLinearForm(left),
-                  let rightForm = sideFreeLinearForm(right),
+            guard let leftForm = syntacticForm(left),
+                  let rightForm = syntacticForm(right),
                   let difference = leftForm.adding(
                       rightForm, sign: -1)
             else { return nil }
@@ -1992,6 +2013,36 @@ extension Prover {
                 coefficients: difference.coefficients,
                 constant: difference.constant,
                 op: effective)
+        default:
+            return nil
+        }
+    }
+
+    /// The form a comparison side contributes to a
+    /// syntactic interval fact: the side-free form, or --
+    /// for a product or division at the top -- the general
+    /// lineariser's form with its side alternatives
+    /// dropped. Dropping them only loses facts (the sign
+    /// split, the remainder range); the form itself is
+    /// the expression's value under its shared abstract
+    /// key, so an interval read off `a * b \in Nat` and
+    /// one read off `a * b >= 0` are about the same
+    /// variable, which is what lets modus ponens close a
+    /// cited `NatMulClosed` instance against a
+    /// nonnegativity goal. Other shapes keep the
+    /// side-free reading, so the fast path does not pay
+    /// for the general lineariser on every comparison.
+    func syntacticForm(_ expression: Expr) -> LinearForm? {
+        if let form = sideFreeLinearForm(expression) {
+            return form
+        }
+        switch expression.kind {
+        case .binary(.multiply, _, _), .binary(.power, _, _),
+             .binary(.divide, _, _), .binary(.remainder, _, _),
+             .binary(.tlaDivide, _, _),
+             .binary(.tlaRemainder, _, _),
+             .unary(.negate, _), .label(_, _), .prime(_):
+            return linearForm(expression)?.form
         default:
             return nil
         }
@@ -5715,19 +5766,43 @@ extension Prover {
             variables, side)
     }
 
-    /// The limited nonlinear fragment: a square gets its
+    /// The limited nonlinear fragment. A square gets its
     /// tangent bundle (`p >= 2a*x - a^2` for small integers
     /// and half-integers `a`, all sound by `(x - a)^2 >= 0`),
     /// which proves lower bounds but never upper ones; a
     /// product of two length/cardinality variables is merely
-    /// nonnegative. Everything else stays outside.
+    /// nonnegative, in one alternative as before. A general
+    /// product splits on the factors' signs -- positive
+    /// (`>= 1`), zero, negative (`<= -1`) -- and each case
+    /// carries the product's sign and, when both factors
+    /// are nonzero, its magnitude bounds (`|p| >= |left|`
+    /// and `|p| >= |right|`, since the other factor has
+    /// magnitude at least one); a zero factor pins the
+    /// product to zero. That is what closes natural
+    /// multiplication (`a * b \in Nat` under `a, b \in
+    /// Nat`) and the sign rules, while an upper bound on a
+    /// product of unbounded factors stays undecided. The
+    /// product variable is keyed by the factor forms,
+    /// sorted, so `a * b` and `b * a` share it.
     func nonlinearProduct(
         _ expression: Expr,
         _ left: LinearResult, _ right: LinearResult,
         after: Bool
     ) -> LinearResult? {
-        let (productKey, productVariables) = freshVariable(
-            "product", expression, after: after)
+        func formKey(_ form: LinearForm) -> String {
+            form.coefficients.keys.sorted()
+                .map { "\($0)=\(form.coefficients[$0]!)" }
+                .joined(separator: ",")
+                + "+\(form.constant)"
+        }
+        let factorKeys = [formKey(left.form), formKey(right.form)]
+            .sorted()
+        let productKey = "product\u{3}"
+            + factorKeys.joined(separator: "\u{3}")
+            + "\u{3}\(after)"
+        let productVariables = [productKey: ProofVariable(
+            stateName: "", dictionaryKey: nil, after: after,
+            kind: .abstract)]
         var tangents: [LinearConstraint] = [
             LinearConstraint(coefficients: [productKey: -1], rhs: 0)
         ]
@@ -5763,9 +5838,131 @@ extension Prover {
                 return variable.kind == .length
                     || variable.kind == .cardinality
             }
-            guard isNonnegativeAbstract(left),
-                  isNonnegativeAbstract(right)
-            else { return nil }
+            if !(isNonnegativeAbstract(left)
+                    && isNonnegativeAbstract(right)) {
+                // The sign split. `atMost`/`atLeast` read a
+                // form against a bound; a coefficient that
+                // cannot negate (Int.min) keeps the product
+                // outside the fragment.
+                func atMost(
+                    _ form: LinearForm, _ bound: Int
+                ) -> LinearConstraint {
+                    LinearConstraint(
+                        coefficients: form.coefficients,
+                        rhs: bound - form.constant)
+                }
+                func atLeast(
+                    _ form: LinearForm, _ bound: Int
+                ) -> LinearConstraint? {
+                    guard let negated = form.scaled(by: -1)
+                    else { return nil }
+                    return LinearConstraint(
+                        coefficients: negated.coefficients,
+                        rhs: -negated.constant - bound)
+                }
+                // p <= form / p >= form, as constraints.
+                func productAtMost(
+                    _ form: LinearForm
+                ) -> LinearConstraint? {
+                    guard let negated = form.scaled(by: -1)
+                    else { return nil }
+                    var coefficients = negated.coefficients
+                    coefficients[productKey, default: 0] += 1
+                    if coefficients[productKey] == 0 {
+                        coefficients[productKey] = nil
+                    }
+                    return LinearConstraint(
+                        coefficients: coefficients,
+                        rhs: form.constant)
+                }
+                func productAtLeast(
+                    _ form: LinearForm
+                ) -> LinearConstraint? {
+                    var coefficients = form.coefficients
+                    coefficients[productKey, default: 0] -= 1
+                    if coefficients[productKey] == 0 {
+                        coefficients[productKey] = nil
+                    }
+                    return LinearConstraint(
+                        coefficients: coefficients,
+                        rhs: -form.constant)
+                }
+                let productForm = LinearForm(
+                    coefficients: [productKey: 1])
+                // One factor's sign cases: (sign, constraints).
+                func signCases(
+                    _ form: LinearForm
+                ) -> [(Int, [LinearConstraint])]? {
+                    guard let positive = atLeast(form, 1),
+                          let zeroLow = atLeast(form, 0)
+                    else { return nil }
+                    return [
+                        (1, [positive]),
+                        (0, [atMost(form, 0), zeroLow]),
+                        (-1, [atMost(form, -1)]),
+                    ]
+                }
+                guard let leftCases = signCases(left.form),
+                      let rightCases = signCases(right.form)
+                else { return nil }
+                var alternatives: [[LinearConstraint]] = []
+                for (leftSign, leftConstraints) in leftCases {
+                    for (rightSign, rightConstraints)
+                    in rightCases {
+                        var constraints = leftConstraints
+                            + rightConstraints
+                        if leftSign == 0 || rightSign == 0 {
+                            guard let low = atLeast(productForm, 0)
+                            else { return nil }
+                            constraints.append(
+                                atMost(productForm, 0))
+                            constraints.append(low)
+                        } else if leftSign * rightSign > 0 {
+                            // p >= 1, p >= |left|, p >= |right|;
+                            // |form| is sign * form here.
+                            guard let low = atLeast(productForm, 1),
+                                  let leftMagnitude = left.form
+                                      .scaled(by: leftSign),
+                                  let rightMagnitude = right.form
+                                      .scaled(by: rightSign),
+                                  let overLeft = productAtLeast(
+                                      leftMagnitude),
+                                  let overRight = productAtLeast(
+                                      rightMagnitude)
+                            else { return nil }
+                            constraints += [low, overLeft, overRight]
+                        } else {
+                            // p <= -1, p <= -|left|,
+                            // p <= -|right|.
+                            guard let leftMagnitude = left.form
+                                      .scaled(by: -leftSign),
+                                  let rightMagnitude = right.form
+                                      .scaled(by: -rightSign),
+                                  let underLeft = productAtMost(
+                                      leftMagnitude),
+                                  let underRight = productAtMost(
+                                      rightMagnitude)
+                            else { return nil }
+                            constraints.append(
+                                atMost(productForm, -1))
+                            constraints += [underLeft, underRight]
+                        }
+                        alternatives.append(constraints)
+                    }
+                }
+                guard let crossed = crossSide(
+                        left.side, right.side),
+                      let side = crossSide(crossed, alternatives)
+                else { return nil }
+                return (
+                    LinearForm(coefficients: [productKey: 1]),
+                    left.variables
+                        .merging(right.variables) { first, _ in first }
+                        .merging(productVariables) {
+                            first, _ in first
+                        },
+                    side)
+            }
         }
         guard let crossed = crossSide(left.side, right.side),
               let side = crossSide(crossed, [tangents])
@@ -7069,6 +7266,82 @@ extension Prover {
         }
     }
 
+    /// `S \subseteq T` as cardinality constraints, split
+    /// on the right side's finiteness. When `T` is finite
+    /// the subset is finite and no larger; when `T` is
+    /// infinite `Cardinality(T)` is unspecified in
+    /// FiniteSets (the `CHOOSE` has no witness), so the
+    /// monotonicity claim would be unsound without the
+    /// premise and that alternative claims nothing beyond
+    /// the infiniteness itself. The split reuses the
+    /// `IsFiniteSet` abstract keys, so a finiteness
+    /// assumption elsewhere in the branch kills the
+    /// infinite alternative, and a syntactically finite
+    /// right side (a set literal, a range, a union of
+    /// those) makes it infeasible outright. A negated
+    /// subset claims nothing: a witness element bounds
+    /// neither cardinality. Sides whose cardinality does
+    /// not read linearly (a subset of `Nat`, say) stay
+    /// outside the fragment.
+    func subsetConstraints(
+        left: Expr, right: Expr
+    ) -> [(constraints: [LinearConstraint],
+           variables: [String: ProofVariable])] {
+        guard let leftForm = lengthForm(left, after: false),
+              let rightForm = lengthForm(right, after: false),
+              let difference = leftForm.form.adding(
+                  rightForm.form, sign: -1)
+        else { return [([], [:])] }
+        let cardinality = LinearConstraint(
+            coefficients: difference.coefficients,
+            rhs: -difference.constant)
+        var variables = leftForm.variables.merging(
+            rightForm.variables) { first, _ in first }
+        func crossed(
+            _ groups: [[(constraints: [LinearConstraint],
+                          variables: [String: ProofVariable])]],
+            extra: [LinearConstraint]
+        ) -> [(constraints: [LinearConstraint],
+               variables: [String: ProofVariable])]? {
+            var alternatives: [[LinearConstraint]] = [extra]
+            for group in groups {
+                guard alternatives.count * group.count <= 256
+                else { return nil }
+                alternatives = alternatives.flatMap { existing in
+                    group.map { existing + $0.constraints }
+                }
+                for option in group {
+                    variables.merge(option.variables) {
+                        first, _ in first
+                    }
+                }
+            }
+            return alternatives.map { ($0, variables) }
+        }
+        let sideGroups: [[(constraints: [LinearConstraint],
+                            variables: [String: ProofVariable])]] = [
+            leftForm.side.map { ($0, leftForm.variables) },
+            rightForm.side.map { ($0, rightForm.variables) },
+        ]
+        guard let finite = crossed(
+                sideGroups + [
+                    finiteSetConstraints(right, holds: true),
+                    finiteSetConstraints(left, holds: true),
+                ],
+                extra: [cardinality]),
+              let infinite = crossed(
+                sideGroups + [
+                    finiteSetConstraints(right, holds: false),
+                ],
+                extra: [])
+        else { return [([], [:])] }
+        // The infinite alternative's variables were merged
+        // into the shared dictionary by `crossed`; both
+        // readings report the same variable set, which
+        // only names keys, never constrains them.
+        return finite + infinite
+    }
+
     /// `a == b`, `a != false`, `!a == b` and kin as linear
     /// constraints over the 0/1 keys. Nil when neither side
     /// is a Bool form.
@@ -7176,6 +7449,8 @@ extension Prover {
                 }
                 return comparisonConstraints(
                     op: op, left: left, right: right)
+            case .subsetEq:
+                return subsetConstraints(left: left, right: right)
             case .membership, .notMembership:
                 if op == .membership {
                     // `item \in pending` witnesses a nonempty
