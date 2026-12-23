@@ -92,6 +92,7 @@ struct Parser {
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
         "fair", "strongFair", "constraint", "always", "actionConstraint",
         "view", "symmetric", "refines", "variant", "via", "invariant",
+        "bounded",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
@@ -145,7 +146,7 @@ struct Parser {
                             + "@leadsTo, @fair, @strongFair, @constraint, "
                             + "@always, @actionConstraint, @view, "
                             + "@symmetric, @refines, @variant, @via, "
-                            + "and @invariant"
+                            + "@invariant, and @bounded"
                     )
                 }
                 if name == "refines" {
@@ -192,6 +193,25 @@ struct Parser {
                                     ? "a == 0' above a "
                                     : "a + b' above a ")
                                 + "temporal predicate"
+                        )
+                    }
+                    tags.append(DeclTag(
+                        name: name, argument: argumentText, line: tagLine))
+                } else if name == "bounded" {
+                    // `@bounded amount 1...2` /
+                    // `@bounded amount [1, 3]`: a parameter
+                    // name and its explicit finite domain, the
+                    // rest of the line, parsed and
+                    // type-checked in analysis. Repeatable,
+                    // once per parameter.
+                    guard !argumentText.isEmpty else {
+                        throw TLAError.semantic(
+                            line: tagLine,
+                            message: "@bounded must name a parameter "
+                                + "and its domain, e.g. "
+                                + "'/// @bounded amount 1...2' or "
+                                + "'/// @bounded amount [1, 3]' above "
+                                + "an action"
                         )
                     }
                     tags.append(DeclTag(

@@ -270,8 +270,9 @@ private struct MacroBoundedDeposit {
 }
 
 @Test func macroBoundedNarrowsParameterDomain() throws {
-    // The bound the source frontend cannot spell, as a type-safe
-    // attribute instead of a comment tag: `Next` quantifies over
+    // The explicit bound (the source frontend's @bounded tag),
+    // as a type-safe attribute instead of a comment tag: `Next`
+    // quantifies over
     // {1, 2}, and the first violation is deposit(amount: 1) thrice
     // or 2 then 1 -- never a negative amount.
     let tla = try compile(MacroBoundedDeposit.tlaModel, moduleName: "Deposit")

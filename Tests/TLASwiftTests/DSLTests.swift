@@ -282,8 +282,9 @@ private func counterFragment(_ prefix: String) -> [ModelComponent] {
 }
 
 @Test func dslParameterBoundNarrowsDomain() throws {
-    // A bound the source frontend cannot spell: amount ranges over
-    // 1...2 only, so the deposit can never overdraw. The generated
+    // An explicit bound (the source frontend's @bounded tag):
+    // amount ranges over 1...2 only, so the deposit can never
+    // overdraw. The generated
     // Next quantifies over the narrowed domain.
     let model = TLAModel {
         let balance = Var("balance", initial: 2)

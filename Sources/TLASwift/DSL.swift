@@ -446,8 +446,8 @@ public struct Derived<T: ModelValue>: TermConvertible {
 
 /// An action parameter. Its domain is its type's domain (the
 /// tla-ts bounds: `Int` is -3...3, an enum is its cases), unless
-/// `in:` narrows it to an explicit finite domain -- the bound the
-/// source frontend cannot spell, printed in `Next` as the set it
+/// `in:` narrows it to an explicit finite domain -- the source
+/// frontend's `@bounded` tag, printed in `Next` as the set it
 /// ranges over.
 public struct Param<T: ModelValue>: Sendable {
     public let name: String

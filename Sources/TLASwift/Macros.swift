@@ -161,7 +161,7 @@ public macro Refines(_ target: String, spec: String? = nil) =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
 /// Narrows an action parameter to an explicit finite domain, the
-/// bound the source frontend cannot spell:
+/// source frontend's `@bounded` tag:
 /// `@Bounded("amount", 1...2)` on the action, or an explicit
 /// list of values, `@Bounded("amount", [1, 3])`, as the DSL's
 /// `Param(..., in: [1, 3])`.

@@ -66,9 +66,11 @@ struct AnalyzedParameter: Equatable, Sendable {
         self.line = line
         self.domainOverride = domainOverride
     }
-    /// An explicit finite domain, from a TLA+ action's
-    /// `\E x \in S : ...` binder. The Swift frontend leaves this nil
-    /// and the domain comes from the type (the tla-ts bounds).
+    /// An explicit finite domain: a TLA+ action's
+    /// `\E x \in S : ...` binder, the source frontend's
+    /// `@bounded` tag, the DSL's `Param(..., in:)`, or the
+    /// macros' `@Bounded`. Nil means the domain comes from the
+    /// type (the tla-ts bounds).
     var domainOverride: [Value]?
 
     var domain: [Value] { domainOverride ?? type.domain }
@@ -504,7 +506,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             throw TLAError.semantic(
                 line: tag.line,
                 message: "tag '@\(tag.name)' cannot annotate \(what); tags go "
-                    + "above an action (@fair, @strongFair), a Bool "
+                    + "above an action (@fair, @strongFair, @bounded), "
+                    + "a Bool "
                     + "predicate (@eventually, @alwaysEventually, "
                     + "@eventuallyAlways, @leadsTo, @constraint, "
                     + "@always, @actionConstraint), a parameterless "
@@ -578,7 +581,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                         + "an enum"
                 )
             }
-            if tag.name == "fair" || tag.name == "strongFair" {
+            if tag.name == "fair" || tag.name == "strongFair"
+                || tag.name == "bounded" {
                 throw TLAError.semantic(
                     line: tag.line,
                     message: "@\(tag.name) can only annotate an action; "
@@ -652,6 +656,10 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     func fairness(of function: FunctionDecl) throws(TLAError) -> Fairness? {
         var seen: Set<String> = []
         for tag in function.tags {
+            // `@bounded` repeats, once per parameter; a second
+            // tag for the same parameter is rejected where the
+            // domains are resolved, with the parameter named.
+            if tag.name == "bounded" { continue }
             guard seen.insert(tag.name).inserted else {
                 throw TLAError.semantic(
                     line: tag.line,
@@ -789,6 +797,15 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         } else if isTaggedPredicate(function) {
             try validatePredicateTags(function.tags, name: function.name)
         } else if let tag = function.tags.first {
+            if tag.name == "bounded" {
+                throw TLAError.semantic(
+                    line: tag.line,
+                    message: "@bounded can only annotate an action; "
+                        + "'\(function.name)' returns a value, so its "
+                        + "parameters are a helper's, called with the "
+                        + "arguments the model passes"
+                )
+            }
             if function.returnsBool, !function.parameters.isEmpty,
                tag.name != "always", tag.name != "actionConstraint" {
                 throw TLAError.semantic(
@@ -2365,7 +2382,8 @@ private func analyzeParameters(
     constantNames: Set<String>,
     computedNames: Set<String>,
     functionNames: Set<String>,
-    enums: [String: EnumDecl]
+    enums: [String: EnumDecl],
+    explicitDomainNames: Set<String> = []
 ) throws(TLAError) -> [AnalyzedParameter] {
     var parameterTypes: [String: ValueType] = [:]
     var analyzedParameters: [AnalyzedParameter] = []
@@ -2400,11 +2418,14 @@ private func analyzeParameters(
                     + "the domain would be every combination of values"
             )
         }
-        if case .set = type, type.domainCount > 1024 {
+        if case .set = type, type.domainCount > 1024,
+           !explicitDomainNames.contains(parameter.name) {
             throw TLAError.semantic(
                 line: parameter.line,
                 message: "a \(type.swiftName) parameter would range over "
                     + "\(type.domainCount) subsets; narrow the element type "
+                    + "or give the parameter an explicit domain with "
+                    + "'/// @bounded \(parameter.name) [[...], ...]' "
                     + "(at most 1024 subsets are enumerated)"
             )
         }
@@ -2414,6 +2435,228 @@ private func analyzeParameters(
         ))
     }
     return analyzedParameters
+}
+
+/// The parameter names an action's `@bounded` tags claim, read
+/// leniently: a malformed tag still names its first word, so
+/// parameter analysis does not reject a wide set parameter
+/// before the tag itself is validated.
+private func boundedParameterNames(of function: FunctionDecl) -> Set<String> {
+    var names: Set<String> = []
+    for tag in function.tags where tag.name == "bounded" {
+        if let first = tag.argument?.split(separator: " ").first {
+            names.insert(String(first))
+        }
+    }
+    return names
+}
+
+/// `@bounded amount 1...2` / `@bounded amount [1, 3]` above an
+/// action: the source spelling of the DSL's `Param(..., in:)`
+/// and the macros' `@Bounded`, landing on the same
+/// `domainOverride`. The domain is a constant expression -- a
+/// closed integer range, or a list of values of the parameter's
+/// type, either reading the model's constants -- evaluated
+/// here, once, so the checker and the generated `Next`
+/// quantify over exactly the values written. The default
+/// bounds table is untouched: no tag, no narrowing.
+private func resolveBoundedDomains(
+    of function: FunctionDecl,
+    parameters: inout [AnalyzedParameter],
+    types: [String: ValueType],
+    enums: [String: EnumDecl],
+    constantValues: [String: Value],
+    signatures: [String: OperatorSignature]
+) throws(TLAError) {
+    var bounded: Set<String> = []
+    for tag in function.tags where tag.name == "bounded" {
+        let argument = tag.argument ?? ""
+        let parts = argument.split(
+            separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2 else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "@bounded on '\(function.name)' must name a "
+                    + "parameter and its domain, e.g. "
+                    + "'/// @bounded amount 1...2' or "
+                    + "'/// @bounded amount [1, 3]'"
+            )
+        }
+        let name = String(parts[0])
+        let domainText = String(parts[1])
+        guard let index = parameters.firstIndex(where: { $0.name == name })
+        else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "@bounded names '\(name)', which is not a "
+                    + "parameter of '\(function.name)'"
+            )
+        }
+        guard bounded.insert(name).inserted else {
+            throw TLAError.semantic(
+                line: tag.line,
+                message: "parameter '\(name)' of '\(function.name)' "
+                    + "already has a @bounded domain; keep one tag "
+                    + "per parameter"
+            )
+        }
+        parameters[index].domainOverride = try boundedDomain(
+            domainText, parameter: parameters[index], tag: tag,
+            types: types, enums: enums,
+            constantValues: constantValues, signatures: signatures
+        )
+    }
+}
+
+/// One `@bounded` domain as values: a closed range of integers
+/// for an `Int` parameter, or a list (literal, or a constant
+/// holding one) of values of the parameter's type.
+private func boundedDomain(
+    _ text: String,
+    parameter: AnalyzedParameter,
+    tag: DeclTag,
+    types: [String: ValueType],
+    enums: [String: EnumDecl],
+    constantValues: [String: Value],
+    signatures: [String: OperatorSignature]
+) throws(TLAError) -> [Value] {
+    func fail(_ message: String) -> TLAError {
+        .semantic(line: tag.line, message: message)
+    }
+    // A list literal is parsed as an expression first, so a
+    // string element containing "..." is never mistaken for a
+    // range; what does not parse as one expression may still
+    // be a range, which the expression grammar does not spell
+    // outside a `for` loop.
+    if let expression = try? parseStandaloneExpression(text, line: tag.line) {
+        let resolved = try resolveEnumLiterals(
+            expression, expected: .array(element: parameter.type),
+            types: types, enums: enums, operators: signatures)
+        let value: Value
+        do {
+            value = try evaluate(
+                resolved, environment: Environment(constantValues))
+        } catch {
+            throw fail(
+                "@bounded domain '\(text)' for parameter "
+                    + "'\(parameter.name)' is not a constant "
+                    + "expression; it may read the model's "
+                    + "constants, not its state")
+        }
+        let elements: [Value]
+        switch value {
+        case .array(let values), .set(let values):
+            elements = values
+        default:
+            throw fail(
+                "@bounded domain '\(text)' for parameter "
+                    + "'\(parameter.name)' must be a closed range "
+                    + "or a list of \(parameter.type.swiftName) "
+                    + "values, e.g. '1...2' or '[1, 3]'")
+        }
+        var domain: [Value] = []
+        for element in elements {
+            let normalizedElement = normalized(element, as: parameter.type)
+            guard valueMatches(normalizedElement, type: parameter.type)
+            else {
+                throw fail(
+                    "@bounded domain '\(text)' for parameter "
+                        + "'\(parameter.name)' holds \(element), "
+                        + "which is not a \(parameter.type.swiftName)")
+            }
+            domain.append(normalizedElement)
+        }
+        return domain
+    }
+    if text.contains("..<") {
+        throw fail(
+            "@bounded domain '\(text)' for parameter "
+                + "'\(parameter.name)' is a half-open range; the "
+                + "domain is a closed range or a list, as in "
+                + "'1...2' or '[1, 3]'")
+    }
+    let bounds = text.components(separatedBy: "...")
+    guard bounds.count == 2 else {
+        throw fail(
+            "@bounded domain '\(text)' for parameter "
+                + "'\(parameter.name)' must be a closed range or "
+                + "a list of \(parameter.type.swiftName) values, "
+                + "e.g. '1...2' or '[1, 3]'")
+    }
+    guard parameter.type == .int else {
+        throw fail(
+            "@bounded domain '\(text)' for parameter "
+                + "'\(parameter.name)' is a range, which only an "
+                + "Int parameter takes; '\(parameter.name)' is "
+                + "\(parameter.type.swiftName), so list its values")
+    }
+    func bound(_ boundText: String) throws(TLAError) -> Int {
+        let expression = try parseStandaloneExpression(
+            boundText.trimmingCharacters(in: .whitespaces),
+            line: tag.line)
+        let value: Value
+        do {
+            value = try evaluate(
+                expression, environment: Environment(constantValues))
+        } catch {
+            throw fail(
+                "@bounded bound '\(boundText)' for parameter "
+                    + "'\(parameter.name)' is not a constant "
+                    + "expression; it may read the model's "
+                    + "constants, not its state")
+        }
+        guard case .int(let bound) = value else {
+            throw fail(
+                "@bounded bound '\(boundText)' for parameter "
+                    + "'\(parameter.name)' is not an integer")
+        }
+        return bound
+    }
+    let lower = try bound(bounds[0])
+    let upper = try bound(bounds[1])
+    guard lower <= upper else {
+        throw fail(
+            "@bounded domain '\(text)' for parameter "
+                + "'\(parameter.name)' is empty as written "
+                + "(\(lower) > \(upper)); a closed range runs "
+                + "upwards, or list the values")
+    }
+    let (span, overflow) = upper.subtractingReportingOverflow(lower)
+    guard !overflow, span < 1_000_000 else {
+        throw fail(
+            "@bounded domain '\(text)' for parameter "
+                + "'\(parameter.name)' ranges over more than "
+                + "1,000,000 values; narrow it")
+    }
+    return (lower...upper).map(Value.int)
+}
+
+/// Whether a constant value is of a parameter's type, for an
+/// explicit `@bounded` list: an enum value must be a case of
+/// that enum, collections check elementwise.
+private func valueMatches(_ value: Value, type: ValueType) -> Bool {
+    switch (value, type) {
+    case (.int, .int), (.bool, .bool), (.string, .string):
+        return true
+    case (.enumeration(let typeName, let caseName),
+          .enumeration(let name, let cases)):
+        return typeName == name && cases.contains(caseName)
+    case (.optional(let wrapped), .optional(let wrappedType)):
+        return wrapped.map { valueMatches($0, type: wrappedType) } ?? true
+    case (.array(let elements), .array(let element)):
+        return elements.allSatisfy { valueMatches($0, type: element) }
+    case (.set(let elements), .set(let element)):
+        return elements.allSatisfy { valueMatches($0, type: element) }
+    case (.dictionary(let entries),
+          .dictionary(let key, let valueType, let keys)):
+        return entries.allSatisfy {
+            valueMatches($0.key, type: key)
+                && valueMatches($0.value, type: valueType)
+                && keys.contains($0.key)
+        }
+    default:
+        return false
+    }
 }
 
 private func analyzeAction(
@@ -2428,19 +2671,30 @@ private func analyzeAction(
 ) throws(TLAError) -> AnalyzedAction {
     let variableNames = Set(model.variables.map(\.name))
     let constantNames = Set(model.constants.map(\.name))
-    let analyzedParameters = try analyzeParameters(
+    var analyzedParameters = try analyzeParameters(
         function, variableNames: variableNames, constantNames: constantNames,
-        computedNames: computedNames, functionNames: functionNames, enums: enums
+        computedNames: computedNames, functionNames: functionNames, enums: enums,
+        explicitDomainNames: boundedParameterNames(of: function)
+    )
+    try resolveBoundedDomains(
+        of: function, parameters: &analyzedParameters,
+        types: types, enums: enums, constantValues: constantValues,
+        signatures: signatures
     )
     let parameterTypes = Dictionary(
         uniqueKeysWithValues: analyzedParameters.map { ($0.name, $0.type) }
     )
     // tla-ts skips a function whose parameters make more than 1,000,000
     // argument lists and reports the skip; until that report exists,
-    // refuse clearly instead of enumerating forever.
+    // refuse clearly instead of enumerating forever. An explicit
+    // `@bounded` domain counts by its own size, not the type's.
     var combinations = 1
     for parameter in analyzedParameters {
-        combinations *= parameter.type.domainCount
+        let count = parameter.domainOverride?.count
+            ?? parameter.type.domainCount
+        let (product, overflow) = combinations
+            .multipliedReportingOverflow(by: count)
+        combinations = overflow ? Int.max : product
         if combinations > 1_000_000 {
             throw TLAError.semantic(
                 line: function.line,
