@@ -404,7 +404,14 @@ discharged first), `PICK` introduces names only from a
 discharged or assumed existential (or its own proof of
 one), `CASE` steps close a goal only when their
 assumptions are exhaustive, and `DEFINE` may not shadow
-a name already in scope. A structurally invalid step is
+a name already in scope. Tuple binders
+(`<<a, b>> \in S`) in `TAKE`/`PICK`/`WITNESS` are
+checked componentwise under the same contract (shape
+and arity must match, every component name fresh;
+`WITNESS` reads its witness componentwise and
+discharges the tuple membership, which the fragment
+decomposes over a product set or a set of tuples).
+A structurally invalid step is
 an unproven obligation naming the problem and leaves
 the goal and context unchanged, so it proves nothing;
 a `BY`/`USE`/`HIDE` citation must name a discharged

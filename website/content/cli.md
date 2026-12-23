@@ -99,7 +99,12 @@ goal (membership discharged), `PICK` introduces names
 only from a discharged or assumed existential, `CASE`
 steps close a goal only when their assumptions are
 exhaustive, and `DEFINE` may not shadow a name already
-in scope; a structurally invalid step is unproven with
+in scope. Tuple binders (`<<a, b>> \in S`) in
+`TAKE`/`PICK`/`WITNESS` are checked componentwise
+(shape and arity must match, every component name
+fresh; the tuple membership decomposes over a product
+set or a set of tuples); a structurally invalid step
+is unproven with
 the problem named and proves nothing. There is no
 Isabelle/Zenon/PTL backend and no library of lemmas: this is the
 minimal TLAPM analogue, not a TLAPM reimplementation.

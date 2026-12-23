@@ -3278,3 +3278,62 @@ BY facts are arbitrary expressions, USE/HIDE adjust
 the context, ASSUME/PROVE nests where SANY allows it,
 and the step structure is checked against the goal
 and context each step stands in.
+
+## Sixty-ninth slice: tuple binders in TAKE/PICK/WITNESS
+
+The tuple-binder limit the sixty-eighth slice named
+closes. A `<<a, b>> \in S` binder in TAKE, PICK, or
+the goal a WITNESS stands against is checked
+componentwise under the same contract: the binder
+shape (plain versus tuple, and the tuple arity) and
+the domain must match the goal or existential fact
+(domains modulo local DEFINE substitution and
+operator unfolding, component renaming allowed),
+every introduced component name must be fresh
+(duplicates included), and a structurally invalid
+step is unproven naming the problem and introduces
+or supplies nothing. TAKE and PICK record the tuple
+membership `<<a, b>> \in S` in the context; WITNESS
+reads its witness componentwise -- a tuple literal's
+elements, whose arity must match, or `value[1]`,
+`value[2]`, ... for any other expression -- and
+discharges the whole witness's membership first, a
+membership that does not hold staying unproven
+rather than a refutation. Partial TAKE/WITNESS over
+mixed plain and tuple binders leaves the remaining
+binders quantified, and a universal goal with tuple
+binders discharges by the same introduction when
+proved outright.
+
+The fragment learned the memberships this records:
+`<<a, b>> \in S \X T` decomposes to the component
+memberships (its negation, one component out; a
+tuple of the wrong arity is never in the product),
+`<<a, b>> \in {<<1, 2>>, <<3, 4>>}` splits over the
+tuples, and a non-literal `pair \in Nat \X Nat`
+decomposes positively through `pair[1]`/`pair[2]`
+(its negation does not -- the value may not be a
+tuple at all -- so that form stays uninterpreted).
+A quantified leaf over a finite tuple domain -- a
+set of tuples, or a product of finite factors --
+enumerates its instances componentwise.
+
+`Examples/prove-tuple-binders.tla` is the shape
+(TAKE renamed through a defined domain, WITNESS a
+tuple literal, PICK then WITNESS back, TAKE over a
+finite set of tuples), and Slice69Tests (8 tests)
+pins the contract: TAKE renamed/defined-domain/
+mixed-partial/finite-set and plain-versus-tuple,
+arity, domain, shadowing, and duplicate-component
+invalid shapes; WITNESS annotated/bare/mixed-partial/
+non-literal/finite-set and arity, false-membership,
+and annotated-domain invalid shapes; PICK from
+context and from its own proof and its invalid
+shapes; finite tuple quantification in the fragment.
+Existing assertions unchanged. VM full suite 828
+tests pass (820 + 8); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5
+verdict-differences. macOS verification stays
+pending (Mac permission not obtained), as does real
+TLC/SANY re-verification including the new example
+(no Java in the VM).

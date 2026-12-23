@@ -2651,3 +2651,45 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-step-structure.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Sixty-ninth slice: tuple binders in TAKE/PICK/WITNESS
+
+- [x] TAKE/PICK tuple binders checked componentwise
+      under the sixty-eighth slice's contract: binder
+      shape (plain versus tuple, tuple arity) and
+      domain match the goal/fact binder (modulo
+      DEFINE/operator unfolding, component renaming
+      allowed), every introduced component name
+      fresh (duplicates included); the tuple
+      membership `<<a, b>> \in S` enters the context.
+      Partial TAKE over mixed binders leaves the rest
+      quantified; a universal tuple goal also
+      discharges by introduction outright
+- [x] WITNESS for a tuple binder read componentwise:
+      a tuple literal's elements (arity must match)
+      or `value[1]`, `value[2]`, ... for any other
+      expression; the whole witness's membership is
+      discharged first, a false membership unproven,
+      never a refutation. Partial WITNESS over mixed
+      binders leaves the rest quantified
+- [x] Fragment: tuple membership decomposes over a
+      product set (negation: one component out;
+      wrong arity never in the product) and over a
+      set of tuples; a non-literal `pair \in Nat \X
+      Nat` decomposes positively through
+      `pair[1]`/`pair[2]` (its negation stays
+      uninterpreted). A quantified leaf over a
+      finite tuple domain (set of tuples, product of
+      finite factors) enumerates componentwise
+- [x] Example `Examples/prove-tuple-binders.tla`;
+      Slice69Tests (8 tests). README, website CLI
+      page, and docs/modeling.md updated
+- [x] VM full suite 828 tests pass (820 + 8); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-tuple-binders.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)
