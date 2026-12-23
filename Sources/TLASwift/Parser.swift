@@ -91,7 +91,7 @@ struct Parser {
     private static let supportedTags: Set<String> = [
         "eventually", "alwaysEventually", "eventuallyAlways", "leadsTo",
         "fair", "strongFair", "constraint", "always", "actionConstraint",
-        "view", "symmetric", "refines", "variant", "via",
+        "view", "symmetric", "refines", "variant", "via", "invariant",
     ]
 
     /// tla-ts tags this slice does not implement yet; naming them
@@ -144,7 +144,8 @@ struct Parser {
                             + "@eventually, @alwaysEventually, @eventuallyAlways, "
                             + "@leadsTo, @fair, @strongFair, @constraint, "
                             + "@always, @actionConstraint, @view, "
-                            + "@symmetric, @refines, @variant, and @via"
+                            + "@symmetric, @refines, @variant, @via, "
+                            + "and @invariant"
                     )
                 }
                 if name == "refines" {

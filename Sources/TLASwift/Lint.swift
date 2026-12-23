@@ -66,12 +66,12 @@ public func lintTLA(
     }
 }
 
-private enum LintFrontend {
+enum LintFrontend {
     case swift
     case tla
 }
 
-private func lintModel(
+func lintModel(
     _ model: AnalyzedModel, frontend: LintFrontend
 ) -> [LintDiagnostic] {
     var diagnostics: [LintDiagnostic] = []

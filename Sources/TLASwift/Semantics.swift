@@ -623,6 +623,14 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     + "and means nothing alone"
             )
         }
+        if tags.contains(where: { $0.name == "invariant" }),
+           tags.count > 1 {
+            throw TLAError.semantic(
+                line: tags.first { $0.name == "invariant" }?.line,
+                message: "'\(name)' cannot combine @invariant "
+                    + "with another tag; an invariant is checked "
+                    + "in every state")
+        }
         if tags.contains(where: { $0.name == "constraint" }),
            tags.contains(where: { temporalTagNames.contains($0.name) }) {
             throw TLAError.semantic(
@@ -674,7 +682,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                         + "'\(function.name)' is an action"
                 )
             }
-            if temporalTagNames.contains(tag.name) || tag.name == "constraint" {
+            if temporalTagNames.contains(tag.name) || tag.name == "constraint"
+                || tag.name == "invariant" {
                 throw TLAError.semantic(
                     line: tag.line,
                     message: "@\(tag.name) can only annotate a Bool predicate "
@@ -709,7 +718,10 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
     // parameterless `-> Bool` is an invariant, anything else returning
     // is a pure helper.
     func isInvariant(_ function: FunctionDecl) -> Bool {
-        function.returnsBool && function.parameters.isEmpty && function.tags.isEmpty
+        function.returnsBool && function.parameters.isEmpty
+            && (function.tags.isEmpty
+                || (function.tags.count == 1
+                    && function.tags[0].name == "invariant"))
     }
     func isTaggedPredicate(_ function: FunctionDecl) -> Bool {
         function.returnsBool && function.parameters.isEmpty && !function.tags.isEmpty
@@ -913,7 +925,9 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                         + "'func \(computed.name)(before: (count: Int)) -> Bool'"
                 )
             }
-            if computed.tags.contains(where: { $0.name == "actionConstraint" }) {
+            if computed.tags.contains(where: { $0.name == "invariant" }) {
+                kind = .invariant
+            } else if computed.tags.contains(where: { $0.name == "actionConstraint" }) {
                 kind = .actionConstraint
             } else {
                 kind = computed.tags.contains { $0.name == "constraint" }
@@ -4271,6 +4285,27 @@ func resolveEnumLiterals(
             line: expression.line
         )
     case .memberAccess(let typeName, let caseName):
+        // `Account.allCases` as a value: the array of cases
+        // in declaration order, as Swift's CaseIterable
+        // spells it. A set expectation makes it a set.
+        if caseName == "allCases", let typeName {
+            guard let enumDecl = enums[typeName] else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(typeName).allCases' requires an "
+                        + "enum declared in the model")
+            }
+            let elements = enumDecl.cases.map {
+                Expr(
+                    .literal(.enumeration(
+                        typeName: enumDecl.name, caseName: $0)),
+                    line: expression.line)
+            }
+            if case .set = expected {
+                return Expr(.setLiteral(elements), line: expression.line)
+            }
+            return Expr(.arrayLiteral(elements), line: expression.line)
+        }
         let enumDecl: EnumDecl
         if let typeName {
             guard let found = enums[typeName] else {
@@ -4497,7 +4532,7 @@ func inferType(
     switch expression.kind {
     case .literal(let value):
         return valueType(of: value, enums: enums)
-    case .memberAccess(let typeName, _):
+    case .memberAccess(let typeName, let caseName):
         // Normally resolved to a literal before inference; a qualified
         // case still has a known type, an unqualified one does not yet.
         guard let typeName else { return nil }
@@ -4506,6 +4541,10 @@ func inferType(
                 line: expression.line,
                 message: "'\(typeName)' is not an enum declared in the model"
             )
+        }
+        if caseName == "allCases" {
+            return .array(element: .enumeration(
+                name: enumDecl.name, cases: enumDecl.cases))
         }
         return .enumeration(name: enumDecl.name, cases: enumDecl.cases)
     case .identifier(let name):

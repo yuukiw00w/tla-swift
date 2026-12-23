@@ -218,11 +218,15 @@ struct ModelMembers {
     /// switch translation needs a subject's type to spell an
     /// implicit enum-case pattern as a term.
     var types: [String: String] = [:]
+    /// Helper parameter annotation spellings by helper name,
+    /// so a literal argument gets its expected type.
+    var helperParameterTypes: [String: [String]] = [:]
 
     var context: ExprContext {
         ExprContext(
             variables: variables, constants: constants, derived: derived,
             helpers: helpers, types: types,
+            helperParameterTypes: helperParameterTypes,
             parameters: [], parameterTypes: [:], locals: [],
             substitutions: [:], beforeParameter: nil,
             recursingHelper: nil
@@ -261,6 +265,11 @@ struct ModelMembers {
                     .type.trimmedDescription
                 let parameterCount = function.signature
                     .parameterClause.parameters.count
+                if !isMutating, returnType != nil {
+                    helperParameterTypes[function.name.text] =
+                        function.signature.parameterClause.parameters
+                        .map { $0.type.trimmedDescription }
+                }
                 guard !isMutating, let returnType else { continue }
                 if parameterCount == 0, returnType != "Bool" {
                     derived.insert(function.name.text)
@@ -298,13 +307,6 @@ struct ModelMembers {
 
     mutating func collectVariable(_ decl: VariableDeclSyntax) throws {
         let tags = try Tags(decl.attributes)
-        if tags.variant != nil || !tags.via.isEmpty {
-            throw ModelDiagnostic(
-                node: Syntax(decl),
-                message: "@Variant/@Via go on a temporal "
-                    + "predicate method, beside @Eventually "
-                    + "or @LeadsTo, not on a property")
-        }
         if decl.modifiers.contains(where: {
             ["static", "class", "lazy"].contains($0.name.text)
         }) {
@@ -323,13 +325,7 @@ struct ModelMembers {
                 guard isVar else {
                     throw unsupported(binding, "a computed `let`")
                 }
-                if tags.invariant {
-                    throw ModelDiagnostic(
-                        node: Syntax(decl),
-                        message: "@Invariant on a computed property is "
-                            + "not supported; use a -> Bool method"
-                    )
-                }
+                try validateComputedTags(tags, name: name, decl: decl)
                 let body = try computedBody(accessorBlock, name: name)
                 if let refines = tags.refines {
                     components.append([try refinementComponent(
@@ -337,7 +333,17 @@ struct ModelMembers {
                         context: context, line: line)])
                     continue
                 }
-                let term = try predicateTerm(body, context: context)
+                let annotation = binding.typeAnnotation?.type
+                    .trimmedDescription
+                if tags.view,
+                   annotation.map(compactType) == "[String:Any]" {
+                    components.append([try recordViewComponent(
+                        name: name, body: body,
+                        context: context, line: line)])
+                    continue
+                }
+                let term = try predicateTerm(
+                    body, context: context, expectedType: annotation)
                 let view = tags.view ? ", view: true" : ""
                 handles.append(Handle(
                     name: name,
@@ -346,7 +352,23 @@ struct ModelMembers {
                     isDerived: true
                 ))
                 derived.insert(name)
+                if tags.invariant || tags.predicateKind != nil
+                    || tags.actionConstraint {
+                    guard annotation == "Bool" else {
+                        throw ModelDiagnostic(
+                            node: Syntax(decl),
+                            message: "predicate '\(name)' must "
+                                + "return Bool")
+                    }
+                    components.append([try computedPredicateComponent(
+                        name: name, tags: tags, line: line)])
+                }
                 continue
+            }
+            if let tag = tags.names.first {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: storedTagMessage(tag, name: name))
             }
             guard let initial = binding.initializer?.value else {
                 throw ModelDiagnostic(
@@ -357,25 +379,179 @@ struct ModelMembers {
             }
             let annotation = binding.typeAnnotation?.type.trimmedDescription
             let generic = annotation.map { "<\($0)>" } ?? ""
+            let declaration = try initialDeclaration(
+                name: name, annotation: annotation, initial: initial,
+                generic: generic, isVar: isVar, line: line)
+            handles.append(Handle(
+                name: name, declaration: declaration, isDerived: false))
             if isVar {
-                handles.append(Handle(
-                    name: name,
-                    declaration: "let \(name) = TLASwift.Var\(generic)("
-                        + "\"\(name)\", initial: \(initial.trimmedDescription), "
-                        + "line: \(line))",
-                    isDerived: false
-                ))
                 variables.insert(name)
             } else {
-                handles.append(Handle(
-                    name: name,
-                    declaration: "let \(name) = TLASwift.Constant\(generic)("
-                        + "\"\(name)\", \(initial.trimmedDescription), "
-                        + "line: \(line))",
-                    isDerived: false
-                ))
                 constants.insert(name)
             }
+        }
+    }
+
+    /// Tag placement on a computed property, mirroring the
+    /// source frontend: predicate tags and `@View` /
+    /// `@Refines` belong here, action tags and `@Always`
+    /// (which needs the before state) do not. A tag in the
+    /// wrong place is a diagnostic, never silently ignored.
+    func validateComputedTags(
+        _ tags: Tags, name: String, decl: VariableDeclSyntax
+    ) throws {
+        if tags.always {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@Always on '\(name)' needs the state "
+                    + "before the step, which a computed "
+                    + "property cannot take; write a method, "
+                    + "e.g. 'func \(name)(before: BeforeState) "
+                    + "-> Bool'")
+        }
+        for tag in tags.names
+        where ["Action", "Fair", "StrongFair", "Bounded"].contains(tag) {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@\(tag) can only annotate an action; "
+                    + "'\(name)' is a computed property")
+        }
+        let predicateTags = (tags.invariant ? 1 : 0)
+            + (tags.predicateKind == nil ? 0 : 1)
+            + (tags.actionConstraint ? 1 : 0)
+        if predicateTags > 1 {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "'\(name)' cannot carry more than one "
+                    + "predicate tag")
+        }
+        if tags.view, predicateTags > 0 || tags.refines != nil {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@View on '\(name)' cannot combine "
+                    + "with another tag")
+        }
+        if tags.refines != nil, predicateTags > 0 {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "@Refines on '\(name)' cannot combine "
+                    + "with another tag")
+        }
+        if tags.variant != nil || !tags.via.isEmpty {
+            switch tags.predicateKind {
+            case .eventually, .alwaysEventually,
+                 .eventuallyAlways, .leadsTo:
+                break
+            case .constraint, nil:
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "@Variant/@Via on '\(name)' must "
+                        + "accompany @Eventually, "
+                        + "@AlwaysEventually, "
+                        + "@EventuallyAlways, or @LeadsTo")
+            }
+        }
+    }
+
+    func storedTagMessage(_ tag: String, name: String) -> String {
+        switch tag {
+        case "Action", "Fair", "StrongFair", "Bounded":
+            return "@\(tag) can only annotate an action; "
+                + "'\(name)' is a stored property"
+        case "View", "Refines":
+            return "@\(tag) can only annotate a computed "
+                + "property; '\(name)' is a stored property"
+        case "Variant", "Via":
+            return "@\(tag) goes beside a temporal predicate "
+                + "tag, not on a stored property"
+        default:
+            return "@\(tag) can only annotate a Bool predicate; "
+                + "'\(name)' is a stored property"
+        }
+    }
+
+    /// The predicate component a tagged computed Bool
+    /// carries, reading the derived operator by name, as
+    /// the source frontend's tagged computed property does.
+    func computedPredicateComponent(
+        name: String, tags: Tags, line: Int
+    ) throws -> String {
+        var variantArgument = ""
+        if let variant = tags.variant {
+            variantArgument = ", variant: "
+                + (try translateExpr(variant, context: context))
+        }
+        var viaArgument = ""
+        if !tags.via.isEmpty {
+            let terms = try tags.via.map {
+                try translateExpr($0, context: context)
+            }
+            viaArgument = ", via: [" + terms.joined(separator: ", ") + "]"
+        }
+        let term = name
+        switch tags.predicateKind {
+        case .eventually:
+            return "TLASwift.Eventually(\(term)\(variantArgument)\(viaArgument), line: \(line))"
+        case .alwaysEventually:
+            return "TLASwift.AlwaysEventually(\(term)\(variantArgument)\(viaArgument), line: \(line))"
+        case .eventuallyAlways:
+            return "TLASwift.EventuallyAlways(\(term)\(variantArgument)\(viaArgument), line: \(line))"
+        case .leadsTo(let target):
+            return "TLASwift.LeadsTo(\(term), "
+                + "to: \"\(target)\"\(variantArgument)\(viaArgument), line: \(line))"
+        case .constraint:
+            return "TLASwift.Constraint(\(term), line: \(line))"
+        case nil:
+            if tags.actionConstraint {
+                return "TLASwift.ActionConstraint(\(term), line: \(line))"
+            }
+            return "TLASwift.Invariant(\(term), line: \(line))"
+        }
+    }
+
+    /// A stored property's handle declaration. A literal
+    /// initial value stays the concrete Swift value; an
+    /// expression in the model subset becomes an initial
+    /// term, as the source frontend reads it (`let limit =
+    /// 1 + 1` is `limit == 1 + 1`, not `limit == 2`). An
+    /// expression outside the subset (a global constant, a
+    /// string interpolation) keeps the concrete reading:
+    /// its value is fixed before the model runs.
+    func initialDeclaration(
+        name: String, annotation: String?, initial: ExprSyntax,
+        generic: String, isVar: Bool, line: Int
+    ) throws -> String {
+        let constructor = isVar ? "Var" : "Constant"
+        func concrete() -> String {
+            let label = isVar ? "initial: " : ""
+            return "let \(name) = TLASwift.\(constructor)\(generic)("
+                + "\"\(name)\", \(label)\(initial.trimmedDescription), "
+                + "line: \(line))"
+        }
+        func term(_ translated: String) -> String {
+            let label = isVar ? "initialTerm: " : "term: "
+            return "let \(name) = TLASwift.\(constructor)\(generic)("
+                + "\"\(name)\", \(label)\(translated), line: \(line))"
+        }
+        if initial.is(NilLiteralExprSyntax.self)
+            || initial.is(IntegerLiteralExprSyntax.self)
+            || initial.is(BooleanLiteralExprSyntax.self)
+            || initial.is(StringLiteralExprSyntax.self) {
+            return concrete()
+        }
+        if let member = initial.as(MemberAccessExprSyntax.self),
+           member.declName.baseName.text != "allCases" {
+            return concrete()
+        }
+        if let prefix = initial.as(PrefixOperatorExprSyntax.self),
+           prefix.expression.is(IntegerLiteralExprSyntax.self) {
+            return concrete()
+        }
+        do {
+            return term(try translateExpr(
+                initial, context: context, expectedType: annotation))
+        } catch {
+            return concrete()
         }
     }
 
@@ -558,9 +734,13 @@ struct ModelMembers {
             }
             var helperContext = context
             helperContext.parameters = Set(parameterNames)
+            helperContext.parameterTypes = Dictionary(
+                uniqueKeysWithValues: zip(
+                    parameterNames, parameterTypes))
             helperContext.recursingHelper = name
             let term = try predicateTerm(
-                body.statements, context: helperContext)
+                body.statements, context: helperContext,
+                expectedType: returnType)
             if parameters.isEmpty {
                 // A parameterless returning method is a derived
                 // operator, as a computed property is.
@@ -837,6 +1017,9 @@ struct Tags {
     /// `@Via("a == 0")`, repeatable in chain order: the
     /// intermediate predicates' syntax, as `variant`.
     var via: [ExprSyntax] = []
+    /// Tag attribute names in written order, for placement
+    /// diagnostics.
+    var names: [String] = []
 
     init(_ attributes: AttributeListSyntax) throws {
         for element in attributes {
@@ -844,6 +1027,13 @@ struct Tags {
                   let name = attribute.attributeName
                       .as(IdentifierTypeSyntax.self)?.name.text
             else { continue }
+            if ["Action", "Invariant", "Fair", "StrongFair", "View",
+                "Always", "ActionConstraint", "Eventually",
+                "AlwaysEventually", "EventuallyAlways", "Constraint",
+                "LeadsTo", "Refines", "Variant", "Via", "Bounded"]
+                .contains(name) {
+                names.append(name)
+            }
             switch name {
             case "Action": action = true
             case "Invariant": invariant = true
@@ -980,9 +1170,13 @@ struct ExprContext {
     var helpers: Set<String>
     /// Annotation spellings by member name, where written.
     var types: [String: String]
+    var helperParameterTypes: [String: [String]] = [:]
     var parameters: Set<String>
     var parameterTypes: [String: String]
     var locals: Set<String>
+    /// Annotation spellings by local name, where written:
+    /// a set/dictionary literal's expected type.
+    var localTypes: [String: String] = [:]
     /// Predicate-local `let` bindings, inlined (a predicate does
     /// not mutate, so inlining is exact there).
     var substitutions: [String: String]
@@ -998,11 +1192,117 @@ struct ExprContext {
     }
 }
 
+/// A type spelling with spaces removed, for shape checks.
+func compactType(_ annotation: String) -> String {
+    String(annotation.filter { $0 != " " })
+}
+
+/// The element type spelling of an array/set annotation,
+/// when it has one: `[Account]` and `Set<Account>` both
+/// give `Account`.
+func expectedElementType(_ annotation: String) -> String? {
+    let compact = compactType(annotation)
+    if compact.hasPrefix("Set<"), compact.hasSuffix(">") {
+        return String(compact.dropFirst(4).dropLast())
+    }
+    if compact.hasPrefix("Array<"), compact.hasSuffix(">") {
+        return String(compact.dropFirst(6).dropLast())
+    }
+    if compact.hasPrefix("["), compact.hasSuffix("]"),
+       !compact.contains(":") {
+        return String(compact.dropFirst().dropLast())
+    }
+    return nil
+}
+
+/// The key/value type spellings of a dictionary annotation.
+func expectedDictionaryTypes(
+    _ annotation: String
+) -> (key: String, value: String)? {
+    let compact = compactType(annotation)
+    guard compact.hasPrefix("["), compact.hasSuffix("]") else {
+        return nil
+    }
+    let inner = String(compact.dropFirst().dropLast())
+    var depth = 0
+    for (index, character) in inner.enumerated() {
+        switch character {
+        case "[", "<", "(": depth += 1
+        case "]", ">", ")": depth -= 1
+        case ":" where depth == 0:
+            let split = inner.index(
+                inner.startIndex, offsetBy: index)
+            return (
+                key: String(inner[..<split]),
+                value: String(inner[inner.index(after: split)...]))
+        default: break
+        }
+    }
+    return nil
+}
+
+/// The annotation spelling of a plain name, where one is
+/// written: a member, parameter, or annotated local. A
+/// literal beside it in an equality takes this as its
+/// expected type, as Swift's inference would give it.
+func knownType(of expr: ExprSyntax, context: ExprContext) -> String? {
+    guard let reference = expr.as(DeclReferenceExprSyntax.self)
+    else { return nil }
+    let name = reference.baseName.text
+    return context.types[name] ?? context.parameterTypes[name]
+        ?? context.localTypes[name]
+}
+
 /// Translates a model expression to DSL term code. Identifiers
 /// naming state become `name.term`; parameters and locals are
 /// already terms; literals are wrapped in `Term(...)` so every
 /// subexpression is a term and the operator overloads apply.
-func translateExpr(_ expr: ExprSyntax, context: ExprContext) throws -> String {
+func translateExpr(
+    _ expr: ExprSyntax, context: ExprContext,
+    expectedType: String? = nil
+) throws -> String {
+    if let array = expr.as(ArrayExprSyntax.self) {
+        let elementType = expectedType.flatMap(expectedElementType)
+        let elements = try array.elements.map {
+            try translateExpr(
+                $0.expression, context: context,
+                expectedType: elementType)
+        }
+        let joined = elements.joined(separator: ", ")
+        if let expectedType,
+           compactType(expectedType).hasPrefix("Set<") {
+            return "TLASwift.Term<\(expectedType)>(setElements: [\(joined)])"
+        }
+        if let expectedType, elementType != nil {
+            return "TLASwift.Term<\(expectedType)>([\(joined)])"
+        }
+        return "TLASwift.Term([\(joined)])"
+    }
+    if let dictionary = expr.as(DictionaryExprSyntax.self) {
+        switch dictionary.content {
+        case .colon:
+            if let expectedType {
+                return "TLASwift.Term<\(expectedType)>(dictionaryEntries: [])"
+            }
+            return "TLASwift.Term(dictionaryEntries: [])"
+        case .elements(let elements):
+            let pair = expectedType.flatMap(expectedDictionaryTypes)
+            let entries = try elements.map { element in
+                let key = try translateExpr(
+                    element.key, context: context,
+                    expectedType: pair?.key)
+                let value = try translateExpr(
+                    element.value, context: context,
+                    expectedType: pair?.value)
+                return "(\(key), \(value))"
+            }
+            let joined = entries.joined(separator: ", ")
+            if let expectedType, pair != nil {
+                return "TLASwift.Term<\(expectedType)>(dictionaryEntries: [\(joined)])"
+            }
+            return "TLASwift.Term(dictionaryEntries: [\(joined)])"
+        }
+    }
     if let literal = expr.as(IntegerLiteralExprSyntax.self) {
         return "TLASwift.Term(\(literal.trimmedDescription))"
     }
@@ -1050,14 +1350,21 @@ func translateExpr(_ expr: ExprSyntax, context: ExprContext) throws -> String {
         )
     }
     if let member = expr.as(MemberAccessExprSyntax.self) {
-        return try translateMember(member, context: context)
+        return try translateMember(
+            member, context: context, expectedType: expectedType)
     }
     if let subscriptCall = expr.as(SubscriptCallExprSyntax.self) {
         guard let key = subscriptKey(subscriptCall) else {
             throw unsupported(expr, "this subscript")
         }
         let base = try translateExpr(subscriptCall.calledExpression, context: context)
-        return "\(base)[\(try translateExpr(key, context: context))]"
+        let baseType = knownType(
+            of: subscriptCall.calledExpression, context: context)
+        let keyType = baseType.flatMap(expectedDictionaryTypes)?.key
+            ?? (baseType.flatMap(expectedElementType) != nil ? "Int" : nil)
+        let keyTerm = try translateExpr(
+            key, context: context, expectedType: keyType)
+        return "\(base)[\(keyTerm)]"
     }
     if let call = expr.as(FunctionCallExprSyntax.self) {
         return try translateCall(call, context: context)
@@ -1073,10 +1380,16 @@ func translateExpr(_ expr: ExprSyntax, context: ExprContext) throws -> String {
         return "(\(op)\(try translateExpr(prefix.expression, context: context)))"
     }
     if let ternary = expr.as(TernaryExprSyntax.self) {
-        return "TLASwift.Conditional("
-            + "\(try translateExpr(ternary.condition, context: context)), "
-            + "then: \(try translateExpr(ternary.thenExpression, context: context)), "
-            + "else: \(try translateExpr(ternary.elseExpression, context: context)))"
+        let condition = try translateExpr(
+            ternary.condition, context: context)
+        let thenBranch = try translateExpr(
+            ternary.thenExpression, context: context,
+            expectedType: expectedType)
+        let elseBranch = try translateExpr(
+            ternary.elseExpression, context: context,
+            expectedType: expectedType)
+        return "TLASwift.Conditional(\(condition), "
+            + "then: \(thenBranch), else: \(elseBranch))"
     }
     if let tuple = expr.as(TupleExprSyntax.self), tuple.elements.count == 1,
        let element = tuple.elements.first, element.label == nil {
@@ -1106,11 +1419,15 @@ func subscriptKey(_ subscriptCall: SubscriptCallExprSyntax) -> ExprSyntax? {
 }
 
 func translateMember(
-    _ member: MemberAccessExprSyntax, context: ExprContext
+    _ member: MemberAccessExprSyntax, context: ExprContext,
+    expectedType: String? = nil
 ) throws -> String {
     let name = member.declName.baseName.text
     guard let base = member.base else {
         // `.alice`: an enum case literal.
+        if let expectedType {
+            return "TLASwift.Term<\(expectedType)>(.\(name))"
+        }
         return "TLASwift.Term(.\(name))"
     }
     if let reference = base.as(DeclReferenceExprSyntax.self) {
@@ -1138,7 +1455,7 @@ func translateMember(
             && !context.locals.contains(baseName)
             && context.substitutions[baseName] == nil {
             if name == "allCases" {
-                throw unsupported(member, "`allCases` iteration")
+                return "TLASwift.AllCases(\(base.trimmedDescription).self)"
             }
             // `Account.alice`: an enum case literal.
             return "TLASwift.Term(\(member.trimmedDescription))"
@@ -1175,9 +1492,12 @@ func translateCall(
             throw unsupported(call, "a helper call with a closure")
         }
         var arguments: [String] = []
-        for argument in call.arguments {
-            arguments.append(
-                try translateExpr(argument.expression, context: context))
+        let parameterTypes = context.helperParameterTypes[name] ?? []
+        for (index, argument) in call.arguments.enumerated() {
+            arguments.append(try translateExpr(
+                argument.expression, context: context,
+                expectedType: index < parameterTypes.count
+                    ? parameterTypes[index] : nil))
         }
         return "\(name)(\(arguments.joined(separator: ", ")))"
     }
@@ -1255,7 +1575,10 @@ func translateCall(
         throw unsupported(call, "the method '\(method)' here")
     }
     let baseTerm = try translateExpr(base, context: context)
-    let element = try translateExpr(argument.expression, context: context)
+    let element = try translateExpr(
+        argument.expression, context: context,
+        expectedType: knownType(of: base, context: context)
+            .flatMap(expectedElementType))
     return "\(baseTerm).contains(\(element))"
 }
 
@@ -1373,8 +1696,28 @@ func translateSequence(
         }
     }
 
+    // A literal beside a name of known type in an equality
+    // (or an array concatenation) takes that type, as
+    // Swift's inference gives it: `seen == [1, 3]` is a set
+    // literal, `balances == [.alice: 1]` a dictionary one.
+    func operandTerm(_ index: Int) throws -> String {
+        var expected: String?
+        for neighbor in [index - 1, index + 1]
+        where operands.indices.contains(neighbor) {
+            let operatorIndex = min(index, neighbor)
+            guard operators.indices.contains(operatorIndex),
+                  case .binary(let op, _) = operators[operatorIndex],
+                  ["==", "!=", "+"].contains(op)
+            else { continue }
+            expected = knownType(of: operands[neighbor], context: context)
+            if expected != nil { break }
+        }
+        return try translateExpr(
+            operands[index], context: context, expectedType: expected)
+    }
+
     func fold(_ range: Range<Int>, minPrecedence: Int) throws -> String {
-        var lhs = try translateExpr(operands[range.lowerBound], context: context)
+        var lhs = try operandTerm(range.lowerBound)
         var position = range.lowerBound
         while position < range.upperBound - 1 {
             switch operators[position] {
@@ -1485,11 +1828,81 @@ func refinementComponent(
         + "line: \(line))"
 }
 
+
+/// A `@View` record body as a DSL record `View` component:
+/// local `let`s inlined, then a dictionary literal keyed by
+/// the field names, as a `@Refines` mapping is.
+func recordViewComponent(
+    name: String, body: CodeBlockItemListSyntax,
+    context: ExprContext, line: Int
+) throws -> String {
+    var context = context
+    var fields: [String] = []
+    var sawRecord = false
+    for item in body {
+        if case .decl(let decl) = item.item {
+            guard let variable = decl.as(VariableDeclSyntax.self),
+                  variable.bindingSpecifier.text == "let",
+                  variable.bindings.count == 1,
+                  let binding = variable.bindings.first,
+                  let localName = binding.pattern
+                      .as(IdentifierPatternSyntax.self)?.identifier.text,
+                  let value = binding.initializer?.value
+            else {
+                throw unsupported(decl, "this declaration in a view")
+            }
+            context.substitutions[localName] = try translateExpr(
+                value, context: context)
+            continue
+        }
+        let expression: ExprSyntax?
+        switch item.item {
+        case .expr(let expr):
+            expression = expr
+        case .stmt(let stmt):
+            expression = stmt.as(ReturnStmtSyntax.self)?.expression
+        case .decl:
+            expression = nil
+        }
+        guard let expression, !sawRecord,
+              let dictionary = expression.as(DictionaryExprSyntax.self),
+              case .elements(let elements) = dictionary.content
+        else {
+            throw ModelDiagnostic(
+                node: Syntax(item),
+                message: "@View record '\(name)' must return "
+                    + "a dictionary literal keyed by the field "
+                    + "names, e.g. '[\"count\": count]'")
+        }
+        sawRecord = true
+        for element in elements {
+            guard let field = stringLiteral(element.key) else {
+                throw ModelDiagnostic(
+                    node: Syntax(element.key),
+                    message: "@View record '\(name)' keys must "
+                        + "be string literals naming the fields")
+            }
+            let term = try translateExpr(element.value, context: context)
+            fields.append("TLASwift.MappingField(\"\(field)\", \(term))")
+        }
+    }
+    guard sawRecord, !fields.isEmpty else {
+        throw ModelDiagnostic(
+            node: Syntax(body),
+            message: "@View record '\(name)' must return a "
+                + "dictionary literal with one field per "
+                + "projected value")
+    }
+    return "TLASwift.View(\"\(name)\", "
+        + "fields: [\(fields.joined(separator: ", "))], line: \(line))"
+}
+
 /// A predicate/computed body as one term: local `let`s inlined
 /// (exact, since nothing mutates), then a single expression or
 /// `return`.
 func predicateTerm(
-    _ statements: CodeBlockItemListSyntax, context: ExprContext
+    _ statements: CodeBlockItemListSyntax, context: ExprContext,
+    expectedType: String? = nil
 ) throws -> String {
     var context = context
     var result: String?
@@ -1507,19 +1920,23 @@ func predicateTerm(
                 throw unsupported(decl, "this declaration in a predicate")
             }
             context.substitutions[name] = try translateExpr(
-                value, context: context)
+                value, context: context,
+                expectedType: binding.typeAnnotation?.type
+                    .trimmedDescription)
         case .expr(let expr):
             guard result == nil else {
                 throw unsupported(expr, "a second expression in a predicate")
             }
-            result = try translateExpr(expr, context: context)
+            result = try translateExpr(
+                expr, context: context, expectedType: expectedType)
         case .stmt(let stmt):
             guard let returnStmt = stmt.as(ReturnStmtSyntax.self),
                   let expr = returnStmt.expression, result == nil
             else {
                 throw unsupported(stmt, "this statement in a predicate")
             }
-            result = try translateExpr(expr, context: context)
+            result = try translateExpr(
+                expr, context: context, expectedType: expectedType)
         }
     }
     guard let result else {
@@ -1556,11 +1973,18 @@ func translateStatements(
         let mutable = variable.bindingSpecifier.text == "var"
         var inner = context
         inner.locals.insert(name)
+        if let annotation = binding.typeAnnotation?.type
+            .trimmedDescription {
+            inner.localTypes[name] = annotation
+        }
         let body = try translateStatements(rest, context: inner)
         let mutableArg = mutable ? ", mutable: true" : ""
+        let valueTerm = try translateExpr(
+            value, context: context,
+            expectedType: binding.typeAnnotation?.type
+                .trimmedDescription)
         var lines = [
-            "TLASwift.Local(\"\(name)\", "
-                + "\(try translateExpr(value, context: context))"
+            "TLASwift.Local(\"\(name)\", \(valueTerm)"
                 + "\(mutableArg)) { \(name) in"
         ]
         lines += body.map { "    \($0)" }
@@ -1952,12 +2376,15 @@ func translateAssign(
 ) throws -> String {
     // The assigned term; `nil` and `[]` go through the
     // value-typed `Assign` overload instead of a term.
-    func assignedTerm(current: String?) throws -> String {
+    func assignedTerm(
+        current: String?, expectedType: String? = nil
+    ) throws -> String {
         if let compound, let current {
             return "(\(current) \(compound) "
                 + "\(try translateExpr(value, context: context)))"
         }
-        return try translateExpr(value, context: context)
+        return try translateExpr(
+            value, context: context, expectedType: expectedType)
     }
 
     if let reference = target.as(DeclReferenceExprSyntax.self) {
@@ -1971,11 +2398,19 @@ func translateAssign(
                array.elements.isEmpty {
                 return "TLASwift.Assign(\(name), [])"
             }
-            let term = try assignedTerm(current: "\(name).term")
+            if compound == nil,
+               let dictionary = value.as(DictionaryExprSyntax.self),
+               case .colon = dictionary.content {
+                return "TLASwift.Assign(\(name), [:])"
+            }
+            let term = try assignedTerm(
+                current: "\(name).term",
+                expectedType: context.types[name])
             return "TLASwift.Assign(\(name), \(term))"
         }
         if context.locals.contains(name) {
-            let term = try assignedTerm(current: name)
+            let term = try assignedTerm(
+                current: name, expectedType: context.localTypes[name])
             return "TLASwift.AssignLocal(\"\(name)\", \(term))"
         }
         throw ModelDiagnostic(

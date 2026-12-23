@@ -152,9 +152,15 @@ public macro Refines(_ target: String, spec: String? = nil) =
 
 /// Narrows an action parameter to an explicit finite domain, the
 /// bound the source frontend cannot spell:
-/// `@Bounded("amount", 1...2)` on the action.
+/// `@Bounded("amount", 1...2)` on the action, or an explicit
+/// list of values, `@Bounded("amount", [1, 3])`, as the DSL's
+/// `Param(..., in: [1, 3])`.
 @attached(peer)
 public macro Bounded(_ parameter: String, _ domain: ClosedRange<Int>) =
+    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+
+@attached(peer)
+public macro Bounded<T>(_ parameter: String, _ domain: [T]) =
     #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
 
 /// A rule about steps (`@always`, `[][P]_vars`) on a `-> Bool`

@@ -177,6 +177,28 @@ func mergedRefs(_ groups: [[DeclRef]]) -> [DeclRef] {
             }
             continue
         }
+        // The same computed declaration with and without a
+        // predicate tag is one declaration; the tags union,
+        // as the enum case above. `Invariant(derived)` and a
+        // read of `derived.term` must not declare it twice.
+        if case .computed(let decl) = ref,
+           let index = result.firstIndex(where: {
+               if case .computed(let existing) = $0 {
+                   return existing.name == decl.name
+                       && existing.annotation == decl.annotation
+                       && existing.body == decl.body
+               }
+               return false
+           }) {
+            if case .computed(var existing) = result[index] {
+                for tag in decl.tags
+                where !existing.tags.contains(tag) {
+                    existing.tags.append(tag)
+                }
+                result[index] = .computed(existing)
+            }
+            continue
+        }
         result.append(ref)
     }
     return result
@@ -239,6 +261,38 @@ public struct Term<T: ModelValue>: Sendable {
         )
     }
 
+    /// A set literal term from element terms:
+    /// `Term(setElements: [a, b])`, as the source frontend's
+    /// `[a, b]` where a set is expected.
+    public init<E: ModelValue>(setElements elements: [Term<E>])
+    where T == Set<E> {
+        self.init(
+            expr: Expr(.arrayLiteral(elements.map(\.expr)), line: 1),
+            refs: mergedRefs(elements.map(\.refs))
+        )
+    }
+
+    /// A dictionary literal term from key/value terms:
+    /// `Term(dictionaryEntries: [(key, value)])`, as the
+    /// source frontend's `[key: value]`.
+    public init<K: ModelValue, V: ModelValue>(
+        dictionaryEntries entries: [(Term<K>, Term<V>)]
+    ) where T == [K: V] {
+        self.init(
+            expr: Expr(.dictionaryLiteral(entries.map {
+                DictionaryLiteralEntry(key: $0.0.expr, value: $0.1.expr)
+            }), line: 1),
+            refs: mergedRefs(entries.flatMap { [$0.0.refs, $0.1.refs] })
+        )
+    }
+
+    /// An optional term holding a wrapped term, as assigning
+    /// a wrapped value where an optional is expected does in
+    /// the source frontend.
+    public init<W: ModelValue>(some wrapped: Term<W>) where T == W? {
+        self.init(expr: wrapped.expr, refs: wrapped.refs)
+    }
+
     func map<U: ModelValue>(_ kind: Expr.Kind, extraRefs: [DeclRef] = []) -> Term<U> {
         Term<U>(expr: Expr(kind, line: 1), refs: mergedRefs([refs, extraRefs]))
     }
@@ -261,19 +315,32 @@ extension Term: TermConvertible {
 /// model collects it from its components.
 public struct Var<T: ModelValue>: TermConvertible {
     public let name: String
-    let initial: T
+    let initialExpr: Expr
+    let initialRefs: [DeclRef]
     let line: Int
 
     public init(_ name: String, initial: T, line: Int = #line) {
         self.name = name
-        self.initial = initial
+        initialExpr = literalExpr(initial.modelValue)
+        initialRefs = []
+        self.line = line
+    }
+
+    /// A variable whose initial value is a term, as the
+    /// source frontend's `var count = limit`: the term may
+    /// read constants (and helpers), and its declarations
+    /// travel with the variable's.
+    public init(_ name: String, initialTerm: Term<T>, line: Int = #line) {
+        self.name = name
+        initialExpr = initialTerm.expr
+        initialRefs = initialTerm.refs
         self.line = line
     }
 
     var decl: VariableDecl {
         VariableDecl(
             name: name, annotation: T.modelType.annotation,
-            initial: literalExpr(initial.modelValue), line: line
+            initial: initialExpr, line: line
         )
     }
 
@@ -282,6 +349,7 @@ public struct Var<T: ModelValue>: TermConvertible {
             expr: Expr(.identifier(name), line: line),
             refs: mergedRefs([
                 [.variable(decl)],
+                initialRefs,
                 T.modelType.enumDecls.map(DeclRef.enumDecl),
             ])
         )
@@ -292,19 +360,32 @@ public struct Var<T: ModelValue>: TermConvertible {
 /// model family passes different values here.
 public struct Constant<T: ModelValue>: TermConvertible {
     public let name: String
-    let value: T
+    let valueExpr: Expr
+    let valueRefs: [DeclRef]
     let line: Int
 
     public init(_ name: String, _ value: T, line: Int = #line) {
         self.name = name
-        self.value = value
+        valueExpr = literalExpr(value.modelValue)
+        valueRefs = []
+        self.line = line
+    }
+
+    /// A constant defined by a term, as the source
+    /// frontend's `let limit = 1 + 1`: the term may read
+    /// earlier constants, and its declarations travel with
+    /// the constant's.
+    public init(_ name: String, term: Term<T>, line: Int = #line) {
+        self.name = name
+        valueExpr = term.expr
+        valueRefs = term.refs
         self.line = line
     }
 
     var decl: ConstantDecl {
         ConstantDecl(
             name: name, annotation: T.modelType.annotation,
-            value: literalExpr(value.modelValue), line: line
+            value: valueExpr, line: line
         )
     }
 
@@ -313,6 +394,7 @@ public struct Constant<T: ModelValue>: TermConvertible {
             expr: Expr(.identifier(name), line: line),
             refs: mergedRefs([
                 [.constant(decl)],
+                valueRefs,
                 T.modelType.enumDecls.map(DeclRef.enumDecl),
             ])
         )
@@ -853,6 +935,17 @@ public func Assign<T: ModelValue>(
     _ variable: Var<T>, _ value: T, line: Int = #line
 ) -> ActionStatement {
     Assign(variable, Term(value), line: line)
+}
+
+/// `optional = wrapped`, promoting the wrapped term as
+/// the source frontend does.
+public func Assign<T: ModelValue>(
+    _ variable: Var<T?>, _ value: Term<T>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.assign(name: variable.name, value: value.expr), line: line)],
+        refs: mergedRefs([variable.term.refs, value.refs])
+    )
 }
 
 /// `dictionary[key] = value`.
@@ -1594,6 +1687,31 @@ public func View<A: TermConvertible>(
     return ModelComponent(kind: .computed(decl), refs: value.term.refs)
 }
 
+/// A record view (`@view` returning `[String: Any]` in the
+/// source frontend): state identity is the record of the
+/// named fields. Fields are heterogeneous, as a `Refines`
+/// mapping's are.
+public func View(
+    _ name: String, fields: [MappingField], line: Int = #line
+) -> ModelComponent {
+    let literal = Expr(
+        .dictionaryLiteral(fields.map {
+            DictionaryLiteralEntry(
+                key: Expr(.literal(.string($0.name)), line: line),
+                value: $0.expr)
+        }),
+        line: line)
+    var decl = ComputedDecl(
+        name: name,
+        annotation: .dictionary(
+            key: .named("String"), value: .named("Any")),
+        body: [Stmt(.returnValue(literal), line: line)], line: line
+    )
+    decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
+    return ModelComponent(
+        kind: .computed(decl), refs: mergedRefs(fields.map(\.refs)))
+}
+
 /// Marks an enum's cases interchangeable (`@symmetric`): the
 /// checker keeps one representative per permutation orbit.
 public func Symmetric<E: ModelEnum>(
@@ -1742,6 +1860,109 @@ public func ActionConstraint(
         tags: [DeclTag(name: "actionConstraint", argument: nil, line: line)],
         line: line
     )
+}
+
+/// A predicate component over a `Derived<Bool>` handle: the
+/// derived operator itself carries the tag, as a tagged
+/// computed property does in the source and macros
+/// frontends, and other components may still read it by
+/// name. `Invariant(small)`, `Eventually(done)`,
+/// `Constraint(nonnegative)`.
+private func derivedPredicateComponent(
+    _ derived: Derived<Bool>, tags: [DeclTag], line: Int,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = []
+) -> ModelComponent {
+    var decl = derived.decl
+    decl.tags += tags
+    if let variant {
+        decl.tags.append(DeclTag(
+            name: "variant", argument: nil, line: line,
+            expression: variant.expr))
+    }
+    for intermediate in via {
+        decl.tags.append(DeclTag(
+            name: "via", argument: nil, line: line,
+            expression: intermediate.expr))
+    }
+    return ModelComponent(
+        kind: .declare,
+        refs: mergedRefs(
+            [[.computed(decl)], derived.value.refs,
+             variant?.refs ?? []] + via.map(\.refs)))
+}
+
+public func Invariant(
+    _ derived: Derived<Bool>, line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(name: "invariant", argument: nil, line: line)],
+        line: line)
+}
+
+public func Constraint(
+    _ derived: Derived<Bool>, line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(name: "constraint", argument: nil, line: line)],
+        line: line)
+}
+
+public func Eventually(
+    _ derived: Derived<Bool>,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(name: "eventually", argument: nil, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func AlwaysEventually(
+    _ derived: Derived<Bool>,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(
+            name: "alwaysEventually", argument: nil, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func EventuallyAlways(
+    _ derived: Derived<Bool>,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(
+            name: "eventuallyAlways", argument: nil, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func LeadsTo(
+    _ derived: Derived<Bool>, to target: String,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(name: "leadsTo", argument: target, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func ActionConstraint(
+    _ derived: Derived<Bool>, line: Int = #line
+) -> ModelComponent {
+    derivedPredicateComponent(
+        derived,
+        tags: [DeclTag(
+            name: "actionConstraint", argument: nil, line: line)],
+        line: line)
 }
 
 /// A pure helper function with a handle, so actions and
@@ -2228,5 +2449,19 @@ public func proveTemporal(
                     name: renderVariantExpression($0.expr),
                     expression: $0.expr)
             })
+    }
+}
+
+/// Statically lints a DSL model, with the same rules and
+/// result shape as the source frontend's `lint`.
+public func lint(
+    _ model: TLAModel,
+    moduleName: String,
+    files: [String: String] = [:]
+) throws(TLAError) -> [LintDiagnostic] {
+    try runWithLargeStack { () throws(TLAError) -> [LintDiagnostic] in
+        lintModel(
+            try model.analyzed(moduleName: moduleName, files: files),
+            frontend: .swift)
     }
 }
