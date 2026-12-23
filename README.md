@@ -719,9 +719,12 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   desugars to the same IR as the top-level spelling -- stored
   properties are state, `mutating` methods are actions, computed
   properties and `-> Bool` methods are as above, and `self.` is
-  accepted. Several structs, nested structs, and mixing a struct with
-  top-level state/actions are clear errors. See
-  `Examples/struct-counter.swift`.
+  accepted. An enum may be nested in the struct and spelled plainly
+  (`Phase`, `Phase.running`) or qualified (`Job.Phase`,
+  `Job.Phase.running`); the IR names enums flatly, so a nested enum
+  and a top-level enum of the same name collide. Several structs,
+  nested structs, and mixing a struct with top-level state/actions
+  are clear errors. See `Examples/struct-counter.swift`.
 - Expressions: identifiers, `Int` / `Bool` / `String` literals,
   `+ - * / %` (`+` also concatenates strings; `/` and `%` truncate
   toward zero as in Swift, with a correction in the generated TLA+,
@@ -810,7 +813,11 @@ replacing the source frontend's comment tags; helper methods,
 `switch`, and bounded `for` loops in actions are part of the
 subset, as are collection literals, record views, predicate
 tags on computed `Bool` properties, and constant/initial
-expressions (`let limit = 1 + 1` is the model's). A tag in a
+expressions (`let limit = 1 + 1` is the model's). An enum may be
+nested in the struct with `@ModelEnum` on it (and `@Symmetric`
+beside it for interchangeable cases, since `@Model(symmetric:)`
+cannot name a type nested in the struct it annotates); the DSL
+takes the nested type directly (`Var<Job.Phase>`). A tag in a
 place it cannot mean anything is a macro diagnostic, not
 silently ignored:
 

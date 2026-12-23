@@ -122,7 +122,10 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    `@Always` / `@ActionConstraint` step predicates taking
    `before: BeforeState`, `@Variant` / `@Via` beside a temporal
    tag, `@Refines`, and `@Model(symmetric: User.self)` for
-   interchangeable enum cases. Predicate tags also go on a
+   interchangeable enum cases (a nested enum takes `@Symmetric`
+   beside its `@ModelEnum` instead, since the attribute argument
+   cannot name a type nested in the struct it annotates).
+   Predicate tags also go on a
    computed `Bool` property (`@Invariant`, `@Eventually`,
    `@Constraint`, ...), where the derived operator carries the
    tag, as the source frontend's doc-comment tag on the same
@@ -189,7 +192,6 @@ spelled). What still differs, and why:
 | Explicit parameter domains (`Param(in:)`, `@Bounded`) have no source spelling | The source frontend's bounds table is the tla-ts contract; narrowing there would fork it. |
 | A macro stored property's initial value cannot read another member (`var count = limit`) | Real Swift forbids it; source and DSL spell it. |
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
-| Nested enums are unsupported in source structs and macro structs; the DSL uses an external enum | The IR names enums flatly. |
 | A record view has no readable handle in the DSL/macros | Its fields are heterogeneous; the source frontend reads it as a computed operator. |
 | Multiple `guard` conditions: source/macros spell them, the DSL writes several `Guard`s; multiple `if` conditions are unsupported everywhere | Statement-builder shape, not semantics. |
 | `if` / `switch` / `for` statements inside a predicate or helper body are unsupported everywhere | A predicate body is local bindings plus one expression in all three. |
@@ -537,7 +539,13 @@ follows it without growing the IR:
   produce — stored properties are state (initial values are `Init`),
   `mutating` methods are actions, computed properties and `-> Bool`
   methods are as above, `self.` is accepted, and access control is
-  accepted and ignored. A method that assigns to a stored property
+  accepted and ignored. An enum may be nested in the struct
+  (`enum Phase { ... }` inside `struct Job`), spelled plainly
+  (`Phase`, `Phase.running`) or qualified (`Job.Phase`,
+  `Job.Phase.running`, `Job.Phase.allCases`) wherever a top-level
+  enum is; the IR names enums flatly, so a nested enum and a
+  top-level enum of the same name are one name declared twice,
+  and the generated module is the top-level spelling's. A method that assigns to a stored property
   without `mutating` is an error, as the Swift compiler would insist.
   Several structs, a nested struct, and mixing a struct with top-level
   state or functions are clear errors: several model objects are a
@@ -3995,3 +4003,74 @@ suite 888 tests pass (885 + 3); corpus 900 batch 895/900
 site generation succeeds (9 pages + llms.txt). macOS
 verification stays pending (Mac permission not obtained),
 with slices 45-78.
+
+
+## Eightieth slice: nested enums
+
+The slice-78 parity audit left one structural row: an enum
+nested in the model struct was a diagnostic in the source and
+macro frontends, while the DSL took the nested type directly.
+It is now a finite domain in every frontend. The design
+decision is that the IR keeps naming enums flatly -- a nested
+`Job.Phase` is the domain `Phase`, its cases print as the same
+strings, and the generated module is byte-identical to the
+top-level spelling's. The parent name rides on the declaration
+only so the qualified spellings (`Job.Phase`, `Self.Phase`)
+resolve; a nested enum colliding with a top-level or second
+nested enum of the same name is a duplicate-declaration error,
+and a wrong qualifier is a semantic error, never a silent read
+of the nested enum.
+
+Source: struct member enums (with `@symmetric`), qualified
+annotations in every recursive position (`[Job.Phase: Int]`,
+`Set<Job.Phase>`, `Self.Item?`), qualified cases and
+`allCases` in expressions, switch patterns, and for-in, and
+temporal hints resolving the qualified spelling. One ambiguity
+is settled by the existing reading: a case named like a
+collection member (`count`, `values`, ...) stays unwritable
+qualified, as it already was plainly, because
+`before.queue.count` is a field's count and the parser has no
+types to tell the two apart.
+
+Macros: `@ModelEnum` on the nested enum, missing it a
+diagnostic naming the fix; qualified cases translate as the
+concrete Swift value, as top-level cases do. Symmetry needed a
+new spelling: `@Model(symmetric: Phase.self)` cannot name a
+type nested in the struct it annotates (unqualified is out of
+scope there, and the qualified `S.Phase.self` is a circular
+macro reference -- both measured), so a peer tag `@Symmetric`
+beside `@ModelEnum` declares interchangeable cases for a
+nested enum, while external enums keep
+`@Model(symmetric: User.self)`. `@ModelEnum` also validates
+the plain-enum subset itself now -- raw type or values,
+associated values, no cases, duplicate cases, generic -- with
+the source frontend's messages, at top level too; previously
+those reached the compiler as a broken conformance. The DSL
+needed no change: `Var<Job.Phase>` already named the nested
+type, and its flat name is what the IR records.
+
+One printed-module defect surfaced on the way:
+`Item.allCases.count` generated the array itself instead of
+`Len(<<...>>)`, in every frontend, because codegen could not
+infer the resolved literal's element type (each enum literal
+carried only its own case) and fell back to printing the base.
+The checker evaluated the count correctly throughout, so only
+the module was wrong -- and the slice-78 equivalence test
+compared two equally wrong modules. Enum literals in a
+collection literal now infer one element type with cases
+unioned, and a literal base's shape decides its member
+printing regardless.
+
+Slice80Tests (11 tests) pins source nested against top-level,
+DSL nested, macro nested, switch/allCases/collections,
+symmetric in both spellings, the semantic errors, the macro
+diagnostics, and `Examples/nested-enum.swift` exhausting
+3 states. Existing assertions unchanged. VM full suite
+899 tests pass (888 + 11); corpus 900 batch 895/900 (99.4%)
+unchanged, failures still the 5 verdict-differences; site
+generation succeeds (9 pages + llms.txt). macOS verification
+stays pending (Mac permission not obtained), with slices
+45-79, as does real TLC/SANY re-verification including the
+new example (no Java in the VM; its generated TLA+ is
+byte-identical to the top-level spelling's, which slice 77
+verified).

@@ -636,6 +636,64 @@ domain-inference scope and caps).
       obtained; bundle-sync and run the full suite there
       when permitted, with slices 45-78)
 
+## Eightieth slice: nested enums
+
+- [x] An enum nested in the model struct is a finite domain
+      in every frontend, closing the slice-78 parity table's
+      nested-enum row. The IR names enums flatly, so the
+      nested spelling (`Phase`, `Job.Phase`, `Self.Phase`)
+      and the top-level spelling are one domain and generate
+      byte-identical TLA+; a nested enum and a top-level (or
+      second nested) enum of the same name collide as a
+      duplicate declaration, and a wrong qualifier
+      (`Other.Phase`) is a semantic error, never a silent
+      read of the nested enum
+- [x] Source: struct member enums (with `@symmetric`),
+      qualified type annotations in every recursive position
+      (`[Job.Phase: Int]`, `Set<Job.Phase>`, `Self.Item?`),
+      qualified cases and `allCases` in expressions, switch
+      patterns, and for-in; temporal hints (`@via`) resolve
+      the qualified spelling too. A case named like a
+      collection member (`count`, `values`, ...) stays
+      unwritable qualified, as it already was plainly --
+      `before.queue.count` is the reading that wins
+- [x] Macros: `@ModelEnum` on the nested enum (missing it is
+      a diagnostic naming the fix), qualified cases
+      translated, and a new peer tag `@Symmetric` beside
+      `@ModelEnum` for interchangeable cases, since
+      `@Model(symmetric:)` cannot name a type nested in the
+      struct it annotates (measured: unqualified is out of
+      scope, qualified is a circular macro reference).
+      `@ModelEnum` now also validates the plain-enum subset
+      itself (raw type/values, associated values, no cases,
+      duplicate cases, generic), with the source frontend's
+      messages, at top level too. The DSL needed no change:
+      `Var<Job.Phase>` already names the nested type
+- [x] `allCases.count` generates `Len(<<...>>)` in every
+      frontend; it previously generated the array itself
+      (the checker evaluated the count correctly, so only
+      the printed module was wrong, and the slice-78
+      equivalence test compared two equally wrong modules).
+      Enum literals in a collection literal now infer one
+      element type with cases unioned
+- [x] Equivalence pinned (`Slice80Tests`, 11 tests):
+      source nested vs top-level, DSL nested, macro nested,
+      switch/allCases/collections, symmetric in source and
+      macro spellings, semantic errors, macro diagnostics,
+      and `Examples/nested-enum.swift` exhausting 3 states
+- [x] VM full suite 899 tests pass (888 + 11); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md, and
+      website frontends page updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 45-79)
+- [ ] Real TLC/SANY re-verification including
+      `Examples/nested-enum.swift` (no Java in the VM;
+      generated TLA+ is byte-identical to the top-level
+      spelling's, which slice 77 verified)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct
@@ -666,9 +724,10 @@ generates the `ModelEnum` conformance.
 - [x] Macro gaps closed in the thirty-fourth slice (below):
       helper methods, loops and switch in actions, `@always` /
       `@actionConstraint`, actions with up to eight parameters.
-      Still diagnostics: nested types, `while`, value-binding
-      switch patterns, recursive helpers; dictionary reads need
-      the `default:` spelling real Swift requires
+      Still diagnostics: nested structs (nested enums landed
+      in the eightieth slice), `while`, value-binding switch
+      patterns, recursive helpers; dictionary reads need the
+      `default:` spelling real Swift requires
 - [ ] Constraints that remain by design: macros see syntax only,
       no type information beyond annotation spellings; they need
       a SwiftSyntax dependency (604.0.0, the toolchain's major

@@ -13,12 +13,14 @@ methods are the actions. This is what the `tla` CLI reads, and what
 the [Quickstart](quickstart.html) shows. It needs no imports and no
 annotations beyond the doc-comment [tags](tags.html).
 
-The supported subset covers enums as finite domains, dictionaries as
-total functions over their key domain, arrays as TLA+ sequences,
-sets, optionals (`nil` is the TLC model value `Null`), guards and
-early returns as enabling conditions, `switch`, local bindings, pure
-helper functions, computed properties, and bounded `for`-in. Anything
-outside the subset is an explicit error with a line number.
+The supported subset covers enums as finite domains (including an
+enum nested in the struct, spelled plainly or qualified as
+`Job.Phase`), dictionaries as total functions over their key
+domain, arrays as TLA+ sequences, sets, optionals (`nil` is the TLC
+model value `Null`), guards and early returns as enabling
+conditions, `switch`, local bindings, pure helper functions,
+computed properties, and bounded `for`-in. Anything outside the
+subset is an explicit error with a line number.
 
 ## Result-builder DSL
 
@@ -54,7 +56,10 @@ attributes (`@Fair`, `@Eventually`, `@LeadsTo`, `@Bounded` in range
 or list form, `@Refines`, ...) replace the doc-comment tags, and
 predicate tags go on computed `Bool` properties too. Collection
 literals, record views, and constant/initial expressions are part
-of the subset; a misplaced tag is a macro diagnostic. One spelling
+of the subset; a misplaced tag is a macro diagnostic. An enum may
+be nested in the struct with `@ModelEnum` on it (`@Symmetric`
+beside it for interchangeable cases); the DSL takes the nested
+type directly. One spelling
 differs:
 annotated code is real Swift, so dictionary reads need the
 `default:` form, which the macro drops because model dictionaries are
