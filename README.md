@@ -446,8 +446,7 @@ and a proved theorem or a definition of the same name
 in the module wins over the library. A citation is not
 trusted: the lemma's statement is discharged from no
 context before it may be assumed, so the registry only
-holds lemmas the fragment can actually prove (sequence
-membership closure is absent for exactly that reason).
+holds lemmas the fragment can actually prove.
 A subset leaf splits on the right side's finiteness --
 finite, the subset is finite and no larger; infinite,
 `Cardinality` is unspecified, so the subset lemmas keep
@@ -463,6 +462,14 @@ parenthesised: TLA+ `%` binds no tighter than `+`) -- so
 the identity and the remainder bounds are lemmas too,
 and the same facts prove outright or as Swift-model
 invariants with a variable divisor held nonzero.
+Element readings propagate the element type the same
+way: `Head(s)` reads as the first element and `s[i]`
+as a canonical element variable, and a holding
+`s \in Seq(Nat)` bounds either split on the index
+being in range, so the bound is only usable under a
+range premise the proof carries (`Len(s) >= 1`,
+`i \in 1..Len(s)`) -- without one the out-of-range
+reading is unspecified and nothing is claimed.
 A cited universal lemma is instantiated at the terms
 the context gives memberships for (an unbounded binder
 at the names the goal and facts read), as any universal
@@ -473,7 +480,7 @@ fact in context now is. The registry
 |---|---|
 | Naturals | `NatSubsetInt` (`\A n \in Nat : n \in Int`), `NatNonnegative` (`n >= 0`), `NatAddClosed` (`a + b \in Nat`), `NatDivClosed` (`a \div b \in Nat` for `b > 0`), `NatModClosed`, `NatModLt` (`a % b < b` for `b > 0`), `NatMulClosed` (`a * b \in Nat`) |
 | Integers | `IntAddClosed`, `IntSubClosed`, `IntNatOrNeg` (`n \in Nat \/ -n \in Nat`), `IntSquareNonnegative` (`n * n >= 0`), `IntLeTransitive`, `DivModIdentity` (`a = b * (a \div b) + (a % b)` for `b # 0`), `ModBounds` (`0 <= a % b < b` for `b > 0`), `ModBoundsNegative`, `DivInInt`, `ModInInt`, `DivNonnegative`, `DivLeDividend`, `IntMulClosed`, `MulNonnegative`, `MulNonpositive` |
-| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen`, `EmptySeq` (`<<>> \in Seq(Int)`), `AppendSeq`, `TailSeq`, `ConcatSeq`, `SubSeqSeq` (membership closure: the element type is preserved), `SeqNatSubsetInt` (`Seq(Nat)` into `Seq(Int)`) |
+| Sequences | `LenInNat` (`Len(s) \in Nat` for `s \in Seq(Int)`), `AppendLen`, `ConcatLen`, `TailLen` (under `Len(s) >= 1`), `EmptySeqLen`, `EmptySeq` (`<<>> \in Seq(Int)`), `AppendSeq`, `TailSeq`, `ConcatSeq`, `SubSeqSeq` (membership closure: the element type is preserved), `SeqNatSubsetInt` (`Seq(Nat)` into `Seq(Int)`), `HeadNat` (`Head(s) \in Nat` under `Len(s) >= 1`), `TailHeadNat` (under `Len(s) >= 2`), `SeqElementNat` (`s[i] \in Nat` under `i \in 1..Len(s)`) |
 | FiniteSets | `CardinalityInNat` (under `IsFiniteSet(S)`), `EmptySetFinite`, `EmptyCardinality`, `SingletonCardinality`, `SingletonFinite`, `UnionFinite`, `UnionCardinalityLe`, `IntersectCardinalityLe`, `DifferenceCardinalityLe`, `SubsetFinite`, `SubsetCardinalityLe` (both under `IsFiniteSet(T)` for `S \subseteq T`) |
 
 `Examples/prove-theorem.tla`, `Examples/prove-smt.tla`,
@@ -485,8 +492,9 @@ fact in context now is. The registry
 `Examples/prove-nested-assume.tla`, and
 `Examples/prove-library-lemmas.tla`,
 `Examples/prove-div-mod.tla`,
-`Examples/prove-subset-product.tla`, and
-`Examples/prove-seq-closure.tla` are the shapes. The
+`Examples/prove-subset-product.tla`,
+`Examples/prove-seq-closure.tla`, and
+`Examples/prove-seq-elements.tla` are the shapes. The
 library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation

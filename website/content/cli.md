@@ -110,7 +110,8 @@ modules carry library lemmas (`LenInNat`, `AppendLen`,
 `AppendSeq`, `TailSeq`, `CardinalityInNat`,
 `UnionFinite`, `NatSubsetInt`,
 `DivModIdentity`, `ModBounds`, `NatMulClosed`,
-`SubsetCardinalityLe`, and kin; the full
+`SubsetCardinalityLe`, `HeadNat`, `SeqElementNat`,
+and kin; the full
 registry is in the README), citable as
 BY/USE/HIDE facts when the owning module is
 `EXTENDS`-ed: the statement is discharged from no

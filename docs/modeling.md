@@ -3671,3 +3671,71 @@ TLC/SANY re-verification including the new example
 stated plainly: no Isabelle/Zenon/PTL backends,
 definitions usable by default (unlike TLAPM), and no
 liveness proof script language.
+
+## Seventy-fourth slice: element-reading type propagation
+
+A holding `s \in Seq(Nat)` was an abstract proposition
+with no connection to the elements read out of `s`,
+and `Head(s)` was not a linear reading at all, so
+neither `Head(s) \in Nat` under `Len(s) >= 1` nor
+`s[i] \in Nat` under `i \in 1..Len(s)` could
+discharge -- the consume step of a Nat queue could
+not bound the head it adds to a total. Now `Head(s)`
+reads as the first element, the same variable `s[1]`
+produces, decomposed through the shapes that
+determine it: a tail's element is the base's next, a
+conditional's splits over its sides, an append's
+literal-index element is the base's element, the
+appended value at the one length where it lands
+there, or an unspecified canonical variable past
+that. A variable-index read `s[i]` is a canonical
+abstract element variable keyed by the sequence and
+index expressions, so the same reading in an
+assumption and in the negated goal shares one key.
+A branch post-processing pass then bounds an element
+reading from a holding `Seq(S)` membership of its
+sequence -- a conjunct outright, transferred across
+an equality, widened along the element sets the
+fragment orders, or derived through a closure shape
+(tail, append with its element in `S`, concat,
+SubSeq, conditional, tuple literal) -- as a split:
+the index is below the sequence, past its end, or
+the element is in `S`. The bound is therefore only
+usable under a range premise the branch actually
+carries; without one the out-of-range alternatives
+stay feasible and nothing is claimed, which is the
+honest reading of TLA+'s unspecified out-of-range
+element. The range premise itself now extracts with
+linear bounds (`i \in 1..Len(s)`), not just constant
+ones, and a conditional sequence's length reads
+through its sides. A sequence whose length the
+fragment cannot read (a SubSeq) gets no bound: the
+split could not state its out-of-range side.
+
+The registry gains three Sequences lemmas (47
+total): `HeadNat`, `TailHeadNat`, and
+`SeqElementNat`, each keeping its range premise in
+the statement and discharged outright and by
+citation under the usual contract.
+
+`Examples/prove-seq-elements.tla` is the shape (the
+`TypeOK /\ Nonnegative` invariant of a Nat queue
+preserved through enqueue/dequeue, head and indexed
+readings under their premises, a bounded element
+type, an append's head with no length premise, the
+lemmas cited), and Slice74Tests (7 tests) pins the
+contract: head and indexed readings proving, the
+missing-premise and wrong-element-type forms staying
+unproven, derived sequences, the invariant
+preservation, citation, and the example. Existing
+assertions unchanged. VM full suite 862 tests pass
+(855 + 7); corpus 900 batch 895/900 (99.4%)
+unchanged, failures still the 5 verdict-differences;
+site generation succeeds (9 pages + llms.txt). macOS
+verification stays pending (Mac permission not
+obtained), as does real TLC/SANY re-verification
+including the new example (no Java in the VM). The
+TLAPM gap that remains, stated plainly: no
+Isabelle/Zenon/PTL backends, definitions usable by
+default (unlike TLAPM), and no liveness proof script
+language.

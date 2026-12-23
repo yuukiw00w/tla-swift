@@ -2915,3 +2915,49 @@ then implement smallest-first:
 - [ ] Real TLC/SANY re-verification including the new
       `prove-seq-closure.tla` example (no Java in
       the VM; the slice-62 count of 42/42 predates it)
+
+## Seventy-fourth slice: element-reading type propagation
+
+- [x] `Head(s)` reads as the first element (the
+      variable `s[1]` produces), decomposed through
+      tail (next element), conditional (split over
+      sides), and append at a literal index (the
+      base's element, the appended value at the one
+      length where it lands there, an unspecified
+      canonical variable past that). A variable-index
+      read `s[i]` is a canonical abstract element
+      variable keyed by the sequence and index
+      expressions
+- [x] Branch post-processing bounds an element
+      reading from a holding `Seq(S)` membership of
+      its sequence (a conjunct, equality-transferred,
+      widened along the ordered element sets, or
+      derived through tail/append/concat/SubSeq/
+      conditional/tuple-literal closure) as a split:
+      index below the sequence, past its end, or the
+      element in `S`. The bound is only usable under
+      a range premise the branch carries; without
+      one nothing is claimed. A sequence whose
+      length the fragment cannot read (a SubSeq)
+      gets no bound
+- [x] Range membership extracts with linear bounds
+      (`i \in 1..Len(s)`), not just constants; a
+      conditional sequence's length reads through
+      its sides
+- [x] Library lemmas gain three Sequences entries
+      (47 total): `HeadNat`, `TailHeadNat`,
+      `SeqElementNat`, each keeping its range
+      premise in the statement
+- [x] Example `Examples/prove-seq-elements.tla`;
+      Slice74Tests (7 tests). README (registry table),
+      website CLI page, and docs/modeling.md updated
+- [x] VM full suite 862 tests pass (855 + 7); corpus
+      900 batch 895/900 (99.4%) unchanged, failures
+      still the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted)
+- [ ] Real TLC/SANY re-verification including the new
+      `prove-seq-elements.tla` example (no Java in
+      the VM; the slice-62 count of 42/42 predates it)
