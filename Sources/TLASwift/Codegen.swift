@@ -447,6 +447,9 @@ private func print(
         case ("first", .array):
             let text = "IF Len(\(baseText)) = 0 THEN Null ELSE Head(\(baseText))"
             return parentPrecedence > 0 ? "(\(text))" : text
+        case (_, .record):
+            // A record view's field: `view.count`.
+            return "\(baseText).\(name)"
         default:
             return baseText
         }
@@ -570,6 +573,12 @@ private func print(
         return parentPrecedence > 5 ? "(\(text))" : text
     case .index(let base, let key):
         let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+        if case .record = inferredType(of: base, types: types),
+           case .literal(.string(let field)) = key.kind {
+            // `view["count"]` is the same field read as
+            // `view.count`, and prints as one.
+            return "\(baseText).\(field)"
+        }
         if case .array = inferredType(of: base, types: types) {
             return "\(baseText)[\(tlaArrayIndex(key, types: types, symmetric: symmetric))]"
         }
@@ -963,6 +972,8 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
         case .optional: return true
         case .dictionary(_, let value, _): return typeUsesNull(value)
         case .array(let element), .set(let element): return typeUsesNull(element)
+        case .record(let fields):
+            return fields.contains { $0.type.map(typeUsesNull) ?? false }
         case .int, .bool, .string, .enumeration: return false
         }
     }

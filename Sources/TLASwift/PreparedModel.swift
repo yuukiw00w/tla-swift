@@ -724,7 +724,7 @@ private final class ModelRewriter {
         switch type {
         case .int, .bool, .string, .enumeration:
             return true
-        case .dictionary, .optional, .array, .set:
+        case .dictionary, .optional, .array, .set, .record:
             return false
         }
     }

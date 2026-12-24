@@ -464,6 +464,76 @@ public struct Derived<T: ModelValue>: TermConvertible {
     }
 }
 
+/// A record view with a handle, so other components can read
+/// its fields: `let view = RecordView("view", fields:
+/// [MappingField("count", count)])`, then `view.count` (or
+/// `view.field("count", as: Int.self)` where the type cannot
+/// be inferred). Fields are heterogeneous, so the handle is
+/// not a `Term` of one type; each field read is a term of
+/// the field's type, as `view.count` is in the source
+/// frontend. The declaration travels with the field reads,
+/// as a `Derived`'s does; `Declare` pins it (and its place)
+/// explicitly, and is how a view nothing reads enters the
+/// model. The `View(name, fields:)` component remains for a
+/// record view nothing references. An unknown field, or a
+/// field read at the wrong type, is a semantic error naming
+/// the fields.
+@dynamicMemberLookup
+public struct RecordView: Sendable {
+    public let name: String
+    let fields: [MappingField]
+    let line: Int
+
+    public init(
+        _ name: String, fields: [MappingField], line: Int = #line
+    ) {
+        self.name = name
+        self.fields = fields
+        self.line = line
+    }
+
+    var decl: ComputedDecl {
+        let literal = Expr(
+            .dictionaryLiteral(fields.map {
+                DictionaryLiteralEntry(
+                    key: Expr(.literal(.string($0.name)), line: line),
+                    value: $0.expr)
+            }),
+            line: line)
+        var decl = ComputedDecl(
+            name: name,
+            annotation: .dictionary(
+                key: .named("String"), value: .named("Any")),
+            body: [Stmt(.returnValue(literal), line: line)], line: line
+        )
+        decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
+        return decl
+    }
+
+    var refs: [DeclRef] {
+        mergedRefs([[.computed(decl)]] + fields.map(\.refs))
+    }
+
+    /// One field's value, as a term of the field's type.
+    public func field<U: ModelValue>(
+        _ field: String, as type: U.Type = U.self
+    ) -> Term<U> {
+        Term(
+            expr: Expr(
+                .member(
+                    base: Expr(.identifier(name), line: line),
+                    name: field),
+                line: line),
+            refs: refs)
+    }
+
+    public subscript<U: ModelValue>(
+        dynamicMember member: String
+    ) -> Term<U> {
+        field(member)
+    }
+}
+
 /// An action parameter. Its domain is its type's domain (the
 /// tla-ts bounds: `Int` is -3...3, an enum is its cases), unless
 /// `in:` narrows it to an explicit finite domain -- the source
@@ -1889,7 +1959,9 @@ public func View<T: ModelValue>(
 /// A record view (`@view` returning `[String: Any]` in the
 /// source frontend): state identity is the record of the
 /// named fields. Fields are heterogeneous, as a `Refines`
-/// mapping's are.
+/// mapping's are. A `RecordView` handle is the same view
+/// with field reads; this component remains for a view
+/// nothing references.
 public func View(
     _ name: String, fields: [MappingField], line: Int = #line
 ) -> ModelComponent {
@@ -2424,6 +2496,10 @@ public func Declare<each A: ModelValue, R: ModelValue>(
     _ helper: Helper<repeat each A, R>
 ) -> ModelComponent {
     ModelComponent(kind: .declare, refs: helper.helperRefs)
+}
+
+public func Declare(_ view: RecordView) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: view.refs)
 }
 
 // MARK: - The model value and its entry points

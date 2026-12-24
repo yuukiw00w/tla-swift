@@ -264,6 +264,77 @@ struct Handle {
     let isDerived: Bool
 }
 
+/// A `@View` record's name and field names, when the member
+/// is one: a computed property or parameterless method
+/// returning `[String: Any]` whose body returns a dictionary
+/// literal. Nil for anything else.
+func recordViewFields(
+    _ decl: DeclSyntax
+) -> (name: String, fields: [String])? {
+    func hasViewTag(_ attributes: AttributeListSyntax) -> Bool {
+        attributes.contains { element in
+            guard case .attribute(let attribute) = element else {
+                return false
+            }
+            return attribute.attributeName
+                .as(IdentifierTypeSyntax.self)?.name.text == "View"
+        }
+    }
+    func fieldNames(
+        _ body: CodeBlockItemListSyntax
+    ) -> [String]? {
+        for item in body {
+            let expression: ExprSyntax?
+            switch item.item {
+            case .expr(let expr): expression = expr
+            case .stmt(let stmt):
+                expression = stmt.as(ReturnStmtSyntax.self)?.expression
+            case .decl: expression = nil
+            }
+            guard let expression,
+                  let dictionary = expression
+                      .as(DictionaryExprSyntax.self),
+                  case .elements(let elements) = dictionary.content
+            else { continue }
+            return elements.compactMap { stringLiteral($0.key) }
+        }
+        return nil
+    }
+    if let variable = decl.as(VariableDeclSyntax.self),
+       hasViewTag(variable.attributes) {
+        for binding in variable.bindings {
+            guard let name = binding.pattern
+                    .as(IdentifierPatternSyntax.self)?.identifier.text,
+                  let annotation = binding.typeAnnotation?.type,
+                  compactType(annotation.trimmedDescription)
+                      == "[String:Any]",
+                  let accessorBlock = binding.accessorBlock
+            else { continue }
+            let body: CodeBlockItemListSyntax?
+            switch accessorBlock.accessors {
+            case .getter(let items): body = items
+            case .accessors(let accessors):
+                body = accessors.first {
+                    $0.accessorSpecifier.text == "get"
+                }?.body?.statements
+            }
+            if let body, let fields = fieldNames(body) {
+                return (name, fields)
+            }
+        }
+    }
+    if let function = decl.as(FunctionDeclSyntax.self),
+       hasViewTag(function.attributes),
+       function.signature.parameterClause.parameters.isEmpty,
+       let returnType = function.signature.returnClause?.type,
+       compactType(returnType.trimmedDescription) == "[String:Any]",
+       let body = function.body,
+       let fields = fieldNames(body.statements) {
+        return (function.name.text, fields)
+    }
+    return nil
+}
+
 /// The classified members of a `@Model` struct.
 struct ModelMembers {
     /// Declaration order, passed as the DSL components' `line:`
@@ -278,6 +349,10 @@ struct ModelMembers {
     var constants: Set<String> = []
     var derived: Set<String> = []
     var helpers: Set<String> = []
+    /// Record views by name, with their field names, so a
+    /// field read can be recognised (and an unknown field
+    /// diagnosed) wherever it is written.
+    var recordViews: [String: [String]] = [:]
     /// Annotation spellings by member name, where written: the
     /// switch translation needs a subject's type to spell an
     /// implicit enum-case pattern as a term.
@@ -289,7 +364,7 @@ struct ModelMembers {
     var context: ExprContext {
         ExprContext(
             variables: variables, constants: constants, derived: derived,
-            helpers: helpers, types: types,
+            helpers: helpers, recordViews: recordViews, types: types,
             helperParameterTypes: helperParameterTypes,
             parameters: [], parameterTypes: [:], locals: [],
             substitutions: [:], beforeParameter: nil,
@@ -304,6 +379,13 @@ struct ModelMembers {
     /// `collect` re-checks each member and diagnoses properly.
     mutating func prescan(_ members: MemberBlockItemListSyntax) {
         for member in members {
+            // A record view's fields, registered before any
+            // body is translated so a field read is recognised
+            // wherever it stands. Best-effort, as the rest of
+            // the prescan: `collect` diagnoses the shape.
+            if let fields = recordViewFields(member.decl) {
+                recordViews[fields.name] = fields.fields
+            }
             if let variable = member.decl.as(VariableDeclSyntax.self) {
                 let isVar = variable.bindingSpecifier.text == "var"
                 for binding in variable.bindings {
@@ -453,9 +535,13 @@ struct ModelMembers {
                     .trimmedDescription
                 if tags.view,
                    annotation.map(compactType) == "[String:Any]" {
-                    components.append([try recordViewComponent(
-                        name: name, body: body,
-                        context: context, line: line)])
+                    handles.append(Handle(
+                        name: name,
+                        declaration: try recordViewComponent(
+                            name: name, body: body,
+                            context: context, line: line),
+                        isDerived: true))
+                    derived.insert(name)
                     continue
                 }
                 let view = tags.view ? ", view: true" : ""
@@ -754,6 +840,63 @@ struct ModelMembers {
             components.append([try refinementComponent(
                 name: name, refines: refines, body: body.statements,
                 context: context, line: line)])
+            return
+        }
+
+        // A `@View` method: the projected state as a derived
+        // operator, or a record view's fields as a
+        // `RecordView` handle, as the computed-property form
+        // is. The source frontend's `@view` function.
+        if tags.view {
+            guard parameters.isEmpty, !isMutating,
+                  let returnType, returnType != "Void",
+                  returnType != "()"
+            else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "@View on '\(name)' annotates a "
+                        + "parameterless method returning the "
+                        + "projected state, or a computed property")
+            }
+            guard tags.names == ["View"] else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl),
+                    message: "@View on '\(name)' cannot combine "
+                        + "with another tag")
+            }
+            if compactType(returnType) == "[String:Any]" {
+                handles.append(Handle(
+                    name: name,
+                    declaration: try recordViewComponent(
+                        name: name, body: body.statements,
+                        context: context, line: line),
+                    isDerived: true))
+            } else {
+                let declaration: String
+                switch try predicateBody(
+                    body.statements, context: context,
+                    expectedType: returnType) {
+                case .term(let term):
+                    declaration = "let \(name): "
+                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived"
+                        + "(\"\(name)\", \(term), view: true, "
+                        + "line: \(line))"
+                case .statements(let lines):
+                    declaration = "let \(name): "
+                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived(\"\(name)\", "
+                        + "view: true, line: \(line)) {\n"
+                        + lines.map { "            \($0)" }
+                            .joined(separator: "\n")
+                        + "\n        }"
+                }
+                handles.append(Handle(
+                    name: name, declaration: declaration,
+                    isDerived: true))
+            }
+            derived.insert(name)
+            types[name] = returnType
             return
         }
 
@@ -1158,6 +1301,7 @@ struct ModelMembers {
             derivedNames.filter {
                 $0 != handle.name
                     && (handle.declaration.contains("\($0).term")
+                        || handle.declaration.contains("\($0).field(")
                         || handle.declaration.contains("\($0)("))
             }
         }
@@ -1375,6 +1519,8 @@ struct ExprContext {
     var constants: Set<String>
     var derived: Set<String>
     var helpers: Set<String>
+    /// Record views by name, with their field names.
+    var recordViews: [String: [String]] = [:]
     /// Annotation spellings by member name, where written.
     var types: [String: String]
     var helperParameterTypes: [String: [String]] = [:]
@@ -1551,6 +1697,14 @@ func translateExpr(
         if let substitution = context.substitutions[name] {
             return "(\(substitution))"
         }
+        if let fields = context.recordViews[name] {
+            throw ModelDiagnostic(
+                node: Syntax(expr),
+                message: "record view '\(name)' is read field "
+                    + "by field, as '\(name)[\"\(fields.first ?? "field")\"] "
+                    + "as? Int ?? 0'; its fields are "
+                    + fields.joined(separator: ", "))
+        }
         if context.isHandle(name) {
             return "\(name).term"
         }
@@ -1584,7 +1738,11 @@ func translateExpr(
         return try translateCall(call, context: context)
     }
     if let sequence = expr.as(SequenceExprSyntax.self) {
-        return try translateSequence(Array(sequence.elements), context: context)
+        let elements = Array(sequence.elements)
+        if let field = try recordFieldRead(elements, context: context) {
+            return field
+        }
+        return try translateSequence(elements, context: context)
     }
     if let prefix = expr.as(PrefixOperatorExprSyntax.self) {
         let op = prefix.operator.text
@@ -1664,6 +1822,16 @@ func translateMember(
                 context: context
             )
         }
+        if let fields = context.recordViews[baseName] {
+            throw ModelDiagnostic(
+                node: Syntax(member),
+                message: "record view '\(baseName)' is read "
+                    + "field by field, as "
+                    + "'\(baseName)[\"\(name)\"] as? Int ?? 0' "
+                    + "(the cast real Swift requires for a "
+                    + "[String: Any] read); its fields are "
+                    + fields.joined(separator: ", "))
+        }
         if !context.isHandle(baseName)
             && !context.parameters.contains(baseName)
             && !context.locals.contains(baseName)
@@ -1716,6 +1884,14 @@ func translateCall(
                 message: "recursion is not supported in helpers; "
                     + "'\(name)' calls itself"
             )
+        }
+        if let fields = context.recordViews[name] {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "record view '\(name)' is read field "
+                    + "by field, as '\(name)()[\"\(fields.first ?? "field")\"] "
+                    + "as? Int ?? 0'; its fields are "
+                    + fields.joined(separator: ", "))
         }
         guard context.helpers.contains(name) else {
             throw ModelDiagnostic(
@@ -1874,6 +2050,68 @@ func translateAllSatisfyClosure(
     inner.substitutions[parameter] = element
     let translated = try translateExpr(body, context: inner)
     return "\(element) in \(translated)"
+}
+
+/// A record view's field read, in the spelling real Swift
+/// requires for a `[String: Any]` subscript:
+/// `view["count"] as? Int ?? 0` (or `view()["count"] ...`
+/// for the method form). The field is always present at its
+/// declared type, so the cast and the default are dropped
+/// and the read is the handle's field term; a field read at
+/// the wrong type is the analyser's semantic error, as in
+/// the source frontend. Nil when the sequence is not this
+/// shape. Parenthesise the read when combining it, as
+/// `(view["count"] as? Int ?? 0) <= 2`.
+func recordFieldRead(
+    _ elements: [ExprSyntax], context: ExprContext
+) throws -> String? {
+    guard elements.count == 5,
+          let subscriptCall = elements[0].as(SubscriptCallExprSyntax.self),
+          let cast = elements[1].as(UnresolvedAsExprSyntax.self),
+          cast.questionOrExclamationMark?.text == "?",
+          let type = elements[2].as(TypeExprSyntax.self),
+          let coalesce = elements[3].as(BinaryOperatorExprSyntax.self),
+          coalesce.operator.text == "??"
+    else { return nil }
+    let viewName: String
+    if let reference = subscriptCall.calledExpression
+        .as(DeclReferenceExprSyntax.self) {
+        viewName = reference.baseName.text
+    } else if let call = subscriptCall.calledExpression
+        .as(FunctionCallExprSyntax.self),
+        let reference = call.calledExpression
+            .as(DeclReferenceExprSyntax.self),
+        call.arguments.isEmpty, call.trailingClosure == nil {
+        viewName = reference.baseName.text
+    } else {
+        return nil
+    }
+    guard let fields = context.recordViews[viewName] else {
+        return nil
+    }
+    guard let key = subscriptKey(subscriptCall),
+          let field = stringLiteral(key)
+    else {
+        throw ModelDiagnostic(
+            node: Syntax(subscriptCall),
+            message: "record view '\(viewName)' is read by "
+                + "field name, as '\(viewName)[\"\(fields.first ?? "field")\"] "
+                + "as? Int ?? 0'; its fields are "
+                + fields.joined(separator: ", "))
+    }
+    guard fields.contains(field) else {
+        throw ModelDiagnostic(
+            node: Syntax(subscriptCall),
+            message: "record view '\(viewName)' has no field "
+                + "'\(field)'; its fields are "
+                + fields.joined(separator: ", "))
+    }
+    // The default is never taken, but its names are still
+    // the model's: translate it so an unknown name is
+    // diagnosed rather than silently dropped.
+    _ = try translateExpr(elements[4], context: context)
+    return "\(viewName).field(\"\(field)\", "
+        + "as: \(type.type.trimmedDescription).self)"
 }
 
 /// Folds an unfolded operator sequence by precedence, parenthesising
@@ -2066,9 +2304,10 @@ func refinementComponent(
 }
 
 
-/// A `@View` record body as a DSL record `View` component:
-/// local `let`s inlined, then a dictionary literal keyed by
-/// the field names, as a `@Refines` mapping is.
+/// A `@View` record body as a DSL `RecordView` handle
+/// declaration, so other members can read its fields: local
+/// `let`s inlined, then a dictionary literal keyed by the
+/// field names, as a `@Refines` mapping is.
 func recordViewComponent(
     name: String, body: CodeBlockItemListSyntax,
     context: ExprContext, line: Int
@@ -2130,7 +2369,7 @@ func recordViewComponent(
                 + "dictionary literal with one field per "
                 + "projected value")
     }
-    return "TLASwift.View(\"\(name)\", "
+    return "let \(name) = TLASwift.RecordView(\"\(name)\", "
         + "fields: [\(fields.joined(separator: ", "))], line: \(line))"
 }
 

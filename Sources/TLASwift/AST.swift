@@ -1,3 +1,13 @@
+/// One field of a record view's type, in declaration order.
+struct RecordFieldType: Equatable, Sendable {
+    let name: String
+    /// Nil when the field expression's type does not infer
+    /// (a bare `nil`, an empty collection literal): the field
+    /// still projects, and reading it stays untyped rather
+    /// than acquiring a guessed type.
+    let type: ValueType?
+}
+
 indirect enum ValueType: Equatable, Sendable {
     case int
     case bool
@@ -18,6 +28,11 @@ indirect enum ValueType: Equatable, Sendable {
     /// `Set<Account>`: a TLA+ set. A parameter ranges over every subset
     /// when the element domain is small enough.
     case set(element: ValueType)
+    /// A record view's projected state (`@view` returning
+    /// `[String: Any]`): named fields, each keeping its own
+    /// type, read as `view.count`. Only a view operator has
+    /// this type; it is never a variable's or a parameter's.
+    case record(fields: [RecordFieldType])
 
     var swiftName: String {
         switch self {
@@ -30,6 +45,7 @@ indirect enum ValueType: Equatable, Sendable {
         case .optional(let wrapped): return "\(wrapped.swiftName)?"
         case .array(let element): return "[\(element.swiftName)]"
         case .set(let element): return "Set<\(element.swiftName)>"
+        case .record: return "[String: Any]"
         }
     }
 
@@ -43,9 +59,10 @@ indirect enum ValueType: Equatable, Sendable {
         case .string: return [.string(""), .string("a"), .string("b")]
         case .enumeration(let name, let cases):
             return cases.map { .enumeration(typeName: name, caseName: $0) }
-        case .dictionary:
+        case .dictionary, .record:
             // Dictionary parameters are rejected during analysis; a
             // dictionary domain would be the product of its values.
+            // A record view is an operator, never a parameter.
             return []
         case .optional(let wrapped):
             // As in tla-ts, a union with null adds null (first).
@@ -81,7 +98,7 @@ indirect enum ValueType: Equatable, Sendable {
         case .bool: return 2
         case .string: return 3
         case .enumeration(_, let cases): return cases.count
-        case .dictionary: return 0
+        case .dictionary, .record: return 0
         case .optional(let wrapped): return wrapped.domainCount + 1
         case .array(let element):
             let count = element.domainCount
@@ -108,7 +125,7 @@ indirect enum ValueType: Equatable, Sendable {
             }
             let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
             return "{" + quoted + "}"
-        case .dictionary:
+        case .dictionary, .record:
             return "{}"
         case .optional(let wrapped):
             switch wrapped {
@@ -121,7 +138,7 @@ indirect enum ValueType: Equatable, Sendable {
                 }
                 let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
                 return "{Null, " + quoted + "}"
-            case .dictionary, .optional, .array, .set:
+            case .dictionary, .optional, .array, .set, .record:
                 return "{Null}"
             }
         case .array(let element):
@@ -134,7 +151,8 @@ indirect enum ValueType: Equatable, Sendable {
             switch element {
             case .int, .optional:
                 needsParentheses = true
-            case .bool, .string, .enumeration, .dictionary, .array, .set:
+            case .bool, .string, .enumeration, .dictionary, .array, .set,
+                 .record:
                 needsParentheses = false
             }
             return needsParentheses ? "SUBSET (\(domain))" : "SUBSET \(domain)"

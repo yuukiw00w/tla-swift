@@ -852,8 +852,7 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             // mapping. The signature is a placeholder so other
             // declarations can name it.
             signatures[function.name] = OperatorSignature(
-                parameters: [],
-                returnType: .dictionary(key: .string, value: .int, keys: []))
+                parameters: [], returnType: .record(fields: []))
             continue
         }
         let returnType = try resolveAnnotation(
@@ -926,10 +925,9 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         }
         if computed.tags.count == 1, computed.tags[0].name == "view",
            isMappingAnnotation(computed.annotation) {
-            computedTypes[computed.name] = .dictionary(key: .string, value: .int, keys: [])
+            computedTypes[computed.name] = .record(fields: [])
             signatures[computed.name] = OperatorSignature(
-                parameters: [],
-                returnType: .dictionary(key: .string, value: .int, keys: []))
+                parameters: [], returnType: .record(fields: []))
             continue
         }
         let type = try resolveAnnotation(computed.annotation, line: computed.line, enums: enums)
@@ -987,22 +985,20 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             .filter { $0.kind == .view }
             .map { ($0.name, $0.returnType) }
     )
-    let stateTypes = allTypes
+    var stateTypes = allTypes
         .merging(computedTypes) { _, computed in computed }
         .merging(invariantTypes) { _, invariant in invariant }
         .merging(viewTypes) { _, view in view }
 
-    var allOperators = try analyzeOperators(
-        definitions: definitions, signatures: signatures,
-        stateTypes: stateTypes, constantTypes: constantTypes,
-        variableNames: variableNames, constantNames: constantNames,
-        computedNames: computedNames, functionNames: functionNames, enums: enums,
-        constantValues: constantValues
-    )
     // Record views (`@view` returning [String: Any]): the
     // dictionary literal is the projected state, field by field,
     // as tla-ts's view returns an object. This is also the shape
-    // an abstract `.swift` refinement target's view takes.
+    // an abstract `.swift` refinement target's view takes. The
+    // fields are extracted and typed before the other operators
+    // are analysed, so a body may read a field (`view.count`,
+    // `view["count"]`) at the field's own type; views are
+    // typed in declaration order, so a view may read an
+    // earlier view's fields.
     let recordViewDecls: [(name: String, body: [Stmt], line: Int)] =
         model.functions.filter {
             isViewFunction($0) && isMappingAnnotation($0.returnAnnotation)
@@ -1011,6 +1007,7 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
             $0.tags.count == 1 && $0.tags[0].name == "view"
                 && isMappingAnnotation($0.annotation)
         }.map { ($0.name, $0.body, $0.line) }
+    var recordViewOperators: [AnalyzedOperator] = []
     for decl in recordViewDecls {
         var bindings: [(name: String, value: Expr)] = []
         var literal: [DictionaryLiteralEntry]?
@@ -1048,26 +1045,51 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
                     + "must return a non-empty dictionary literal")
         }
         var entries: [DictionaryLiteralEntry] = []
+        var fields: [RecordFieldType] = []
         for entry in literal {
-            guard case .literal(.string) = entry.key.kind else {
+            guard case .literal(.string(let field)) = entry.key.kind else {
                 throw TLAError.semantic(
                     line: entry.key.line,
                     message: "@view '\(decl.name)' keys must be "
                         + "string literals naming the projected fields")
             }
+            guard !fields.contains(where: { $0.name == field }) else {
+                throw TLAError.semantic(
+                    line: entry.key.line,
+                    message: "@view '\(decl.name)' projects field "
+                        + "'\(field)' twice")
+            }
+            let value = try resolveEnumLiterals(
+                substituting(entry.value, assignments: bindings),
+                expected: nil, types: stateTypes, enums: enums,
+                operators: signatures)
             entries.append(DictionaryLiteralEntry(
-                key: entry.key,
-                value: try resolveEnumLiterals(
-                    substituting(entry.value, assignments: bindings),
-                    expected: nil, types: stateTypes, enums: enums,
+                key: entry.key, value: value))
+            fields.append(RecordFieldType(
+                name: field,
+                type: try inferType(
+                    of: value, types: stateTypes, enums: enums,
                     operators: signatures)))
         }
-        allOperators.append(AnalyzedOperator(
+        let recordType = ValueType.record(fields: fields)
+        stateTypes[decl.name] = recordType
+        signatures[decl.name] = OperatorSignature(
+            parameters: [], returnType: recordType)
+        recordViewOperators.append(AnalyzedOperator(
             name: decl.name, kind: .view, parameters: [],
-            returnType: .dictionary(key: .string, value: .int, keys: []),
+            returnType: recordType,
             expression: Expr(.dictionaryLiteral(entries), line: decl.line),
             line: decl.line))
     }
+
+    var allOperators = try analyzeOperators(
+        definitions: definitions, signatures: signatures,
+        stateTypes: stateTypes, constantTypes: constantTypes,
+        variableNames: variableNames, constantNames: constantNames,
+        computedNames: computedNames, functionNames: functionNames, enums: enums,
+        constantValues: constantValues
+    )
+    allOperators.append(contentsOf: recordViewOperators)
 
     let invariants = allOperators
         .filter { $0.kind == .invariant }
@@ -4159,7 +4181,7 @@ private func switchCaseGuards(
                 message: "switch over \(subjectType.swiftName) is not exhaustive; "
                     + "add a 'default' case"
             )
-        case .dictionary, .optional, .array, .set:
+        case .dictionary, .optional, .array, .set, .record:
             throw TLAError.semantic(
                 line: line,
                 message: "switch over \(subjectType.swiftName) is not supported yet; "
@@ -4807,7 +4829,7 @@ func resolveAnnotation(
             throw TLAError.semantic(
                 line: line, message: "nested optionals are not supported yet"
             )
-        case .dictionary:
+        case .dictionary, .record:
             throw TLAError.semantic(
                 line: line, message: "optional dictionaries are not supported yet"
             )
@@ -4821,7 +4843,7 @@ func resolveAnnotation(
     case .array(let element), .set(let element):
         let elementType = try resolveAnnotation(element, line: line, enums: enums)
         switch elementType {
-        case .dictionary, .array, .set:
+        case .dictionary, .array, .set, .record:
             throw TLAError.semantic(
                 line: line,
                 message: "nested collections are not supported yet; "
@@ -4838,7 +4860,7 @@ func resolveAnnotation(
         let keyType = try resolveAnnotation(key, line: line, enums: enums)
         let valueType = try resolveAnnotation(value, line: line, enums: enums)
         switch valueType {
-        case .dictionary, .array, .set:
+        case .dictionary, .array, .set, .record:
             throw TLAError.semantic(
                 line: line, message: "nested collections are not supported yet"
             )
@@ -5078,6 +5100,18 @@ func resolveEnumLiterals(
             line: expression.line
         )
     case .memberAccess(let typeName, let caseName):
+        // `view.open`: the parser cannot tell a record view's
+        // field from a qualified enum case, so a base naming
+        // a record-typed value resolves to the field read it
+        // is. An unknown field is left for inference, which
+        // names the fields.
+        if let typeName, case .record = types[typeName] {
+            return Expr(
+                .member(
+                    base: Expr(.identifier(typeName), line: expression.line),
+                    name: caseName),
+                line: expression.line)
+        }
         // `Account.allCases` as a value: the array of cases
         // in declaration order, as Swift's CaseIterable
         // spells it. A set expectation makes it a set.
@@ -5329,6 +5363,19 @@ func inferType(
         // Normally resolved to a literal before inference; a qualified
         // case still has a known type, an unqualified one does not yet.
         guard let typeName else { return nil }
+        // `view.open` before resolution: a record view's
+        // field, at the field's own type.
+        if case .record(let fields) = types[typeName] {
+            guard let found = fields.first(where: { $0.name == caseName })
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "record view has no field '\(caseName)'; "
+                        + "the fields are "
+                        + fields.map(\.name).joined(separator: ", "))
+            }
+            return found.type
+        }
         guard let enumDecl = enums[typeName] else {
             throw TLAError.semantic(
                 line: expression.line,
@@ -5419,6 +5466,28 @@ func inferType(
         )
     case .index(let base, let key):
         let baseType = try inferType(of: base, types: types, enums: enums, operators: operators)
+        if case .record(let fields) = baseType {
+            // `view["count"]`: a record view's field, at the
+            // field's own type. The key is the field name, so
+            // it must be a string literal naming a field.
+            guard case .literal(.string(let field)) = key.kind else {
+                throw TLAError.semantic(
+                    line: key.line,
+                    message: "a record view's field is read by name, "
+                        + "as 'view.count' or 'view[\"count\"]'; "
+                        + "the fields are "
+                        + fields.map(\.name).joined(separator: ", "))
+            }
+            guard let found = fields.first(where: { $0.name == field })
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "record view has no field '\(field)'; "
+                        + "the fields are "
+                        + fields.map(\.name).joined(separator: ", "))
+            }
+            return found.type
+        }
         if case .array(let element) = baseType {
             let indexType = try inferType(of: key, types: types, enums: enums, operators: operators)
             if let indexType, indexType != .int {
@@ -5513,7 +5582,7 @@ func inferType(
         }
         guard let accumulated else { return nil }
         switch accumulated {
-        case .dictionary, .array, .set:
+        case .dictionary, .array, .set, .record:
             throw TLAError.semantic(
                 line: expression.line, message: "nested collections are not supported yet"
             )
@@ -5546,6 +5615,20 @@ func inferType(
             }
         }
         let baseType = try inferType(of: base, types: types, enums: enums, operators: operators)
+        if case .record(let fields) = baseType {
+            // `view.count`: a record view's field, at the
+            // field's own type -- a field named `count` is
+            // the field, not a collection's count.
+            guard let found = fields.first(where: { $0.name == name })
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "record view has no field '\(name)'; "
+                        + "the fields are "
+                        + fields.map(\.name).joined(separator: ", "))
+            }
+            return found.type
+        }
         switch (name, baseType) {
         case ("count", .array), ("count", .set):
             return .int
@@ -5570,7 +5653,8 @@ func inferType(
             throw TLAError.semantic(
                 line: expression.line,
                 message: "member '.\(name)' is not supported; collections support "
-                    + ".count, .isEmpty, and .first (arrays)"
+                    + ".count, .isEmpty, and .first (arrays), and a "
+                    + "record view's fields are read by name"
             )
         }
     case .allSatisfy(let base, let predicate):
@@ -11110,6 +11194,19 @@ func normalized(_ value: Value, as type: ValueType) -> Value {
         default:
             return value
         }
+    case .record(let fields):
+        if case .dictionary(let entries) = value {
+            return .dictionary(entries.map { entry in
+                guard case .string(let name) = entry.key,
+                      let field = fields.first(where: { $0.name == name }),
+                      let fieldType = field.type
+                else { return entry }
+                return DictionaryEntry(
+                    key: entry.key,
+                    value: normalized(entry.value, as: fieldType))
+            })
+        }
+        return value
     case .int, .bool, .string, .enumeration:
         return value
     }

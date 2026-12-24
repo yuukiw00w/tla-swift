@@ -4196,8 +4196,22 @@ private func expandChildren(
                 else: expand(elseExpr)),
             line: expression.line)
     case .index(let base, let key):
+        let expandedBase = expand(base)
+        // A field read of a record literal -- a record
+        // view's operator expanded, then `view["open"]` --
+        // is the field's expression itself. Projecting it
+        // here keeps the Bool fields inside the fragment
+        // too, not only the linear ones the entry form
+        // projects.
+        if case .dictionaryLiteral(let entries) = expandedBase.kind,
+           case .literal(let keyValue) = key.kind {
+            for entry in entries
+            where entry.key.kind == .literal(keyValue) {
+                return expand(entry.value)
+            }
+        }
         return Expr(
-            .index(base: expand(base), key: expand(key)),
+            .index(base: expandedBase, key: expand(key)),
             line: expression.line)
     case .tlaIndex(let base, let key):
         return Expr(
@@ -4210,8 +4224,19 @@ private func expandChildren(
                 value: expand(value)),
             line: expression.line)
     case .member(let base, let name):
+        let expandedBase = expand(base)
+        // `view.count` / `view.open` after the view
+        // operator expands: the field's expression. A
+        // member the literal has no field for (a
+        // collection's `count`) keeps its shape.
+        if case .dictionaryLiteral(let entries) = expandedBase.kind {
+            for entry in entries
+            where entry.key.kind == .literal(.string(name)) {
+                return expand(entry.value)
+            }
+        }
         return Expr(
-            .member(base: expand(base), name: name),
+            .member(base: expandedBase, name: name),
             line: expression.line)
     case .call(let base, let method, let arguments):
         return Expr(
@@ -5215,8 +5240,32 @@ extension Prover {
                     .literal(.int(1)), line: expression.line),
                 after: after)
         case .member(let base, "count"):
+            // A record field named `count` (a record view's,
+            // after the view operator expands to its record
+            // literal) is the field, not a length: project
+            // it like any other field read. A dictionary
+            // literal without the field keeps the length
+            // reading.
+            if case .dictionaryLiteral = base.kind,
+               let projected = dictionaryEntryForm(
+                   base: base,
+                   key: Expr(
+                       .literal(.string("count")),
+                       line: expression.line),
+                   after: after) {
+                return projected
+            }
             return lengthForm(base, after: after)
         case .member(let base, "first"):
+            if case .dictionaryLiteral = base.kind,
+               let projected = dictionaryEntryForm(
+                   base: base,
+                   key: Expr(
+                       .literal(.string("first")),
+                       line: expression.line),
+                   after: after) {
+                return projected
+            }
             // The head element: the same variable a tail's
             // element sum subtracts, so a consume step's
             // `received += head` cancels it. Read where the
@@ -11550,6 +11599,12 @@ private func defaultElement(of type: ValueType?) -> Value {
     case .dictionary(_, _, let keys):
         return .dictionary(keys.map {
             DictionaryEntry(key: $0, value: .int(0))
+        })
+    case .record(let fields):
+        return .dictionary(fields.map {
+            DictionaryEntry(
+                key: .string($0.name),
+                value: defaultElement(of: $0.type))
         })
     case .int, nil:
         return .int(0)
