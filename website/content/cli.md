@@ -1,10 +1,10 @@
 # CLI
 
 ```shell
-swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
-swift run tla lint [-config FILE] <file.swift|file.tla>
+swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.tla>
+swift run tla lint [-config FILE] <file.swift...|file.tla>
 swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
-                    <file.swift|file.tla>
+                    <file.swift...|file.tla>
 swift run tla --help
 ```
 
@@ -18,7 +18,16 @@ swift run tla --help
 ## Check and compile
 
 `tla <file.swift>` transpiles the model to TLA+, prints the module,
-and model checks it. The generated module round-trips: parsing it
+and model checks it. Several `.swift` files merge into one model,
+as swiftc merges them: types, helpers, and constants resolve
+across files in any order, and the module name comes from the
+first file (`tla Examples/multi-file/Model.swift
+Examples/multi-file/Types.swift`); `lint` and `prove` take the
+same list. An import of a known system module (Foundation,
+SwiftUI, ...) is accepted and ignored; any other import is an
+error, since tla-swift does not load modules. Access control and
+inert attributes (`@available`, `@MainActor`, ...) are accepted
+and ignored; what would change meaning is diagnosed. The generated module round-trips: parsing it
 back and checking it gives the same verdict and explored-state count
 as checking the Swift directly, for every shipped example — that is a
 test.

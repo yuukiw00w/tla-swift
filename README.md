@@ -101,10 +101,10 @@ way (`counter.swift` and `counter.tla.swift` both become `Counter`).
 ## CLI
 
 ```shell
-swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
-swift run tla lint [-config FILE] <file.swift|file.tla>
+swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.tla>
+swift run tla lint [-config FILE] <file.swift...|file.tla>
 swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
-                    [--variant EXPR] [--via EXPR] <file.swift|file.tla>
+                    [--variant EXPR] [--via EXPR] <file.swift...|file.tla>
 swift run tla --help
 ```
 
@@ -624,6 +624,45 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 `Examples/signal.swift` repeats but never settles,
 `Examples/never-decreases.swift` breaks its step rule at `reset`, and
 `Examples/small-step.swift` prunes large jumps.
+
+## Several files, imports, access control, attributes
+
+A model may be split over several Swift files; pass them all and
+they merge into one module the way swiftc merges them -- types,
+helpers, and constants resolve across files in any order, the
+module name comes from the first file, a duplicate declaration
+names both files, a circular constant definition names the
+cycle, and any other error names the file and line it came from:
+
+```shell
+$ swift run tla Examples/multi-file/Model.swift Examples/multi-file/Types.swift
+...
+Check: no violation; state space exhausted (explored 5 states)
+```
+
+`lint` and `prove` take the same file list. The library spells
+it `compile(sources: [SourceFile], moduleName:)`, and likewise
+`check` / `lint` / `prove` / `proveTemporal`.
+
+An `import` of a known system module (`Foundation`, `SwiftUI`,
+`Dispatch`, ...; also `@_exported import`, `@preconcurrency
+import`, `import struct Foundation.Date`) is accepted and
+ignored: the model subset needs nothing from it, and a name the
+model uses from such a module still fails as an unknown name.
+Any other import is an error naming the module -- tla-swift
+does not load modules, so pass the model's own files together
+instead of importing them.
+
+Access control (`public`, `private(set)`, `fileprivate`, ...)
+and attributes that do not change the model (`@available`,
+`@MainActor`, `@discardableResult`, `@frozen`, ...) are accepted
+and ignored, so a model file can carry the annotations real app
+code carries; a model is one module, so `private` does not hide
+a declaration from another file of the same model. What would
+change meaning is diagnosed, never silently dropped: a property
+wrapper or macro attribute (`@State`, `@Model`),
+`@available(..., unavailable)`, and the `lazy` / `weak` /
+`unowned` / `indirect` modifiers.
 
 ## Supported Swift subset
 

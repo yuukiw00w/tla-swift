@@ -4846,3 +4846,66 @@ is pending the next build-Mac permission (the
 was docs only; slices 92-96 are pending); the new
 example has not been through the real TLC/SANY
 re-verification yet.
+
+## Ninety-seventh slice: several files, imports, access control, attributes
+
+A model may be split over several Swift files. The CLI takes
+several `.swift` files (`tla Model.swift Types.swift`, likewise
+`lint` and `prove`; a `.tla` file still stands alone and mixing
+is an error), and the library takes `[SourceFile]` in
+`compile` / `check` / `lint` / `prove` / `proveTemporal`. The
+files merge into one module the way swiftc merges them: types,
+helpers, and constants resolve across files in any order
+(constants are ordered by dependency, so a file may use a
+constant defined in a file listed after it; a cycle is an
+error naming it), declaration order follows the file order,
+and the module name comes from the first file. Implementation:
+the sources are concatenated with line offsets recorded, so a
+doc tag at the end of one file cannot annotate a declaration
+in the next, and every error maps back to its file and line
+(`TLAError.inFile`); duplicate declarations are rejected
+before analysis naming both files, and lint diagnostics carry
+their file. One struct model may be accompanied by enums in
+other files; top-level state beside a struct, and a second
+struct, keep their single-file errors.
+
+An `import` of a known system module (Foundation, SwiftUI,
+Dispatch, and the rest of the parser's list; also
+`@_exported import`, `@preconcurrency import`,
+`@_implementationOnly import`, `@testable import`, and
+declaration-kind imports such as `import struct
+Foundation.Date`) is accepted and ignored: the subset needs
+nothing from it, and a name used from such a module still
+fails as an unknown name. Any other module is an error naming
+it and telling the user to pass the model's files together:
+tla-swift does not load modules, and silently dropping the
+import would turn every name from it into a misleading
+unknown-name error.
+
+Access control (`public`, `private(set)`, `package`,
+`fileprivate`, ...) and inert attributes (`@available`,
+`@MainActor`, `@discardableResult`, `@frozen`, `@objc`,
+`@inlinable`, `@usableFromInline`, `@Sendable`,
+`@preconcurrency`) are accepted and ignored on top-level
+declarations, struct and nested-struct members, and enum
+cases. A model is one module, so `private` does not hide a
+declaration from another file of the same model -- a stated
+deviation from Swift file scope. What would change meaning
+is diagnosed: property-wrapper and macro attributes (`@State`,
+`@Model`), `@available(..., unavailable)`, import-only
+attributes off an import, and the `lazy` / `weak` / `unowned`
+/ `indirect` / `override` / `required` / `convenience`
+modifiers.
+
+Pinned by Slice97Tests (10 tests: cross-file resolution in
+both orders with lint and prove, the on-disk
+`Examples/multi-file/` example at 5 states, duplicate and
+error file attribution, constant cycle, known/unknown
+imports, access control and inert attributes, meaning-changing
+attributes, empty file list). The multi-file example lives in
+a subdirectory, so the real-TLC harness (which globs
+`Examples/*.swift`) does not pick its halves up alone; it has
+not been through real TLC/SANY re-verification. macOS
+verification of this slice is pending the next build-Mac
+permission (2026-12-24 covered slices 41-90; slice 91 was
+docs only; slices 92-97 are pending).

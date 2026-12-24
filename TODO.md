@@ -1110,10 +1110,16 @@ then implement smallest-first:
       clearly for now, mapping to Reals is a later decision
 - [x] Helper functions (pure, emitted as TLA+ operators) and computed
       properties (sixth slice); closures remain
-- [ ] Multiple files, imports, and a story for real app code vs. separate
-      `[name].tla.swift` model files
-- [ ] Access control, attributes, and other Swift surface syntax: accept and
-      ignore where harmless, error clearly elsewhere
+- [x] Multiple files and imports (ninety-seventh slice, below):
+      several `.swift` files merge into one model in any order;
+      known-module imports accepted and ignored, unknown modules
+      diagnosed. The real-app-code story remains: a model still
+      lives in its own files (`[name].tla.swift` or a model
+      directory), it does not yet read app code in place
+- [x] Access control and attributes (ninety-seventh slice,
+      below): accepted and ignored where harmless
+      (`private(set)`, `@available`, `@MainActor`, ...), diagnosed
+      where they would change meaning (`@State`, `lazy`, ...)
 - [ ] Source locations and diagnostics quality (column numbers, snippets,
       "did you mean" suggestions)
 
@@ -4032,3 +4038,47 @@ then implement smallest-first:
       91 docs only, slices 92-96 pending) and real
       TLC/SANY re-verification including
       `Examples/raw-enum-tuple.swift`
+
+## Ninety-seventh slice (several files, imports, access control, attributes)
+
+- [x] Several `.swift` files as one model: CLI check/lint/prove
+      take a file list (a `.tla` file still stands alone, mixing
+      is an error), library `compile` / `check` / `lint` /
+      `prove` / `proveTemporal` take `[SourceFile]`. Files merge
+      as swiftc merges them: types, helpers, and constants
+      resolve across files in any order (constants ordered by
+      dependency; a cycle names itself), module name from the
+      first file, duplicate declarations name both files, errors
+      and lint diagnostics name their file and line
+      (`TLAError.inFile`, `LintDiagnostic.file`)
+- [x] Imports: known system modules (Foundation, SwiftUI,
+      Dispatch, ...; `@_exported` / `@preconcurrency` /
+      `@_implementationOnly` / `@testable` / declaration-kind
+      spellings) accepted and ignored; any other module is an
+      error naming it and telling the user to pass the model's
+      files together -- tla-swift does not load modules, and a
+      silently dropped import would mislead
+- [x] Access control (`public`, `private(set)`, `package`, ...)
+      and inert attributes (`@available`, `@MainActor`,
+      `@discardableResult`, `@frozen`, ...) accepted and ignored
+      at top level, in struct/nested-struct members, and on enum
+      cases. A model is one module, so `private` does not hide a
+      declaration from another file (stated deviation).
+      Meaning-changing spellings diagnosed: `@State` / `@Model`
+      and other wrappers or macro attributes,
+      `@available(..., unavailable)`, `lazy` / `weak` /
+      `unowned` / `indirect` / `override` / `required` /
+      `convenience`
+- [x] Slice97Tests, 10 tests; `Examples/multi-file/Model.swift`
+      + `Types.swift` (5 states exhausted, lint clean, prove
+      exit 0, either file order; in a subdirectory so the
+      real-TLC harness does not take its halves alone)
+- [x] VM full suite 987 tests pass (977 + 10); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-97 pending) and real
+      TLC/SANY re-verification including the multi-file
+      example
