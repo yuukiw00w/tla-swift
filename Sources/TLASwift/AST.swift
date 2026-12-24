@@ -6,6 +6,15 @@ struct RecordFieldType: Equatable, Sendable {
     /// still projects, and reading it stays untyped rather
     /// than acquiring a guessed type.
     let type: ValueType?
+    /// A tuple field's written label (`count` in
+    /// `(count: Int, ready: Bool)`), when it has one. The
+    /// field itself is held under `name` (`arg1`, `arg2`,
+    /// ... for a tuple, the field name for a record view),
+    /// so labels are access spelling, not value identity:
+    /// a labelled and an unlabelled tuple of the same field
+    /// types are the same record value and generate the
+    /// same TLA+ in every frontend.
+    var label: String? = nil
 }
 
 /// One associated value of an enum case, resolved: its label
@@ -29,6 +38,10 @@ struct EnumPayloadType: Equatable, Sendable {
 struct EnumCaseType: Equatable, Sendable {
     let name: String
     var payloads: [EnumPayloadType] = []
+    /// The case's raw value (`Int` or `String`) for a raw
+    /// enum, implicit values already filled in as Swift
+    /// fills them; nil for a plain or payload case.
+    var rawValue: Value? = nil
 }
 
 indirect enum ValueType: Equatable, Sendable {
@@ -55,8 +68,12 @@ indirect enum ValueType: Equatable, Sendable {
     case set(element: ValueType)
     /// A record view's projected state (`@view` returning
     /// `[String: Any]`): named fields, each keeping its own
-    /// type, read as `view.count`. Only a view operator has
-    /// this type; it is never a variable's or a parameter's.
+    /// type, read as `view.count`; and a tuple type
+    /// (`(count: Int, ready: Bool)`), whose fields are held
+    /// as `arg1`, `arg2`, ... with their labels kept for
+    /// access. A tuple is a finite record value, so it can
+    /// be state, a local, a parameter, and a result; a view
+    /// is only an operator.
     case record(fields: [RecordFieldType])
 
     var swiftName: String {
@@ -70,7 +87,26 @@ indirect enum ValueType: Equatable, Sendable {
         case .optional(let wrapped): return "\(wrapped.swiftName)?"
         case .array(let element): return "[\(element.swiftName)]"
         case .set(let element): return "Set<\(element.swiftName)>"
-        case .record: return "[String: Any]"
+        case .record(let fields):
+            if isTuple {
+                return "(" + fields.map { field in
+                    (field.label.map { "\($0): " } ?? "")
+                        + (field.type?.swiftName ?? "Any")
+                }.joined(separator: ", ") + ")"
+            }
+            return "[String: Any]"
+        }
+    }
+
+    /// Whether this record type is a tuple type: fields
+    /// held as `arg1`, `arg2`, ... in order, each typed.
+    /// A record view's fields are named by the projection
+    /// instead (and may be untyped).
+    var isTuple: Bool {
+        guard case .record(let fields) = self, !fields.isEmpty
+        else { return false }
+        return fields.enumerated().allSatisfy { index, field in
+            field.name == "arg\(index + 1)" && field.type != nil
         }
     }
 
@@ -98,11 +134,29 @@ indirect enum ValueType: Equatable, Sendable {
                         })
                 }
             }
-        case .dictionary, .record:
+        case .dictionary:
             // Dictionary parameters are rejected during analysis; a
             // dictionary domain would be the product of its values.
-            // A record view is an operator, never a parameter.
             return []
+        case .record(let fields):
+            // A tuple parameter ranges over the product of
+            // its fields' domains. A record view is an
+            // operator, never a parameter, and its fields
+            // may be untyped: no domain.
+            guard isTuple else { return [] }
+            var combinations: [[Value]] = [[]]
+            for field in fields {
+                guard let fieldType = field.type else { return [] }
+                combinations = combinations.flatMap { prefix in
+                    fieldType.domain.map { prefix + [$0] }
+                }
+            }
+            return combinations.map { values in
+                .dictionary(zip(fields, values).map { field, value in
+                    DictionaryEntry(
+                        key: .string(field.name), value: value)
+                })
+            }
         case .optional(let wrapped):
             // As in tla-ts, a union with null adds null (first).
             return [.optional(nil)] + wrapped.domain.map { .optional($0) }
@@ -151,7 +205,19 @@ indirect enum ValueType: Equatable, Sendable {
                 total = total > Int.max - product ? Int.max : total + product
             }
             return total
-        case .dictionary, .record: return 0
+        case .dictionary: return 0
+        case .record(let fields):
+            guard isTuple else { return 0 }
+            var product = 1
+            for field in fields {
+                guard let fieldType = field.type else { return 0 }
+                let count = fieldType.domainCount
+                if count > 0, product > Int.max / count {
+                    return Int.max
+                }
+                product *= count
+            }
+            return product
         case .optional(let wrapped): return wrapped.domainCount + 1
         case .array(let element):
             let count = element.domainCount
@@ -174,8 +240,18 @@ indirect enum ValueType: Equatable, Sendable {
             return Self.enumerationDomain(
                 name: name, cases: cases, binder: binder,
                 symmetric: symmetric)
-        case .dictionary, .record:
+        case .dictionary:
             return "{}"
+        case .record(let fields):
+            // A tuple domain is the record set over the
+            // fields' domains: `[arg1: -3..3, arg2: BOOLEAN]`.
+            guard isTuple else { return "{}" }
+            let parts = fields.map { field in
+                "\(field.name): "
+                    + (field.type?.tlaDomain(
+                        binder: binder, symmetric: symmetric) ?? "{}")
+            }
+            return "[" + parts.joined(separator: ", ") + "]"
         case .optional(let wrapped):
             switch wrapped {
             case .int: return "{Null} \\cup -3..3"
@@ -185,7 +261,11 @@ indirect enum ValueType: Equatable, Sendable {
                 return "{Null} \\cup " + Self.enumerationDomain(
                     name: name, cases: cases, binder: binder,
                     symmetric: symmetric)
-            case .dictionary, .optional, .array, .set, .record:
+            case .record:
+                return "{Null} \\cup "
+                    + wrapped.tlaDomain(
+                        binder: binder, symmetric: symmetric)
+            case .dictionary, .optional, .array, .set:
                 return "{Null}"
             }
         case .array(let element):
@@ -256,8 +336,16 @@ indirect enum ValueType: Equatable, Sendable {
         case .set(let element):
             return "SUBSET ("
                 + element.tlaSet(binder: binder, symmetric: symmetric) + ")"
-        case .dictionary, .record:
+        case .dictionary:
             return "{}"
+        case .record(let fields):
+            guard isTuple else { return "{}" }
+            let parts = fields.map { field in
+                "\(field.name): "
+                    + (field.type?.tlaSet(
+                        binder: binder, symmetric: symmetric) ?? "{}")
+            }
+            return "[" + parts.joined(separator: ", ") + "]"
         }
     }
 
@@ -428,6 +516,11 @@ struct Expr: Equatable, Hashable, Sendable {
         indirect case unwrap(Expr)
         /// `[1, 2]`; an empty literal's element type comes from context.
         case arrayLiteral([Expr])
+        /// `(count: 1, ready: true)` / `(1, true)`: a tuple
+        /// value, held as the record `[arg1 |-> 1, arg2 |->
+        /// TRUE]`; labels are access spelling (see
+        /// `RecordFieldType.label`).
+        case tupleLiteral([CallArgument])
         /// `[.a, .b]` where a set is expected; built by analysis from an
         /// array literal, since Swift spells set literals the same way.
         case setLiteral([Expr])
@@ -692,11 +785,12 @@ indirect enum TypeAnnotation: Equatable, Sendable {
     case optional(TypeAnnotation)
     case array(element: TypeAnnotation)
     case set(element: TypeAnnotation)
-    /// `(count: Int, balance: Int)`: only the `before` parameter of an
-    /// `@always` / `@actionConstraint` predicate, naming the state
-    /// variables read from before the step, as tla-ts's
-    /// `(before: { count: number })`. Anywhere else it is a semantic
-    /// error.
+    /// `(count: Int, balance: Int)` / `(Int, Bool)`: a
+    /// tuple type, held as a record value; and, in the
+    /// `before` parameter of an `@always` /
+    /// `@actionConstraint` predicate, the labelled tuple
+    /// naming the state variables read from before the
+    /// step, as tla-ts's `(before: { count: number })`.
     case tuple([TupleField])
 
     var swiftName: String {
@@ -709,14 +803,15 @@ indirect enum TypeAnnotation: Equatable, Sendable {
         case .set(let element): return "Set<\(element.swiftName)>"
         case .tuple(let fields):
             return "(" + fields.map {
-                "\($0.label): \($0.annotation.swiftName)"
+                ($0.label.map { "\($0): " } ?? "")
+                    + $0.annotation.swiftName
             }.joined(separator: ", ") + ")"
         }
     }
 }
 
 struct TupleField: Equatable, Sendable {
-    let label: String
+    let label: String?
     let annotation: TypeAnnotation
     let line: Int
 }
@@ -788,12 +883,17 @@ struct EnumCaseDecl: Equatable, Sendable {
     let name: String
     var payloads: [EnumPayloadDecl] = []
     var line: Int = 1
+    /// The written raw value (`case low = 1`), when the
+    /// enum declares a raw type; implicit values are
+    /// filled in during analysis, as Swift fills them.
+    var rawValue: Value? = nil
 }
 
 /// An `enum` declaration, at top level or nested in the model
-/// struct. `unsupported` records a raw type or raw values so
-/// analysis can reject them as a semantic error with a
-/// precise message. The IR names enums flatly
+/// struct. `rawType` is the declared `Int` / `String` raw
+/// type, when there is one; `unsupported` records a raw
+/// type or raw values outside that subset so analysis can
+/// reject them as a semantic error with a precise message. The IR names enums flatly
 /// (`name` is the identity, so a nested `Phase` and a top-level
 /// `Phase` collide); `parentName` only records the struct a
 /// nested enum was declared in, so the qualified spelling
@@ -802,6 +902,7 @@ struct EnumDecl: Equatable, Sendable {
     let name: String
     let cases: [EnumCaseDecl]
     let unsupported: String?
+    var rawType: String? = nil
     let line: Int
     var tags: [DeclTag] = []
     var parentName: String? = nil

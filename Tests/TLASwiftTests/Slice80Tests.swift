@@ -377,15 +377,22 @@ private struct S80MacroUsers {
             }
             """, moduleName: "Job")
     }
-    // Raw values stay a semantic error nested. Associated
-    // values landed in slice 94, nested enums included, so
-    // the nested payload enum compiles (this expectation
-    // replaces slice 80's error expectation, which the new
-    // semantics supersedes).
+    // Raw values landed in slice 96, nested enums
+    // included, so the nested String-raw enum compiles
+    // (this expectation replaces slice 80's error
+    // expectation, which the new semantics supersedes);
+    // a Double raw type stays a semantic error nested.
+    // Associated values landed in slice 94 likewise.
+    _ = try compile(source: """
+        struct Job {
+            enum Phase: String { case idle, done }
+            var phase: Phase = .idle
+        }
+        """, moduleName: "Job")
     #expect(throws: TLAError.self) {
         try compile(source: """
             struct Job {
-                enum Phase: String { case idle, done }
+                enum Phase: Double { case idle, done }
                 var phase: Phase = .idle
             }
             """, moduleName: "Job")
@@ -453,13 +460,15 @@ private let slice80MacroImplementations: [String: Macro.Type] = [
     )
 }
 
+// String/Int raw values landed in the ninety-sixth
+// slice; a Double raw type is still diagnosed.
 @Test func macroNestedEnumRawValueIsDiagnosed() {
     assertMacroExpansion(
         """
         @Model
         struct Job {
             @ModelEnum
-            enum Phase: String {
+            enum Phase: Double {
                 case idle, done
             }
             var phase: Phase = .idle
@@ -467,7 +476,7 @@ private let slice80MacroImplementations: [String: Macro.Type] = [
         """,
         expandedSource: """
         struct Job {
-            enum Phase: String {
+            enum Phase: Double {
                 case idle, done
             }
             var phase: Phase = .idle
@@ -482,8 +491,8 @@ private let slice80MacroImplementations: [String: Macro.Type] = [
         """,
         diagnostics: [
             DiagnosticSpec(
-                message: "enum 'Phase' has raw type 'String'; "
-                    + "raw values are not supported yet",
+                message: "enum 'Phase' has raw type 'Double'; "
+                    + "only Int and String raw values are supported",
                 // The extension macro's declaration syntax has
                 // the attribute stripped, shifting its lines.
                 line: 3, column: 5

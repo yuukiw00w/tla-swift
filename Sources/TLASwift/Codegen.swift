@@ -528,6 +528,14 @@ private func print(
             .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
             .joined(separator: ", ")
         return "{\(body)}"
+    case .tupleLiteral(let elements):
+        // A tuple is a record whose fields are arg1, arg2, ...;
+        // labels are access spelling only and never print.
+        let body = elements.enumerated().map { index, element in
+            "arg\(index + 1) |-> "
+                + print(element.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        }.joined(separator: ", ")
+        return "[\(body)]"
     case .member(let base, let name):
         let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
         // A literal's shape decides even when its element
@@ -558,10 +566,46 @@ private func print(
         case ("first", .array):
             let text = "IF Len(\(baseText)) = 0 THEN Null ELSE Head(\(baseText))"
             return parentPrecedence > 0 ? "(\(text))" : text
-        case (_, .record):
-            // A record view's field: `view.count`.
+        case ("rawValue", .enumeration(let typeName, let cases)):
+            // Analysis rewrites a raw read into a case
+            // comparison chain; this is the fallback for a
+            // term built directly (the DSL's rawValue).
+            let rawCases = cases.filter { $0.rawValue != nil }
+            guard !rawCases.isEmpty else { return baseText }
+            var text = tlaLiteralValue(
+                rawCases[rawCases.count - 1].rawValue!,
+                symmetric: symmetric)
+            for enumCase in rawCases.dropLast().reversed() {
+                let caseText = symmetric.contains(typeName)
+                    ? enumCase.name
+                    : "\"\(escapeTLAString(enumCase.name))\""
+                text = "IF \(baseText) = \(caseText) THEN "
+                    + tlaLiteralValue(
+                        enumCase.rawValue!, symmetric: symmetric)
+                    + " ELSE \(text)"
+            }
+            return parentPrecedence > 0 ? "(\(text))" : text
+        case (_, .record(let fields)):
+            // A record view's field (`view.count`), or a
+            // tuple element by label or position, which
+            // prints under its canonical arg field.
+            if let field = fields.first(where: {
+                $0.name == name || $0.label == name
+            }) {
+                return "\(baseText).\(field.name)"
+            }
+            if let position = Int(name), fields.indices.contains(position) {
+                return "\(baseText).\(fields[position].name)"
+            }
             return "\(baseText).\(name)"
         default:
+            // A canonical tuple field (`combine(...).arg1`)
+            // prints even when the base's type does not
+            // infer here (a helper call's result).
+            if name.hasPrefix("arg"),
+               Int(name.dropFirst(3)) != nil {
+                return "\(baseText).\(name)"
+            }
             return baseText
         }
     case .allSatisfy(let base, let predicate):
@@ -1338,6 +1382,8 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
             }
         case .arrayLiteral(let elements), .setLiteral(let elements):
             return elements.contains(where: expressionUsesNull)
+        case .tupleLiteral(let elements):
+            return elements.contains { expressionUsesNull($0.value) }
         case .index(let base, let key), .append(let base, let key),
              .setInsert(let base, let key), .setRemove(let base, let key):
             return expressionUsesNull(base) || expressionUsesNull(key)
@@ -1483,6 +1529,10 @@ private func primed(
             return Expr(.arrayLiteral(elements.map(rewrite)), line: inner.line)
         case .setLiteral(let elements):
             return Expr(.setLiteral(elements.map(rewrite)), line: inner.line)
+        case .tupleLiteral(let elements):
+            return Expr(.tupleLiteral(elements.map {
+                CallArgument(label: $0.label, value: rewrite($0.value))
+            }), line: inner.line)
         case .member(let base, let name):
             return Expr(.member(base: rewrite(base), name: name), line: inner.line)
         case .call(let base, let method, let arguments):

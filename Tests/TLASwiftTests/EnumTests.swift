@@ -80,17 +80,34 @@ import Testing
 }
 
 @Test func enumRawValuesAreSemanticErrors() {
-    // Associated values landed in slice 94; raw values
-    // remain a semantic error (this test's associated-value
-    // expectation was superseded by the new semantics).
-    #expect(throws: TLAError.self) {
-        try compile(source: "enum E: String { case a, b }", moduleName: "E")
+    // Associated values landed in slice 94 and Int/String
+    // raw values in slice 96 (this test's raw-value error
+    // expectations were superseded by the new semantics);
+    // a raw value without a raw type, and a Double raw
+    // type, remain semantic errors.
+    #expect(throws: Never.self) {
+        try compile(
+            source: """
+                enum E: String { case a, b }
+                var e: E = .a
+                func known() -> Bool { e.rawValue == "a" }
+                """,
+            moduleName: "E")
+    }
+    #expect(throws: Never.self) {
+        try compile(
+            source: """
+                enum E: Int { case a }
+                var e: E = .a
+                func known() -> Bool { e.rawValue == 0 }
+                """,
+            moduleName: "E")
     }
     #expect(throws: TLAError.self) {
         try compile(source: "enum E { case a = \"a\" }", moduleName: "E")
     }
     do {
-        _ = try compile(source: "enum E: Int { case a }", moduleName: "E")
+        _ = try compile(source: "enum E: Double { case a }", moduleName: "E")
         Issue.record("expected semantic error")
     } catch {
         guard case .semantic = error else {

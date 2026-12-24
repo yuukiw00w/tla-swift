@@ -58,8 +58,9 @@ public macro Model(symmetric: Any.Type...) =
 /// (the domain is every case/payload combination over the
 /// payload types' bounds; the enum must be `Hashable`), so
 /// the enum can appear in a `@Model` struct's properties
-/// and action parameters. Raw values are diagnosed, as in
-/// the source frontend.
+/// and action parameters. An `Int` / `String` raw type is
+/// carried through, as in the source frontend; a raw type
+/// beside associated values is diagnosed.
 @attached(extension, conformances: ModelEnum, ModelPayloadEnum, names: arbitrary)
 public macro ModelEnum() =
     #externalMacro(module: "TLASwiftMacrosPlugin", type: "ModelEnumMacro")

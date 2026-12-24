@@ -507,6 +507,8 @@ func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
             return reads(base) || reads(key) || reads(value)
         case .arrayLiteral(let elements), .setLiteral(let elements):
             return elements.contains(where: reads)
+        case .tupleLiteral(let elements):
+            return elements.contains { reads($0.value) }
         case .member(let base, _):
             return reads(base)
         case .call(let base, _, let arguments):

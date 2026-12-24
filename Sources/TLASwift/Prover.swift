@@ -3867,6 +3867,15 @@ func substituting(
                 return nil
             }
             return Expr(.setLiteral(new), line: expr.line)
+        case .tupleLiteral(let elements):
+            var newElements: [CallArgument] = []
+            for element in elements {
+                guard let value = rebuild(element.value, bound)
+                else { return nil }
+                newElements.append(
+                    CallArgument(label: element.label, value: value))
+            }
+            return Expr(.tupleLiteral(newElements), line: expr.line)
         case .index(let base, let key):
             guard let newBase = rebuild(base, bound),
                   let newKey = rebuild(key, bound)

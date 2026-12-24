@@ -1675,18 +1675,24 @@ private func analyzeStepSignature(
     var beforeTypes: [String: ValueType] = [:]
     var fieldNames: Set<String> = []
     for field in fields {
-        guard fieldNames.insert(field.label).inserted else {
+        guard let fieldLabel = field.label else {
+            throw TLAError.semantic(
+                line: field.line,
+                message: "the before tuple of '\(function.name)' must "
+                    + "label each state variable, e.g. '\(example)'")
+        }
+        guard fieldNames.insert(fieldLabel).inserted else {
             throw TLAError.semantic(
                 line: field.line,
                 message: "the before tuple of '\(function.name)' lists "
-                    + "'\(field.label)' twice"
+                    + "'\(fieldLabel)' twice"
             )
         }
-        guard let variableType = variableTypes[field.label] else {
-            if computedNames.contains(field.label) {
+        guard let variableType = variableTypes[fieldLabel] else {
+            if computedNames.contains(fieldLabel) {
                 throw TLAError.semantic(
                     line: field.line,
-                    message: "'\(field.label)' is a computed property, not "
+                    message: "'\(fieldLabel)' is a computed property, not "
                         + "a state variable; the before tuple lists state "
                         + "variables (read the computed property plainly "
                         + "for the after state)"
@@ -1694,7 +1700,7 @@ private func analyzeStepSignature(
             }
             throw TLAError.semantic(
                 line: field.line,
-                message: "'\(field.label)' is not a state variable; the "
+                message: "'\(fieldLabel)' is not a state variable; the "
                     + "before tuple lists the state variables read from "
                     + "before the step"
             )
@@ -1705,13 +1711,13 @@ private func analyzeStepSignature(
         guard sameTypeIgnoringDictionaryKeys(fieldType, variableType) else {
             throw TLAError.semantic(
                 line: field.line,
-                message: "before.\(field.label) is \(fieldType.swiftName) "
-                    + "but '\(field.label)' is \(variableType.swiftName); "
+                message: "before.\(fieldLabel) is \(fieldType.swiftName) "
+                    + "but '\(fieldLabel)' is \(variableType.swiftName); "
                     + "the before tuple must spell each state variable "
                     + "with its type"
             )
         }
-        beforeTypes["\(parameter.name).\(field.label)"] = variableType
+        beforeTypes["\(parameter.name).\(fieldLabel)"] = variableType
     }
     let body = try rewritingBeforeAccesses(
         in: function.body, parameter: parameter.name, fields: fieldNames,
@@ -1736,6 +1742,14 @@ private func sameTypeIgnoringDictionaryKeys(
     case (.array(let leftElement), .array(let rightElement)),
          (.set(let leftElement), .set(let rightElement)):
         return sameTypeIgnoringDictionaryKeys(leftElement, rightElement)
+    case (.record(let leftFields), .record(let rightFields)):
+        // Tuple labels are access spelling, not identity.
+        return leftFields.count == rightFields.count
+            && zip(leftFields, rightFields).allSatisfy {
+                $0.name == $1.name
+                    && sameTypeIgnoringDictionaryKeys(
+                        $0.type ?? .int, $1.type ?? .int)
+            }
     default:
         return left == right
     }
@@ -1820,6 +1834,10 @@ private func rewritingBeforeAccesses(
             return Expr(.arrayLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
         case .setLiteral(let elements):
             return Expr(.setLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
+        case .tupleLiteral(let elements):
+            return Expr(.tupleLiteral(try elements.map { (element) throws(TLAError) in
+                CallArgument(label: element.label, value: try rewrite(element.value))
+            }), line: expression.line)
         case .allSatisfy(let base, let predicate):
             return Expr(
                 .allSatisfy(
@@ -2089,6 +2107,10 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
     case .arrayLiteral(let elements), .setLiteral(let elements):
         for element in elements {
             collectNames(in: element, calls: &calls, identifiers: &identifiers)
+        }
+    case .tupleLiteral(let elements):
+        for element in elements {
+            collectNames(in: element.value, calls: &calls, identifiers: &identifiers)
         }
     case .member(let base, _):
         collectNames(in: base, calls: &calls, identifiers: &identifiers)
@@ -2658,7 +2680,9 @@ private func analyzePureBody(
             next.setBinding(name, resolved)
             return try compileBlock(rest, env: next, continuation: continuation)
         case .assignIndex(let name, let key, let value):
-            guard let localType = env.localTypes[name] else {
+            let rootName = String(
+                name.split(separator: ".").first ?? "")
+            guard let localType = env.localTypes[rootName] else {
                 throw TLAError.semantic(
                     line: statement.line,
                     message: "\(kindName) '\(definition.name)' cannot assign to "
@@ -2666,15 +2690,16 @@ private func analyzePureBody(
                         + "in a pure body"
                 )
             }
-            guard env.mutableLocals.contains(name) else {
+            guard env.mutableLocals.contains(rootName) else {
                 throw TLAError.semantic(
                     line: statement.line,
-                    message: "cannot assign to '\(name)[...]'; '\(name)' is a 'let' binding"
+                    message: "cannot assign to '\(name)[...]'; '\(rootName)' is a 'let' binding"
                 )
             }
             let keyType: ValueType
             let valueType: ValueType
             let isArray: Bool
+            var recordField: RecordFieldType?
             switch localType {
             case .dictionary(let dictionaryKey, let dictionaryValue, _):
                 keyType = dictionaryKey
@@ -2684,6 +2709,21 @@ private func analyzePureBody(
                 keyType = .int
                 valueType = element
                 isArray = true
+            case .record:
+                let target = try recordAssignTarget(
+                    name: name, key: key, type: localType,
+                    line: statement.line)
+                guard let target else {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "cannot assign into '\(name)' "
+                            + "by subscript; assign a tuple "
+                            + "element by label or position")
+                }
+                recordField = target.field
+                keyType = .string
+                valueType = target.field.type!
+                isArray = false
             default:
                 throw TLAError.semantic(
                     line: statement.line,
@@ -2692,14 +2732,24 @@ private func analyzePureBody(
                         + "or 'var \(name): [Int] = []'"
                 )
             }
-            let resolvedKey = try resolve(key, expected: keyType, env: env)
-            _ = try inferType(
-                of: Expr(
-                    .index(
-                        base: Expr(.identifier(name), line: statement.line),
-                        key: resolvedKey),
-                    line: statement.line),
-                types: currentTypes(env), enums: enums, operators: signatures)
+            let resolvedKey: Expr
+            if let recordField {
+                resolvedKey = Expr(
+                    .literal(.string(recordField.name)),
+                    line: statement.line)
+            } else {
+                resolvedKey = try resolve(
+                    key, expected: keyType, env: env)
+            }
+            if recordField == nil {
+                _ = try inferType(
+                    of: Expr(
+                        .index(
+                            base: Expr(.identifier(rootName), line: statement.line),
+                            key: resolvedKey),
+                        line: statement.line),
+                    types: currentTypes(env), enums: enums, operators: signatures)
+            }
             let resolvedValue = try resolve(value, expected: valueType, env: env)
             try checkValueType(
                 resolvedValue, expected: valueType, env: env, line: statement.line
@@ -2708,7 +2758,7 @@ private func analyzePureBody(
                     + "of type \(valueType.swiftName)"
             }
             let base = substituting(
-                Expr(.identifier(name), line: statement.line),
+                Expr(.identifier(rootName), line: statement.line),
                 assignments: env.bindings)
             let update = isArray
                 ? Expr(
@@ -2718,7 +2768,7 @@ private func analyzePureBody(
                     .dictionaryUpdate(base: base, key: resolvedKey, value: resolvedValue),
                     line: statement.line)
             var next = env
-            next.setBinding(name, update)
+            next.setBinding(rootName, update)
             return try compileBlock(rest, env: next, continuation: continuation)
         case .expression(let expression):
             // A mutating collection call on a local `var`:
@@ -3479,6 +3529,17 @@ private func valueMatches(_ value: Value, type: ValueType) -> Bool {
                 && valueMatches($0.value, type: valueType)
                 && keys.contains($0.key)
         }
+    case (.dictionary(let entries), .record(let fields)):
+        // A tuple value is the record of its arg fields.
+        return entries.count == fields.count
+            && fields.allSatisfy { field in
+                guard let fieldType = field.type,
+                      let entry = entries.first(where: {
+                          $0.key == .string(field.name)
+                      })
+                else { return false }
+                return valueMatches(entry.value, type: fieldType)
+            }
     default:
         return false
     }
@@ -3656,29 +3717,31 @@ private func expand(
         }
         return [result]
     case .assignIndex(let name, let key, let value):
-        if context.constantNames.contains(name) {
-            throw TLAError.semantic(line: statement.line, message: "cannot assign to constant '\(name)'")
+        let rootName = String(name.split(separator: ".").first ?? "")
+        if context.constantNames.contains(rootName) {
+            throw TLAError.semantic(line: statement.line, message: "cannot assign to constant '\(rootName)'")
         }
-        if context.parameterNames.contains(name) {
-            throw TLAError.semantic(line: statement.line, message: "cannot assign to parameter '\(name)'")
+        if context.parameterNames.contains(rootName) {
+            throw TLAError.semantic(line: statement.line, message: "cannot assign to parameter '\(rootName)'")
         }
-        let isLocal = path.localTypes[name] != nil
-        if isLocal, !path.mutableLocals.contains(name) {
+        let isLocal = path.localTypes[rootName] != nil
+        if isLocal, !path.mutableLocals.contains(rootName) {
             throw TLAError.semantic(
                 line: statement.line,
-                message: "cannot assign to '\(name)[...]'; '\(name)' is a 'let' binding"
+                message: "cannot assign to '\(name)[...]'; '\(rootName)' is a 'let' binding"
             )
         }
-        guard isLocal || context.variableNames.contains(name) else {
+        guard isLocal || context.variableNames.contains(rootName) else {
             throw TLAError.semantic(
                 line: statement.line,
-                message: "cannot assign to undeclared name '\(name)'; declare it with 'var' at top level"
+                message: "cannot assign to undeclared name '\(rootName)'; declare it with 'var' at top level"
             )
         }
         let keyType: ValueType
         let valueType: ValueType
         let isArray: Bool
-        switch types[name] {
+        var recordField: RecordFieldType?
+        switch types[rootName] {
         case .dictionary(let dictionaryKey, let dictionaryValue, _):
             keyType = dictionaryKey
             valueType = dictionaryValue
@@ -3687,6 +3750,21 @@ private func expand(
             keyType = .int
             valueType = element
             isArray = true
+        case .record:
+            let target = try recordAssignTarget(
+                name: name, key: key, type: types[rootName],
+                line: statement.line)
+            guard let target else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "cannot assign into '\(name)' by "
+                        + "subscript; assign a tuple element "
+                        + "by label or position")
+            }
+            recordField = target.field
+            keyType = .string
+            valueType = target.field.type!
+            isArray = false
         default:
             throw TLAError.semantic(
                 line: statement.line,
@@ -3695,18 +3773,27 @@ private func expand(
                     + "or 'var \(name): [Int] = []'"
             )
         }
-        let substitutedKey = try resolveEnumLiterals(
-            substituting(key, assignments: path.substitutions),
-            expected: keyType, types: types, enums: enums, operators: context.operators
-        )
+        let substitutedKey: Expr
+        if let recordField {
+            substitutedKey = Expr(
+                .literal(.string(recordField.name)),
+                line: statement.line)
+        } else {
+            substitutedKey = try resolveEnumLiterals(
+                substituting(key, assignments: path.substitutions),
+                expected: keyType, types: types, enums: enums,
+                operators: context.operators)
+        }
         // Validate the key against the dictionary's key domain.
-        _ = try inferType(
-            of: Expr(
-                .index(base: Expr(.identifier(name), line: statement.line), key: substitutedKey),
-                line: statement.line
-            ),
-            types: types, enums: enums
-        )
+        if recordField == nil {
+            _ = try inferType(
+                of: Expr(
+                    .index(base: Expr(.identifier(rootName), line: statement.line), key: substitutedKey),
+                    line: statement.line
+                ),
+                types: types, enums: enums
+            )
+        }
         let substitutedValue = try resolveEnumLiterals(
             substituting(value, assignments: path.substitutions),
             expected: valueType, types: types, enums: enums, operators: context.operators
@@ -3726,7 +3813,7 @@ private func expand(
         // updated on this path, so `balances[from] -= amount` followed by
         // `balances[to] += amount` reads the updated value when from == to.
         let base = substituting(
-            Expr(.identifier(name), line: statement.line), assignments: path.substitutions
+            Expr(.identifier(rootName), line: statement.line), assignments: path.substitutions
         )
         let update = isArray
             ? Expr(
@@ -3739,15 +3826,15 @@ private func expand(
             )
         var result = path
         if isLocal {
-            if let existing = result.bindings.firstIndex(where: { $0.name == name }) {
-                result.bindings[existing] = (name: name, value: update)
+            if let existing = result.bindings.firstIndex(where: { $0.name == rootName }) {
+                result.bindings[existing] = (name: rootName, value: update)
             } else {
-                result.bindings.append((name: name, value: update))
+                result.bindings.append((name: rootName, value: update))
             }
-        } else if let existing = result.assignments.firstIndex(where: { $0.name == name }) {
-            result.assignments[existing] = (name: name, value: update)
+        } else if let existing = result.assignments.firstIndex(where: { $0.name == rootName }) {
+            result.assignments[existing] = (name: rootName, value: update)
         } else {
-            result.assignments.append((name: name, value: update))
+            result.assignments.append((name: rootName, value: update))
         }
         return [result]
     case .ifElse(let condition, let thenBody, let elseBody):
@@ -5133,7 +5220,7 @@ private func expandSwitch(
 /// value binding in Swift, which is not supported yet.
 private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAError) -> Value {
     switch pattern.kind {
-    case .literal, .unary(.negate, _):
+    case .literal, .unary(.negate, _), .tupleLiteral:
         return try evaluate(pattern, environment: Environment(context.constantValues))
     case .enumCase(let typeName, let caseName, let arguments):
         var payloads: [EnumPayloadValue] = []
@@ -5190,7 +5277,22 @@ func substituting(
     renaming: (names: Set<String>, prefix: String)? = nil
 ) -> Expr {
     switch expression.kind {
-    case .literal, .memberAccess, .nilLiteral:
+    case .literal, .nilLiteral:
+        return expression
+    case .memberAccess(let typeName, let caseName):
+        // `local.ready` / `local.rawValue` where `local` is
+        // substituted: the member read moves onto the
+        // substituted value, as `local.0` (a member read
+        // already) does. A qualified enum case's base is a
+        // type name, never a substituted local.
+        if let typeName,
+           let assigned = assignments.last(where: {
+               $0.name == typeName
+           }) {
+            return Expr(
+                .member(base: assigned.value, name: caseName),
+                line: expression.line)
+        }
         return expression
     case .enumCase(let typeName, let caseName, let arguments):
         return Expr(
@@ -5263,6 +5365,17 @@ func substituting(
     case .setLiteral(let elements):
         return Expr(
             .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming) }),
+            line: expression.line
+        )
+    case .tupleLiteral(let elements):
+        return Expr(
+            .tupleLiteral(elements.map {
+                CallArgument(
+                    label: $0.label,
+                    value: substituting(
+                        $0.value, assignments: assignments,
+                        renaming: renaming))
+            }),
             line: expression.line
         )
     case .member(let base, let name):
@@ -5634,6 +5747,25 @@ func assignmentCompatible(expected: ValueType, actual: ValueType) -> Bool {
        case .set(let actualElement) = actual {
         return assignmentCompatible(expected: expectedElement, actual: actualElement)
     }
+    if case .record(let expectedFields) = expected,
+       case .record(let actualFields) = actual {
+        // Tuple labels do not take part in identity: a
+        // labelled tuple assigns to an unlabelled one of the
+        // same element types, and the other way round.
+        return expectedFields.count == actualFields.count
+            && zip(expectedFields, actualFields).allSatisfy {
+                $0.name == $1.name
+                    && assignmentCompatible(
+                        expected: $0.type ?? .int,
+                        actual: $1.type ?? .int)
+            }
+    }
+    if case .dictionary(let expectedKey, let expectedValue, _) = expected,
+       case .dictionary(let actualKey, let actualValue, _) = actual {
+        return expectedKey == actualKey
+            && assignmentCompatible(
+                expected: expectedValue, actual: actualValue)
+    }
     return false
 }
 
@@ -5767,13 +5899,46 @@ func resolveAnnotation(
     visiting: Set<String> = []
 ) throws(TLAError) -> ValueType {
     switch annotation {
-    case .tuple:
-        throw TLAError.semantic(
-            line: line,
-            message: "a tuple type is only supported for the before "
-                + "parameter of an @always / @actionConstraint predicate, "
-                + "e.g. 'func p(before: (count: Int)) -> Bool'"
-        )
+    case .tuple(let fields):
+        // A tuple is a record of arg1, arg2, ... fields;
+        // labels ride along as access spelling only.
+        guard !fields.isEmpty else {
+            throw TLAError.semantic(
+                line: line,
+                message: "the empty tuple type '()' is Void; "
+                    + "a tuple state variable needs at least "
+                    + "one element")
+        }
+        var labels: Set<String> = []
+        var recordFields: [RecordFieldType] = []
+        for (index, field) in fields.enumerated() {
+            if let label = field.label,
+               !labels.insert(label).inserted {
+                throw TLAError.semantic(
+                    line: field.line,
+                    message: "tuple label '\(label)' is used twice")
+            }
+            let fieldType = try resolveAnnotation(
+                field.annotation, line: field.line,
+                enums: enums, visiting: visiting)
+            if case .dictionary = fieldType {
+                throw TLAError.semantic(
+                    line: field.line,
+                    message: "a tuple element cannot be a "
+                        + "dictionary yet; hold it as its own "
+                        + "state variable")
+            }
+            if case .record = fieldType, !fieldType.isTuple {
+                throw TLAError.semantic(
+                    line: field.line,
+                    message: "a tuple element cannot be a "
+                        + "record view")
+            }
+            recordFields.append(RecordFieldType(
+                name: "arg\(index + 1)", type: fieldType,
+                label: field.label))
+        }
+        return .record(fields: recordFields)
     case .named(let name):
         return try resolveType(named: name, line: line, enums: enums, visiting: visiting)
     case .optional(let wrapped):
@@ -5783,7 +5948,13 @@ func resolveAnnotation(
             throw TLAError.semantic(
                 line: line, message: "nested optionals are not supported yet"
             )
-        case .dictionary, .record:
+        case .dictionary:
+            throw TLAError.semantic(
+                line: line, message: "optional dictionaries are not supported yet"
+            )
+        case .record:
+            // An optional tuple is Null or the record.
+            if wrappedType.isTuple { return .optional(wrappedType) }
             throw TLAError.semantic(
                 line: line, message: "optional dictionaries are not supported yet"
             )
@@ -5797,12 +5968,19 @@ func resolveAnnotation(
     case .array(let element), .set(let element):
         let elementType = try resolveAnnotation(element, line: line, enums: enums, visiting: visiting)
         switch elementType {
-        case .dictionary, .array, .set, .record:
+        case .dictionary, .array, .set:
             throw TLAError.semantic(
                 line: line,
                 message: "nested collections are not supported yet; "
-                    + "elements must be Int, Bool, String, an enum, or an optional of those"
+                    + "elements must be Int, Bool, String, an enum, an optional of those, or a tuple of those"
             )
+        case .record:
+            if !elementType.isTuple {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "nested collections are not supported yet; "
+                        + "elements must be Int, Bool, String, an enum, an optional of those, or a tuple of those")
+            }
         case .int, .bool, .string, .enumeration, .optional:
             break
         }
@@ -5814,10 +5992,15 @@ func resolveAnnotation(
         let keyType = try resolveAnnotation(key, line: line, enums: enums, visiting: visiting)
         let valueType = try resolveAnnotation(value, line: line, enums: enums, visiting: visiting)
         switch valueType {
-        case .dictionary, .array, .set, .record:
+        case .dictionary, .array, .set:
             throw TLAError.semantic(
                 line: line, message: "nested collections are not supported yet"
             )
+        case .record:
+            if !valueType.isTuple {
+                throw TLAError.semantic(
+                    line: line, message: "nested collections are not supported yet")
+            }
         case .int, .bool, .string, .enumeration, .optional:
             break
         }
@@ -5885,6 +6068,81 @@ func enumValueType(
                 + "infinite, so payloads cannot reach back "
                 + "to the enum itself")
     }
+    // Raw values: an Int or String raw type, each case's
+    // value explicit or implicit (Int counts up from 0 or
+    // from the last explicit value, String defaults to the
+    // case name), unique across the enum, and never beside
+    // associated values -- Swift's own rules, so a model
+    // that compiles here means the same in Swift.
+    var rawValues: [String: Value] = [:]
+    if let rawType = decl.rawType {
+        guard rawType == "Int" || rawType == "String" else {
+            throw TLAError.semantic(
+                line: decl.line,
+                message: "enum '\(decl.name)' has raw type "
+                    + "'\(rawType)'; only Int and String raw "
+                    + "values are supported")
+        }
+        var nextInt = 0
+        var seen: Set<Value> = []
+        for enumCase in decl.cases {
+            guard enumCase.payloads.isEmpty else {
+                throw TLAError.semantic(
+                    line: enumCase.line,
+                    message: "enum case '\(enumCase.name)' has "
+                        + "associated values, so '\(decl.name)' "
+                        + "cannot have raw values; Swift forbids "
+                        + "the combination")
+            }
+            let raw: Value
+            if let explicit = enumCase.rawValue {
+                switch (rawType, explicit) {
+                case ("Int", .int), ("String", .string):
+                    raw = explicit
+                default:
+                    throw TLAError.semantic(
+                        line: enumCase.line,
+                        message: "raw value of case "
+                            + "'\(enumCase.name)' is not a "
+                            + "\(rawType), the raw type of "
+                            + "'\(decl.name)'")
+                }
+            } else if rawType == "Int" {
+                raw = .int(nextInt)
+            } else {
+                raw = .string(enumCase.name)
+            }
+            guard seen.insert(raw).inserted else {
+                throw TLAError.semantic(
+                    line: enumCase.line,
+                    message: "raw value \(raw) of case "
+                        + "'\(enumCase.name)' duplicates an "
+                        + "earlier case of '\(decl.name)'; raw "
+                        + "values must be unique")
+            }
+            rawValues[enumCase.name] = raw
+            if case .int(let value) = raw {
+                let (next, overflow) = value
+                    .addingReportingOverflow(1)
+                if overflow, enumCase.name != decl.cases.last?.name {
+                    throw TLAError.semantic(
+                        line: enumCase.line,
+                        message: "the implicit raw value after "
+                            + "'\(enumCase.name)' overflows Int")
+                }
+                nextInt = overflow ? value : next
+            }
+        }
+    } else if let explicit = decl.cases.first(where: {
+        $0.rawValue != nil
+    }) {
+        throw TLAError.semantic(
+            line: explicit.line,
+            message: "case '\(explicit.name)' has a raw value "
+                + "but '\(decl.name)' declares no raw type; "
+                + "write 'enum \(decl.name): Int' or "
+                + "'enum \(decl.name): String'")
+    }
     var cases: [EnumCaseType] = []
     for enumCase in decl.cases {
         var payloads: [EnumPayloadType] = []
@@ -5893,13 +6151,24 @@ func enumValueType(
                 payload.annotation, line: enumCase.line,
                 enums: enums, visiting: visiting.union([decl.name]))
             switch type {
-            case .dictionary, .record:
+            case .dictionary:
                 throw TLAError.semantic(
                     line: enumCase.line,
                     message: "enum case '\(enumCase.name)' has a "
                         + "dictionary associated value; payloads "
                         + "must be Int, Bool, String, an enum, "
-                        + "an optional, or a collection of those")
+                        + "an optional, a collection of those, "
+                        + "or a tuple of those")
+            case .record:
+                if !type.isTuple {
+                    throw TLAError.semantic(
+                        line: enumCase.line,
+                        message: "enum case '\(enumCase.name)' has a "
+                            + "dictionary associated value; payloads "
+                            + "must be Int, Bool, String, an enum, "
+                            + "an optional, a collection of those, "
+                            + "or a tuple of those")
+                }
             case .int, .bool, .string, .enumeration, .optional,
                  .array, .set:
                 break
@@ -5907,9 +6176,148 @@ func enumValueType(
             payloads.append(
                 EnumPayloadType(label: payload.label, type: type))
         }
-        cases.append(EnumCaseType(name: enumCase.name, payloads: payloads))
+        cases.append(EnumCaseType(
+            name: enumCase.name, payloads: payloads,
+            rawValue: rawValues[enumCase.name]))
     }
     return .enumeration(name: decl.name, cases: cases)
+}
+
+/// The tuple/record field a member name reads: by canonical
+/// name (`arg1`), by written label (`count`), or by position
+/// (`0`, `1`, ...). Nil when no field answers to it.
+func tupleField(
+    _ fields: [RecordFieldType], named name: String
+) -> RecordFieldType? {
+    if let field = fields.first(where: {
+        $0.name == name || $0.label == name
+    }) {
+        return field
+    }
+    if let position = Int(name), fields.indices.contains(position) {
+        return fields[position]
+    }
+    return nil
+}
+
+/// A tuple element assignment's target: the root name and
+/// the canonical arg field, when `name`/`key` spell one --
+/// the source form `pair.count = ...` (dotted name, the
+/// field as a string key) or the DSL form `AssignField`
+/// (plain name, the field as a string key). Nil when the
+/// target is not a record; an unknown field is diagnosed.
+func recordAssignTarget(
+    name: String, key: Expr, type: ValueType?, line: Int
+) throws(TLAError) -> (root: String, field: RecordFieldType)? {
+    guard case .record(let fields) = type else { return nil }
+    let root: String
+    let fieldName: String
+    if let dot = name.firstIndex(of: ".") {
+        root = String(name[..<dot])
+        fieldName = String(name[name.index(after: dot)...])
+    } else {
+        root = name
+        guard case .literal(.string(let given)) = key.kind else {
+            return nil
+        }
+        fieldName = given
+    }
+    guard let field = tupleField(fields, named: fieldName),
+          field.type != nil
+    else {
+        throw TLAError.semantic(
+            line: line,
+            message: "tuple has no element '\(fieldName)'; "
+                + "the elements are "
+                + fields.map { $0.label ?? $0.name }
+                    .joined(separator: ", "))
+    }
+    return (root, field)
+}
+
+/// `priority.rawValue` as a case-comparison chain: the
+/// checker evaluates values, which carry no raw table, so
+/// analysis desugars the read where the enum type is known.
+/// The DSL builds the same chain, so every frontend
+/// generates the same TLA+.
+func rawValueExpression(
+    base: Expr, type: ValueType, line: Int
+) throws(TLAError) -> Expr {
+    guard case .enumeration(let name, let cases) = type else {
+        throw TLAError.semantic(
+            line: line,
+            message: "'.rawValue' requires a raw enum value, "
+                + "found \(type.swiftName)")
+    }
+    guard cases.allSatisfy({ $0.rawValue != nil }),
+          let last = cases.last, let lastRaw = last.rawValue
+    else {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(name)' has no raw values; declare it "
+                + "'enum \(name): Int' or 'enum \(name): String' "
+                + "to read '.rawValue'")
+    }
+    if case .literal(.enumeration(_, let caseName, _)) = base.kind,
+       let found = cases.first(where: { $0.name == caseName }),
+       let raw = found.rawValue {
+        return Expr(.literal(raw), line: line)
+    }
+    var result = Expr(.literal(lastRaw), line: line)
+    for enumCase in cases.dropLast().reversed() {
+        result = Expr(
+            .conditional(
+                condition: Expr(
+                    .binary(
+                        .equal, base,
+                        Expr(
+                            .literal(.enumeration(
+                                typeName: name,
+                                caseName: enumCase.name)),
+                            line: line)),
+                    line: line),
+                then: Expr(
+                    .literal(enumCase.rawValue!), line: line),
+                else: result),
+            line: line)
+    }
+    return result
+}
+
+/// `Priority(rawValue: raw)` as a comparison chain over the
+/// raw values, answering the matching case or nil.
+func rawInitExpression(
+    raw: Expr, type: ValueType, line: Int
+) throws(TLAError) -> Expr {
+    guard case .enumeration(let name, let cases) = type,
+          cases.allSatisfy({ $0.rawValue != nil })
+    else {
+        throw TLAError.semantic(
+            line: line,
+            message: "'\(type.swiftName)' has no raw values, so "
+                + "'\(type.swiftName)(rawValue:)' does not exist; "
+                + "declare the enum with an Int or String raw type")
+    }
+    var result = Expr(.nilLiteral, line: line)
+    for enumCase in cases.reversed() {
+        result = Expr(
+            .conditional(
+                condition: Expr(
+                    .binary(
+                        .equal, raw,
+                        Expr(
+                            .literal(enumCase.rawValue!),
+                            line: line)),
+                    line: line),
+                then: Expr(
+                    .literal(.optional(.enumeration(
+                        typeName: name,
+                        caseName: enumCase.name))),
+                    line: line),
+                else: result),
+            line: line)
+    }
+    return result
 }
 
 /// Rewrites `.alice` / `Account.alice` to enum literals. An unqualified
@@ -6002,9 +6410,76 @@ func resolveEnumLiterals(
             isSet ? .setLiteral(resolved) : .arrayLiteral(resolved),
             line: expression.line
         )
-    case .member(let base, let name):
+    case .tupleLiteral(let elements):
+        guard !elements.isEmpty else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "the empty tuple '()' is Void; a tuple "
+                    + "value needs at least one element")
+        }
+        var expectedFields: [RecordFieldType]?
+        switch expected {
+        case .record(let fields):
+            expectedFields = fields
+        case .optional(.record(let fields)):
+            expectedFields = fields
+        default:
+            break
+        }
+        if let expectedFields {
+            guard elements.count == expectedFields.count else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "tuple has \(elements.count) "
+                        + "element(s) but "
+                        + "\(expected!.swiftName) has "
+                        + "\(expectedFields.count)")
+            }
+            for (element, field) in zip(elements, expectedFields) {
+                if let label = element.label,
+                   let fieldLabel = field.label,
+                   label != fieldLabel {
+                    throw TLAError.semantic(
+                        line: element.value.line,
+                        message: "tuple element label is "
+                            + "'\(fieldLabel):', found '\(label):'")
+                }
+            }
+        }
+        var resolvedElements: [CallArgument] = []
+        for (index, element) in elements.enumerated() {
+            resolvedElements.append(CallArgument(
+                label: element.label,
+                value: try resolve(
+                    element.value,
+                    expectedFields?[index].type)))
+        }
         return Expr(
-            .member(base: try resolve(base, nil), name: name),
+            .tupleLiteral(resolvedElements), line: expression.line)
+    case .member(let base, let name):
+        let resolvedBase = try resolve(base, nil)
+        if name == "rawValue",
+           let baseType = try? inferType(
+               of: resolvedBase, types: types, enums: enums,
+               operators: operators) {
+            return try rawValueExpression(
+                base: resolvedBase, type: baseType,
+                line: expression.line)
+        }
+        if let baseType = try? inferType(
+               of: resolvedBase, types: types, enums: enums,
+               operators: operators),
+           case .record(let fields) = baseType,
+           let field = tupleField(fields, named: name) {
+            // Canonicalise a label/position read to the arg
+            // field, so evaluation and code generation see
+            // one spelling in every frontend.
+            return Expr(
+                .member(base: resolvedBase, name: field.name),
+                line: expression.line)
+        }
+        return Expr(
+            .member(base: resolvedBase, name: name),
             line: expression.line
         )
     case .call(let base, let method, let arguments):
@@ -6087,6 +6562,52 @@ func resolveEnumLiterals(
             line: expression.line
         )
     case .functionCall(let name, let arguments):
+        if let enumDecl = enums[name] {
+            // `Priority(rawValue: raw)`: the failable raw
+            // initializer, answering an optional case.
+            guard arguments.count == 1,
+                  arguments[0].label == "rawValue"
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(name)' is an enum; construct a "
+                        + "case as '.case' or convert a raw "
+                        + "value as '\(name)(rawValue: ...)'")
+            }
+            let enumType = try enumValueType(enumDecl, enums: enums)
+            let rawType: ValueType? =
+                if case .enumeration(_, let cases) = enumType,
+                   let first = cases.first?.rawValue {
+                    switch first {
+                    case .int: .int
+                    case .string: .string
+                    default: nil
+                    }
+                } else { nil }
+            guard let rawType else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(name)' has no raw values, so "
+                        + "'\(name)(rawValue:)' does not exist; "
+                        + "declare it 'enum \(name): Int' or "
+                        + "'enum \(name): String'")
+            }
+            let resolvedRaw = try resolve(
+                arguments[0].value, rawType)
+            if let rawInferred = try inferType(
+                   of: resolvedRaw, types: types, enums: enums,
+                   operators: operators),
+               rawInferred != rawType {
+                throw TLAError.semantic(
+                    line: arguments[0].value.line,
+                    message: "'\(name)(rawValue:)' takes a "
+                        + "\(rawType.swiftName), found "
+                        + "\(rawInferred.swiftName)")
+            }
+            return try rawInitExpression(
+                raw: resolvedRaw, type: enumType,
+                line: expression.line)
+        }
         let signature = operators[name]
         var resolvedArguments: [CallArgument] = []
         for (index, argument) in arguments.enumerated() {
@@ -6206,11 +6727,31 @@ func resolveEnumLiterals(
         // a record-typed value resolves to the field read it
         // is. An unknown field is left for inference, which
         // names the fields.
-        if let typeName, case .record = types[typeName] {
+        if let typeName, let variableType = types[typeName] {
+            // `pair.count` / `priority.rawValue`: the parser
+            // cannot tell a variable's member from a
+            // qualified enum case, so a base naming a typed
+            // value resolves to the member read it is.
+            if case .record(let fields) = variableType {
+                let fieldName = tupleField(fields, named: caseName)?
+                    .name ?? caseName
+                return Expr(
+                    .member(
+                        base: Expr(
+                            .identifier(typeName),
+                            line: expression.line),
+                        name: fieldName),
+                    line: expression.line)
+            }
+            let base = Expr(
+                .identifier(typeName), line: expression.line)
+            if caseName == "rawValue" {
+                return try rawValueExpression(
+                    base: base, type: variableType,
+                    line: expression.line)
+            }
             return Expr(
-                .member(
-                    base: Expr(.identifier(typeName), line: expression.line),
-                    name: caseName),
+                .member(base: base, name: caseName),
                 line: expression.line)
         }
         // `Account.allCases` as a value: the array of cases
@@ -6487,13 +7028,14 @@ func inferType(
         // `view.open` before resolution: a record view's
         // field, at the field's own type.
         if case .record(let fields) = types[typeName] {
-            guard let found = fields.first(where: { $0.name == caseName })
+            guard let found = tupleField(fields, named: caseName)
             else {
                 throw TLAError.semantic(
                     line: expression.line,
                     message: "record view has no field '\(caseName)'; "
                         + "the fields are "
-                        + fields.map(\.name).joined(separator: ", "))
+                        + fields.map { $0.label ?? $0.name }
+                            .joined(separator: ", "))
             }
             return found.type
         }
@@ -6603,6 +7145,12 @@ func inferType(
                 line: expression.line, message: "nested dictionaries are not supported yet"
             )
         }
+        if let accumulatedValueType, case .record = accumulatedValueType,
+           !accumulatedValueType.isTuple {
+            throw TLAError.semantic(
+                line: expression.line, message: "nested dictionaries are not supported yet"
+            )
+        }
         return .dictionary(
             key: inferredKeyType,
             value: accumulatedValueType ?? .optional(.int),
@@ -6622,13 +7170,14 @@ func inferType(
                         + "the fields are "
                         + fields.map(\.name).joined(separator: ", "))
             }
-            guard let found = fields.first(where: { $0.name == field })
+            guard let found = tupleField(fields, named: field)
             else {
                 throw TLAError.semantic(
                     line: expression.line,
                     message: "record view has no field '\(field)'; "
                         + "the fields are "
-                        + fields.map(\.name).joined(separator: ", "))
+                        + fields.map { $0.label ?? $0.name }
+                            .joined(separator: ", "))
             }
             return found.type
         }
@@ -6726,10 +7275,15 @@ func inferType(
         }
         guard let accumulated else { return nil }
         switch accumulated {
-        case .dictionary, .array, .set, .record:
+        case .dictionary, .array, .set:
             throw TLAError.semantic(
                 line: expression.line, message: "nested collections are not supported yet"
             )
+        case .record:
+            if !accumulated.isTuple {
+                throw TLAError.semantic(
+                    line: expression.line, message: "nested collections are not supported yet")
+            }
         case .int, .bool, .string, .enumeration, .optional:
             break
         }
@@ -6737,6 +7291,31 @@ func inferType(
             return .set(element: accumulated)
         }
         return .array(element: accumulated)
+    case .tupleLiteral(let elements):
+        guard !elements.isEmpty else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "the empty tuple '()' is Void; a tuple "
+                    + "value needs at least one element")
+        }
+        var fields: [RecordFieldType] = []
+        for (index, element) in elements.enumerated() {
+            guard let elementType = try inferType(
+                of: element.value, types: types, enums: enums,
+                operators: operators)
+            else { return nil }
+            if case .dictionary = elementType {
+                throw TLAError.semantic(
+                    line: element.value.line,
+                    message: "a tuple element cannot be a "
+                        + "dictionary yet; hold it as its own "
+                        + "state variable")
+            }
+            fields.append(RecordFieldType(
+                name: "arg\(index + 1)", type: elementType,
+                label: element.label))
+        }
+        return .record(fields: fields)
     case .member(let base, let name):
         // An empty collection literal has no element type to
         // infer, but its count and emptiness are known: a
@@ -6759,17 +7338,38 @@ func inferType(
             }
         }
         let baseType = try inferType(of: base, types: types, enums: enums, operators: operators)
+        if name == "rawValue",
+           case .enumeration(let enumName, let cases) = baseType {
+            guard let first = cases.first?.rawValue,
+                  cases.allSatisfy({ $0.rawValue != nil })
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(enumName)' has no raw values; "
+                        + "declare it 'enum \(enumName): Int' or "
+                        + "'enum \(enumName): String' to read "
+                        + "'.rawValue'")
+            }
+            switch first {
+            case .int: return .int
+            case .string: return .string
+            default: return nil
+            }
+        }
         if case .record(let fields) = baseType {
             // `view.count`: a record view's field, at the
             // field's own type -- a field named `count` is
-            // the field, not a collection's count.
-            guard let found = fields.first(where: { $0.name == name })
+            // the field, not a collection's count. A tuple
+            // element answers to its label and its position
+            // as well as its canonical arg field.
+            guard let found = tupleField(fields, named: name)
             else {
                 throw TLAError.semantic(
                     line: expression.line,
                     message: "record view has no field '\(name)'; "
                         + "the fields are "
-                        + fields.map(\.name).joined(separator: ", "))
+                        + fields.map { $0.label ?? $0.name }
+                            .joined(separator: ", "))
             }
             return found.type
         }
@@ -7123,6 +7723,20 @@ func inferType(
         }
         return thenType ?? elseType
     case .functionCall(let name, let arguments):
+        if let enumDecl = enums[name],
+           arguments.count == 1,
+           arguments[0].label == "rawValue" {
+            let enumType = try enumValueType(enumDecl, enums: enums)
+            guard case .enumeration(_, let cases) = enumType,
+                  cases.allSatisfy({ $0.rawValue != nil })
+            else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(name)' has no raw values, so "
+                        + "'\(name)(rawValue:)' does not exist")
+            }
+            return .optional(enumType)
+        }
         guard let signature = operators[name] else {
             throw TLAError.semantic(
                 line: expression.line,
@@ -7268,7 +7882,7 @@ func evaluate(
     variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
     switch expression.kind {
-    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _), .allSatisfy(_, _), .enumCase(_, _, _), .enumPayload(_, _, _), .enumCaseMatch(_, _, _):
+    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .tupleLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _), .allSatisfy(_, _), .enumCase(_, _, _), .enumPayload(_, _, _), .enumCaseMatch(_, _, _):
         return try evaluatePrimary(
             expression, environment: &environment,
             operators: &operators, depth: depth, variables: variables
@@ -7484,6 +8098,17 @@ private func evaluatePrimary(
                 message: "Attempted to compare Any with itself")
         }
         return .set(canonicalSetElements(evaluated))
+    case .tupleLiteral(let elements):
+        var evaluated: [DictionaryEntry] = []
+        for (index, element) in elements.enumerated() {
+            evaluated.append(DictionaryEntry(
+                key: .string("arg\(index + 1)"),
+                value: try evaluate(
+                    element.value, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)))
+        }
+        return .dictionary(evaluated)
     case .member(let base, let name):
         // TLA+ record selection r.a converts the function
         // through toFcnRcd, enumerating its domain: a lazy
@@ -7506,6 +8131,15 @@ private func evaluatePrimary(
         if case .dictionary(let entries) = baseValue,
            let entry = entries.first(where: {
                $0.key == .string(name)
+           }) {
+            return entry.value
+        }
+        // A tuple element by position, when analysis did
+        // not canonicalise the read to its arg field.
+        if case .dictionary(let entries) = baseValue,
+           let position = Int(name),
+           let entry = entries.first(where: {
+               $0.key == .string("arg\(position + 1)")
            }) {
             return entry.value
         }
@@ -8778,6 +9412,8 @@ func expressionChildren(of expression: Expr) -> [Expr] {
         return entries.flatMap { [$0.key, $0.value] }
     case .arrayLiteral(let elements), .setLiteral(let elements):
         return elements
+    case .tupleLiteral(let elements):
+        return elements.map(\.value)
     case .index(let base, let key), .tlaIndex(let base, let key),
          .append(let base, let key), .setInsert(let base, let key),
          .setRemove(let base, let key):

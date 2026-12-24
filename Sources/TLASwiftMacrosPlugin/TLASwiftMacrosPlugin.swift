@@ -45,9 +45,9 @@ public struct TagMacro: PeerMacro {
 /// declaration for an enum with associated values, at top
 /// level or nested in a `@Model` struct. The domain is the
 /// cases (every case/payload combination over the payload
-/// types' bounds), so a raw type and raw values are
-/// diagnosed here, as the source frontend rejects them,
-/// rather than silently dropped from the domain.
+/// types' bounds); an `Int` / `String` raw type is carried
+/// through the `ModelEnum` conformance's `RawRepresentable`
+/// reading, as the source frontend reads it.
 public struct ModelEnumMacro: ExtensionMacro {
     public static func expansion(
         of node: AttributeSyntax,
@@ -93,12 +93,14 @@ public struct ModelEnumMacro: ExtensionMacro {
     }
 }
 
-/// A model enum's cases, with their payloads: no raw type
-/// or raw values (the `CaseIterable` conformance a plain
-/// enum's domain reads is accepted, as are the
-/// `Hashable`/`Equatable`/`Sendable` conformances a payload
-/// enum carries), at least one case, no case declared
-/// twice, no payload default values.
+/// A model enum's cases, with their payloads: an `Int` /
+/// `String` raw type and raw values on a plain enum (the
+/// `CaseIterable` conformance its domain reads is
+/// accepted, as are the `Hashable`/`Equatable`/`Sendable`
+/// conformances a payload enum carries), at least one
+/// case, no case declared twice, no payload default
+/// values. A raw type beside associated values, or any
+/// other raw type, is diagnosed.
 func validateModelEnum(
     _ decl: EnumDeclSyntax
 ) throws -> [(name: String, payloads: [(label: String?, type: String)])] {
@@ -111,14 +113,6 @@ func validateModelEnum(
         guard let caseDecl = member.decl.as(EnumCaseDeclSyntax.self)
         else { continue }
         for element in caseDecl.elements {
-            if element.rawValue != nil {
-                throw ModelDiagnostic(
-                    node: Syntax(decl.enumKeyword),
-                    message: "enum case '\(element.name.text)' has "
-                        + "a raw value; raw values are not "
-                        + "supported yet"
-                )
-            }
             var payloads: [(label: String?, type: String)] = []
             for parameter in element.parameterClause?.parameters ?? [] {
                 if parameter.defaultValue != nil {
@@ -133,12 +127,18 @@ func validateModelEnum(
                 let label = parameter.firstName?.text
                 payloads.append((
                     label: label == "_" ? nil : label,
-                    type: parameter.type.trimmedDescription))
+                    type: try dslTypeSpelling(parameter.type)))
             }
             cases.append((name: element.name.text, payloads: payloads))
         }
     }
     let hasPayloads = cases.contains { !$0.payloads.isEmpty }
+    let hasRawValues = decl.memberBlock.members.contains { member in
+        guard let caseDecl = member.decl
+            .as(EnumCaseDeclSyntax.self) else { return false }
+        return caseDecl.elements.contains { $0.rawValue != nil }
+    }
+    var rawType: String?
     for inherited in decl.inheritanceClause?.inheritedTypes ?? [] {
         let typeName = inherited.type.trimmedDescription
         if hasPayloads, typeName == "CaseIterable" {
@@ -150,16 +150,44 @@ func validateModelEnum(
                     + "case/payload combination)"
             )
         }
+        if typeName == "Int" || typeName == "String" {
+            guard !hasPayloads else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl.enumKeyword),
+                    message: "enum '\(name)' has associated "
+                        + "values, so it cannot have raw "
+                        + "values; Swift forbids the combination"
+                )
+            }
+            guard rawType == nil else {
+                throw ModelDiagnostic(
+                    node: Syntax(decl.enumKeyword),
+                    message: "enum '\(name)' declares two raw "
+                        + "types; keep one of Int / String"
+                )
+            }
+            rawType = typeName
+            continue
+        }
         let accepted = hasPayloads
             ? ["Hashable", "Equatable", "Sendable"]
-            : ["CaseIterable"]
+            : ["CaseIterable", "Hashable", "Equatable", "Sendable"]
         guard accepted.contains(typeName) else {
             throw ModelDiagnostic(
                 node: Syntax(decl.enumKeyword),
-                message: "enum '\(name)' has raw type '\(typeName)'; "
-                    + "raw values are not supported yet"
+                message: "enum '\(name)' has raw type "
+                    + "'\(typeName)'; only Int and String raw "
+                    + "values are supported"
             )
         }
+    }
+    if hasRawValues, rawType == nil {
+        throw ModelDiagnostic(
+            node: Syntax(decl.enumKeyword),
+            message: "enum '\(name)' has raw values but no "
+                + "raw type; write 'enum \(name): Int' or "
+                + "'enum \(name): String'"
+        )
     }
     if cases.isEmpty {
         throw ModelDiagnostic(
@@ -176,6 +204,162 @@ func validateModelEnum(
         )
     }
     return cases
+}
+
+/// A written type as the DSL spells it: a tuple type
+/// `(count: Int, ready: Bool)` becomes the wrapper
+/// `TLASwift.Tuple2<Int, Bool>` (Swift tuples cannot
+/// conform to `ModelValue`), recursively inside arrays,
+/// dictionaries, optionals, and generic arguments. Labels
+/// are access spelling only, so they drop here and are
+/// kept separately for member translation. A tuple wider
+/// than four elements, and the empty tuple, are diagnosed:
+/// the source frontend covers wider tuples.
+func dslTypeSpelling(_ type: TypeSyntax) throws -> String {
+    if let tuple = type.as(TupleTypeSyntax.self) {
+        let elements = Array(tuple.elements)
+        if elements.count == 1, elements[0].firstName == nil {
+            return try dslTypeSpelling(elements[0].type)
+        }
+        guard (1...4).contains(elements.count) else {
+            throw ModelDiagnostic(
+                node: Syntax(type),
+                message: elements.isEmpty
+                    ? "the empty tuple type '()' is Void; a "
+                        + "tuple value needs at least one element"
+                    : "a tuple of \(elements.count) elements "
+                        + "is not supported in a @Model struct "
+                        + "yet (up to four); the source "
+                        + "frontend covers wider tuples")
+        }
+        let inner = try elements.map {
+            try dslTypeSpelling($0.type)
+        }.joined(separator: ", ")
+        return "TLASwift.Tuple\(elements.count)<\(inner)>"
+    }
+    if let array = type.as(ArrayTypeSyntax.self) {
+        return "[\(try dslTypeSpelling(array.element))]"
+    }
+    if let dictionary = type.as(DictionaryTypeSyntax.self) {
+        return "[\(try dslTypeSpelling(dictionary.key)): "
+            + "\(try dslTypeSpelling(dictionary.value))]"
+    }
+    if let optional = type.as(OptionalTypeSyntax.self) {
+        return "\(try dslTypeSpelling(optional.wrappedType))?"
+    }
+    if let optional = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) {
+        return "\(try dslTypeSpelling(optional.wrappedType))?"
+    }
+    if let identifier = type.as(IdentifierTypeSyntax.self) {
+        guard let arguments = identifier.genericArgumentClause
+        else { return identifier.name.text }
+        let inner = try arguments.arguments.map { argument in
+            switch argument.argument {
+            case .type(let type):
+                return try dslTypeSpelling(type)
+            default:
+                return argument.argument.trimmedDescription
+            }
+        }.joined(separator: ", ")
+        return "\(identifier.name.text)<\(inner)>"
+    }
+    if let member = type.as(MemberTypeSyntax.self) {
+        let base = try dslTypeSpelling(member.baseType)
+        guard let arguments = member.genericArgumentClause
+        else { return "\(base).\(member.name.text)" }
+        let inner = try arguments.arguments.map { argument in
+            switch argument.argument {
+            case .type(let type):
+                return try dslTypeSpelling(type)
+            default:
+                return argument.argument.trimmedDescription
+            }
+        }.joined(separator: ", ")
+        return "\(base).\(member.name.text)<\(inner)>"
+    }
+    if let attributed = type.as(AttributedTypeSyntax.self) {
+        return try dslTypeSpelling(attributed.baseType)
+    }
+    return type.trimmedDescription
+}
+
+/// `dslTypeSpelling` for a spelling held as a string,
+/// parsed back to syntax. A spelling that does not parse
+/// passes through unchanged (the compiler diagnoses the
+/// generated code, as before).
+func dslTypeSpelling(_ spelling: String) throws -> String {
+    guard let type = parseTypeSpelling(spelling) else {
+        return spelling
+    }
+    return try dslTypeSpelling(type)
+}
+
+func parseTypeSpelling(_ spelling: String) -> TypeSyntax? {
+    let tree = Parser.parse(
+        source: "typealias _TLASwiftType = \(spelling)")
+    guard !tree.hasError,
+          let statement = tree.statements.first,
+          case .decl(let decl) = statement.item,
+          let alias = decl.as(TypeAliasDeclSyntax.self)
+    else { return nil }
+    return alias.initializer.value
+}
+
+/// The element labels of a tuple type spelling, in order
+/// (nil for an unlabeled element), or nil when the type is
+/// not a tuple. A single unlabeled element is grouping,
+/// not a tuple.
+func macroTupleLabels(of type: TypeSyntax) -> [String?]? {
+    guard let tuple = type.as(TupleTypeSyntax.self) else {
+        return nil
+    }
+    let elements = Array(tuple.elements)
+    if elements.count == 1, elements[0].firstName == nil {
+        return nil
+    }
+    if elements.isEmpty { return nil }
+    return elements.map { $0.firstName?.text }
+}
+
+func macroTupleLabels(ofSpelling spelling: String?) -> [String?]? {
+    guard let spelling,
+          let type = parseTypeSpelling(spelling)
+    else { return nil }
+    return macroTupleLabels(of: type)
+}
+
+/// The element type spellings of a tuple type spelling.
+func tupleElementTypes(
+    ofSpelling spelling: String?
+) -> [String]? {
+    guard let spelling,
+          let type = parseTypeSpelling(spelling),
+          let tuple = type.as(TupleTypeSyntax.self)
+    else { return nil }
+    let elements = Array(tuple.elements)
+    if elements.count == 1, elements[0].firstName == nil {
+        return nil
+    }
+    return elements.map { $0.type.trimmedDescription }
+}
+
+/// The DSL accessor for a tuple element: by label or by
+/// position (`pair.count` / `pair.0` both read `.first`).
+/// Nil when no element answers to the name.
+func tupleAccessor(
+    _ name: String, labels: [String?]
+) -> (accessor: String, field: String, index: Int)? {
+    let accessors = ["first", "second", "third", "fourth"]
+    let index: Int?
+    if let position = Int(name), labels.indices.contains(position) {
+        index = position
+    } else {
+        index = labels.firstIndex { $0 == name }
+    }
+    guard let index, accessors.indices.contains(index) else {
+        return nil
+    }
+    return (accessors[index], "arg\(index + 1)", index)
 }
 
 struct ModelDiagnostic: Error {
@@ -685,6 +869,10 @@ struct ModelMembers {
     /// itself is no handle; its leaf fields are, under their
     /// flat names in `variables` / `constants`.
     var structStates: [String: String] = [:]
+    /// Tuple element labels by member name, and by helper
+    /// name for its return value.
+    var tupleLabels: [String: [String?]] = [:]
+    var helperReturnTupleLabels: [String: [String?]] = [:]
 
     var context: ExprContext {
         ExprContext(
@@ -694,6 +882,8 @@ struct ModelMembers {
             structTypes: structTypes, structSpellings: structSpellings,
             structStates: structStates,
             parameters: [], parameterTypes: [:], locals: [],
+            tupleLabels: tupleLabels,
+            helperReturnTupleLabels: helperReturnTupleLabels,
             substitutions: [:], beforeParameter: nil,
             recursingHelper: nil
         )
@@ -773,6 +963,9 @@ struct ModelMembers {
                     else { continue }
                     if let annotation = binding.typeAnnotation?.type {
                         types[name] = annotation.trimmedDescription
+                        if let labels = macroTupleLabels(of: annotation) {
+                            tupleLabels[name] = labels
+                        }
                     }
                     if binding.accessorBlock != nil {
                         derived.insert(name)
@@ -834,6 +1027,16 @@ struct ModelMembers {
                         .map { $0.type.trimmedDescription }
                 }
                 guard !isMutating, let returnType else { continue }
+                if let returnSyntax = function.signature
+                    .returnClause?.type,
+                   let labels = macroTupleLabels(of: returnSyntax) {
+                    if parameterCount == 0 {
+                        tupleLabels[function.name.text] = labels
+                    } else {
+                        helperReturnTupleLabels[function.name.text]
+                            = labels
+                    }
+                }
                 if parameterCount == 0, returnType != "Bool" {
                     derived.insert(function.name.text)
                     types[function.name.text] = returnType
@@ -1079,7 +1282,7 @@ struct ModelMembers {
                                 + "type annotation")
                     }
                     declaration = "let \(name): "
-                        + "TLASwift.Derived<\(annotation)> = "
+                        + "TLASwift.Derived<\(try dslTypeSpelling(annotation))> = "
                         + "TLASwift.Derived(\"\(name)\"\(view), "
                         + "line: \(line)) {\n"
                         + lines.map { "            \($0)" }
@@ -1152,7 +1355,9 @@ struct ModelMembers {
                 for (index, leaf) in leaves.enumerated() {
                     if index > 0 { order += 1 }
                     let flat = name + leaf.suffix
-                    let generic = leaf.annotation.map { "<\($0)>" } ?? ""
+                    let generic = try leaf.annotation.map {
+                        "<\(try dslTypeSpelling($0))>"
+                    } ?? ""
                     let declaration = try initialDeclaration(
                         name: flat, annotation: leaf.annotation,
                         initial: leaf.initial, generic: generic,
@@ -1181,7 +1386,9 @@ struct ModelMembers {
                         + "or optional of nested struct values; "
                         + "declare the value as its own property")
             }
-            let generic = annotation.map { "<\($0)>" } ?? ""
+            let generic = try annotation.map {
+                "<\(try dslTypeSpelling($0))>"
+            } ?? ""
             let declaration = try initialDeclaration(
                 name: name, annotation: annotation, initial: initial,
                 generic: generic, isVar: isVar, line: line)
@@ -1487,13 +1694,13 @@ struct ModelMembers {
                     expectedType: returnType) {
                 case .term(let term):
                     declaration = "let \(name): "
-                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived<\(try dslTypeSpelling(returnType))> = "
                         + "TLASwift.Derived"
                         + "(\"\(name)\", \(term), view: true, "
                         + "line: \(line))"
                 case .statements(let lines):
                     declaration = "let \(name): "
-                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived<\(try dslTypeSpelling(returnType))> = "
                         + "TLASwift.Derived(\"\(name)\", "
                         + "view: true, line: \(line)) {\n"
                         + lines.map { "            \($0)" }
@@ -1634,7 +1841,7 @@ struct ModelMembers {
                     ?? parameter.firstName).text
                 let label = parameter.firstName.text
                 var paramDecl = "TLASwift.Param<"
-                    + "\(parameter.type.trimmedDescription)>"
+                    + "\(try dslTypeSpelling(parameter.type))>"
                     + "(\"\(internalName)\""
                 if label == "_" {
                     paramDecl += ", unlabeled: true"
@@ -1651,6 +1858,13 @@ struct ModelMembers {
             helperContext.parameterTypes = Dictionary(
                 uniqueKeysWithValues: zip(
                     parameterNames, parameterTypes))
+            for (parameter, parameterName)
+                in zip(parameters, parameterNames) {
+                if let labels = macroTupleLabels(of: parameter.type) {
+                    helperContext.parameterTupleLabels[parameterName]
+                        = labels
+                }
+            }
             helperContext.recursingHelper = name
             let helperBody = try predicateBody(
                 body.statements, context: helperContext,
@@ -1662,12 +1876,12 @@ struct ModelMembers {
                 switch helperBody {
                 case .term(let term):
                     declaration = "let \(name): "
-                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived<\(try dslTypeSpelling(returnType))> = "
                         + "TLASwift.Derived"
                         + "(\"\(name)\", \(term), line: \(line))"
                 case .statements(let lines):
                     declaration = "let \(name): "
-                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived<\(try dslTypeSpelling(returnType))> = "
                         + "TLASwift.Derived(\"\(name)\", "
                         + "line: \(line)) {\n"
                         + lines.map { "            \($0)" }
@@ -1682,7 +1896,8 @@ struct ModelMembers {
                 types[name] = returnType
                 return
             }
-            let generics = (parameterTypes + [returnType])
+            let generics = try (parameterTypes + [returnType])
+                .map { try dslTypeSpelling($0) }
                 .joined(separator: ", ")
             let params = parameterDecls.joined(separator: ", ")
             let closureParams = parameterNames.joined(separator: ", ")
@@ -1849,7 +2064,7 @@ struct ModelMembers {
             }
             let internalName = (parameter.secondName ?? parameter.firstName).text
             let label = parameter.firstName.text
-            var decl = "TLASwift.Param<\(parameter.type.trimmedDescription)>("
+            var decl = "TLASwift.Param<\(try dslTypeSpelling(parameter.type))>("
                 + "\"\(internalName)\""
             if label == "_" {
                 decl += ", unlabeled: true"
@@ -1876,6 +2091,14 @@ struct ModelMembers {
         var actionContext = context
         actionContext.parameters = Set(parameterNames)
         actionContext.parameterTypes = parameterTypes
+        for parameter in parameters {
+            let internalName = (parameter.secondName
+                ?? parameter.firstName).text
+            if let labels = macroTupleLabels(of: parameter.type) {
+                actionContext.parameterTupleLabels[internalName]
+                    = labels
+            }
+        }
         let statements = try translateStatements(
             Array(body.statements), context: actionContext
         )
@@ -2144,6 +2367,14 @@ struct ExprContext {
     /// Annotation spellings by local name, where written:
     /// a set/dictionary literal's expected type.
     var localTypes: [String: String] = [:]
+    /// Tuple element labels by member / parameter / local
+    /// name, and by helper name for its return value, so a
+    /// label read (`pair.count`) translates to the DSL
+    /// accessor (`.first`).
+    var tupleLabels: [String: [String?]] = [:]
+    var parameterTupleLabels: [String: [String?]] = [:]
+    var localTupleLabels: [String: [String?]] = [:]
+    var helperReturnTupleLabels: [String: [String?]] = [:]
     /// Predicate-local `let` bindings, inlined (a predicate does
     /// not mutate, so inlining is exact there).
     var substitutions: [String: String]
@@ -2378,10 +2609,10 @@ func translateExpr(
         let joined = elements.joined(separator: ", ")
         if let expectedType,
            compactType(expectedType).hasPrefix("Set<") {
-            return "TLASwift.Term<\(expectedType)>(setElements: [\(joined)])"
+            return "TLASwift.Term<\(try dslTypeSpelling(expectedType))>(setElements: [\(joined)])"
         }
         if let expectedType, elementType != nil {
-            return "TLASwift.Term<\(expectedType)>([\(joined)])"
+            return "TLASwift.Term<\(try dslTypeSpelling(expectedType))>([\(joined)])"
         }
         return "TLASwift.Term([\(joined)])"
     }
@@ -2389,7 +2620,7 @@ func translateExpr(
         switch dictionary.content {
         case .colon:
             if let expectedType {
-                return "TLASwift.Term<\(expectedType)>(dictionaryEntries: [])"
+                return "TLASwift.Term<\(try dslTypeSpelling(expectedType))>(dictionaryEntries: [])"
             }
             return "TLASwift.Term(dictionaryEntries: [])"
         case .elements(let elements):
@@ -2405,7 +2636,7 @@ func translateExpr(
             }
             let joined = entries.joined(separator: ", ")
             if let expectedType, pair != nil {
-                return "TLASwift.Term<\(expectedType)>(dictionaryEntries: [\(joined)])"
+                return "TLASwift.Term<\(try dslTypeSpelling(expectedType))>(dictionaryEntries: [\(joined)])"
             }
             return "TLASwift.Term(dictionaryEntries: [\(joined)])"
         }
@@ -2552,9 +2783,31 @@ func translateExpr(
         return "TLASwift.Conditional(\(condition), "
             + "then: \(thenBranch), else: \(elseBranch))"
     }
-    if let tuple = expr.as(TupleExprSyntax.self), tuple.elements.count == 1,
-       let element = tuple.elements.first, element.label == nil {
-        return "(\(try translateExpr(element.expression, context: context)))"
+    if let tuple = expr.as(TupleExprSyntax.self) {
+        let elements = Array(tuple.elements)
+        if elements.count == 1, elements[0].label == nil {
+            return "(\(try translateExpr(elements[0].expression, context: context)))"
+        }
+        guard (1...4).contains(elements.count) else {
+            throw ModelDiagnostic(
+                node: Syntax(expr),
+                message: elements.isEmpty
+                    ? "the empty tuple '()' is Void; a tuple "
+                        + "value needs at least one element"
+                    : "a tuple of \(elements.count) elements "
+                        + "is not supported in a @Model struct "
+                        + "yet (up to four); the source "
+                        + "frontend covers wider tuples")
+        }
+        let elementTypes = tupleElementTypes(
+            ofSpelling: expectedType)
+        var terms: [String] = []
+        for (index, element) in elements.enumerated() {
+            terms.append(try translateExpr(
+                element.expression, context: context,
+                expectedType: elementTypes?[index]))
+        }
+        return "TLASwift.TupleTerm(\(terms.joined(separator: ", ")))" 
     }
     throw unsupported(expr, "this expression")
 }
@@ -2587,7 +2840,7 @@ func translateMember(
     guard let base = member.base else {
         // `.alice`: an enum case literal.
         if let expectedType {
-            return "TLASwift.Term<\(expectedType)>(.\(name))"
+            return "TLASwift.Term<\(try dslTypeSpelling(expectedType))>(.\(name))"
         }
         return "TLASwift.Term(.\(name))"
     }
@@ -2668,6 +2921,7 @@ func translateMember(
             == "allCases"
             && ["count", "isEmpty", "first"].contains(name)
         if !isAllCasesMember
+            && name != "rawValue"
             && !context.isHandle(rootName)
             && !context.parameters.contains(rootName)
             && !context.locals.contains(rootName)
@@ -2678,6 +2932,50 @@ func translateMember(
             }
             return "TLASwift.Term(\(member.trimmedDescription))"
         }
+    }
+    // A tuple element by label or position, and a raw
+    // enum's `rawValue`: both are DSL term members of the
+    // translated base. The label map decides which element
+    // a label names; a position needs no map.
+    let labels: [String?]?
+    if let reference = base.as(DeclReferenceExprSyntax.self) {
+        let baseName = reference.baseName.text
+        labels = context.tupleLabels[baseName]
+            ?? context.parameterTupleLabels[baseName]
+            ?? context.localTupleLabels[baseName]
+    } else if let tuple = base.as(TupleExprSyntax.self) {
+        labels = tuple.elements.map { $0.label?.text }
+    } else if let call = base.as(FunctionCallExprSyntax.self),
+              let reference = call.calledExpression
+                  .as(DeclReferenceExprSyntax.self) {
+        labels = context.helperReturnTupleLabels[
+            reference.baseName.text]
+    } else {
+        labels = nil
+    }
+    if let labels {
+        if let element = tupleAccessor(name, labels: labels) {
+            return "\(try translateExpr(base, context: context))"
+                + ".\(element.accessor)"
+        }
+        if name != "rawValue" {
+            throw ModelDiagnostic(
+                node: Syntax(member),
+                message: "tuple has no element '.\(name)'; "
+                    + "the elements are "
+                    + labels.enumerated().map {
+                        $0.element ?? ".\($0.offset)"
+                    }.joined(separator: ", "))
+        }
+    }
+    if name == "rawValue" {
+        return "\(try translateExpr(base, context: context)).rawValue"
+    }
+    if let position = Int(name),
+       let element = tupleAccessor(
+           name, labels: [String?](repeating: nil, count: position + 1)) {
+        return "\(try translateExpr(base, context: context))"
+            + ".\(element.accessor)"
     }
     guard ["count", "isEmpty", "first"].contains(name) else {
         throw unsupported(member, "the member '.\(name)'")
@@ -2773,6 +3071,17 @@ func translateCall(
                 return "TLASwift.Stringify(\(inner))"
             }
         }
+        if !context.helpers.contains(name),
+           call.arguments.count == 1,
+           call.trailingClosure == nil,
+           let only = call.arguments.first,
+           only.label?.text == "rawValue" {
+            // `Priority(rawValue: raw)`: the failable raw
+            // initializer, as the DSL's `fromRawValue`.
+            let raw = try translateExpr(
+                only.expression, context: context)
+            return "TLASwift.Term<\(name)>.fromRawValue(\(raw))"
+        }
         guard context.helpers.contains(name) else {
             throw ModelDiagnostic(
                 node: Syntax(call),
@@ -2809,6 +3118,24 @@ func translateCall(
           let base = member.base
     else {
         throw unsupported(call, "this call")
+    }
+    // `Job.Phase(rawValue: raw)`: a nested raw enum's
+    // failable initializer.
+    if member.declName.baseName.text.first?.isUppercase == true,
+       call.arguments.count == 1,
+       call.trailingClosure == nil,
+       let only = call.arguments.first,
+       only.label?.text == "rawValue",
+       let root = rootReference(of: base),
+       !context.isHandle(root)
+        && !context.parameters.contains(root)
+        && !context.locals.contains(root)
+        && context.substitutions[root] == nil
+        && root != "self" {
+        let raw = try translateExpr(
+            only.expression, context: context)
+        return "TLASwift.Term<\(member.trimmedDescription)>"
+            + ".fromRawValue(\(raw))"
     }
     // `Status.failed(code: 1)` / `Job.Phase.failed(1)`: a
     // qualified payload case, when the base names a type
@@ -3366,6 +3693,25 @@ func predicateTerm(
             else {
                 throw unsupported(decl, "this declaration in a predicate")
             }
+            if let annotation = binding.typeAnnotation?.type,
+               let labels = macroTupleLabels(of: annotation) {
+                context.localTupleLabels[name] = labels
+            } else if let tuple = value.as(TupleExprSyntax.self),
+                      tuple.elements.count > 1
+                        || tuple.elements.first?.label != nil {
+                context.localTupleLabels[name] = tuple.elements.map {
+                    $0.label?.text
+                }
+            } else if let reference = value
+                        .as(DeclReferenceExprSyntax.self),
+                      let labels = context.tupleLabels[
+                          reference.baseName.text]
+                        ?? context.parameterTupleLabels[
+                            reference.baseName.text]
+                        ?? context.localTupleLabels[
+                            reference.baseName.text] {
+                context.localTupleLabels[name] = labels
+            }
             context.substitutions[name] = try translateExpr(
                 value, context: context,
                 expectedType: binding.typeAnnotation?.type
@@ -3481,6 +3827,15 @@ func translateStatements(
         if let annotation = binding.typeAnnotation?.type
             .trimmedDescription {
             inner.localTypes[name] = annotation
+            if let labels = macroTupleLabels(ofSpelling: annotation) {
+                inner.localTupleLabels[name] = labels
+            }
+        } else if let tuple = value.as(TupleExprSyntax.self),
+                  tuple.elements.count > 1
+                    || tuple.elements.first?.label != nil {
+            inner.localTupleLabels[name] = tuple.elements.map {
+                $0.label?.text
+            }
         }
         let body = try translateStatements(rest, context: inner)
         let mutableArg = mutable ? ", mutable: true" : ""
@@ -3774,7 +4129,7 @@ func translatePattern(
                     + "the qualified case"
             )
         }
-        return "TLASwift.Term<\(subjectType)>"
+        return "TLASwift.Term<\(try dslTypeSpelling(subjectType))>"
             + "(\(member.trimmedDescription))"
     }
     if let call = expr.as(FunctionCallExprSyntax.self),
@@ -4478,6 +4833,60 @@ func translateAssign(
                 node: Syntax(target),
                 message: "'\(path.joined(separator: "."))' is a "
                     + "'\(type)' value; assign its fields")
+        }
+    }
+    if let member = target.as(MemberAccessExprSyntax.self),
+       let base = member.base,
+       let reference = base.as(DeclReferenceExprSyntax.self) {
+        // A tuple element assignment: `pair.count = ...` /
+        // `pair.0 += 1` on a state variable, or on a local.
+        let baseName = reference.baseName.text
+        let memberName = member.declName.baseName.text
+        let labels = context.tupleLabels[baseName]
+            ?? context.localTupleLabels[baseName]
+        let isVariable = context.variables.contains(baseName)
+        let isLocal = context.locals.contains(baseName)
+        if labels != nil || Int(memberName) != nil,
+           isVariable || isLocal {
+            let element: (accessor: String, field: String, index: Int)?
+            if let labels {
+                element = tupleAccessor(memberName, labels: labels)
+            } else if let position = Int(memberName) {
+                element = tupleAccessor(
+                    memberName,
+                    labels: [String?](
+                        repeating: nil, count: position + 1))
+            } else {
+                element = nil
+            }
+            guard let element else {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "tuple '\(baseName)' has no "
+                        + "element '.\(memberName)'; the "
+                        + "elements are "
+                        + (labels ?? []).enumerated().map {
+                            $0.element ?? ".\($0.offset)"
+                        }.joined(separator: ", "))
+            }
+            if isVariable {
+                if context.pure {
+                    throw ModelDiagnostic(
+                        node: Syntax(target),
+                        message: "a predicate body cannot "
+                            + "assign state variable "
+                            + "'\(baseName)'; only a local "
+                            + "'var' may be assigned there")
+                }
+                let term = try assignedTerm(
+                    current: "\(baseName).term.\(element.accessor)")
+                return "TLASwift.AssignField(\(baseName), "
+                    + "\"\(element.field)\", \(term))"
+            }
+            let term = try assignedTerm(
+                current: "\(baseName).\(element.accessor)")
+            return "TLASwift.AssignFieldLocal(\"\(baseName)\", "
+                + "\"\(element.field)\", \(term))"
         }
     }
     if let subscriptCall = target.as(SubscriptCallExprSyntax.self),

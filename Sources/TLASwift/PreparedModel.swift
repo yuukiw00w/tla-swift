@@ -699,6 +699,11 @@ private final class ModelRewriter {
         case .setLiteral(let elements):
             return (Expr(
                 .setLiteral(elements.map(child)), line: expression.line), closed)
+        case .tupleLiteral(let elements):
+            return (Expr(
+                .tupleLiteral(elements.map {
+                    CallArgument(label: $0.label, value: child($0.value))
+                }), line: expression.line), closed)
         case .member(let base, let name):
             return (Expr(
                 .member(base: child(base), name: name),

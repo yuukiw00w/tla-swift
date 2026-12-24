@@ -453,6 +453,10 @@ func normalizingRecordSelections(
         kind = .arrayLiteral(elements.map(child))
     case .setLiteral(let elements):
         kind = .setLiteral(elements.map(child))
+    case .tupleLiteral(let elements):
+        kind = .tupleLiteral(elements.map {
+            CallArgument(label: $0.label, value: child($0.value))
+        })
     case .member(let base, let name):
         kind = .member(base: child(base), name: name)
     case .call(let base, let method, let arguments):

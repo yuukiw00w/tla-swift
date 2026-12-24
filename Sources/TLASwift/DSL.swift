@@ -42,15 +42,41 @@ public protocol ModelEnum: ModelValue, CaseIterable, Hashable {}
 
 extension ModelEnum {
     public static var modelType: ModelType {
-        ModelType(
+        // A raw enum (`enum Priority: Int, ModelEnum`)
+        // carries its raw values into the declaration, read
+        // back through `RawRepresentable`; implicit values
+        // arrive already filled in, as Swift fills them. A
+        // raw type other than Int/String is left plain here
+        // and diagnosed where `.rawValue` is read, since
+        // the declaration itself is still a finite domain.
+        let rawValues: [(type: String, value: Value)] =
+            allCases.compactMap { enumCase in
+                guard let raw = (enumCase as? any RawRepresentable)?
+                    .rawValue
+                else { return nil }
+                switch raw {
+                case let value as Int:
+                    return ("Int", .int(value))
+                case let value as String:
+                    return ("String", .string(value))
+                default:
+                    return nil
+                }
+            }
+        let rawType = rawValues.count == allCases.count
+            ? rawValues.first?.type : nil
+        return ModelType(
             annotation: .named(String(describing: Self.self)),
             enumDecls: [EnumDecl(
                 name: String(describing: Self.self),
-                cases: allCases.map {
+                cases: allCases.enumerated().map { index, enumCase in
                     EnumCaseDecl(
-                        name: String(describing: $0), payloads: [], line: 1)
+                        name: String(describing: enumCase),
+                        payloads: [], line: 1,
+                        rawValue: rawType == nil
+                            ? nil : rawValues[index].value)
                 },
-                unsupported: nil, line: 1
+                unsupported: nil, rawType: rawType, line: 1
             )]
         )
     }
@@ -344,6 +370,488 @@ extension Dictionary: ModelValue where Key: ModelValue, Value: ModelValue {
     }
 }
 
+/// A one-element labelled tuple value (`(count: Int)` in
+/// the source frontend); see `Tuple2`.
+public struct Tuple1<A: ModelValue>: ModelValue {
+    public let first: A
+
+    public init(_ first: A) {
+        self.first = first
+    }
+
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .tuple([
+                TupleField(
+                    label: nil,
+                    annotation: A.modelType.annotation, line: 1),
+            ]),
+            enumDecls: A.modelType.enumDecls)
+    }
+
+    public var modelValue: Value {
+        .dictionary([
+            DictionaryEntry(
+                key: .string("arg1"), value: first.modelValue),
+        ])
+    }
+}
+
+extension Tuple1: Hashable where A: Hashable {}
+extension Tuple1: Equatable where A: Equatable {}
+
+/// The element type of a one-element tuple wrapper.
+public protocol Tuple1Value: ModelValue {
+    associatedtype First: ModelValue
+}
+
+extension Tuple1: Tuple1Value {
+    public typealias First = A
+}
+
+extension Term where T: Tuple1Value {
+    /// The only element: `single.term.first`.
+    public var first: Term<T.First> {
+        Term<T.First>(
+            expr: Expr(
+                .member(base: expr, name: "arg1"), line: 1),
+            refs: refs)
+    }
+}
+
+extension Term {
+    /// A one-element tuple from an element term.
+    public static func tuple<A: ModelValue>(
+        _ first: Term<A>
+    ) -> Term<Tuple1<A>> {
+        Term<Tuple1<A>>(
+            expr: Expr(
+                .tupleLiteral([
+                    CallArgument(label: nil, value: first.expr),
+                ]),
+                line: 1),
+            refs: first.refs)
+    }
+}
+
+/// A two-element tuple value: Swift tuples cannot conform
+/// to `ModelValue`, so the DSL holds a tuple in a wrapper.
+/// `Var<Tuple2<Int, Bool>>("pair", initial: Tuple2(0, false))`
+/// is the source frontend's
+/// `var pair: (count: Int, ready: Bool) = (0, false)` --
+/// labels are access spelling only, so the generated TLA+
+/// is the same record of `arg1`, `arg2` fields either way.
+/// Elements read as `pair.term.first` / `.second` and
+/// assign with `AssignField(pair, "arg1", ...)`.
+public struct Tuple2<A: ModelValue, B: ModelValue>: ModelValue {
+    public let first: A
+    public let second: B
+
+    public init(_ first: A, _ second: B) {
+        self.first = first
+        self.second = second
+    }
+
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .tuple([
+                TupleField(
+                    label: nil,
+                    annotation: A.modelType.annotation, line: 1),
+                TupleField(
+                    label: nil,
+                    annotation: B.modelType.annotation, line: 1),
+            ]),
+            enumDecls: A.modelType.enumDecls
+                + B.modelType.enumDecls)
+    }
+
+    public var modelValue: Value {
+        .dictionary([
+            DictionaryEntry(
+                key: .string("arg1"), value: first.modelValue),
+            DictionaryEntry(
+                key: .string("arg2"), value: second.modelValue),
+        ])
+    }
+}
+
+extension Tuple2: Hashable where A: Hashable, B: Hashable {}
+extension Tuple2: Equatable where A: Equatable, B: Equatable {}
+
+/// A three-element tuple value; see `Tuple2`.
+public struct Tuple3<
+    A: ModelValue, B: ModelValue, C: ModelValue
+>: ModelValue {
+    public let first: A
+    public let second: B
+    public let third: C
+
+    public init(_ first: A, _ second: B, _ third: C) {
+        self.first = first
+        self.second = second
+        self.third = third
+    }
+
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .tuple([
+                TupleField(
+                    label: nil,
+                    annotation: A.modelType.annotation, line: 1),
+                TupleField(
+                    label: nil,
+                    annotation: B.modelType.annotation, line: 1),
+                TupleField(
+                    label: nil,
+                    annotation: C.modelType.annotation, line: 1),
+            ]),
+            enumDecls: A.modelType.enumDecls
+                + B.modelType.enumDecls
+                + C.modelType.enumDecls)
+    }
+
+    public var modelValue: Value {
+        .dictionary([
+            DictionaryEntry(
+                key: .string("arg1"), value: first.modelValue),
+            DictionaryEntry(
+                key: .string("arg2"), value: second.modelValue),
+            DictionaryEntry(
+                key: .string("arg3"), value: third.modelValue),
+        ])
+    }
+}
+
+extension Tuple3: Hashable
+where A: Hashable, B: Hashable, C: Hashable {}
+extension Tuple3: Equatable
+where A: Equatable, B: Equatable, C: Equatable {}
+
+/// A four-element tuple value; see `Tuple2`. Wider tuples
+/// are source-frontend only for now; the macros frontend
+/// diagnoses them by name.
+public struct Tuple4<
+    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue
+>: ModelValue {
+    public let first: A
+    public let second: B
+    public let third: C
+    public let fourth: D
+
+    public init(_ first: A, _ second: B, _ third: C, _ fourth: D) {
+        self.first = first
+        self.second = second
+        self.third = third
+        self.fourth = fourth
+    }
+
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .tuple([
+                TupleField(
+                    label: nil,
+                    annotation: A.modelType.annotation, line: 1),
+                TupleField(
+                    label: nil,
+                    annotation: B.modelType.annotation, line: 1),
+                TupleField(
+                    label: nil,
+                    annotation: C.modelType.annotation, line: 1),
+                TupleField(
+                    label: nil,
+                    annotation: D.modelType.annotation, line: 1),
+            ]),
+            enumDecls: A.modelType.enumDecls
+                + B.modelType.enumDecls
+                + C.modelType.enumDecls
+                + D.modelType.enumDecls)
+    }
+
+    public var modelValue: Value {
+        .dictionary([
+            DictionaryEntry(
+                key: .string("arg1"), value: first.modelValue),
+            DictionaryEntry(
+                key: .string("arg2"), value: second.modelValue),
+            DictionaryEntry(
+                key: .string("arg3"), value: third.modelValue),
+            DictionaryEntry(
+                key: .string("arg4"), value: fourth.modelValue),
+        ])
+    }
+}
+
+extension Tuple4: Hashable
+where A: Hashable, B: Hashable, C: Hashable, D: Hashable {}
+extension Tuple4: Equatable
+where A: Equatable, B: Equatable, C: Equatable, D: Equatable {}
+
+/// The element types of a tuple wrapper, for `Term.first`
+/// and kin. `Tuple2`/`Tuple3`/`Tuple4` conform; a wider
+/// tuple has no wrapper yet.
+public protocol Tuple2Value: ModelValue {
+    associatedtype First: ModelValue
+    associatedtype Second: ModelValue
+}
+
+extension Tuple2: Tuple2Value {
+    public typealias First = A
+    public typealias Second = B
+}
+
+extension Tuple3: Tuple2Value {
+    public typealias First = A
+    public typealias Second = B
+}
+
+extension Tuple4: Tuple2Value {
+    public typealias First = A
+    public typealias Second = B
+}
+
+/// The third element type of a tuple wrapper.
+public protocol Tuple3Value: Tuple2Value {
+    associatedtype Third: ModelValue
+}
+
+extension Tuple3: Tuple3Value {
+    public typealias Third = C
+}
+
+extension Tuple4: Tuple3Value {
+    public typealias Third = C
+}
+
+/// The fourth element type of a tuple wrapper.
+public protocol Tuple4Value: Tuple3Value {
+    associatedtype Fourth: ModelValue
+}
+
+extension Tuple4: Tuple4Value {
+    public typealias Fourth = D
+}
+
+extension Term where T: Tuple2Value {
+    /// The first element: `pair.term.first`, the source
+    /// frontend's `pair.0` / `pair.count`.
+    public var first: Term<T.First> {
+        Term<T.First>(
+            expr: Expr(
+                .member(base: expr, name: "arg1"), line: 1),
+            refs: refs)
+    }
+
+    /// The second element: `pair.term.second`.
+    public var second: Term<T.Second> {
+        Term<T.Second>(
+            expr: Expr(
+                .member(base: expr, name: "arg2"), line: 1),
+            refs: refs)
+    }
+}
+
+extension Term where T: Tuple3Value {
+    /// The third element: `triple.term.third`.
+    public var third: Term<T.Third> {
+        Term<T.Third>(
+            expr: Expr(
+                .member(base: expr, name: "arg3"), line: 1),
+            refs: refs)
+    }
+}
+
+extension Term where T: Tuple4Value {
+    /// The fourth element: `quad.term.fourth`.
+    public var fourth: Term<T.Fourth> {
+        Term<T.Fourth>(
+            expr: Expr(
+                .member(base: expr, name: "arg4"), line: 1),
+            refs: refs)
+    }
+}
+
+extension Term {
+    /// A tuple built from element terms:
+    /// `Term<Tuple2<Int, Bool>>.tuple(count, ready)` (or
+    /// the free `TupleTerm(count, ready)`), as the source
+    /// frontend's `(count, ready)`.
+    public static func tuple<A: ModelValue, B: ModelValue>(
+        _ first: Term<A>, _ second: Term<B>
+    ) -> Term<Tuple2<A, B>> {
+        Term<Tuple2<A, B>>(
+            expr: Expr(
+                .tupleLiteral([
+                    CallArgument(label: nil, value: first.expr),
+                    CallArgument(label: nil, value: second.expr),
+                ]),
+                line: 1),
+            refs: mergedRefs([first.refs, second.refs]))
+    }
+
+    /// A three-element tuple from element terms.
+    public static func tuple<
+        A: ModelValue, B: ModelValue, C: ModelValue
+    >(
+        _ first: Term<A>, _ second: Term<B>, _ third: Term<C>
+    ) -> Term<Tuple3<A, B, C>> {
+        Term<Tuple3<A, B, C>>(
+            expr: Expr(
+                .tupleLiteral([
+                    CallArgument(label: nil, value: first.expr),
+                    CallArgument(label: nil, value: second.expr),
+                    CallArgument(label: nil, value: third.expr),
+                ]),
+                line: 1),
+            refs: mergedRefs([first.refs, second.refs, third.refs]))
+    }
+
+    /// A four-element tuple from element terms.
+    public static func tuple<
+        A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue
+    >(
+        _ first: Term<A>, _ second: Term<B>,
+        _ third: Term<C>, _ fourth: Term<D>
+    ) -> Term<Tuple4<A, B, C, D>> {
+        Term<Tuple4<A, B, C, D>>(
+            expr: Expr(
+                .tupleLiteral([
+                    CallArgument(label: nil, value: first.expr),
+                    CallArgument(label: nil, value: second.expr),
+                    CallArgument(label: nil, value: third.expr),
+                    CallArgument(label: nil, value: fourth.expr),
+                ]),
+                line: 1),
+            refs: mergedRefs([
+                first.refs, second.refs, third.refs, fourth.refs,
+            ]))
+    }
+}
+
+/// A tuple built from element terms, with the wrapper
+/// type inferred from the elements:
+/// `TupleTerm(count, ready)` is `Term<Tuple2<Int, Bool>>`.
+/// The macros frontend generates this spelling.
+public func TupleTerm<A: ModelValue>(
+    _ first: Term<A>
+) -> Term<Tuple1<A>> {
+    Term<Tuple1<A>>.tuple(first)
+}
+
+/// A two-element tuple from element terms; see `TupleTerm`.
+public func TupleTerm<A: ModelValue, B: ModelValue>(
+    _ first: Term<A>, _ second: Term<B>
+) -> Term<Tuple2<A, B>> {
+    Term<Tuple2<A, B>>.tuple(first, second)
+}
+
+/// A three-element tuple from element terms.
+public func TupleTerm<
+    A: ModelValue, B: ModelValue, C: ModelValue
+>(
+    _ first: Term<A>, _ second: Term<B>, _ third: Term<C>
+) -> Term<Tuple3<A, B, C>> {
+    Term<Tuple3<A, B, C>>.tuple(first, second, third)
+}
+
+/// A four-element tuple from element terms.
+public func TupleTerm<
+    A: ModelValue, B: ModelValue, C: ModelValue, D: ModelValue
+>(
+    _ first: Term<A>, _ second: Term<B>,
+    _ third: Term<C>, _ fourth: Term<D>
+) -> Term<Tuple4<A, B, C, D>> {
+    Term<Tuple4<A, B, C, D>>.tuple(first, second, third, fourth)
+}
+
+/// The resolved value type of a `ModelEnum`, for building
+/// the raw-value chains the source frontend desugars to.
+private func dslEnumValueType<T: ModelEnum>(
+    _ type: T.Type
+) -> ValueType? {
+    guard let decl = T.modelType.enumDecls.first else { return nil }
+    return try? enumValueType(
+        decl, enums: [decl.name: decl])
+}
+
+extension Term where T: ModelEnum & RawRepresentable,
+    T.RawValue == Int {
+    /// The raw value: `priority.term.rawValue`, the source
+    /// frontend's `priority.rawValue`, desugared to the
+    /// same case-comparison chain.
+    public var rawValue: Term<Int> {
+        guard let type = dslEnumValueType(T.self),
+              let chain = try? rawValueExpression(
+                  base: expr, type: type, line: 1)
+        else {
+            return Term<Int>(
+                expr: Expr(
+                    .member(base: expr, name: "rawValue"), line: 1),
+                refs: refs)
+        }
+        return Term<Int>(expr: chain, refs: refs)
+    }
+
+    /// The case with a raw value, or nil:
+    /// `Term<Priority>.fromRawValue(raw)`, the source
+    /// frontend's `Priority(rawValue: raw)`.
+    public static func fromRawValue(
+        _ raw: Term<Int>
+    ) -> Term<T?> {
+        guard let type = dslEnumValueType(T.self),
+              let chain = try? rawInitExpression(
+                  raw: raw.expr, type: type, line: 1)
+        else {
+            return Term<T?>(
+                expr: Expr(.nilLiteral, line: 1), refs: raw.refs)
+        }
+        return Term<T?>(
+            expr: chain,
+            refs: mergedRefs([
+                raw.refs,
+                T.modelType.enumDecls.map(DeclRef.enumDecl),
+            ]))
+    }
+}
+
+extension Term where T: ModelEnum & RawRepresentable,
+    T.RawValue == String {
+    /// The raw value of a String-raw enum:
+    /// `mode.term.rawValue`.
+    public var rawValue: Term<String> {
+        guard let type = dslEnumValueType(T.self),
+              let chain = try? rawValueExpression(
+                  base: expr, type: type, line: 1)
+        else {
+            return Term<String>(
+                expr: Expr(
+                    .member(base: expr, name: "rawValue"), line: 1),
+                refs: refs)
+        }
+        return Term<String>(expr: chain, refs: refs)
+    }
+
+    /// The case with a raw value, or nil:
+    /// `Term<Mode>.fromRawValue(raw)`.
+    public static func fromRawValue(
+        _ raw: Term<String>
+    ) -> Term<T?> {
+        guard let type = dslEnumValueType(T.self),
+              let chain = try? rawInitExpression(
+                  raw: raw.expr, type: type, line: 1)
+        else {
+            return Term<T?>(
+                expr: Expr(.nilLiteral, line: 1), refs: raw.refs)
+        }
+        return Term<T?>(
+            expr: chain,
+            refs: mergedRefs([
+                raw.refs,
+                T.modelType.enumDecls.map(DeclRef.enumDecl),
+            ]))
+    }
+}
+
 /// A declaration a term mentions: the variable, constant, or enum
 /// it reads. Terms carry their declarations, so a model collects
 /// exactly the declarations its components reference, in first-
@@ -439,6 +947,21 @@ func literalExpr(_ value: Value) -> Expr {
                 }),
             line: 1)
     case .dictionary(let entries):
+        // A tuple value is the record of its arg fields;
+        // spell it as the tuple literal the source parser
+        // would have produced.
+        let sorted = entries.sorted {
+            setElementSortKey($0.key) < setElementSortKey($1.key)
+        }
+        if !sorted.isEmpty,
+           sorted.enumerated().allSatisfy({ index, entry in
+               entry.key == .string("arg\(index + 1)")
+           }) {
+            return Expr(.tupleLiteral(sorted.map {
+                CallArgument(
+                    label: nil, value: literalExpr($0.value))
+            }), line: 1)
+        }
         return Expr(.dictionaryLiteral(entries.map {
             DictionaryLiteralEntry(
                 key: literalExpr($0.key), value: literalExpr($0.value))
@@ -1761,6 +2284,45 @@ public func Assign<A: ArrayModelValue>(
             line: line
         )],
         refs: mergedRefs([variable.term.refs, index.refs, value.refs])
+    )
+}
+
+/// `pair.arg1 = value`: one tuple element assigned by its
+/// canonical field name (`"arg1"`, `"arg2"`, ...), as the
+/// source frontend's `pair.count = value` / `pair.0 = value`.
+/// An unknown field is a semantic error naming the elements.
+public func AssignField<T: ModelValue, V: ModelValue>(
+    _ variable: Var<T>, _ field: String, _ value: Term<V>,
+    line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .assignIndex(
+                name: variable.name,
+                key: Expr(.literal(.string(field)), line: line),
+                value: value.expr),
+            line: line
+        )],
+        refs: mergedRefs([variable.term.refs, value.refs])
+    )
+}
+
+/// One element of a `mutable` tuple local assigned by its
+/// canonical field name, as `AssignField` for a state
+/// variable.
+public func AssignFieldLocal<V: ModelValue>(
+    _ name: String, _ field: String, _ value: Term<V>,
+    line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .assignIndex(
+                name: name,
+                key: Expr(.literal(.string(field)), line: line),
+                value: value.expr),
+            line: line
+        )],
+        refs: value.refs
     )
 }
 

@@ -3173,6 +3173,8 @@ private struct TheoremEngine {
             return "arrayLiteral:\(elements.count)"
         case .setLiteral(let elements):
             return "setLiteral:\(elements.count)"
+        case .tupleLiteral(let elements):
+            return "tupleLiteral:\(elements.count)"
         case .member(_, let name):
             return "member:\(name)"
         case .call(_, let method, let arguments):

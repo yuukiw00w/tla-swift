@@ -1532,6 +1532,10 @@ struct PredicateSolver {
             return Expr(.arrayLiteral(elements.map(transform)), line: line)
         case .setLiteral(let elements):
             return Expr(.setLiteral(elements.map(transform)), line: line)
+        case .tupleLiteral(let elements):
+            return Expr(.tupleLiteral(elements.map {
+                CallArgument(label: $0.label, value: transform($0.value))
+            }), line: line)
         case .member(let base, let name):
             return Expr(
                 .member(base: transform(base), name: name), line: line
@@ -1665,6 +1669,8 @@ struct PredicateSolver {
             return [base, key, value]
         case .arrayLiteral(let elements), .setLiteral(let elements):
             return elements
+        case .tupleLiteral(let elements):
+            return elements.map(\.value)
         case .member(let base, _):
             return [base]
         case .call(let base, _, let arguments):

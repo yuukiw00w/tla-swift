@@ -1563,6 +1563,8 @@ struct TLALowering {
             return entries.flatMap { [$0.key, $0.value] }
         case .arrayLiteral(let elements), .setLiteral(let elements):
             return elements
+        case .tupleLiteral(let elements):
+            return elements.map(\.value)
         case .index(let base, let key), .tlaIndex(let base, let key),
              .append(let base, let key), .setInsert(let base, let key),
              .setRemove(let base, let key):

@@ -404,6 +404,10 @@ private func collectReads(
         for element in elements {
             collectReads(element, into: &reads, calls: &calls)
         }
+    case .tupleLiteral(let elements):
+        for element in elements {
+            collectReads(element.value, into: &reads, calls: &calls)
+        }
     case .member(let base, _):
         collectReads(base, into: &reads, calls: &calls)
     case .allSatisfy(let base, let predicate):
@@ -538,6 +542,8 @@ private func collectPrimed(
         collectPrimed(value, into: &assigned)
     case .arrayLiteral(let elements), .setLiteral(let elements):
         for element in elements { collectPrimed(element, into: &assigned) }
+    case .tupleLiteral(let elements):
+        for element in elements { collectPrimed(element.value, into: &assigned) }
     case .member(let base, _), .subexpression(let base, _):
         collectPrimed(base, into: &assigned)
     case .allSatisfy(let base, let predicate):
@@ -640,6 +646,13 @@ private func structuralHash(_ expression: Expr, into hasher: inout Hasher) {
     case .setLiteral(let elements):
         hasher.combine(12)
         hashAll(elements)
+    case .tupleLiteral(let elements):
+        hasher.combine(43)
+        hasher.combine(elements.count)
+        for element in elements {
+            hasher.combine(element.label)
+            hash(element.value)
+        }
     case .member(let base, let name):
         hasher.combine(13)
         hash(base)

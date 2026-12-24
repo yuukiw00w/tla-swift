@@ -670,6 +670,15 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
             return Expr(
                 .setLiteral(try rewriteAll(elements)),
                 line: expr.line)
+        case .tupleLiteral(let elements):
+            return Expr(
+                .tupleLiteral(try elements.map {
+                    (element) throws(TLAError) in
+                    CallArgument(
+                        label: element.label,
+                        value: try rewrite(element.value))
+                }),
+                line: expr.line)
         case .member(let base, let name):
             return Expr(
                 .member(base: try rewrite(base), name: name),
@@ -837,7 +846,21 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                         line: statement.line))
                 }
             case .assignIndex(let name, let key, let value):
-                if name.contains(".") || structStates[name] != nil {
+                if name.contains("."),
+                   structStates[String(
+                       name.split(separator: ".").first ?? "")] == nil {
+                    // A tuple element assignment
+                    // (`pair.count = ...`): the root is not a
+                    // nested-struct state property, so the
+                    // dotted form passes to analysis, which
+                    // reads it against the tuple type (and
+                    // diagnoses an undeclared root).
+                    result.append(Stmt(
+                        .assignIndex(
+                            name: name, key: try rewrite(key),
+                            value: try rewrite(value)),
+                        line: statement.line))
+                } else if name.contains(".") || structStates[name] != nil {
                     // A field assignment, encoded by the
                     // parser as the field path plus the last
                     // component as a string key, or a

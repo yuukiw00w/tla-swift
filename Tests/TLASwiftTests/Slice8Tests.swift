@@ -477,14 +477,22 @@ func maxFive() -> Bool { count <= 5 }
 }
 
 @Test func tupleTypeElsewhereIsAClearError() throws {
+    // Tuples landed in slice 96 (this expectation replaces
+    // slice 8's rejection, which the new semantics
+    // supersedes): a single-field labelled tuple is a
+    // value now, and the empty tuple is the clear error.
     let source = """
-    var pair: (count: Int) = 0
+    var pair: (count: Int) = (count: 0)
     func stay() { pair = pair }
-    func ok() -> Bool { true }
+    func ok() -> Bool { pair.count == 0 }
     """
+    let result = try check(source: source, moduleName: "M", maxStates: 10)
+    #expect(result == .noViolationExhausted(exploredStates: 1))
     do {
-        _ = try check(source: source, moduleName: "M", maxStates: 10)
-        Issue.record("expected tuple type to be rejected")
+        _ = try check(
+            source: "var pair: () = ()",
+            moduleName: "M", maxStates: 10)
+        Issue.record("expected empty tuple type to be rejected")
     } catch {
         #expect(error.description.contains("tuple"))
     }

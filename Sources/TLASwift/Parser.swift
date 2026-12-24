@@ -630,19 +630,24 @@ struct Parser {
     }
 
     /// `Int`, `Account`, `Int?`, `[Account: Int]`, `[Int]`,
-    /// `Set<Account>`, `Optional<Int>`, and the labelled tuple
-    /// `(count: Int, balance: Int)` of a step predicate's `before`
-    /// parameter (analysis restricts it to that position).
+    /// `Set<Account>`, `Optional<Int>`, and tuple types
+    /// `(count: Int, ready: Bool)` / `(Int, Bool)` (the
+    /// labelled form is also a step predicate's `before`
+    /// parameter). A single unlabelled field in parentheses
+    /// is grouping, as in Swift.
     private mutating func parseType() throws(TLAError) -> TypeAnnotation {
         let base: TypeAnnotation
         if isSymbol("(") {
             index += 1
             var fields: [TupleField] = []
             while !isSymbol(")"), current.kind != .endOfFile {
-                let (label, fieldLine) = try expectIdentifier(
-                    what: "a tuple field label, e.g. '(count: Int)'"
-                )
-                try expectSymbol(":")
+                var label: String?
+                let fieldLine = current.line
+                if case .identifier(let candidate) = current.kind,
+                   isSymbol(":", at: 1) {
+                    label = candidate
+                    index += 2
+                }
                 let annotation = try parseType()
                 fields.append(TupleField(
                     label: label, annotation: annotation, line: fieldLine
@@ -657,11 +662,16 @@ struct Parser {
             guard !fields.isEmpty else {
                 throw TLAError.parse(
                     line: current.line,
-                    message: "an empty tuple type names no state variables; "
-                        + "write the variables read, e.g. '(count: Int)'"
+                    message: "an empty tuple type '()' is Void; "
+                        + "a model value needs a type, e.g. "
+                        + "'(count: Int, ready: Bool)'"
                 )
             }
-            base = .tuple(fields)
+            if fields.count == 1, fields[0].label == nil {
+                base = fields[0].annotation
+            } else {
+                base = .tuple(fields)
+            }
         } else if isSymbol("[") {
             index += 1
             let first = try parseType()
@@ -707,22 +717,32 @@ struct Parser {
     /// `enum Account { case alice, bob }`, several `case` lines
     /// allowed. Associated values (`case deposit(amount: Int)`)
     /// are payloads; the domain is every case/payload
-    /// combination over the payload types' bounds. A raw type
-    /// (`enum E: String`) and raw values (`case a = "a"`) are
-    /// recorded in `unsupported` so analysis rejects them as a
-    /// semantic error. `CaseIterable` conformance is accepted
-    /// and ignored: the domain is the cases either way.
+    /// combination over the payload types' bounds. An `Int`
+    /// or `String` raw type (`enum E: String`) with raw
+    /// values (`case a = "a"`) is a raw enum: the domain is
+    /// still the cases, and analysis fills implicit raw
+    /// values as Swift does. Any other raw type is recorded
+    /// in `unsupported` so analysis rejects it as a semantic
+    /// error. `CaseIterable` conformance is accepted and
+    /// ignored: the domain is the cases either way.
     private mutating func parseEnum() throws(TLAError) -> EnumDecl {
         let line = advance().line // enum
         let (name, _) = try expectIdentifier(what: "an enum name")
         var unsupported: String?
+        var rawType: String?
         if isSymbol(":") {
             index += 1
             while true {
                 let (inherited, _) = try expectIdentifier(what: "an inherited type")
-                if inherited != "CaseIterable", unsupported == nil {
+                if inherited == "Int" || inherited == "String" {
+                    if rawType != nil, unsupported == nil {
+                        unsupported = "enum '\(name)' declares two "
+                            + "raw types; an enum has one raw type"
+                    }
+                    rawType = inherited
+                } else if inherited != "CaseIterable", unsupported == nil {
                     unsupported = "enum '\(name)' has raw type '\(inherited)'; "
-                        + "raw values are not supported yet"
+                        + "only Int and String raw values are supported"
                 }
                 if isSymbol(",") { index += 1 } else { break }
             }
@@ -773,21 +793,43 @@ struct Parser {
                     }
                     try expectSymbol(")")
                 }
-                cases.append(EnumCaseDecl(
-                    name: caseName, payloads: payloads, line: caseLine))
+                var rawValue: Value?
                 if isSymbol("=") {
-                    if unsupported == nil {
-                        unsupported = "enum case '\(caseName)' has a raw value; "
-                            + "raw values are not supported yet"
-                    }
                     index += 1
-                    _ = try parseUnary()
+                    let written = try parseUnary()
+                    switch written.kind {
+                    case .literal(let value):
+                        rawValue = value
+                    case .unary(.negate, let inner):
+                        if case .literal(.int(let value)) = inner.kind {
+                            rawValue = .int(-value)
+                        }
+                    default:
+                        break
+                    }
+                    if rawValue == nil, unsupported == nil {
+                        unsupported = "enum case '\(caseName)' has a raw "
+                            + "value that is not an Int or String "
+                            + "literal; only Int and String raw "
+                            + "values are supported"
+                    }
+                    if rawType == nil, unsupported == nil {
+                        unsupported = "enum case '\(caseName)' has a raw "
+                            + "value but enum '\(name)' declares no "
+                            + "raw type; write 'enum \(name): Int' "
+                            + "or 'enum \(name): String'"
+                    }
                 }
+                cases.append(EnumCaseDecl(
+                    name: caseName, payloads: payloads, line: caseLine,
+                    rawValue: rawValue))
                 if isSymbol(",") { index += 1 } else { break }
             }
         }
         try expectSymbol("}")
-        return EnumDecl(name: name, cases: cases, unsupported: unsupported, line: line)
+        return EnumDecl(
+            name: name, cases: cases, unsupported: unsupported,
+            rawType: rawType, line: line)
     }
 
     private mutating func skipBalancedParentheses() throws(TLAError) {
@@ -1315,9 +1357,15 @@ struct Parser {
         }
         path.append(first)
         offset += 1
-        while isSymbol(".", at: offset),
-              case .identifier(let component) = peek(offset + 1).kind {
-            path.append(component)
+        while isSymbol(".", at: offset) {
+            if case .identifier(let component) = peek(offset + 1).kind {
+                path.append(component)
+            } else if case .intLiteral(let component) = peek(offset + 1).kind {
+                // `pair.0 = ...`: a tuple field by position.
+                path.append(String(component))
+            } else {
+                break
+            }
             offset += 2
         }
         guard path.count >= 2 else { return nil }
@@ -1836,11 +1884,37 @@ struct Parser {
                         arguments: arguments),
                     line: token.line))
             }
-            return Expr(.memberAccess(typeName: nil, caseName: caseName), line: token.line)
+            return try parsePostfix(Expr(
+                .memberAccess(typeName: nil, caseName: caseName),
+                line: token.line))
         case .symbol("("):
-            let expression = try parseExpression()
+            // `(count: 1, ready: true)` / `(1, true)` is a
+            // tuple literal; one unlabelled element is
+            // grouping, as in Swift.
+            var elements: [CallArgument] = []
+            if !isSymbol(")") {
+                while true {
+                    var label: String?
+                    if case .identifier(let candidate) = current.kind,
+                       isSymbol(":", at: 1) {
+                        label = candidate
+                        index += 2
+                    }
+                    elements.append(CallArgument(
+                        label: label, value: try parseExpression()))
+                    if isSymbol(",") {
+                        index += 1
+                    } else {
+                        break
+                    }
+                }
+            }
             try expectSymbol(")")
-            return try parsePostfix(expression)
+            if elements.count == 1, elements[0].label == nil {
+                return try parsePostfix(elements[0].value)
+            }
+            return try parsePostfix(Expr(
+                .tupleLiteral(elements), line: token.line))
         case .symbol("["):
             return try parseBracketLiteral(line: token.line)
         default:
@@ -1891,6 +1965,14 @@ struct Parser {
             } else if isSymbol(".") {
                 let line = current.line
                 index += 1
+                if case .intLiteral(let position) = current.kind {
+                    // `pair.0`: a tuple field by position.
+                    index += 1
+                    result = Expr(
+                        .member(base: result, name: String(position)),
+                        line: line)
+                    continue
+                }
                 let (member, _) = try expectIdentifier(what: "a member name after '.'")
                 if member == "allSatisfy" {
                     // `queue.allSatisfy { $0 >= 0 }`, also
