@@ -62,6 +62,22 @@ func whileUnrollTrapMessage(repeatFirst: Bool) -> String {
         + "'for' over a finite sequence"
 }
 
+/// How many iterations a `for` over a dynamic array
+/// unrolls at analysis time, as a `while` loop does: each
+/// index branches on the length condition against the
+/// array as it stood at loop entry, and an array longer
+/// than the cap traps instead of silently truncating the
+/// iteration.
+let dynamicArrayUnrollLimit = 100
+
+func dynamicArrayTrapMessage() -> String {
+    "for loop over a dynamic array did not finish within "
+        + "\(dynamicArrayUnrollLimit) unrolled iterations; the "
+        + "array is longer than the unroll cap, and the loop is "
+        + "unrolled at analysis time, so bound the array's length "
+        + "(a capacity guard) or iterate a finite sequence"
+}
+
 /// An action parameter with its type resolved (an enum parameter's domain
 /// is the enum's cases).
 struct AnalyzedParameter: Equatable, Sendable {
@@ -2871,6 +2887,60 @@ private func analyzePureBody(
             ) {
             case .elements(let staticElements):
                 elements = staticElements
+            case .dynamicArray(let resolved, let elementType):
+                // Each index branches on the length condition
+                // against the entry snapshot; exiting at any
+                // depth runs the rest of the block in that
+                // depth's environment, and an array longer
+                // than the cap traps instead of returning a
+                // truncated value.
+                func iterate(
+                    index: Int, env loopEnv: Env
+                ) throws(TLAError) -> Expr? {
+                    let condition = dynamicArrayLengthCondition(
+                        resolved: resolved, index: index,
+                        line: statement.line)
+                    guard let elseExpr = try compileBlock(
+                        rest,
+                        env: loopEnv.stripping(
+                            to: Set(env.localTypes.keys)),
+                        continuation: continuation)
+                    else { return nil }
+                    if index >= dynamicArrayUnrollLimit {
+                        return Expr(
+                            .conditional(
+                                condition: condition,
+                                then: Expr(
+                                    .trap(dynamicArrayTrapMessage()),
+                                    line: statement.line),
+                                else: elseExpr),
+                            line: statement.line)
+                    }
+                    var iterationEnv = loopEnv
+                    if name != "_" {
+                        iterationEnv.bindings.append((
+                            name: name,
+                            value: dynamicArrayElement(
+                                resolved: resolved, index: index,
+                                line: statement.line)))
+                        iterationEnv.localTypes[name] = elementType
+                    }
+                    guard let thenExpr = try compileBlock(
+                        body, env: iterationEnv,
+                        continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
+                            try iterate(
+                                index: index + 1,
+                                env: branchEnv.stripping(
+                                    to: Set(loopEnv.localTypes.keys)))
+                        })
+                    else { return nil }
+                    return Expr(
+                        .conditional(
+                            condition: condition, then: thenExpr,
+                            else: elseExpr),
+                        line: statement.line)
+                }
+                return try iterate(index: 0, env: env)
             case .dynamicSet(_, let elementType):
                 throw TLAError.semantic(
                     line: statement.line,
@@ -3977,13 +4047,43 @@ private func expandBody(
 
 /// What a `for` loop iterates over, resolved once: a static
 /// sequence of element expressions (a range, `allCases`, a
-/// literal), or a dynamic set, whose iteration order is
-/// unspecified. An action branches over every order of a
-/// dynamic set; a pure body returns one value and cannot, so
-/// it rejects that case instead.
+/// literal), a dynamic set, whose iteration order is
+/// unspecified, or a dynamic array, whose length is
+/// state-dependent. An action branches over every order of
+/// a dynamic set; a pure body returns one value and cannot,
+/// so it rejects that case instead. A dynamic array's order
+/// is its index order, so both branch on the length
+/// condition per index, against the array as it stood at
+/// loop entry.
 private enum ForExpansion {
     case elements([(Expr, ValueType)])
     case dynamicSet(resolved: Expr, elementType: ValueType)
+    case dynamicArray(resolved: Expr, elementType: ValueType)
+}
+
+/// `index < resolved.count`: whether iteration `index` of
+/// a dynamic-array loop runs, against the entry snapshot.
+private func dynamicArrayLengthCondition(
+    resolved: Expr, index: Int, line: Int
+) -> Expr {
+    Expr(
+        .binary(
+            .less,
+            Expr(.literal(.int(index)), line: line),
+            Expr(.member(base: resolved, name: "count"), line: line)),
+        line: line)
+}
+
+/// `resolved[index]`: the element iteration `index` binds,
+/// read from the entry snapshot.
+private func dynamicArrayElement(
+    resolved: Expr, index: Int, line: Int
+) -> Expr {
+    Expr(
+        .index(
+            base: resolved,
+            key: Expr(.literal(.int(index)), line: line)),
+        line: line)
 }
 
 private func forExpansion(
@@ -4117,13 +4217,8 @@ private func forExpansion(
         switch iterableType {
         case .set(let elementType):
             return .dynamicSet(resolved: resolved, elementType: elementType)
-        case .array:
-            throw TLAError.semantic(
-                line: line,
-                message: "iterating a dynamic array is not supported yet; its length "
-                    + "is state-dependent. Iterate allCases, a literal, a range, "
-                    + "or a set, or index with a guard on count"
-            )
+        case .array(let elementType):
+            return .dynamicArray(resolved: resolved, elementType: elementType)
         case .dictionary:
             throw TLAError.semantic(
                 line: line,
@@ -4151,8 +4246,10 @@ private func forExpansion(
 /// iteration order unspecified, so checking one order could miss a
 /// violation another order reaches. That is only feasible for a small
 /// element domain, so larger domains are a clear error. A dynamic
-/// array's length is state-dependent and unbounded, so iterating one
-/// is an error until quantification or recursive operators land.
+/// array iterates in index order, so each index branches on the
+/// length condition against the entry snapshot, as a `while` loop
+/// branches on its condition; an array longer than the unroll cap
+/// traps instead of silently truncating the iteration.
 private func expandForIn(
     name: String,
     iterable: ForIterable,
@@ -4214,6 +4311,101 @@ private func expandForIn(
     ) {
     case .elements(let elements):
         return try expandStatic(elements)
+    case .dynamicArray(let resolved, let elementType):
+        if path.terminated {
+            // Validate the body once; nothing runs after a return.
+            _ = try expandIteration(
+                binding: dynamicArrayElement(
+                    resolved: resolved, index: 0, line: line),
+                elementType: elementType, into: path)
+            return [path]
+        }
+        // One exit path per length, plus the trapping path
+        // past the cap. Exit depths that assign identically
+        // merge, as a while loop's do. The accumulated
+        // length conditions simplify to one: exiting at
+        // depth `index` is exactly `count == index`, and a
+        // body that returns at depth `index` entered
+        // exactly when `index - 1 < count` (which implies
+        // every earlier length condition).
+        func lengthGuard(
+            _ condition: Expr, into current: ActionPath,
+            loopGuardIndices: [Int]
+        ) -> ActionPath {
+            var result = current
+            // The length condition takes the first loop
+            // guard's place, so it is evaluated before any
+            // guard the body branched on (which may read
+            // the element the length condition bounds) and
+            // after every guard that preceded the loop.
+            let insertAt = loopGuardIndices.first ?? result.guards.count
+            result.guards = result.guards.enumerated()
+                .filter { !loopGuardIndices.contains($0.offset) }
+                .map(\.element)
+            result.guards.insert(
+                condition,
+                at: min(insertAt, result.guards.count))
+            return result
+        }
+        func iterate(
+            index: Int, into current: ActionPath,
+            loopGuardIndices: [Int]
+        ) throws(TLAError) -> [ActionPath] {
+            if current.terminated {
+                if index == 0 {
+                    return [current]
+                }
+                return [lengthGuard(
+                    dynamicArrayLengthCondition(
+                        resolved: resolved, index: index - 1, line: line),
+                    into: current, loopGuardIndices: loopGuardIndices)]
+            }
+            let condition = dynamicArrayLengthCondition(
+                resolved: resolved, index: index, line: line)
+            let exitPath = lengthGuard(
+                Expr(
+                    .binary(
+                        .equal,
+                        Expr(
+                            .member(base: resolved, name: "count"),
+                            line: line),
+                        Expr(.literal(.int(index)), line: line)),
+                    line: line),
+                into: current, loopGuardIndices: loopGuardIndices)
+            var enterPath = current
+            enterPath.guards.append(condition)
+            if index >= dynamicArrayUnrollLimit {
+                var trapPath = lengthGuard(
+                    condition, into: current,
+                    loopGuardIndices: loopGuardIndices)
+                trapPath.guards.append(Expr(
+                    .trap(dynamicArrayTrapMessage()), line: line))
+                return [exitPath, trapPath]
+            }
+            var results = [exitPath]
+            for expanded in try expandIteration(
+                binding: dynamicArrayElement(
+                    resolved: resolved, index: index, line: line),
+                elementType: elementType, into: enterPath
+            ) {
+                results.append(contentsOf: try iterate(
+                    index: index + 1, into: expanded,
+                    loopGuardIndices: loopGuardIndices
+                        + [current.guards.count]))
+                if results.count > 10_000 {
+                    throw TLAError.semantic(
+                        line: line,
+                        message: "this loop expands to more than 10,000 "
+                            + "execution paths; simplify its branches "
+                            + "or loops"
+                    )
+                }
+            }
+            return results
+        }
+        return mergingWhileExits(
+            try iterate(index: 0, into: path, loopGuardIndices: []),
+            line: line)
     case .dynamicSet(let resolved, let elementType):
         let domain = elementType.domain
         guard domain.count <= 4 else {

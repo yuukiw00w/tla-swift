@@ -1824,8 +1824,9 @@ private func forEachStatement(
 /// time, as `for` in the source frontend: over an enum's
 /// `AllCases`, an array or set term, or a range. A dynamic set
 /// iterates in every order (one path per ordering); a dynamic
-/// array or dictionary is a semantic error, as in the source
-/// frontend.
+/// array unrolls by index against its entry length, capped
+/// like a `while` loop, and a dictionary is a semantic
+/// error, as in the source frontend.
 public func ForEach<E: ModelValue>(
     _ name: String, in iterable: Term<[E]>, line: Int = #line,
     @ActionBuilder body: (Term<E>) -> [ActionStatement]

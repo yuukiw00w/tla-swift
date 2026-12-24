@@ -294,17 +294,25 @@ import Testing
     #expect(violation.trace.last?.state.last?.value == .enumeration(typeName: "Account", caseName: "bob"))
 }
 
-@Test func forInDynamicArrayIsAClearError() {
+@Test func forInDynamicArrayUnrolls() throws {
+    // Dynamic-array iteration landed in the ninety-third
+    // slice (bounded unrolling against the entry length);
+    // this was a clear error before that.
     let source = """
     var queue: [Int] = [1, 2]
     var total = 0
     func sum() {
-        for value in queue {
-            total += value
+        if total == 0 {
+            for value in queue {
+                total += value
+            }
         }
     }
+    func small() -> Bool { total <= 3 }
     """
-    #expect(throws: TLAError.self) { try compile(source: source, moduleName: "M") }
+    #expect(
+        try check(source: source, moduleName: "M", maxStates: 100)
+            == .noViolationExhausted(exploredStates: 2))
 }
 
 @Test func structCounterMatchesTopLevelSpelling() throws {
