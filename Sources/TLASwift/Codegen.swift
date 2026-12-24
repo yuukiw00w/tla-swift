@@ -784,8 +784,8 @@ private func print(
     case .binary(let binaryOperator, let left, let right):
         // String concatenation is sequence concatenation in TLA+.
         let isStringConcat = binaryOperator == .add
-            && (inferredType(of: left, types: types) == .string
-                || inferredType(of: right, types: types) == .string)
+            && (isStringExpression(left, types: types)
+                || isStringExpression(right, types: types))
         let symbol = isStringConcat ? "\\o" : binaryOperator.tlaSymbol
         let precedence = binaryOperator.precedence
         let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false, symmetric: symmetric)
@@ -811,6 +811,39 @@ private func isAssociative(_ binaryOperator: BinaryOperator) -> Bool {
         .notMembership, .subsetEq, .setMinus, .range, .product,
         .tlaDivide, .tlaRemainder, .singletonFunction, .power, .bagCup,
         .bagDiff, .subBag: return false
+    }
+}
+
+/// Whether an operand of `+` is a string, walking only
+/// the spine that can carry the type (a literal, a name,
+/// a nested `+`, a conditional branch). Full inference
+/// here re-walked the whole subtree at every `+`, which
+/// is cubic on a `while` loop's unrolled assignment
+/// expressions. Shapes off the spine fall back to full
+/// inference; their bases are not unrolled trees.
+private func isStringExpression(
+    _ expression: Expr, types: [String: ValueType]
+) -> Bool {
+    switch expression.kind {
+    case .literal(.string):
+        return true
+    case .identifier(let name):
+        return types[name] == .string
+    case .binary(.add, let left, let right):
+        return isStringExpression(left, types: types)
+            || isStringExpression(right, types: types)
+    case .conditional(_, let then, let otherwise):
+        return isStringExpression(then, types: types)
+            || isStringExpression(otherwise, types: types)
+    case .coalesce(let left, let right):
+        return isStringExpression(left, types: types)
+            || isStringExpression(right, types: types)
+    case .unwrap(let inner):
+        return isStringExpression(inner, types: types)
+    case .functionCall(let name, _):
+        return types[name] == .string
+    default:
+        return inferredType(of: expression, types: types) == .string
     }
 }
 

@@ -1887,6 +1887,79 @@ public func ForEach(
         statements: body(bound), line: line)
 }
 
+/// A `while` loop in an action or predicate body, unrolled
+/// a bounded number of iterations at analysis time, as in
+/// the source frontend: each iteration branches on the
+/// conditions (applied left to right), and a loop that has
+/// not exited at the unroll cap crashes the check instead
+/// of silently truncating its transitions.
+public func While(
+    _ conditions: Term<Bool>..., line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ActionStatement {
+    let statements = body()
+    return ActionStatement(
+        stmts: [Stmt(
+            .whileLoop(
+                clauses: conditions.map { .expression($0.expr) },
+                body: statements.flatMap(\.stmts),
+                repeatFirst: false),
+            line: line
+        )],
+        refs: mergedRefs(
+            conditions.map(\.refs) + statements.map(\.refs))
+    )
+}
+
+/// `while let name = optional, conditions... { ... }`: the
+/// binding is in scope for the extra conditions and the
+/// body, re-bound each iteration, as in the source
+/// frontend.
+public func WhileLet<T: ModelValue>(
+    _ name: String, _ optional: Term<T?>,
+    conditions: (Term<T>) -> [Term<Bool>] = { _ in [] },
+    line: Int = #line,
+    @ActionBuilder body: (Term<T>) -> [ActionStatement]
+) -> ActionStatement {
+    let bound = Term<T>(expr: Expr(.identifier(name), line: line), refs: [])
+    let extraConditions = conditions(bound)
+    let statements = body(bound)
+    return ActionStatement(
+        stmts: [Stmt(
+            .whileLoop(
+                clauses: [.binding(name: name, value: optional.expr, line: line)]
+                    + extraConditions.map { .expression($0.expr) },
+                body: statements.flatMap(\.stmts),
+                repeatFirst: false),
+            line: line
+        )],
+        refs: mergedRefs(
+            [optional.refs] + extraConditions.map(\.refs)
+                + statements.map(\.refs))
+    )
+}
+
+/// `repeat { ... } while condition`: the body runs once
+/// before the first check, as in the source frontend. The
+/// unroll cap counts body executions either way.
+public func RepeatWhile(
+    _ condition: Term<Bool>, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ActionStatement {
+    let statements = body()
+    return ActionStatement(
+        stmts: [Stmt(
+            .whileLoop(
+                clauses: [.expression(condition.expr)],
+                body: statements.flatMap(\.stmts),
+                repeatFirst: true),
+            line: line
+        )],
+        refs: mergedRefs(
+            [condition.refs] + statements.map(\.refs))
+    )
+}
+
 // MARK: - Model components
 
 /// Fairness on an action: weak (`@fair`) or strong (`@strongFair`),

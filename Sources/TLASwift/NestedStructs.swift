@@ -962,6 +962,22 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                 result.append(Stmt(.forIn(
                     name: name, iterable: rewritten,
                     body: try rewriteBody(body)), line: statement.line))
+            case .whileLoop(let clauses, let body, let repeatFirst):
+                let rewrittenClauses = try clauses.map {
+                    (clause) throws(TLAError) -> ConditionClause in
+                    switch clause {
+                    case .expression(let condition):
+                        return .expression(try rewrite(condition))
+                    case .binding(let name, let value, let clauseLine):
+                        return .binding(
+                            name: name, value: try rewrite(value),
+                            line: clauseLine)
+                    }
+                }
+                result.append(Stmt(.whileLoop(
+                    clauses: rewrittenClauses,
+                    body: try rewriteBody(body),
+                    repeatFirst: repeatFirst), line: statement.line))
             case .returnVoid:
                 result.append(statement)
             case .returnValue(let value):

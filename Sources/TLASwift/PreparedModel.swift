@@ -325,6 +325,22 @@ private final class ModelRewriter {
         _ expression: Expr, bound: Set<String>,
         operatorShadow: Set<String>, inlineStack: Set<String> = []
     ) -> Expr {
+        rewriteClosed(
+            expression, bound: bound,
+            operatorShadow: operatorShadow,
+            inlineStack: inlineStack).expr
+    }
+
+    /// Rewrites and reports whether the result is a closed
+    /// constant (see `isClosedConstant`), combined bottom-up
+    /// from the children. Deciding that by rescanning the
+    /// subtree at every node, as `foldAttempt` once did, is
+    /// quadratic on the large trees a `while` loop's
+    /// unrolling produces.
+    private func rewriteClosed(
+        _ expression: Expr, bound: Set<String>,
+        operatorShadow: Set<String>, inlineStack: Set<String> = []
+    ) -> (expr: Expr, closed: Bool) {
         // Inline a small scalar operator at identifier / literal
         // arguments, then rewrite the substituted body.
         if case .functionCall(let name, let arguments) = expression.kind,
@@ -332,65 +348,77 @@ private final class ModelRewriter {
                name: name, arguments: arguments,
                operatorShadow: operatorShadow,
                inlineStack: inlineStack) {
-            return rewrite(
+            return rewriteClosed(
                 inlined, bound: bound, operatorShadow: operatorShadow,
                 inlineStack: inlineStack.union([name]))
         }
 
         let rewritten: Expr
+        let closed: Bool
         switch expression.kind {
-        case .literal, .memberAccess, .nilLiteral, .trap, .lambda,
-             .enabled, .prime, .unchanged, .always, .eventually,
-             .leadsTo, .actionBox, .actionDiamond, .fairness,
-             .subexpression:
-            return expression
+        case .literal, .memberAccess, .nilLiteral:
+            return (expression, true)
+        case .trap, .lambda, .enabled, .prime, .unchanged,
+             .always, .eventually, .leadsTo, .actionBox,
+             .actionDiamond, .fairness, .subexpression:
+            return (expression, false)
         case .identifier(let name):
-            if bound.contains(name) { return expression }
+            if bound.contains(name) { return (expression, false) }
             if let value = model.constantValues[name] {
-                return Expr(.literal(value), line: expression.line)
+                return (Expr(.literal(value), line: expression.line), true)
             }
             if !operatorShadow.contains(name),
                let value = constantOperatorValues[name] {
-                return Expr(.literal(value), line: expression.line)
+                return (Expr(.literal(value), line: expression.line), true)
             }
-            return expression
+            return (
+                expression,
+                isClosedConstant(
+                    expression, bound: bound,
+                    operatorShadow: operatorShadow))
         case .conditional(let condition, let thenExpr, let elseExpr):
-            let rewrittenCondition = rewrite(
+            let rewrittenCondition = rewriteClosed(
                 condition, bound: bound, operatorShadow: operatorShadow,
                 inlineStack: inlineStack)
-            if case .literal(.bool(let holds)) = rewrittenCondition.kind {
-                return rewrite(
+            if case .literal(.bool(let holds)) = rewrittenCondition.expr.kind {
+                return rewriteClosed(
                     holds ? thenExpr : elseExpr, bound: bound,
                     operatorShadow: operatorShadow,
                     inlineStack: inlineStack)
             }
+            let rewrittenThen = rewriteClosed(
+                thenExpr, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenElse = rewriteClosed(
+                elseExpr, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
             rewritten = Expr(
                 .conditional(
-                    condition: rewrittenCondition,
-                    then: rewrite(
-                        thenExpr, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    else: rewrite(
-                        elseExpr, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
+                    condition: rewrittenCondition.expr,
+                    then: rewrittenThen.expr,
+                    else: rewrittenElse.expr),
                 line: expression.line)
+            closed = rewrittenCondition.closed
+                && rewrittenThen.closed && rewrittenElse.closed
         case .binary(let binaryOperator, let left, let right):
-            let rewrittenLeft = rewrite(
+            let rewrittenLeft = rewriteClosed(
                 left, bound: bound, operatorShadow: operatorShadow,
                 inlineStack: inlineStack)
             // Deciding boolean literal: the right side's
             // evaluation is skipped or required exactly as the
             // short-circuit reading does.
-            if case .literal(.bool(let holds)) = rewrittenLeft.kind {
+            if case .literal(.bool(let holds)) = rewrittenLeft.expr.kind {
                 switch (binaryOperator, holds) {
                 case (.and, false), (.or, true), (.implies, false):
-                    return Expr(
-                        .literal(.bool(binaryOperator != .and)),
-                        line: expression.line)
+                    return (
+                        Expr(
+                            .literal(.bool(binaryOperator != .and)),
+                            line: expression.line),
+                        true)
                 case (.and, true), (.or, false), (.implies, true):
-                    return rewrite(
+                    return rewriteClosed(
                         right, bound: bound,
                         operatorShadow: operatorShadow,
                         inlineStack: inlineStack)
@@ -398,259 +426,318 @@ private final class ModelRewriter {
                     break
                 }
             }
+            let rewrittenRight = rewriteClosed(
+                right, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
             rewritten = Expr(
                 .binary(
-                    binaryOperator, rewrittenLeft,
-                    rewrite(
-                        right, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
+                    binaryOperator, rewrittenLeft.expr,
+                    rewrittenRight.expr),
                 line: expression.line)
+            closed = rewrittenLeft.closed && rewrittenRight.closed
         case .quantified(let isUniversal, let binders, let body):
+            let rewrittenBinders = rewriteBindersClosed(
+                binders, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenBody = rewriteClosed(
+                body,
+                bound: bound.union(binders.flatMap(\.boundNames)),
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
             rewritten = Expr(
                 .quantified(
                     isUniversal: isUniversal,
-                    binders: rewriteBinders(
-                        binders, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    body: rewrite(
-                        body,
-                        bound: bound.union(binders.flatMap(\.boundNames)),
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
+                    binders: rewrittenBinders.binders,
+                    body: rewrittenBody.expr),
                 line: expression.line)
+            closed = rewrittenBinders.closed && rewrittenBody.closed
         case .setBuilder(let element, let binders, let predicate):
             let inner = bound.union(binders.flatMap(\.boundNames))
-            return Expr(
-                .setBuilder(
-                    element: rewrite(
-                        element, bound: inner,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    binders: rewriteBinders(
-                        binders, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    predicate: predicate.map {
-                        rewrite(
-                            $0, bound: inner,
-                            operatorShadow: operatorShadow,
-                            inlineStack: inlineStack)
-                    }),
-                line: expression.line)
+            let rewrittenBinders = rewriteBindersClosed(
+                binders, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenElement = rewriteClosed(
+                element, bound: inner,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenPredicate = predicate.map {
+                rewriteClosed(
+                    $0, bound: inner,
+                    operatorShadow: operatorShadow,
+                    inlineStack: inlineStack)
+            }
+            return (
+                Expr(
+                    .setBuilder(
+                        element: rewrittenElement.expr,
+                        binders: rewrittenBinders.binders,
+                        predicate: rewrittenPredicate?.expr),
+                    line: expression.line),
+                rewrittenBinders.closed && rewrittenElement.closed
+                    && (rewrittenPredicate?.closed ?? true))
         case .functionConstructor(let binders, let body):
-            return Expr(
-                .functionConstructor(
-                    binders: rewriteBinders(
-                        binders, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    body: rewrite(
-                        body,
-                        bound: bound.union(binders.flatMap(\.boundNames)),
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
-                line: expression.line)
+            let rewrittenBinders = rewriteBindersClosed(
+                binders, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenBody = rewriteClosed(
+                body,
+                bound: bound.union(binders.flatMap(\.boundNames)),
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            return (
+                Expr(
+                    .functionConstructor(
+                        binders: rewrittenBinders.binders,
+                        body: rewrittenBody.expr),
+                    line: expression.line),
+                rewrittenBinders.closed && rewrittenBody.closed)
         case .choose(let binder, let body):
+            let rewrittenBinders = rewriteBindersClosed(
+                [binder], bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenBody = rewriteClosed(
+                body, bound: bound.union(binder.boundNames),
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
             rewritten = Expr(
                 .choose(
-                    binder: rewriteBinders(
-                        [binder], bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)[0],
-                    body: rewrite(
-                        body, bound: bound.union(binder.boundNames),
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
+                    binder: rewrittenBinders.binders[0],
+                    body: rewrittenBody.expr),
                 line: expression.line)
+            closed = rewrittenBinders.closed && rewrittenBody.closed
         case .letIn(let bindings, let body):
             let shadow = operatorShadow.union(bindings.map(\.name))
-            return Expr(
-                .letIn(
-                    bindings: bindings.map { binding in
-                        TLALetBinding(
-                            name: binding.name,
-                            parameters: binding.parameters,
-                            value: rewrite(
-                                binding.value,
-                                bound: bound.union(binding.parameters),
-                                operatorShadow: shadow,
-                                inlineStack: inlineStack),
-                            operatorParameters: binding.operatorParameters)
-                    },
-                    body: rewrite(
-                        body, bound: bound, operatorShadow: shadow,
-                        inlineStack: inlineStack)),
-                line: expression.line)
+            var bindingsClosed = true
+            let rewrittenBindings = bindings.map { binding in
+                let rewrittenValue = rewriteClosed(
+                    binding.value,
+                    bound: bound.union(binding.parameters),
+                    operatorShadow: shadow,
+                    inlineStack: inlineStack)
+                bindingsClosed = bindingsClosed && rewrittenValue.closed
+                return TLALetBinding(
+                    name: binding.name,
+                    parameters: binding.parameters,
+                    value: rewrittenValue.expr,
+                    operatorParameters: binding.operatorParameters)
+            }
+            let rewrittenBody = rewriteClosed(
+                body, bound: bound, operatorShadow: shadow,
+                inlineStack: inlineStack)
+            return (
+                Expr(
+                    .letIn(
+                        bindings: rewrittenBindings,
+                        body: rewrittenBody.expr),
+                    line: expression.line),
+                bindingsClosed && rewrittenBody.closed)
         case .except(let base, let updates):
+            let rewrittenBase = rewriteClosed(
+                base, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            var updatesClosed = true
+            let rewrittenUpdates = updates.map { update in
+                let rewrittenPath = update.path.map { component in
+                    switch component {
+                    case .key(let key):
+                        let rewrittenKey = rewriteClosed(
+                            key, bound: bound,
+                            operatorShadow: operatorShadow,
+                            inlineStack: inlineStack)
+                        updatesClosed = updatesClosed
+                            && rewrittenKey.closed
+                        return TLAExceptUpdate.Component.key(
+                            rewrittenKey.expr)
+                    case .field:
+                        return component
+                    }
+                }
+                let rewrittenValue = rewriteClosed(
+                    update.value, bound: bound.union(["@"]),
+                    operatorShadow: operatorShadow,
+                    inlineStack: inlineStack)
+                updatesClosed = updatesClosed && rewrittenValue.closed
+                return TLAExceptUpdate(
+                    path: rewrittenPath, value: rewrittenValue.expr)
+            }
             rewritten = Expr(
                 .except(
-                    base: rewrite(
-                        base, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    updates: updates.map { update in
-                        TLAExceptUpdate(
-                            path: update.path.map { component in
-                                switch component {
-                                case .key(let key):
-                                    return .key(rewrite(
-                                        key, bound: bound,
-                                        operatorShadow: operatorShadow,
-                                        inlineStack: inlineStack))
-                                case .field:
-                                    return component
-                                }
-                            },
-                            value: rewrite(
-                                update.value, bound: bound.union(["@"]),
-                                operatorShadow: operatorShadow,
-                                inlineStack: inlineStack))
-                    }),
+                    base: rewrittenBase.expr,
+                    updates: rewrittenUpdates),
                 line: expression.line)
+            closed = rewrittenBase.closed && updatesClosed
         case .functionSet(let domain, let codomain):
-            return Expr(
-                .functionSet(
-                    domain: rewrite(
-                        domain, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack),
-                    codomain: rewrite(
-                        codomain, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
-                line: expression.line)
+            let rewrittenDomain = rewriteClosed(
+                domain, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            let rewrittenCodomain = rewriteClosed(
+                codomain, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            return (
+                Expr(
+                    .functionSet(
+                        domain: rewrittenDomain.expr,
+                        codomain: rewrittenCodomain.expr),
+                    line: expression.line),
+                rewrittenDomain.closed && rewrittenCodomain.closed)
         case .recordSet(let fields):
-            return Expr(
-                .recordSet(fields: fields.map { field in
-                    TLARecordField(
-                        name: field.name,
-                        domain: rewrite(
-                            field.domain, bound: bound,
-                            operatorShadow: operatorShadow,
-                            inlineStack: inlineStack))
-                }),
-                line: expression.line)
+            var fieldsClosed = true
+            let rewrittenFields = fields.map { field in
+                let rewrittenDomain = rewriteClosed(
+                    field.domain, bound: bound,
+                    operatorShadow: operatorShadow,
+                    inlineStack: inlineStack)
+                fieldsClosed = fieldsClosed && rewrittenDomain.closed
+                return TLARecordField(
+                    name: field.name, domain: rewrittenDomain.expr)
+            }
+            return (
+                Expr(
+                    .recordSet(fields: rewrittenFields),
+                    line: expression.line),
+                fieldsClosed)
         case .label(let name, let body):
-            return Expr(
-                .label(
-                    name: name,
-                    body: rewrite(
-                        body, bound: bound,
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
+            let rewrittenBody = rewriteClosed(
+                body, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            rewritten = Expr(
+                .label(name: name, body: rewrittenBody.expr),
                 line: expression.line)
+            closed = rewrittenBody.closed
         default:
-            rewritten = rewriteChildren(
+            let rewrittenChildren = rewriteChildrenClosed(
                 expression, bound: bound,
                 operatorShadow: operatorShadow,
                 inlineStack: inlineStack)
+            rewritten = rewrittenChildren.expr
+            closed = rewrittenChildren.closed
         }
-        return foldAttempt(
-            rewritten, bound: bound, operatorShadow: operatorShadow)
+        return (
+            foldAttempt(
+                rewritten, closed: closed, bound: bound,
+                operatorShadow: operatorShadow),
+            closed)
     }
 
-    private func rewriteBinders(
+    private func rewriteBindersClosed(
         _ binders: [TLABinder], bound: Set<String>,
         operatorShadow: Set<String>, inlineStack: Set<String>
-    ) -> [TLABinder] {
-        binders.map { binder in
-            TLABinder(
-                name: binder.name,
-                domain: rewrite(
-                    binder.domain, bound: bound,
-                    operatorShadow: operatorShadow,
-                    inlineStack: inlineStack),
+    ) -> (binders: [TLABinder], closed: Bool) {
+        var closed = true
+        let rewritten = binders.map { binder in
+            let domain = rewriteClosed(
+                binder.domain, bound: bound,
+                operatorShadow: operatorShadow,
+                inlineStack: inlineStack)
+            closed = closed && domain.closed
+            return TLABinder(
+                name: binder.name, domain: domain.expr,
                 tupleNames: binder.tupleNames)
         }
+        return (rewritten, closed)
     }
 
     /// The remaining expression kinds, whose children all live
     /// in the same scope.
-    private func rewriteChildren(
+    private func rewriteChildrenClosed(
         _ expression: Expr, bound: Set<String>,
         operatorShadow: Set<String>, inlineStack: Set<String>
-    ) -> Expr {
+    ) -> (expr: Expr, closed: Bool) {
+        var closed = true
         func child(_ expr: Expr) -> Expr {
-            rewrite(
+            let rewritten = rewriteClosed(
                 expr, bound: bound, operatorShadow: operatorShadow,
                 inlineStack: inlineStack)
+            closed = closed && rewritten.closed
+            return rewritten.expr
         }
         switch expression.kind {
         case .unary(let unaryOperator, let inner):
-            return Expr(
+            return (Expr(
                 .unary(unaryOperator, child(inner)),
-                line: expression.line)
+                line: expression.line), closed)
         case .dictionaryLiteral(let entries):
-            return Expr(
+            return (Expr(
                 .dictionaryLiteral(entries.map {
                     DictionaryLiteralEntry(
                         key: child($0.key), value: child($0.value))
                 }),
-                line: expression.line)
+                line: expression.line), closed)
         case .index(let base, let key):
-            return Expr(
+            return (Expr(
                 .index(base: child(base), key: child(key)),
-                line: expression.line)
+                line: expression.line), closed)
         case .dictionaryUpdate(let base, let key, let value):
-            return Expr(
+            return (Expr(
                 .dictionaryUpdate(
                     base: child(base), key: child(key),
                     value: child(value)),
-                line: expression.line)
+                line: expression.line), closed)
         case .coalesce(let left, let right):
-            return Expr(
+            return (Expr(
                 .coalesce(child(left), child(right)),
-                line: expression.line)
+                line: expression.line), closed)
         case .unwrap(let inner):
-            return Expr(.unwrap(child(inner)), line: expression.line)
+            return (Expr(.unwrap(child(inner)), line: expression.line), closed)
         case .arrayLiteral(let elements):
-            return Expr(
+            return (Expr(
                 .arrayLiteral(elements.map(child)),
-                line: expression.line)
+                line: expression.line), closed)
         case .setLiteral(let elements):
-            return Expr(
-                .setLiteral(elements.map(child)), line: expression.line)
+            return (Expr(
+                .setLiteral(elements.map(child)), line: expression.line), closed)
         case .member(let base, let name):
-            return Expr(
+            return (Expr(
                 .member(base: child(base), name: name),
-                line: expression.line)
+                line: expression.line), closed)
         case .call(let base, let method, let arguments):
-            return Expr(
+            return (Expr(
                 .call(
                     base: child(base), method: method,
                     arguments: arguments.map(child)),
-                line: expression.line)
+                line: expression.line), closed)
         case .allSatisfy(let base, let predicate):
-            return Expr(
+            return (Expr(
                 .allSatisfy(
                     base: child(base),
-                    predicate: rewrite(
-                        predicate, bound: bound.union(["$0"]),
-                        operatorShadow: operatorShadow,
-                        inlineStack: inlineStack)),
-                line: expression.line)
+                    predicate: {
+                        let rewritten = rewriteClosed(
+                            predicate, bound: bound.union(["$0"]),
+                            operatorShadow: operatorShadow,
+                            inlineStack: inlineStack)
+                        closed = closed && rewritten.closed
+                        return rewritten.expr
+                    }()),
+                line: expression.line), closed)
         case .append(let base, let element):
-            return Expr(
+            return (Expr(
                 .append(base: child(base), element: child(element)),
-                line: expression.line)
+                line: expression.line), closed)
         case .tail(let base):
-            return Expr(.tail(base: child(base)), line: expression.line)
+            return (Expr(.tail(base: child(base)), line: expression.line), closed)
         case .arrayUpdate(let base, let index, let value):
-            return Expr(
+            return (Expr(
                 .arrayUpdate(
                     base: child(base), index: child(index),
                     value: child(value)),
-                line: expression.line)
+                line: expression.line), closed)
         case .setInsert(let base, let element):
-            return Expr(
+            return (Expr(
                 .setInsert(base: child(base), element: child(element)),
-                line: expression.line)
+                line: expression.line), closed)
         case .setRemove(let base, let element):
-            return Expr(
+            return (Expr(
                 .setRemove(base: child(base), element: child(element)),
-                line: expression.line)
+                line: expression.line), closed)
         case .functionCall(let name, let arguments):
             // Some builtins inspect the argument's shape, not
             // just its value: AssertError requires a literal
@@ -663,14 +750,26 @@ private final class ModelRewriter {
                 || plain == "ToJsonArray"
                 || operatorsByName[name]?.operatorParameters
                     .isEmpty == false {
-                return expression
+                return (
+                    expression,
+                    isClosedConstant(
+                        expression, bound: bound,
+                        operatorShadow: operatorShadow))
             }
-            return Expr(
+            if plain == "Seq" || operatorShadow.contains(name)
+                || (operatorsByName[name] != nil
+                    && !closedOperators.contains(name)) {
+                closed = false
+            }
+            return (Expr(
                 .functionCall(
                     name: name,
                     arguments: arguments.map { argument in
                         switch argument.value.kind {
                         case .identifier, .lambda:
+                            closed = closed && isClosedConstant(
+                                argument.value, bound: bound,
+                                operatorShadow: operatorShadow)
                             return argument
                         default:
                             return CallArgument(
@@ -678,18 +777,22 @@ private final class ModelRewriter {
                                 value: child(argument.value))
                         }
                     }),
-                line: expression.line)
+                line: expression.line), closed)
         case .tlaIndex(let base, let key):
-            return Expr(
+            return (Expr(
                 .tlaIndex(base: child(base), key: child(key)),
-                line: expression.line)
+                line: expression.line), closed)
         default:
-            return expression
+            return (
+                expression,
+                isClosedConstant(
+                    expression, bound: bound,
+                    operatorShadow: operatorShadow))
         }
     }
 
     private func foldAttempt(
-        _ expression: Expr, bound: Set<String>,
+        _ expression: Expr, closed: Bool, bound: Set<String>,
         operatorShadow: Set<String>
     ) -> Expr {
         switch expression.kind {
@@ -707,8 +810,7 @@ private final class ModelRewriter {
         default:
             break
         }
-        guard isClosedConstant(
-            expression, bound: bound, operatorShadow: operatorShadow),
+        guard closed,
             let value = try? evaluate(
                 expression, environment: Environment(model.constantValues),
                 operators: operatorsByName, variables: variableNames),

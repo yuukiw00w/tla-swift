@@ -3296,6 +3296,20 @@ func translateStatements(
             let lines = try translateFor(forStmt, context: context)
             return lines + (try translateStatements(rest, context: context))
         }
+        if let whileStmt = stmt.as(WhileStmtSyntax.self) {
+            let lines = try translateWhile(whileStmt, context: context)
+            return lines + (try translateStatements(rest, context: context))
+        }
+        if let repeatStmt = stmt.as(RepeatStmtSyntax.self) {
+            let body = try translateStatements(
+                Array(repeatStmt.body.statements), context: context)
+            let condition = try translateExpr(
+                repeatStmt.condition, context: context)
+            var lines = ["TLASwift.RepeatWhile(\(condition)) {"]
+            lines += body.map { "    \($0)" }
+            lines.append("}")
+            return lines + (try translateStatements(rest, context: context))
+        }
         if let guardStmt = stmt.as(GuardStmtSyntax.self) {
             return try translateGuard(guardStmt, rest: rest, context: context)
         }
@@ -3494,6 +3508,85 @@ func translateFor(
             + "in: \(try translateExpr(sequence, context: context)))"
     }
     var lines = ["\(header) { \(name) in"]
+    lines += body.map { "    \($0)" }
+    lines.append("}")
+    return lines
+}
+
+/// A `while` loop in an action or predicate body, as the
+/// DSL `While` / `WhileLet`: Bool clauses spell as the
+/// condition list, and a leading optional binding carries
+/// the clauses after it as its extra conditions. Analysis
+/// unrolls the loop a bounded number of iterations and
+/// crashes the check past the cap, as in the source
+/// frontend.
+func translateWhile(
+    _ whileStmt: WhileStmtSyntax, context: ExprContext
+) throws -> [String] {
+    let conditions = Array(whileStmt.conditions)
+    if let first = conditions.first,
+       case .optionalBinding(let binding) = first.condition {
+        guard binding.bindingSpecifier.text == "let" else {
+            throw unsupported(
+                binding,
+                "a 'while var' binding (use 'while let' and a "
+                    + "local 'var')")
+        }
+        guard let name = binding.pattern
+                .as(IdentifierPatternSyntax.self)?.identifier.text,
+              let value = binding.initializer?.value
+        else {
+            throw unsupported(binding, "this while binding")
+        }
+        var inner = context
+        inner.locals.insert(name)
+        var extraConditions: [String] = []
+        for condition in conditions.dropFirst() {
+            guard case .expression(let expr) = condition.condition else {
+                throw unsupported(
+                    condition,
+                    "a second binding in a while condition list "
+                        + "(bind one optional, or nest the loops)")
+            }
+            extraConditions.append(
+                try translateExpr(expr, context: inner))
+        }
+        let body = try translateStatements(
+            Array(whileStmt.body.statements), context: inner)
+        var header = "TLASwift.WhileLet(\"\(name)\", "
+            + "\(try translateExpr(value, context: context))"
+        if !extraConditions.isEmpty {
+            header += ", conditions: { \(name) in "
+                + "[\(extraConditions.joined(separator: ", "))] }"
+        }
+        header += ") { \(name) in"
+        var lines = [header]
+        lines += body.map { "    \($0)" }
+        lines.append("}")
+        return lines
+    }
+    var terms: [String] = []
+    for condition in conditions {
+        switch condition.condition {
+        case .expression(let expr):
+            terms.append(try translateExpr(expr, context: context))
+        case .optionalBinding:
+            throw ModelDiagnostic(
+                node: Syntax(condition),
+                message: "a 'while let' binding after a Bool "
+                    + "clause cannot be spelled in the macros "
+                    + "frontend; put the binding first "
+                    + "('while let value = pending, open') or "
+                    + "use the source frontend")
+        default:
+            throw unsupported(condition, "this while condition")
+        }
+    }
+    let body = try translateStatements(
+        Array(whileStmt.body.statements), context: context)
+    var lines = [
+        "TLASwift.While(\(terms.joined(separator: ", "))) {"
+    ]
     lines += body.map { "    \($0)" }
     lines.append("}")
     return lines

@@ -480,6 +480,15 @@ struct Stmt: Equatable, Sendable {
         /// during analysis; `isMutable` distinguishes `var` from `let`.
         case localDecl(name: String, annotation: TypeAnnotation?, value: Expr, isMutable: Bool)
         case forIn(name: String, iterable: ForIterable, body: [Stmt])
+        /// `while count > 0 { ... }`, `while let value =
+        /// pending, value > 0 { ... }`, and the
+        /// `repeat { ... } while count > 0` form
+        /// (`repeatFirst`). Analysis unrolls the loop a
+        /// bounded number of times; a loop that has not
+        /// exited at the cap crashes the check instead of
+        /// silently truncating its transitions.
+        case whileLoop(
+            clauses: [ConditionClause], body: [Stmt], repeatFirst: Bool)
         case returnVoid
         case returnValue(Expr)
         case expression(Expr)
@@ -492,6 +501,14 @@ struct Stmt: Equatable, Sendable {
         self.kind = kind
         self.line = line
     }
+}
+
+/// One clause of a condition list (`if` / `guard` / `while`):
+/// a Bool expression, or an optional binding a later clause
+/// may read. Clauses apply left to right, as in Swift.
+enum ConditionClause: Equatable, Sendable {
+    case expression(Expr)
+    case binding(name: String, value: Expr, line: Int)
 }
 
 /// What a `for` loop iterates over, as written. A range's bounds are

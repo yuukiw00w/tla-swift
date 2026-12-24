@@ -283,12 +283,26 @@ func lintModel(
             // Two paths that assign identically: one of the
             // branches is dead weight, or the branch condition
             // was meant to change the outcome.
+            // A trapping path (a `while` that hit its
+            // unroll cap) assigns like the deepest exit by
+            // construction; its crash is not dead weight.
             let outcomes = action.paths
-                .filter { !$0.assignments.isEmpty }
+                .filter { path in
+                    !path.assignments.isEmpty
+                        && !path.guards.contains { guardExpr in
+                            if case .trap = guardExpr.kind {
+                                return true
+                            }
+                            return false
+                        }
+                }
                 .map { path in
-                    path.assignments
-                        .map { "\($0.name)=\(structuralKey($0.value))" }
-                        .joined(separator: ";")
+                    var hasher = Hasher()
+                    for assignment in path.assignments {
+                        hasher.combine(assignment.name)
+                        structuralHash(assignment.value, into: &hasher)
+                    }
+                    return hasher.finalize()
                 }
             if Set(outcomes).count < outcomes.count {
                 warn(
@@ -540,23 +554,236 @@ private func collectPrimed(
     }
 }
 
-/// A structural key for an expression, ignoring source lines:
-/// two assignment right-hand sides written on different lines
-/// are the same outcome. Reflection keeps this total over the
-/// expression grammar without a second recursive walker to
-/// maintain beside `collectReads`.
-private func structuralKey(_ value: Any) -> String {
-    let mirror = Mirror(reflecting: value)
-    guard let style = mirror.displayStyle else {
-        return "\(type(of: value)):\(value)"
+/// A structural hash of an expression, ignoring source
+/// lines: two assignment right-hand sides written on
+/// different lines are the same outcome. A `while` loop's
+/// unrolled assignment expressions grow with the exit
+/// depth, so this is a plain recursive walk: reflection
+/// over every node (the previous implementation) cost
+/// seconds on a draining loop's hundred paths.
+private func structuralHash(_ expression: Expr, into hasher: inout Hasher) {
+    func hash(_ expr: Expr) { structuralHash(expr, into: &hasher) }
+    func hashAll(_ exprs: [Expr]) {
+        hasher.combine(exprs.count)
+        for expr in exprs { hash(expr) }
     }
-    let children = mirror.children
-        .filter { $0.label != "line" }
-        .map { child in
-            "\(child.label ?? "")=\(structuralKey(child.value))"
+    func hashBinders(_ binders: [TLABinder]) {
+        hasher.combine(binders.count)
+        for binder in binders {
+            hasher.combine(binder.name)
+            hasher.combine(binder.tupleNames)
+            hash(binder.domain)
         }
-    let body = (style == .set || style == .dictionary)
-        ? children.sorted().joined(separator: ",")
-        : children.joined(separator: ",")
-    return "\(type(of: value))(\(body))"
+    }
+    switch expression.kind {
+    case .literal(let value):
+        hasher.combine(0)
+        hasher.combine(value)
+    case .identifier(let name):
+        hasher.combine(1)
+        hasher.combine(name)
+    case .memberAccess(let typeName, let caseName):
+        hasher.combine(2)
+        hasher.combine(typeName)
+        hasher.combine(caseName)
+    case .unary(let op, let inner):
+        hasher.combine(3)
+        hasher.combine(op)
+        hash(inner)
+    case .binary(let op, let left, let right):
+        hasher.combine(4)
+        hasher.combine(op)
+        hash(left)
+        hash(right)
+    case .dictionaryLiteral(let entries):
+        hasher.combine(5)
+        hasher.combine(entries.count)
+        for entry in entries {
+            hash(entry.key)
+            hash(entry.value)
+        }
+    case .index(let base, let key):
+        hasher.combine(6)
+        hash(base)
+        hash(key)
+    case .dictionaryUpdate(let base, let key, let value):
+        hasher.combine(7)
+        hash(base)
+        hash(key)
+        hash(value)
+    case .nilLiteral:
+        hasher.combine(8)
+    case .coalesce(let left, let right):
+        hasher.combine(9)
+        hash(left)
+        hash(right)
+    case .unwrap(let inner):
+        hasher.combine(10)
+        hash(inner)
+    case .arrayLiteral(let elements):
+        hasher.combine(11)
+        hashAll(elements)
+    case .setLiteral(let elements):
+        hasher.combine(12)
+        hashAll(elements)
+    case .member(let base, let name):
+        hasher.combine(13)
+        hash(base)
+        hasher.combine(name)
+    case .call(let base, let method, let arguments):
+        hasher.combine(14)
+        hash(base)
+        hasher.combine(method)
+        hashAll(arguments)
+    case .allSatisfy(let base, let predicate):
+        hasher.combine(15)
+        hash(base)
+        hash(predicate)
+    case .append(let base, let element):
+        hasher.combine(16)
+        hash(base)
+        hash(element)
+    case .tail(let base):
+        hasher.combine(17)
+        hash(base)
+    case .arrayUpdate(let base, let index, let value):
+        hasher.combine(18)
+        hash(base)
+        hash(index)
+        hash(value)
+    case .setInsert(let base, let element):
+        hasher.combine(19)
+        hash(base)
+        hash(element)
+    case .setRemove(let base, let element):
+        hasher.combine(20)
+        hash(base)
+        hash(element)
+    case .conditional(let condition, let then, let otherwise):
+        hasher.combine(21)
+        hash(condition)
+        hash(then)
+        hash(otherwise)
+    case .functionCall(let name, let arguments):
+        hasher.combine(22)
+        hasher.combine(name)
+        hasher.combine(arguments.count)
+        for argument in arguments {
+            hasher.combine(argument.label)
+            hash(argument.value)
+        }
+    case .quantified(let isUniversal, let binders, let body):
+        hasher.combine(23)
+        hasher.combine(isUniversal)
+        hashBinders(binders)
+        hash(body)
+    case .setBuilder(let element, let binders, let predicate):
+        hasher.combine(24)
+        hash(element)
+        hashBinders(binders)
+        hasher.combine(predicate != nil)
+        if let predicate { hash(predicate) }
+    case .functionConstructor(let binders, let body):
+        hasher.combine(25)
+        hashBinders(binders)
+        hash(body)
+    case .functionSet(let domain, let codomain):
+        hasher.combine(26)
+        hash(domain)
+        hash(codomain)
+    case .recordSet(let fields):
+        hasher.combine(27)
+        hasher.combine(fields.count)
+        for field in fields {
+            hasher.combine(field.name)
+            hash(field.domain)
+        }
+    case .except(let base, let updates):
+        hasher.combine(28)
+        hash(base)
+        hasher.combine(updates.count)
+        for update in updates {
+            hasher.combine(update.path.count)
+            for component in update.path {
+                switch component {
+                case .key(let key):
+                    hasher.combine(0)
+                    hash(key)
+                case .field(let name):
+                    hasher.combine(1)
+                    hasher.combine(name)
+                }
+            }
+            hash(update.value)
+        }
+    case .tlaIndex(let base, let key):
+        hasher.combine(29)
+        hash(base)
+        hash(key)
+    case .choose(let binder, let body):
+        hasher.combine(30)
+        hashBinders([binder])
+        hash(body)
+    case .letIn(let bindings, let body):
+        hasher.combine(31)
+        hasher.combine(bindings.count)
+        for binding in bindings {
+            hasher.combine(binding.name)
+            hasher.combine(binding.parameters)
+            hasher.combine(
+                binding.operatorParameters
+                    .sorted { $0.key < $1.key }
+                    .map { "\($0.key)/\($0.value)" })
+            hash(binding.value)
+        }
+        hash(body)
+    case .prime(let inner):
+        hasher.combine(32)
+        hash(inner)
+    case .unchanged(let inner):
+        hasher.combine(33)
+        hash(inner)
+    case .always(let inner):
+        hasher.combine(34)
+        hash(inner)
+    case .eventually(let inner):
+        hasher.combine(35)
+        hash(inner)
+    case .leadsTo(let left, let right):
+        hasher.combine(36)
+        hash(left)
+        hash(right)
+    case .actionBox(let body, let subscriptExpr, let isAlways):
+        hasher.combine(37)
+        hash(body)
+        hash(subscriptExpr)
+        hasher.combine(isAlways)
+    case .actionDiamond(let body, let subscriptExpr):
+        hasher.combine(38)
+        hash(body)
+        hash(subscriptExpr)
+    case .fairness(let isStrong, let subscriptExpr, let action):
+        hasher.combine(39)
+        hasher.combine(isStrong)
+        hash(subscriptExpr)
+        hash(action)
+    case .enabled(let inner):
+        hasher.combine(40)
+        hash(inner)
+    case .trap(let message):
+        hasher.combine(41)
+        hasher.combine(message)
+    case .lambda(let parameters, let body):
+        hasher.combine(42)
+        hasher.combine(parameters)
+        hash(body)
+    case .label(let name, let body):
+        hasher.combine(43)
+        hasher.combine(name)
+        hash(body)
+    case .subexpression(let base, let selector):
+        hasher.combine(44)
+        hash(base)
+        hasher.combine(selector)
+    }
 }

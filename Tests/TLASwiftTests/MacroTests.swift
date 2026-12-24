@@ -427,9 +427,7 @@ private let macroImplementations: [String: Macro.Type] = [
         struct Counter {
             var count = 0
             mutating func spin() {
-                while count < 3 {
-                    count += 1
-                }
+                defer { count += 1 }
             }
         }
         """,
@@ -437,9 +435,7 @@ private let macroImplementations: [String: Macro.Type] = [
         struct Counter {
             var count = 0
             mutating func spin() {
-                while count < 3 {
-                    count += 1
-                }
+                defer { count += 1 }
             }
         }
         """,

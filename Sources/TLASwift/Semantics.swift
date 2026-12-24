@@ -42,6 +42,26 @@ struct ActionPath: Equatable, Sendable {
     }
 }
 
+/// How many iterations a `while` / `repeat`-`while` loop
+/// unrolls at analysis time, as a `for` range unrolls at
+/// most 100 iterations. A loop that has not exited at the
+/// cap traps: the check crashes with a trace naming the
+/// limit, rather than silently truncating the loop's
+/// transitions (which could hide a violation) or disabling
+/// the action. In the generated TLA+ the cap path's trap
+/// prints as FALSE, so TLC sees no successor there where
+/// the checker crashes -- the checker is the stricter of
+/// the two, as with integer overflow.
+let whileUnrollLimit = 100
+
+func whileUnrollTrapMessage(repeatFirst: Bool) -> String {
+    "\(repeatFirst ? "repeat-while" : "while") loop did not exit "
+        + "within \(whileUnrollLimit) unrolled iterations; the loop "
+        + "is unrolled at analysis time, so bound it (a counter, a "
+        + "queue length, a flag the body clears) or spell it as a "
+        + "'for' over a finite sequence"
+}
+
 /// An action parameter with its type resolved (an enum parameter's domain
 /// is the enum's cases).
 struct AnalyzedParameter: Equatable, Sendable {
@@ -1885,6 +1905,30 @@ private func rewritingBeforeAccesses(
                     name: name, iterable: rewrittenIterable,
                     body: try rewriteBody(loopBody)
                 ), line: statement.line)
+            case .whileLoop(let clauses, let loopBody, let repeatFirst):
+                let rewrittenClauses = try clauses.map {
+                    (clause) throws(TLAError) -> ConditionClause in
+                    switch clause {
+                    case .expression(let condition):
+                        return .expression(try rewrite(condition))
+                    case .binding(let name, let value, let clauseLine):
+                        if name == parameter {
+                            throw TLAError.semantic(
+                                line: clauseLine,
+                                message: "binding '\(name)' collides with the "
+                                    + "before parameter; rename the binding"
+                            )
+                        }
+                        return .binding(
+                            name: name, value: try rewrite(value),
+                            line: clauseLine)
+                    }
+                }
+                return Stmt(.whileLoop(
+                    clauses: rewrittenClauses,
+                    body: try rewriteBody(loopBody),
+                    repeatFirst: repeatFirst
+                ), line: statement.line)
             case .returnVoid:
                 return statement
             case .returnValue(let value):
@@ -1926,7 +1970,7 @@ private func bodyAssignsToState(_ body: [Stmt], variableNames: Set<String>) -> B
             if cases.contains(where: { bodyAssignsToState($0.body, variableNames: variableNames) }) {
                 return true
             }
-        case .forIn(_, _, let loopBody):
+        case .forIn(_, _, let loopBody), .whileLoop(_, let loopBody, _):
             if bodyAssignsToState(loopBody, variableNames: variableNames) { return true }
         case .localDecl, .guardElse, .guardLet, .returnVoid, .returnValue:
             break
@@ -2095,6 +2139,19 @@ private func collectNames(
             case .range(let lower, let upper, _):
                 collectNames(in: lower, calls: &calls, identifiers: &identifiers)
                 collectNames(in: upper, calls: &calls, identifiers: &identifiers)
+            }
+            collectNames(in: loopBody, calls: &calls, identifiers: &identifiers)
+        case .whileLoop(let clauses, let loopBody, _):
+            for clause in clauses {
+                switch clause {
+                case .expression(let condition):
+                    collectNames(
+                        in: condition, calls: &calls,
+                        identifiers: &identifiers)
+                case .binding(_, let value, _):
+                    collectNames(
+                        in: value, calls: &calls, identifiers: &identifiers)
+                }
             }
             collectNames(in: loopBody, calls: &calls, identifiers: &identifiers)
         case .returnVoid:
@@ -2397,14 +2454,28 @@ private func analyzePureBody(
     ) throws(TLAError) -> (resolved: Expr, wrapped: ValueType) {
         try checkLocalName(name, line: line, env: env)
         let resolved = try resolve(value, expected: nil, env: env)
-        let type = try inferType(
+        // A `while let` re-checks its binding after the body
+        // assigned nil to the optional: the substituted
+        // value is then the nil literal, whose type is
+        // unknown, so fall back to the written expression's
+        // type for the wrapped type.
+        var type = try inferType(
             of: resolved, types: currentTypes(env), enums: enums,
             operators: signatures
         )
+        if type == nil {
+            type = try inferType(
+                of: try resolveEnumLiterals(
+                    value, expected: nil, types: currentTypes(env),
+                    enums: enums, operators: signatures),
+                types: currentTypes(env), enums: enums,
+                operators: signatures
+            )
+        }
         guard let type, case .optional(let wrapped) = type else {
             throw TLAError.semantic(
                 line: line,
-                message: "'if let' / 'guard let' requires an optional value, found "
+                message: "'if let' / 'guard let' / 'while let' requires an optional value, found "
                     + (type?.swiftName ?? "nil")
             )
         }
@@ -2835,6 +2906,106 @@ private func analyzePureBody(
                 }
             }
             return try next(env)
+        case .whileLoop(let clauses, let body, let repeatFirst):
+            // Unroll: each iteration branches on the clauses
+            // (left to right, a later clause reading an
+            // earlier binding), the body runs with the
+            // bindings in scope, and falling through the body
+            // is the next iteration. Exiting at any depth
+            // runs the rest of the block in that depth's
+            // environment. At the unroll cap a loop that
+            // still has not exited traps instead of
+            // returning a truncated value.
+            func exitExpr(_ loopEnv: Env) throws(TLAError) -> Expr? {
+                try compileBlock(
+                    rest,
+                    env: loopEnv.stripping(to: Set(env.localTypes.keys)),
+                    continuation: continuation)
+            }
+            func iterate(
+                depth: Int, env loopEnv: Env, checkFirst: Bool
+            ) throws(TLAError) -> Expr? {
+                if !checkFirst {
+                    return try compileBlock(
+                        body, env: loopEnv,
+                        continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
+                            try iterate(
+                                depth: depth + 1,
+                                env: branchEnv.stripping(
+                                    to: Set(loopEnv.localTypes.keys)),
+                                checkFirst: true)
+                        })
+                }
+                func apply(
+                    _ remaining: ArraySlice<ConditionClause>,
+                    env clauseEnv: Env
+                ) throws(TLAError) -> Expr? {
+                    guard let clause = remaining.first else {
+                        if depth >= whileUnrollLimit {
+                            return Expr(
+                                .trap(whileUnrollTrapMessage(
+                                    repeatFirst: repeatFirst)),
+                                line: statement.line)
+                        }
+                        return try compileBlock(
+                            body, env: clauseEnv,
+                            continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
+                                try iterate(
+                                    depth: depth + 1,
+                                    env: branchEnv.stripping(
+                                        to: Set(loopEnv.localTypes.keys)),
+                                    checkFirst: true)
+                            })
+                    }
+                    switch clause {
+                    case .expression(let condition):
+                        let resolved = try conditionExpression(
+                            condition, env: clauseEnv, keyword: "while")
+                        let thenExpr = try apply(
+                            remaining.dropFirst(), env: clauseEnv)
+                        let elseExpr = try exitExpr(loopEnv)
+                        if case .literal(.bool(true)) = resolved.kind {
+                            return thenExpr
+                        }
+                        if case .literal(.bool(false)) = resolved.kind {
+                            return elseExpr
+                        }
+                        guard let thenExpr, let elseExpr else {
+                            return nil
+                        }
+                        return Expr(
+                            .conditional(
+                                condition: resolved, then: thenExpr,
+                                else: elseExpr),
+                            line: statement.line)
+                    case .binding(let name, let value, _):
+                        let (resolved, wrapped) = try optionalBinding(
+                            name: name, value: value, env: clauseEnv,
+                            line: statement.line)
+                        var thenEnv = clauseEnv
+                        thenEnv.bindings.append((
+                            name: name,
+                            value: Expr(.unwrap(resolved), line: statement.line)))
+                        thenEnv.localTypes[name] = wrapped
+                        guard let thenExpr = try apply(
+                            remaining.dropFirst(), env: thenEnv),
+                            let elseExpr = try exitExpr(loopEnv)
+                        else { return nil }
+                        return Expr(
+                            .conditional(
+                                condition: Expr(
+                                    .binary(
+                                        .notEqual, resolved,
+                                        Expr(.nilLiteral, line: statement.line)),
+                                    line: statement.line),
+                                then: thenExpr, else: elseExpr),
+                            line: statement.line)
+                    }
+                }
+                return try apply(clauses[...], env: loopEnv)
+            }
+            return try iterate(
+                depth: 0, env: env, checkFirst: !repeatFirst)
         }
     }
 
@@ -3567,6 +3738,11 @@ private func expand(
             name: name, iterable: iterable, body: body,
             into: path, line: statement.line, context: context
         )
+    case .whileLoop(let clauses, let body, let repeatFirst):
+        return try expandWhile(
+            clauses: clauses, body: body, repeatFirst: repeatFirst,
+            into: path, line: statement.line, context: context
+        )
     case .returnVoid:
         var result = path
         result.terminated = true
@@ -3737,11 +3913,23 @@ private func resolveOptionalBinding(
         substituting(value, assignments: path.substitutions),
         expected: nil, types: types, enums: context.enums, operators: context.operators
     )
-    let type = try inferType(of: resolved, types: types, enums: context.enums, operators: context.operators)
+    // A `while let` re-checks its binding after the body
+    // assigned nil to the optional: the substituted value
+    // is then the nil literal, whose type is unknown, so
+    // fall back to the written expression's type for the
+    // wrapped type.
+    var type = try inferType(of: resolved, types: types, enums: context.enums, operators: context.operators)
+    if type == nil {
+        type = try inferType(
+            of: try resolveEnumLiterals(
+                value, expected: nil, types: types,
+                enums: context.enums, operators: context.operators),
+            types: types, enums: context.enums, operators: context.operators)
+    }
     guard let type, case .optional(let wrapped) = type else {
         throw TLAError.semantic(
             line: line,
-            message: "'if let' / 'guard let' requires an optional value, found "
+            message: "'if let' / 'guard let' / 'while let' requires an optional value, found "
                 + (type?.swiftName ?? "nil")
         )
     }
@@ -4073,6 +4261,250 @@ private func expandForIn(
         }
         return results
     }
+}
+
+/// Branches a `while` condition list on one path: the path
+/// where every clause holds (bindings in scope), and one
+/// exit path per clause that can fail, where the earlier
+/// clauses held and this one did not. Clauses apply left to
+/// right, as in `if`, so a later clause reads an earlier
+/// binding and is only evaluated where the earlier clauses
+/// held. A literal clause prunes its impossible branch;
+/// `canEnter` is false when a clause is literally false,
+/// and the enter path then only validates the body.
+private func branchWhileClauses(
+    _ clauses: [ConditionClause],
+    into path: ActionPath,
+    line: Int,
+    context: AnalysisContext
+) throws(TLAError) -> (enter: ActionPath, canEnter: Bool, exits: [ActionPath]) {
+    var enter = path
+    var exits: [ActionPath] = []
+    var bindingNames: [String] = []
+    for clause in clauses {
+        let types = context.types.merging(enter.localTypes) { _, local in local }
+        switch clause {
+        case .expression(let condition):
+            let substituted = try resolveEnumLiterals(
+                substituting(condition, assignments: enter.substitutions),
+                expected: .bool, types: types, enums: context.enums,
+                operators: context.operators
+            )
+            let type = try inferType(
+                of: substituted, types: types, enums: context.enums,
+                operators: context.operators)
+            if let type, type != .bool {
+                throw TLAError.semantic(
+                    line: condition.line,
+                    message: "'while' condition must be Bool, found \(type.swiftName)"
+                )
+            }
+            if case .literal(.bool(true)) = substituted.kind {
+                continue
+            }
+            var exitPath = enter
+            if !path.terminated {
+                exitPath.guards.append(negated(substituted))
+            }
+            exits.append(strippingLocals(Set(bindingNames), from: exitPath))
+            if case .literal(.bool(false)) = substituted.kind {
+                return (enter, false, exits)
+            }
+            if !path.terminated {
+                enter.guards.append(substituted)
+            }
+        case .binding(let name, let value, _):
+            let (resolved, wrapped) = try resolveOptionalBinding(
+                name: name, value: value, path: enter, types: types,
+                context: context, line: line
+            )
+            var exitPath = enter
+            if !path.terminated {
+                exitPath.guards.append(Expr(
+                    .binary(
+                        .equal, resolved,
+                        Expr(.nilLiteral, line: line)),
+                    line: line))
+            }
+            exits.append(strippingLocals(Set(bindingNames), from: exitPath))
+            if !path.terminated {
+                enter.guards.append(Expr(
+                    .binary(
+                        .notEqual, resolved,
+                        Expr(.nilLiteral, line: line)),
+                    line: line))
+            }
+            enter.bindings.append(
+                (name: name, value: Expr(.unwrap(resolved), line: line)))
+            enter.localTypes[name] = wrapped
+            bindingNames.append(name)
+        }
+    }
+    return (enter, true, exits)
+}
+
+/// A `while` loop unrolls a bounded number of iterations:
+/// each iteration branches on the condition clauses, so the
+/// action gets one path per exit depth, with the loop's
+/// assignments substituted into later conditions as
+/// sequential semantics require. A loop that has not
+/// exited at the unroll cap gets a trapping guard on that
+/// path: the check crashes with a trace naming the limit
+/// instead of silently truncating the transitions (which
+/// could hide a violation) or disabling the action.
+/// `repeat`-`while` runs the body once before the first
+/// check; the cap counts body executions either way.
+private func expandWhile(
+    clauses: [ConditionClause],
+    body: [Stmt],
+    repeatFirst: Bool,
+    into path: ActionPath,
+    line: Int,
+    context: AnalysisContext
+) throws(TLAError) -> [ActionPath] {
+    let bindingNames = Set(clauses.compactMap { clause -> String? in
+        if case .binding(let name, _, _) = clause { return name }
+        return nil
+    })
+    func iterate(
+        depth: Int, into current: ActionPath, checkFirst: Bool
+    ) throws(TLAError) -> [ActionPath] {
+        if current.terminated {
+            // Validate the clauses and body once; nothing
+            // runs after a return.
+            let (enter, _, _) = try branchWhileClauses(
+                clauses, into: current, line: line, context: context)
+            _ = try expandBody(body, into: enter, context: context)
+            return [current]
+        }
+        if !checkFirst {
+            var results: [ActionPath] = []
+            for expanded in try expandBody(
+                body, into: current, context: context) {
+                results.append(contentsOf: try iterate(
+                    depth: depth + 1, into: expanded, checkFirst: true))
+                if results.count > 10_000 {
+                    throw TLAError.semantic(
+                        line: line,
+                        message: "this loop expands to more than 10,000 "
+                            + "execution paths; simplify its branches "
+                            + "or loops"
+                    )
+                }
+            }
+            return results
+        }
+        let (enter, canEnter, exits) = try branchWhileClauses(
+            clauses, into: current, line: line, context: context)
+        var results = exits
+        guard canEnter else {
+            // A literally false clause: the body never runs,
+            // but it is still validated once, as an `if`
+            // branch is.
+            _ = try expandBody(body, into: enter, context: context)
+            return results
+        }
+        if depth >= whileUnrollLimit {
+            var crashed = enter
+            crashed.guards.append(Expr(
+                .trap(whileUnrollTrapMessage(repeatFirst: repeatFirst)),
+                line: line))
+            results.append(strippingLocals(bindingNames, from: crashed))
+            return results
+        }
+        for expanded in try expandBody(
+            body, into: enter, context: context) {
+            let stripped = strippingLocals(bindingNames, from: expanded)
+            results.append(contentsOf: try iterate(
+                depth: depth + 1, into: stripped, checkFirst: true))
+            if results.count > 10_000 {
+                throw TLAError.semantic(
+                    line: line,
+                    message: "this loop expands to more than 10,000 "
+                        + "execution paths; simplify its branches "
+                        + "or loops"
+                )
+            }
+        }
+        return results
+    }
+    let paths = try iterate(depth: 0, into: path, checkFirst: !repeatFirst)
+    return mergingWhileExits(paths, line: line)
+}
+
+/// Exit depths that assign identically (a `while let` that
+/// clears its optional on the first pass, a `repeat` that
+/// resets state) are one transition, not a hundred: merge
+/// them, disjoining their guards, so the unroll cap does
+/// not manufacture duplicate paths. The trapping path at
+/// the cap never merges: its crash is the point.
+private func mergingWhileExits(
+    _ paths: [ActionPath], line: Int
+) -> [ActionPath] {
+    func traps(_ path: ActionPath) -> Bool {
+        path.guards.contains { guardExpr in
+            if case .trap = guardExpr.kind { return true }
+            return false
+        }
+    }
+    // Hashing the outcome, not pairwise comparison: a
+    // draining loop's assignment expressions grow with
+    // the exit depth, so comparing every pair of paths
+    // is quartic in the unroll cap.
+    struct OutcomeKey: Hashable {
+        var assignments: [String]
+        var assignmentValues: [Expr]
+        var bindings: [String]
+        var bindingValues: [Expr]
+        var primeConstraints: [Expr]
+        var unchangedNames: [String]
+        var terminated: Bool
+        var localTypes: String
+        var mutableLocals: [String]
+    }
+    func outcomeKey(_ path: ActionPath) -> OutcomeKey {
+        OutcomeKey(
+            assignments: path.assignments.map(\.name),
+            assignmentValues: path.assignments.map(\.value),
+            bindings: path.bindings.map(\.name),
+            bindingValues: path.bindings.map(\.value),
+            primeConstraints: path.primeConstraints,
+            unchangedNames: path.unchangedNames,
+            terminated: path.terminated,
+            localTypes: path.localTypes
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key):\($0.value.swiftName)" }
+                .joined(separator: ";"),
+            mutableLocals: path.mutableLocals.sorted())
+    }
+    func conjunction(_ guards: [Expr]) -> Expr? {
+        guards.reduce(nil) { accumulated, guardExpr in
+            guard let accumulated else { return guardExpr }
+            return Expr(
+                .binary(.and, accumulated, guardExpr), line: line)
+        }
+    }
+    var merged: [ActionPath] = []
+    var indexByOutcome: [OutcomeKey: Int] = [:]
+    for path in paths {
+        if !traps(path),
+            let index = indexByOutcome[outcomeKey(path)] {
+            switch (conjunction(merged[index].guards), conjunction(path.guards)) {
+            case (nil, _), (_, nil):
+                merged[index].guards = []
+            case (let lhs?, let rhs?):
+                merged[index].guards = [
+                    Expr(.binary(.or, lhs, rhs), line: line)
+                ]
+            }
+        } else {
+            if !traps(path) {
+                indexByOutcome[outcomeKey(path)] = merged.count
+            }
+            merged.append(path)
+        }
+    }
+    return merged
 }
 
 private func permutations(_ values: [Value]) -> [[Value]] {

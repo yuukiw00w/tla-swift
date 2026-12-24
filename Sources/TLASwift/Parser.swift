@@ -897,15 +897,7 @@ struct Parser {
         return statements
     }
 
-    /// One clause of an `if` / `guard` condition list: a Bool
-    /// expression, or an optional binding a later clause may
-    /// read. Clauses apply left to right, as in Swift.
-    private enum ConditionClause {
-        case expression(Expr)
-        case binding(name: String, value: Expr, line: Int)
-    }
-
-    /// The condition list after `if` / `guard`, up to the `{`
+    /// The condition list after `if` / `guard` / `while`, up to the `{`
     /// or `else` that follows it: `open, let value = pending,
     /// value > 0`. A binding's value stops at the comma, as an
     /// expression does; commas inside a call or literal are
@@ -1045,11 +1037,37 @@ struct Parser {
             return Stmt(.forIn(name: name, iterable: iterable, body: body), line: line)
         }
         if isKeyword("while") {
-            throw TLAError.parse(
-                line: line,
-                message: "'while' loops are not supported yet; "
-                    + "use 'for' over a finite sequence (allCases, a literal, a range, a set)"
-            )
+            index += 1
+            let clauses = try parseConditionClauses(keyword: "while")
+            try expectSymbol("{")
+            let body = try parseStatements()
+            try expectSymbol("}")
+            return Stmt(
+                .whileLoop(clauses: clauses, body: body, repeatFirst: false),
+                line: line)
+        }
+        if isKeyword("repeat") {
+            index += 1
+            try expectSymbol("{")
+            let body = try parseStatements()
+            try expectSymbol("}")
+            guard isKeyword("while") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected 'while' after the 'repeat' "
+                        + "body, found \(current.description); "
+                        + "'repeat' only starts a repeat-while loop"
+                )
+            }
+            index += 1
+            // A repeat-while condition is one Bool expression:
+            // Swift has no bindings or clause list here.
+            let condition = try parseExpression()
+            return Stmt(
+                .whileLoop(
+                    clauses: [.expression(condition)], body: body,
+                    repeatFirst: true),
+                line: line)
         }
         if isKeyword("if") {
             index += 1
@@ -1105,7 +1123,9 @@ struct Parser {
             throw TLAError.parse(
                 line: line,
                 message: "'break' is not supported yet; a switch case ends at the next case, "
-                    + "and a for loop runs over its whole finite sequence"
+                    + "a for loop runs over its whole finite sequence, and a "
+                    + "while loop exits on its condition (fold the break "
+                    + "condition into it)"
             )
         }
         if isKeyword("continue") {
