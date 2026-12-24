@@ -411,7 +411,8 @@ public struct Constant<T: ModelValue>: TermConvertible {
 /// else references.
 public struct Derived<T: ModelValue>: TermConvertible {
     public let name: String
-    let value: Term<T>
+    let body: [Stmt]
+    let bodyRefs: [DeclRef]
     let isView: Bool
     let line: Int
 
@@ -420,15 +421,34 @@ public struct Derived<T: ModelValue>: TermConvertible {
         line: Int = #line
     ) {
         self.name = name
-        self.value = value
-        self.isView = view
+        body = [Stmt(.returnValue(value.expr), line: line)]
+        bodyRefs = value.refs
+        isView = view
+        self.line = line
+    }
+
+    /// A derived operator whose body is statements, as a
+    /// computed property's is in the source frontend:
+    /// branches `Return` early, a `Guard` else returns the
+    /// failing path's value, and a `ForEach` accumulates
+    /// into a `Local`. Analysis desugars the body to the
+    /// conditional expression it means.
+    public init(
+        _ name: String, view: Bool = false, line: Int = #line,
+        @ActionBuilder body: () -> [ActionStatement]
+    ) {
+        let statements = body()
+        self.name = name
+        self.body = statements.flatMap(\.stmts)
+        bodyRefs = mergedRefs(statements.map(\.refs))
+        isView = view
         self.line = line
     }
 
     var decl: ComputedDecl {
         var decl = ComputedDecl(
             name: name, annotation: T.modelType.annotation,
-            body: [Stmt(.returnValue(value.expr), line: line)], line: line
+            body: body, line: line
         )
         if isView {
             decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
@@ -439,7 +459,7 @@ public struct Derived<T: ModelValue>: TermConvertible {
     public var term: Term<T> {
         Term(
             expr: Expr(.identifier(name), line: line),
-            refs: mergedRefs([[.computed(decl)], value.refs])
+            refs: mergedRefs([[.computed(decl)], bodyRefs])
         )
     }
 }
@@ -968,6 +988,30 @@ public func Guard(_ condition: Term<Bool>, line: Int = #line) -> ActionStatement
     )
 }
 
+/// A guard in a predicate or helper body: where the
+/// condition fails, the else statements run and must
+/// `Return` the value for that path, as `guard ... else
+/// { return false }` does in the source frontend. (In an
+/// action, the else-less `Guard` above disables the action
+/// instead.)
+public func Guard(
+    _ condition: Term<Bool>, line: Int = #line,
+    @ActionBuilder else elseBody: () -> [ActionStatement]
+) -> ActionStatement {
+    let elseStatements = elseBody()
+    return ActionStatement(
+        stmts: [Stmt(
+            .guardElse(
+                conditions: [condition.expr],
+                elseBody: elseStatements.flatMap(\.stmts)
+            ),
+            line: line
+        )],
+        refs: mergedRefs(
+            [condition.refs] + elseStatements.map(\.refs))
+    )
+}
+
 /// `variable = value`, with sequential semantics: later statements
 /// read the new value.
 public func Assign<T: ModelValue>(
@@ -1167,6 +1211,102 @@ public func Return(line: Int = #line) -> ActionStatement {
     ActionStatement(stmts: [Stmt(.returnVoid, line: line)], refs: [])
 }
 
+/// Returns a value from a predicate or helper body. Every
+/// path through the body must return; analysis desugars
+/// the branches to the conditional expression they mean.
+public func Return<T: ModelValue>(
+    _ value: Term<T>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.returnValue(value.expr), line: line)],
+        refs: value.refs
+    )
+}
+
+public func Return<T: ModelValue>(
+    _ value: T, line: Int = #line
+) -> ActionStatement {
+    Return(Term(value), line: line)
+}
+
+/// Mutates a `mutable` local collection bound by `Local`,
+/// as `seen.append(step)` does in a predicate body in the
+/// source frontend.
+public func AppendLocal<E: ModelValue>(
+    _ name: String, _ element: Term<E>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(name), line: line),
+                method: "append", arguments: [element.expr]
+            ),
+            line: line
+        )), line: line)],
+        refs: element.refs
+    )
+}
+
+public func RemoveFirstLocal(
+    _ name: String, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(name), line: line),
+                method: "removeFirst", arguments: []
+            ),
+            line: line
+        )), line: line)],
+        refs: []
+    )
+}
+
+public func InsertLocal<E: ModelValue>(
+    _ name: String, _ element: Term<E>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(name), line: line),
+                method: "insert", arguments: [element.expr]
+            ),
+            line: line
+        )), line: line)],
+        refs: element.refs
+    )
+}
+
+public func RemoveLocal<E: ModelValue>(
+    _ name: String, _ element: Term<E>, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.expression(Expr(
+            .call(
+                base: Expr(.identifier(name), line: line),
+                method: "remove", arguments: [element.expr]
+            ),
+            line: line
+        )), line: line)],
+        refs: element.refs
+    )
+}
+
+/// `local[key] = value` for a `mutable` local dictionary or
+/// array bound by `Local`.
+public func AssignLocal<K: ModelValue, V: ModelValue>(
+    _ name: String, _ key: Term<K>, _ value: Term<V>,
+    line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(
+            .assignIndex(name: name, key: key.expr, value: value.expr),
+            line: line
+        )],
+        refs: mergedRefs([key.refs, value.refs])
+    )
+}
+
 /// A local binding in an action body: `let name = value`, then the
 /// statements that read it. The binding snapshots the value, as a
 /// local does in the source frontend; later assignments to the
@@ -1182,8 +1322,8 @@ public func Local<T: ModelValue>(
     return ActionStatement(
         stmts: [Stmt(
             .localDecl(
-                name: name, annotation: nil, value: value.expr,
-                isMutable: mutable
+                name: name, annotation: T.modelType.annotation,
+                value: value.expr, isMutable: mutable
             ),
             line: line
         )] + statements.flatMap(\.stmts),
@@ -1500,6 +1640,40 @@ private func predicateComponent(
                 + via.map(\.refs)))
 }
 
+/// The statement-bodied form: branches `Return` early, a
+/// `Guard` else returns the failing path's value, a
+/// `ForEach` accumulates into a `Local` -- the source
+/// frontend's predicate body, desugared by analysis to
+/// the conditional expression it means.
+private func predicateComponentStatements(
+    name: String, statements: [ActionStatement],
+    tags: [DeclTag], line: Int,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = []
+) -> ModelComponent {
+    var tags = tags
+    if let variant {
+        tags.append(DeclTag(
+            name: "variant", argument: nil, line: line,
+            expression: variant.expr))
+    }
+    for intermediate in via {
+        tags.append(DeclTag(
+            name: "via", argument: nil, line: line,
+            expression: intermediate.expr))
+    }
+    let decl = FunctionDecl(
+        name: name, parameters: [], returnAnnotation: .named("Bool"),
+        isMutating: false, inStruct: false,
+        body: statements.flatMap(\.stmts),
+        line: line, tags: tags
+    )
+    return ModelComponent(
+        kind: .predicate(decl),
+        refs: mergedRefs(
+            statements.map(\.refs)
+                + [variant?.refs ?? []] + via.map(\.refs)))
+}
+
 /// An invariant: checked in every reachable state.
 public func Invariant(
     _ name: String, _ predicate: Term<Bool>, line: Int = #line
@@ -1587,6 +1761,74 @@ public func LeadsTo(
     )
 }
 
+/// Statement-bodied predicates: the same components with
+/// a body of statements instead of one term, as the
+/// source frontend's predicate bodies are written.
+public func Invariant(
+    _ name: String, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(), tags: [], line: line)
+}
+
+public func Constraint(
+    _ name: String, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(),
+        tags: [DeclTag(name: "constraint", argument: nil, line: line)],
+        line: line)
+}
+
+public func Eventually(
+    _ name: String, variant: Term<Int>? = nil,
+    via: [Term<Bool>] = [], line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(),
+        tags: [DeclTag(name: "eventually", argument: nil, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func AlwaysEventually(
+    _ name: String, variant: Term<Int>? = nil,
+    via: [Term<Bool>] = [], line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(),
+        tags: [DeclTag(
+            name: "alwaysEventually", argument: nil, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func EventuallyAlways(
+    _ name: String, variant: Term<Int>? = nil,
+    via: [Term<Bool>] = [], line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(),
+        tags: [DeclTag(
+            name: "eventuallyAlways", argument: nil, line: line)],
+        line: line, variant: variant, via: via)
+}
+
+public func LeadsTo(
+    _ name: String, to target: String,
+    variant: Term<Int>? = nil, via: [Term<Bool>] = [],
+    line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(),
+        tags: [DeclTag(name: "leadsTo", argument: target, line: line)],
+        line: line, variant: variant, via: via)
+}
+
 /// A computed property: a derived operator reading state. It is
 /// not an invariant, even when it returns Bool.
 public func Computed<A: TermConvertible>(
@@ -1610,6 +1852,38 @@ public func View<A: TermConvertible>(
     )
     decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
     return ModelComponent(kind: .computed(decl), refs: value.term.refs)
+}
+
+/// A statement-bodied computed property, as a computed
+/// property's body is written in the source frontend.
+public func Computed<T: ModelValue>(
+    _ name: String, of type: T.Type = T.self, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    let statements = body()
+    let decl = ComputedDecl(
+        name: name, annotation: T.modelType.annotation,
+        body: statements.flatMap(\.stmts), line: line
+    )
+    return ModelComponent(
+        kind: .computed(decl),
+        refs: mergedRefs(statements.map(\.refs)))
+}
+
+/// A statement-bodied view.
+public func View<T: ModelValue>(
+    _ name: String, of type: T.Type = T.self, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    let statements = body()
+    var decl = ComputedDecl(
+        name: name, annotation: T.modelType.annotation,
+        body: statements.flatMap(\.stmts), line: line
+    )
+    decl.tags = [DeclTag(name: "view", argument: nil, line: line)]
+    return ModelComponent(
+        kind: .computed(decl),
+        refs: mergedRefs(statements.map(\.refs)))
 }
 
 /// A record view (`@view` returning `[String: Any]` in the
@@ -1751,6 +2025,31 @@ private func stepComponent(
         refs: mergedRefs([term.refs, before.box.refs]))
 }
 
+private func stepComponentStatements(
+    name: String, tag: String,
+    predicate: (BeforeTerms) -> [ActionStatement], line: Int
+) -> ModelComponent {
+    let before = BeforeTerms()
+    let statements = predicate(before)
+    let fields = before.box.fields.map {
+        TupleField(label: $0.name, annotation: $0.annotation, line: line)
+    }
+    let decl = FunctionDecl(
+        name: name,
+        parameters: [ParameterDecl(
+            label: "before", name: "before",
+            annotation: .tuple(fields), line: line)],
+        returnAnnotation: .named("Bool"),
+        isMutating: false, inStruct: false,
+        body: statements.flatMap(\.stmts),
+        line: line,
+        tags: [DeclTag(name: tag, argument: nil, line: line)]
+    )
+    return ModelComponent(
+        kind: .predicate(decl),
+        refs: mergedRefs(statements.map(\.refs) + [before.box.refs]))
+}
+
 /// A rule about steps (`@always`, `[][P]_vars`): plain names read
 /// the state after the step, `before.<variable>` the state
 /// before it. Steps that change no variable are exempt, as in
@@ -1787,6 +2086,40 @@ public func ActionConstraint(
     )
 }
 
+/// Statement-bodied step predicates, as `@always` /
+/// `@actionConstraint` bodies are written in the source
+/// frontend. The `statements:` label tells the builder
+/// form from the term form above.
+public func Always(
+    _ name: String, line: Int = #line,
+    @ActionBuilder statements predicate: (BeforeTerms) -> [ActionStatement]
+) -> ModelComponent {
+    stepComponentStatements(
+        name: name, tag: "always", predicate: predicate, line: line)
+}
+
+public func ActionConstraint(
+    _ name: String, line: Int = #line,
+    @ActionBuilder statements predicate: (BeforeTerms) -> [ActionStatement]
+) -> ModelComponent {
+    stepComponentStatements(
+        name: name, tag: "actionConstraint",
+        predicate: predicate, line: line)
+}
+
+/// A statement-bodied action constraint reading only the
+/// after state.
+public func ActionConstraint(
+    _ name: String, line: Int = #line,
+    @ActionBuilder body: () -> [ActionStatement]
+) -> ModelComponent {
+    predicateComponentStatements(
+        name: name, statements: body(),
+        tags: [DeclTag(
+            name: "actionConstraint", argument: nil, line: line)],
+        line: line)
+}
+
 /// A predicate component over a `Derived<Bool>` handle: the
 /// derived operator itself carries the tag, as a tagged
 /// computed property does in the source and macros
@@ -1812,7 +2145,7 @@ private func derivedPredicateComponent(
     return ModelComponent(
         kind: .declare,
         refs: mergedRefs(
-            [[.computed(decl)], derived.value.refs,
+            [[.computed(decl)], derived.bodyRefs,
              variant?.refs ?? []] + via.map(\.refs)))
 }
 
@@ -1959,6 +2292,34 @@ public struct Helper<each A: ModelValue, R: ModelValue>: HelperHandle {
         self.labels = labels
     }
 
+    /// A statement-bodied helper, as a helper's body is
+    /// written in the source frontend: branches `Return`
+    /// early, a `Guard` else returns the failing path's
+    /// value, a `ForEach` accumulates into a `Local`.
+    public init(
+        _ name: String, _ params: repeat Param<each A>,
+        line: Int = #line,
+        @ActionBuilder body: (repeat Term<each A>) -> [ActionStatement]
+    ) {
+        let statements = body(repeat (each params).term)
+        var parameters: [ParameterDecl] = []
+        var labels: [String?] = []
+        var refs: [DeclRef] = []
+        for param in repeat each params {
+            parameters.append(param.decl)
+            labels.append(param.label)
+            refs = mergedRefs([refs, param.term.refs])
+        }
+        refs = mergedRefs([refs] + statements.map(\.refs))
+        let decl = makeHelperDecl(
+            name: name, parameters: parameters,
+            statements: statements, returning: R.self, line: line)
+        self.name = name
+        helperDecl = decl
+        helperRefs = helperComponentRefs(decl: decl, bodyRefs: refs)
+        self.labels = labels
+    }
+
     public func callAsFunction<each X: TermConvertible>(
         _ args: repeat each X
     ) -> Term<R> where repeat (each X).ModelValueType == each A {
@@ -1982,6 +2343,18 @@ private func makeHelperDecl<R: ModelValue>(
         returnAnnotation: R.modelType.annotation,
         isMutating: false, inStruct: false,
         body: [Stmt(.returnValue(body.expr), line: line)],
+        line: line, tags: [])
+}
+
+private func makeHelperDecl<R: ModelValue>(
+    name: String, parameters: [ParameterDecl],
+    statements: [ActionStatement], returning: R.Type, line: Int
+) -> FunctionDecl {
+    FunctionDecl(
+        name: name, parameters: parameters,
+        returnAnnotation: R.modelType.annotation,
+        isMutating: false, inStruct: false,
+        body: statements.flatMap(\.stmts),
         line: line, tags: [])
 }
 

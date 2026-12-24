@@ -458,13 +458,31 @@ struct ModelMembers {
                         context: context, line: line)])
                     continue
                 }
-                let term = try predicateTerm(
-                    body, context: context, expectedType: annotation)
                 let view = tags.view ? ", view: true" : ""
+                let declaration: String
+                switch try predicateBody(
+                    body, context: context, expectedType: annotation) {
+                case .term(let term):
+                    declaration = "let \(name) = TLASwift.Derived("
+                        + "\"\(name)\", \(term)\(view), line: \(line))"
+                case .statements(let lines):
+                    guard let annotation else {
+                        throw ModelDiagnostic(
+                            node: Syntax(decl),
+                            message: "computed property '\(name)' "
+                                + "with a statement body needs a "
+                                + "type annotation")
+                    }
+                    declaration = "let \(name): "
+                        + "TLASwift.Derived<\(annotation)> = "
+                        + "TLASwift.Derived(\"\(name)\"\(view), "
+                        + "line: \(line)) {\n"
+                        + lines.map { "            \($0)" }
+                            .joined(separator: "\n")
+                        + "\n        }"
+                }
                 handles.append(Handle(
-                    name: name,
-                    declaration: "let \(name) = TLASwift.Derived("
-                        + "\"\(name)\", \(term)\(view), line: \(line))",
+                    name: name, declaration: declaration,
                     isDerived: true
                 ))
                 derived.insert(name)
@@ -777,11 +795,20 @@ struct ModelMembers {
                             + "every state"
                     )
                 }
-                let term = try predicateTerm(body.statements, context: context)
-                components.append([
-                    "TLASwift.ActionConstraint(\"\(name)\", \(term), "
-                        + "line: \(line))"
-                ])
+                switch try predicateBody(
+                    body.statements, context: context,
+                    expectedType: "Bool") {
+                case .term(let term):
+                    components.append([
+                        "TLASwift.ActionConstraint(\"\(name)\", "
+                            + "\(term), line: \(line))"
+                    ])
+                case .statements(let lines):
+                    components.append(
+                        ["TLASwift.ActionConstraint(\"\(name)\", "
+                            + "line: \(line)) {"]
+                            + lines.map { "    \($0)" } + ["}"])
+                }
                 return
             }
             guard parameters.count == 1,
@@ -812,13 +839,23 @@ struct ModelMembers {
             let beforeName = (parameter.secondName ?? parameter.firstName).text
             var stepContext = context
             stepContext.beforeParameter = beforeName
-            let term = try predicateTerm(body.statements, context: stepContext)
-            components.append([
-                "TLASwift.\(constructor)(\"\(name)\", line: \(line)) "
-                    + "{ \(beforeName) in",
-                "    \(term)",
-                "}",
-            ])
+            let lines: [String]
+            let closureLabel: String
+            switch try predicateBody(
+                body.statements, context: stepContext,
+                expectedType: "Bool") {
+            case .term(let term):
+                lines = [term]
+                closureLabel = ""
+            case .statements(let statements):
+                lines = statements
+                closureLabel = "statements: "
+            }
+            components.append(
+                ["TLASwift.\(constructor)(\"\(name)\", "
+                    + "line: \(line), \(closureLabel)"
+                    + "{ \(beforeName) in"]
+                    + lines.map { "    \($0)" } + ["})"])
             return
         }
 
@@ -863,18 +900,30 @@ struct ModelMembers {
                 uniqueKeysWithValues: zip(
                     parameterNames, parameterTypes))
             helperContext.recursingHelper = name
-            let term = try predicateTerm(
+            let helperBody = try predicateBody(
                 body.statements, context: helperContext,
                 expectedType: returnType)
             if parameters.isEmpty {
                 // A parameterless returning method is a derived
                 // operator, as a computed property is.
-                handles.append(Handle(
-                    name: name,
-                    declaration: "let \(name): "
+                let declaration: String
+                switch helperBody {
+                case .term(let term):
+                    declaration = "let \(name): "
                         + "TLASwift.Derived<\(returnType)> = "
                         + "TLASwift.Derived"
-                        + "(\"\(name)\", \(term), line: \(line))",
+                        + "(\"\(name)\", \(term), line: \(line))"
+                case .statements(let lines):
+                    declaration = "let \(name): "
+                        + "TLASwift.Derived<\(returnType)> = "
+                        + "TLASwift.Derived(\"\(name)\", "
+                        + "line: \(line)) {\n"
+                        + lines.map { "            \($0)" }
+                            .joined(separator: "\n")
+                        + "\n        }"
+                }
+                handles.append(Handle(
+                    name: name, declaration: declaration,
                     isDerived: true
                 ))
                 derived.insert(name)
@@ -885,13 +934,26 @@ struct ModelMembers {
                 .joined(separator: ", ")
             let params = parameterDecls.joined(separator: ", ")
             let closureParams = parameterNames.joined(separator: ", ")
-            handles.append(Handle(
-                name: name,
-                declaration: "let \(name): "
+            let declaration: String
+            switch helperBody {
+            case .term(let term):
+                declaration = "let \(name): "
                     + "TLASwift.Helper<\(generics)> = "
                     + "TLASwift.Helper"
                     + "(\"\(name)\", \(params), line: \(line)) "
-                    + "{ \(closureParams) in \(term) }",
+                    + "{ \(closureParams) in \(term) }"
+            case .statements(let lines):
+                declaration = "let \(name): "
+                    + "TLASwift.Helper<\(generics)> = "
+                    + "TLASwift.Helper"
+                    + "(\"\(name)\", \(params), line: \(line)) "
+                    + "{ \(closureParams) in\n"
+                    + lines.map { "            \($0)" }
+                        .joined(separator: "\n")
+                    + "\n        }"
+            }
+            handles.append(Handle(
+                name: name, declaration: declaration,
                 isDerived: true
             ))
             helpers.insert(name)
@@ -914,7 +976,9 @@ struct ModelMembers {
                     message: "predicate '\(name)' must return Bool"
                 )
             }
-            let term = try predicateTerm(body.statements, context: context)
+            let predicate = try predicateBody(
+                body.statements, context: context,
+                expectedType: "Bool")
             var variantArgument = ""
             if let variant = tags.variant {
                 switch tags.predicateKind {
@@ -958,23 +1022,45 @@ struct ModelMembers {
                     )
                 }
             }
-            let component: String
-            switch tags.predicateKind {
-            case .eventually:
-                component = "TLASwift.Eventually(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
-            case .alwaysEventually:
-                component = "TLASwift.AlwaysEventually(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
-            case .eventuallyAlways:
-                component = "TLASwift.EventuallyAlways(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
-            case .leadsTo(let target):
-                component = "TLASwift.LeadsTo(\"\(name)\", \(term), "
-                    + "to: \"\(target)\"\(variantArgument)\(viaArgument), line: \(line))"
-            case .constraint:
-                component = "TLASwift.Constraint(\"\(name)\", \(term), line: \(line))"
-            case nil:
-                component = "TLASwift.Invariant(\"\(name)\", \(term), line: \(line))"
+            switch predicate {
+            case .term(let term):
+                let component: String
+                switch tags.predicateKind {
+                case .eventually:
+                    component = "TLASwift.Eventually(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
+                case .alwaysEventually:
+                    component = "TLASwift.AlwaysEventually(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
+                case .eventuallyAlways:
+                    component = "TLASwift.EventuallyAlways(\"\(name)\", \(term)\(variantArgument)\(viaArgument), line: \(line))"
+                case .leadsTo(let target):
+                    component = "TLASwift.LeadsTo(\"\(name)\", \(term), "
+                        + "to: \"\(target)\"\(variantArgument)\(viaArgument), line: \(line))"
+                case .constraint:
+                    component = "TLASwift.Constraint(\"\(name)\", \(term), line: \(line))"
+                case nil:
+                    component = "TLASwift.Invariant(\"\(name)\", \(term), line: \(line))"
+                }
+                components.append([component])
+            case .statements(let lines):
+                let header: String
+                switch tags.predicateKind {
+                case .eventually:
+                    header = "TLASwift.Eventually(\"\(name)\"\(variantArgument)\(viaArgument), line: \(line)) {"
+                case .alwaysEventually:
+                    header = "TLASwift.AlwaysEventually(\"\(name)\"\(variantArgument)\(viaArgument), line: \(line)) {"
+                case .eventuallyAlways:
+                    header = "TLASwift.EventuallyAlways(\"\(name)\"\(variantArgument)\(viaArgument), line: \(line)) {"
+                case .leadsTo(let target):
+                    header = "TLASwift.LeadsTo(\"\(name)\", "
+                        + "to: \"\(target)\"\(variantArgument)\(viaArgument), line: \(line)) {"
+                case .constraint:
+                    header = "TLASwift.Constraint(\"\(name)\", line: \(line)) {"
+                case nil:
+                    header = "TLASwift.Invariant(\"\(name)\", line: \(line)) {"
+                }
+                components.append(
+                    [header] + lines.map { "    \($0)" } + ["}"])
             }
-            components.append([component])
             return
         }
 
@@ -1306,6 +1392,13 @@ struct ExprContext {
     /// The helper whose body is being translated, if any: a call
     /// to it is recursion, which the model does not support.
     var recursingHelper: String?
+    /// Inside a predicate/helper statement body: `return`
+    /// carries the value, a guard's else returns it too,
+    /// and only locals may be assigned or mutated.
+    var pure = false
+    /// The predicate/helper return type spelling, the
+    /// expected type of a returned term.
+    var pureReturnType: String?
 
     func isHandle(_ name: String) -> Bool {
         variables.contains(name) || constants.contains(name)
@@ -2092,6 +2185,53 @@ func predicateTerm(
     return result
 }
 
+/// A predicate/computed/helper body in the form it is
+/// written: one term when it is local `let`s and a single
+/// expression or `return` (the generated code is then what
+/// it always was), otherwise the statement lines of the
+/// DSL builder form, which analysis desugars to the
+/// conditional expression the branches mean.
+enum PredicateBody {
+    case term(String)
+    case statements([String])
+}
+
+func predicateBody(
+    _ statements: CodeBlockItemListSyntax, context: ExprContext,
+    expectedType: String? = nil
+) throws -> PredicateBody {
+    var results = 0
+    var simple = true
+    for item in statements {
+        switch item.item {
+        case .decl(let decl):
+            guard let variable = decl.as(VariableDeclSyntax.self),
+                  variable.bindingSpecifier.text == "let"
+            else {
+                simple = false
+                continue
+            }
+        case .expr:
+            results += 1
+        case .stmt(let stmt):
+            if stmt.as(ReturnStmtSyntax.self)?.expression != nil {
+                results += 1
+            } else {
+                simple = false
+            }
+        }
+    }
+    if simple, results == 1 {
+        return .term(try predicateTerm(
+            statements, context: context, expectedType: expectedType))
+    }
+    var pureContext = context
+    pureContext.pure = true
+    pureContext.pureReturnType = expectedType
+    return .statements(try translateStatements(
+        Array(statements), context: pureContext))
+}
+
 // MARK: - Action statement translation
 
 /// Translates an action body to DSL statement lines. Bindings
@@ -2144,6 +2284,20 @@ func translateStatements(
             return try translateGuard(guardStmt, rest: rest, context: context)
         }
         if let returnStmt = stmt.as(ReturnStmtSyntax.self) {
+            if context.pure {
+                guard let expression = returnStmt.expression else {
+                    throw ModelDiagnostic(
+                        node: Syntax(stmt),
+                        message: "a predicate body returns a "
+                            + "value on every path; a bare "
+                            + "'return' has no value for this one")
+                }
+                let term = try translateExpr(
+                    expression, context: context,
+                    expectedType: context.pureReturnType)
+                return ["TLASwift.Return(\(term))"]
+                    + (try translateStatements(rest, context: context))
+            }
             guard returnStmt.expression == nil else {
                 throw unsupported(stmt, "returning a value from an action")
             }
@@ -2195,6 +2349,7 @@ func translateSwitch(
     if let reference = subject.as(DeclReferenceExprSyntax.self) {
         let name = reference.baseName.text
         subjectType = context.parameterTypes[name] ?? context.types[name]
+            ?? context.localTypes[name]
     }
     var lines = [
         "TLASwift.Switch(\(try translateExpr(subject, context: context))) {"
@@ -2355,6 +2510,61 @@ func translateGuard(
     context: ExprContext
 ) throws -> [String] {
     let elseStatements = Array(guardStmt.body.statements)
+    if context.pure {
+        // The else body returns the failing path's value;
+        // it rides each condition, as the source frontend's
+        // desugaring puts it on each failing path.
+        let elseLines = try translateStatements(
+            elseStatements, context: context)
+        func applyPure(
+            _ conditions: [ConditionElementSyntax],
+            context: ExprContext
+        ) throws -> [String] {
+            guard let first = conditions.first else {
+                return try translateStatements(rest, context: context)
+            }
+            let remaining = Array(conditions.dropFirst())
+            switch first.condition {
+            case .expression(let expr):
+                var lines = [
+                    "TLASwift.Guard("
+                        + "\(try translateExpr(expr, context: context))) {"
+                ]
+                lines += elseLines.map { "    \($0)" }
+                lines.append("}")
+                return lines + (try applyPure(remaining, context: context))
+            case .optionalBinding(let binding):
+                guard binding.bindingSpecifier.text == "let" else {
+                    throw unsupported(
+                        binding,
+                        "a 'guard var' binding (use 'guard let' "
+                            + "and a local 'var')")
+                }
+                guard let name = binding.pattern
+                        .as(IdentifierPatternSyntax.self)?.identifier.text,
+                      let value = binding.initializer?.value
+                else {
+                    throw unsupported(binding, "this guard binding")
+                }
+                var inner = context
+                inner.locals.insert(name)
+                var lines = [
+                    "TLASwift.IfLet(\"\(name)\", "
+                        + "\(try translateExpr(value, context: context))) "
+                        + "{ \(name) in"
+                ]
+                lines += try applyPure(remaining, context: inner)
+                    .map { "    \($0)" }
+                lines.append("} else: {")
+                lines += elseLines.map { "    \($0)" }
+                lines.append("}")
+                return lines
+            default:
+                throw unsupported(first, "this guard condition")
+            }
+        }
+        return try applyPure(Array(guardStmt.conditions), context: context)
+    }
     let isReturn = elseStatements.count == 1
         && elseStatements[0].item.as(ReturnStmtSyntax.self)?.expression == nil
     guard isReturn else {
@@ -2508,7 +2718,43 @@ func translateActionExpression(
        let member = call.calledExpression.as(MemberAccessExprSyntax.self),
        let base = member.base,
        let reference = base.as(DeclReferenceExprSyntax.self),
+       context.locals.contains(reference.baseName.text) {
+        let local = reference.baseName.text
+        let method = member.declName.baseName.text
+        switch method {
+        case "append", "insert", "remove":
+            guard call.arguments.count == 1,
+                  let argument = call.arguments.first,
+                  argument.label == nil
+            else {
+                throw unsupported(call, "this \(method) call")
+            }
+            let element = try translateExpr(
+                argument.expression, context: context)
+            let constructor = method == "append" ? "AppendLocal"
+                : method == "insert" ? "InsertLocal" : "RemoveLocal"
+            return "TLASwift.\(constructor)(\"\(local)\", \(element))"
+        case "removeFirst":
+            guard call.arguments.isEmpty else {
+                throw unsupported(call, "removeFirst with an argument")
+            }
+            return "TLASwift.RemoveFirstLocal(\"\(local)\")"
+        default:
+            throw unsupported(call, "the method '\(method)'")
+        }
+    }
+    if let call = expr.as(FunctionCallExprSyntax.self),
+       let member = call.calledExpression.as(MemberAccessExprSyntax.self),
+       let base = member.base,
+       let reference = base.as(DeclReferenceExprSyntax.self),
        context.variables.contains(reference.baseName.text) {
+        if context.pure {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "a predicate body cannot mutate state "
+                    + "variable '\(reference.baseName.text)'; "
+                    + "only a local 'var' may be mutated there")
+        }
         let variable = reference.baseName.text
         let method = member.declName.baseName.text
         switch method {
@@ -2531,6 +2777,13 @@ func translateActionExpression(
         default:
             throw unsupported(call, "the method '\(method)'")
         }
+    }
+    if context.pure {
+        throw unsupported(
+            expr,
+            "this statement in a predicate (a predicate body "
+                + "assigns only locals and returns a value on "
+                + "every path)")
     }
     throw unsupported(expr, "this statement")
 }
@@ -2555,6 +2808,13 @@ func translateAssign(
     if let reference = target.as(DeclReferenceExprSyntax.self) {
         let name = reference.baseName.text
         if context.variables.contains(name) {
+            if context.pure {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "a predicate body cannot assign state "
+                        + "variable '\(name)'; only a local 'var' "
+                        + "may be assigned there")
+            }
             if compound == nil, value.is(NilLiteralExprSyntax.self) {
                 return "TLASwift.Assign(\(name), nil)"
             }
@@ -2596,8 +2856,25 @@ func translateAssign(
     if let subscriptCall = target.as(SubscriptCallExprSyntax.self),
        let reference = subscriptCall.calledExpression
            .as(DeclReferenceExprSyntax.self),
+       context.locals.contains(reference.baseName.text),
+       let keyExpr = subscriptKey(subscriptCall) {
+        let local = reference.baseName.text
+        let key = try translateExpr(keyExpr, context: context)
+        let term = try assignedTerm(current: "\(local)[\(key)]")
+        return "TLASwift.AssignLocal(\"\(local)\", \(key), \(term))"
+    }
+    if let subscriptCall = target.as(SubscriptCallExprSyntax.self),
+       let reference = subscriptCall.calledExpression
+           .as(DeclReferenceExprSyntax.self),
        context.variables.contains(reference.baseName.text),
        let keyExpr = subscriptKey(subscriptCall) {
+        if context.pure {
+            throw ModelDiagnostic(
+                node: Syntax(target),
+                message: "a predicate body cannot assign state "
+                    + "variable '\(reference.baseName.text)'; "
+                    + "only a local 'var' may be assigned there")
+        }
         let variable = reference.baseName.text
         let key = try translateExpr(keyExpr, context: context)
         let term = try assignedTerm(current: "\(variable).term[\(key)]")

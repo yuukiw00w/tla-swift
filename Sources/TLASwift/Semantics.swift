@@ -996,7 +996,8 @@ func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
         definitions: definitions, signatures: signatures,
         stateTypes: stateTypes, constantTypes: constantTypes,
         variableNames: variableNames, constantNames: constantNames,
-        computedNames: computedNames, functionNames: functionNames, enums: enums
+        computedNames: computedNames, functionNames: functionNames, enums: enums,
+        constantValues: constantValues
     )
     // Record views (`@view` returning [String: Any]): the
     // dictionary literal is the projected state, field by field,
@@ -2091,7 +2092,8 @@ private func analyzeOperators(
     constantNames: Set<String>,
     computedNames: Set<String>,
     functionNames: Set<String>,
-    enums: [String: EnumDecl]
+    enums: [String: EnumDecl],
+    constantValues: [String: Value]
 ) throws(TLAError) -> [AnalyzedOperator] {
     var analyzed: [String: AnalyzedOperator] = [:]
     var order: [AnalyzedOperator] = []
@@ -2178,7 +2180,8 @@ private func analyzeOperators(
         let expression = try analyzePureBody(
             definition, baseTypes: baseTypes, signatures: signatures,
             variableNames: variableNames, constantNames: constantNames,
-            computedNames: computedNames, functionNames: functionNames, enums: enums
+            computedNames: computedNames, functionNames: functionNames, enums: enums,
+            constantValues: constantValues
         )
         let analyzedOperator = AnalyzedOperator(
             name: name, kind: definition.kind, parameters: definition.parameters,
@@ -2195,10 +2198,29 @@ private func analyzeOperators(
     return order
 }
 
-/// A helper / computed property / invariant body: local bindings, then
-/// one returned expression. Locals are substituted, as in actions.
-/// Branching is spelled with the ternary operator; `if` / `switch` /
-/// `for` statements in a pure body are not supported yet.
+/// A mutating collection call in statement position
+/// (`seen.append(step)`): it computes no returned value.
+func isLocalMutationCall(_ expression: Expr) -> Bool {
+    guard case .call(_, let method, _) = expression.kind else {
+        return false
+    }
+    return ["append", "removeFirst", "insert", "remove"]
+        .contains(method)
+}
+
+/// A helper / computed property / invariant body, desugared to
+/// the one expression it means. Local bindings substitute, as
+/// in actions; `if` / `switch` branches that return become
+/// conditionals, a `guard` else is the value on the failing
+/// path, a switch case that assigns a local falls through to
+/// the statements after the switch, and a `for` loop unrolls
+/// over its finite sequence (accumulating into a local, or
+/// returning early). A dynamic set cannot be iterated here:
+/// its order is unspecified, and one returned value cannot
+/// branch over the orders as an action's paths do. Every path
+/// must return; a path that finishes without returning, a
+/// `guard` else that falls through, and assigning to anything
+/// but a local `var` are semantic errors.
 private func analyzePureBody(
     _ definition: OperatorDefinition,
     baseTypes: [String: ValueType],
@@ -2207,7 +2229,8 @@ private func analyzePureBody(
     constantNames: Set<String>,
     computedNames: Set<String>,
     functionNames: Set<String>,
-    enums: [String: EnumDecl]
+    enums: [String: EnumDecl],
+    constantValues: [String: Value]
 ) throws(TLAError) -> Expr {
     let kindName: String
     switch definition.kind {
@@ -2220,22 +2243,60 @@ private func analyzePureBody(
     case .actionConstraint: kindName = "action constraint"
     case .view: kindName = "view"
     }
-    var bindings: [(name: String, value: Expr)] = []
-    var localTypes: [String: ValueType] = [:]
-    var mutableLocals: Set<String> = []
     var parameterNames = Set(definition.parameters.map(\.name))
     if let beforeParameterName = definition.beforeParameterName {
         parameterNames.insert(beforeParameterName)
     }
+    let context = AnalysisContext(
+        variableNames: variableNames,
+        constantNames: constantNames,
+        computedNames: computedNames,
+        functionNames: functionNames,
+        parameterNames: parameterNames,
+        types: baseTypes,
+        enums: enums,
+        constantValues: constantValues,
+        operators: signatures
+    )
 
-    func currentTypes() -> [String: ValueType] {
-        baseTypes.merging(localTypes) { _, local in local }
+    /// The locals in scope at a point in the body: their
+    /// substituted values, types, and which are `var`s.
+    struct Env {
+        var bindings: [(name: String, value: Expr)] = []
+        var localTypes: [String: ValueType] = [:]
+        var mutableLocals: Set<String> = []
+
+        /// The environment as the enclosing block sees it once
+        /// this block ends: locals declared inside go out of
+        /// scope, assignments to outer `var`s stay.
+        func stripping(to outer: Set<String>) -> Env {
+            Env(
+                bindings: bindings.filter { outer.contains($0.name) },
+                localTypes: localTypes.filter { outer.contains($0.key) },
+                mutableLocals: mutableLocals.intersection(outer)
+            )
+        }
+
+        mutating func setBinding(_ name: String, _ value: Expr) {
+            if let existing = bindings.firstIndex(where: { $0.name == name }) {
+                bindings[existing] = (name: name, value: value)
+            } else {
+                bindings.append((name: name, value: value))
+            }
+        }
     }
-    func checkLocalName(_ name: String, line: Int) throws(TLAError) {
+
+    func currentTypes(_ env: Env) -> [String: ValueType] {
+        baseTypes.merging(env.localTypes) { _, local in local }
+    }
+
+    func checkLocalName(
+        _ name: String, line: Int, env: Env
+    ) throws(TLAError) {
         if reservedNames.contains(name) || variableNames.contains(name)
             || constantNames.contains(name) || computedNames.contains(name)
             || functionNames.contains(name) || enums[name] != nil
-            || parameterNames.contains(name) || localTypes[name] != nil {
+            || parameterNames.contains(name) || env.localTypes[name] != nil {
             throw TLAError.semantic(
                 line: line,
                 message: "local binding '\(name)' collides with an existing name; "
@@ -2244,22 +2305,132 @@ private func analyzePureBody(
         }
     }
 
-    for (index, statement) in definition.body.enumerated() {
-        let isLast = index == definition.body.count - 1
+    func resolve(
+        _ value: Expr, expected: ValueType?, env: Env
+    ) throws(TLAError) -> Expr {
+        try resolveEnumLiterals(
+            substituting(value, assignments: env.bindings),
+            expected: expected, types: currentTypes(env), enums: enums,
+            operators: signatures
+        )
+    }
+
+    func checkValueType(
+        _ resolved: Expr, expected: ValueType, env: Env, line: Int,
+        describe: (ValueType) -> String
+    ) throws(TLAError) {
+        let inferred = try inferType(
+            of: resolved, types: currentTypes(env), enums: enums,
+            operators: signatures
+        )
+        if let inferred, !assignmentCompatible(expected: expected, actual: inferred) {
+            throw TLAError.semantic(line: line, message: describe(inferred))
+        }
+    }
+
+    func returnExpression(
+        _ value: Expr, env: Env, line: Int
+    ) throws(TLAError) -> Expr {
+        let resolved = try resolve(value, expected: definition.returnType, env: env)
+        try checkValueType(
+            resolved, expected: definition.returnType, env: env, line: line
+        ) { inferred in
+            "\(kindName) '\(definition.name)' must return "
+                + "\(definition.returnType.swiftName), found \(inferred.swiftName)"
+        }
+        if case .nilLiteral = resolved.kind, !isOptional(definition.returnType) {
+            throw TLAError.semantic(
+                line: line,
+                message: "\(kindName) '\(definition.name)' cannot return nil; "
+                    + "its type is \(definition.returnType.swiftName)"
+            )
+        }
+        return resolved
+    }
+
+    func conditionExpression(
+        _ value: Expr, env: Env, keyword: String
+    ) throws(TLAError) -> Expr {
+        let resolved = try resolve(value, expected: .bool, env: env)
+        let type = try inferType(
+            of: resolved, types: currentTypes(env), enums: enums,
+            operators: signatures
+        )
+        if let type, type != .bool {
+            throw TLAError.semantic(
+                line: value.line,
+                message: "'\(keyword)' condition must be Bool, found \(type.swiftName)"
+            )
+        }
+        return resolved
+    }
+
+    /// Validates an `if let` / `guard let` binding in a pure
+    /// body and returns the resolved optional expression and
+    /// its wrapped type.
+    func optionalBinding(
+        name: String, value: Expr, env: Env, line: Int
+    ) throws(TLAError) -> (resolved: Expr, wrapped: ValueType) {
+        try checkLocalName(name, line: line, env: env)
+        let resolved = try resolve(value, expected: nil, env: env)
+        let type = try inferType(
+            of: resolved, types: currentTypes(env), enums: enums,
+            operators: signatures
+        )
+        guard let type, case .optional(let wrapped) = type else {
+            throw TLAError.semantic(
+                line: line,
+                message: "'if let' / 'guard let' requires an optional value, found "
+                    + (type?.swiftName ?? "nil")
+            )
+        }
+        return (resolved, wrapped)
+    }
+
+    var expansionCount = 0
+
+    /// Compiles a block to the expression it returns, with
+    /// `continuation` compiling whatever runs after the block
+    /// on a path that falls through it. Nil means some path
+    /// finishes without returning.
+    func compileBlock(
+        _ statements: [Stmt], env: Env,
+        continuation: @escaping (Env) throws(TLAError) -> Expr?
+    ) throws(TLAError) -> Expr? {
+        expansionCount += 1
+        if expansionCount > 100_000 {
+            throw TLAError.semantic(
+                line: definition.line,
+                message: "\(kindName) '\(definition.name)' expands to too many "
+                    + "branch paths; simplify its branches or loops"
+            )
+        }
+        guard let statement = statements.first else {
+            return try continuation(env)
+        }
+        let rest = Array(statements.dropFirst())
+        // The continuation after a branch: the rest of this
+        // block, with the branch's own locals out of scope.
+        func afterBranch(
+            _ branchEnv: Env
+        ) throws(TLAError) -> Expr? {
+            try compileBlock(
+                rest, env: branchEnv.stripping(to: Set(env.localTypes.keys)),
+                continuation: continuation)
+        }
+
         switch statement.kind {
         case .localDecl(let name, let annotation, let value, let isMutable):
-            try checkLocalName(name, line: statement.line)
+            try checkLocalName(name, line: statement.line, env: env)
             var expected: ValueType?
             if let annotation {
-                expected = try resolveAnnotation(annotation, line: statement.line, enums: enums)
+                expected = try resolveAnnotation(
+                    annotation, line: statement.line, enums: enums)
             }
-            let resolved = try resolveEnumLiterals(
-                substituting(value, assignments: bindings),
-                expected: expected, types: currentTypes(), enums: enums,
-                operators: signatures
-            )
+            let resolved = try resolve(value, expected: expected, env: env)
             let inferred = try inferType(
-                of: resolved, types: currentTypes(), enums: enums, operators: signatures
+                of: resolved, types: currentTypes(env), enums: enums,
+                operators: signatures
             )
             guard let type = expected ?? inferred else {
                 throw TLAError.semantic(
@@ -2274,89 +2445,393 @@ private func analyzePureBody(
                         + "but its value is \(inferred.swiftName)"
                 )
             }
-            bindings.append((name: name, value: resolved))
-            localTypes[name] = type
-            if isMutable { mutableLocals.insert(name) }
+            var next = env
+            next.bindings.append((name: name, value: resolved))
+            next.localTypes[name] = type
+            if isMutable { next.mutableLocals.insert(name) }
+            return try compileBlock(rest, env: next, continuation: continuation)
         case .assign(let name, let value):
-            guard localTypes[name] != nil else {
+            guard let localType = env.localTypes[name] else {
                 throw TLAError.semantic(
                     line: statement.line,
                     message: "\(kindName) '\(definition.name)' cannot assign to '\(name)'; "
                         + "only a local 'var' may be assigned in a pure body"
                 )
             }
-            guard mutableLocals.contains(name) else {
+            guard env.mutableLocals.contains(name) else {
                 throw TLAError.semantic(
                     line: statement.line,
                     message: "cannot assign to '\(name)'; it is a 'let' binding"
                 )
             }
-            let resolved = try resolveEnumLiterals(
-                substituting(value, assignments: bindings),
-                expected: localTypes[name], types: currentTypes(), enums: enums,
-                operators: signatures
-            )
-            let inferred = try inferType(
-                of: resolved, types: currentTypes(), enums: enums, operators: signatures
-            )
-            if let inferred, let expected = localTypes[name],
-               !assignmentCompatible(expected: expected, actual: inferred) {
+            let resolved = try resolve(value, expected: localType, env: env)
+            try checkValueType(
+                resolved, expected: localType, env: env, line: statement.line
+            ) { inferred in
+                "cannot assign \(inferred.swiftName) to '\(name)' "
+                    + "of type \(localType.swiftName)"
+            }
+            var next = env
+            next.setBinding(name, resolved)
+            return try compileBlock(rest, env: next, continuation: continuation)
+        case .assignIndex(let name, let key, let value):
+            guard let localType = env.localTypes[name] else {
                 throw TLAError.semantic(
                     line: statement.line,
-                    message: "cannot assign \(inferred.swiftName) to '\(name)' "
-                        + "of type \(expected.swiftName)"
+                    message: "\(kindName) '\(definition.name)' cannot assign to "
+                        + "'\(name)[...]'; only a local 'var' may be assigned "
+                        + "in a pure body"
                 )
             }
-            if let existing = bindings.firstIndex(where: { $0.name == name }) {
-                bindings[existing] = (name: name, value: resolved)
+            guard env.mutableLocals.contains(name) else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "cannot assign to '\(name)[...]'; '\(name)' is a 'let' binding"
+                )
             }
-        case .expression(let value), .returnValue(let value):
-            guard isLast else {
+            let keyType: ValueType
+            let valueType: ValueType
+            let isArray: Bool
+            switch localType {
+            case .dictionary(let dictionaryKey, let dictionaryValue, _):
+                keyType = dictionaryKey
+                valueType = dictionaryValue
+                isArray = false
+            case .array(let element):
+                keyType = .int
+                valueType = element
+                isArray = true
+            default:
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "'\(name)' is not a dictionary or array local; "
+                        + "declare it like 'var \(name): [Account: Int] = [...]' "
+                        + "or 'var \(name): [Int] = []'"
+                )
+            }
+            let resolvedKey = try resolve(key, expected: keyType, env: env)
+            _ = try inferType(
+                of: Expr(
+                    .index(
+                        base: Expr(.identifier(name), line: statement.line),
+                        key: resolvedKey),
+                    line: statement.line),
+                types: currentTypes(env), enums: enums, operators: signatures)
+            let resolvedValue = try resolve(value, expected: valueType, env: env)
+            try checkValueType(
+                resolvedValue, expected: valueType, env: env, line: statement.line
+            ) { inferred in
+                "cannot assign \(inferred.swiftName) to '\(name)[...]' "
+                    + "of type \(valueType.swiftName)"
+            }
+            let base = substituting(
+                Expr(.identifier(name), line: statement.line),
+                assignments: env.bindings)
+            let update = isArray
+                ? Expr(
+                    .arrayUpdate(base: base, index: resolvedKey, value: resolvedValue),
+                    line: statement.line)
+                : Expr(
+                    .dictionaryUpdate(base: base, key: resolvedKey, value: resolvedValue),
+                    line: statement.line)
+            var next = env
+            next.setBinding(name, update)
+            return try compileBlock(rest, env: next, continuation: continuation)
+        case .expression(let expression):
+            // A mutating collection call on a local `var`:
+            // `seen.append(step)`. Anything else in statement
+            // position computes a value nobody reads.
+            guard case .call(let base, let method, let arguments) = expression.kind,
+                  ["append", "removeFirst", "insert", "remove"].contains(method),
+                  case .identifier(let name) = base.kind,
+                  let localType = env.localTypes[name]
+            else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "expression statements in \(kindName) '\(definition.name)' "
+                        + "are not supported; return a value, assign a local, "
+                        + "or call append / removeFirst / insert / remove on one"
+                )
+            }
+            guard env.mutableLocals.contains(name) else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "cannot mutate '\(name)'; it is a 'let' binding"
+                )
+            }
+            let elementType: ValueType
+            switch (method, localType) {
+            case ("append", .array(let element)),
+                 ("removeFirst", .array(let element)),
+                 ("insert", .set(let element)),
+                 ("remove", .set(let element)):
+                elementType = element
+            case ("append", _), ("removeFirst", _):
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "'\(method)' requires an array, but '\(name)' is "
+                        + "\(localType.swiftName)"
+                )
+            default:
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "'\(method)' requires a set, but '\(name)' is "
+                        + "\(localType.swiftName)"
+                )
+            }
+            let expectedArguments = method == "removeFirst" ? 0 : 1
+            guard arguments.count == expectedArguments else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "'\(method)' takes \(expectedArguments) argument(s), "
+                        + "found \(arguments.count)"
+                )
+            }
+            var resolvedArgument: Expr?
+            if let argument = arguments.first {
+                let resolved = try resolve(argument, expected: elementType, env: env)
+                try checkValueType(
+                    resolved, expected: elementType, env: env, line: statement.line
+                ) { inferred in
+                    "'\(method)' argument is \(inferred.swiftName) "
+                        + "but '\(name)' holds \(elementType.swiftName)"
+                }
+                resolvedArgument = resolved
+            }
+            let current = substituting(
+                Expr(.identifier(name), line: statement.line),
+                assignments: env.bindings)
+            let updated: Expr
+            switch method {
+            case "append":
+                updated = Expr(
+                    .append(base: current, element: resolvedArgument!),
+                    line: statement.line)
+            case "removeFirst":
+                updated = Expr(.tail(base: current), line: statement.line)
+            case "insert":
+                updated = Expr(
+                    .setInsert(base: current, element: resolvedArgument!),
+                    line: statement.line)
+            default:
+                updated = Expr(
+                    .setRemove(base: current, element: resolvedArgument!),
+                    line: statement.line)
+            }
+            var next = env
+            next.setBinding(name, updated)
+            return try compileBlock(rest, env: next, continuation: continuation)
+        case .returnValue(let value):
+            guard rest.isEmpty else {
                 throw TLAError.semantic(
                     line: statement.line,
                     message: "\(kindName) '\(definition.name)' returns a value here, "
                         + "so the statements after it would never run"
                 )
             }
-            let resolved = try resolveEnumLiterals(
-                substituting(value, assignments: bindings),
-                expected: definition.returnType, types: currentTypes(), enums: enums,
-                operators: signatures
-            )
-            let inferred = try inferType(
-                of: resolved, types: currentTypes(), enums: enums, operators: signatures
-            )
-            if let inferred,
-               !assignmentCompatible(expected: definition.returnType, actual: inferred) {
-                throw TLAError.semantic(
-                    line: statement.line,
-                    message: "\(kindName) '\(definition.name)' must return "
-                        + "\(definition.returnType.swiftName), found \(inferred.swiftName)"
-                )
-            }
-            if case .nilLiteral = resolved.kind, !isOptional(definition.returnType) {
-                throw TLAError.semantic(
-                    line: statement.line,
-                    message: "\(kindName) '\(definition.name)' cannot return nil; "
-                        + "its type is \(definition.returnType.swiftName)"
-                )
-            }
-            return resolved
-        case .assignIndex, .ifElse, .guardElse, .ifLet, .guardLet,
-             .switchStmt, .forIn, .returnVoid:
+            return try returnExpression(value, env: env, line: statement.line)
+        case .returnVoid:
             throw TLAError.semantic(
                 line: statement.line,
-                message: "\(kindName) '\(definition.name)' must be local bindings "
-                    + "followed by one returned expression; branch with the "
-                    + "ternary operator ('condition ? a : b') instead"
+                message: "\(kindName) '\(definition.name)' must return a "
+                    + "\(definition.returnType.swiftName) value; a bare 'return' "
+                    + "returns nothing"
             )
+        case .ifElse(let condition, let thenBody, let elseBody):
+            let resolved = try conditionExpression(
+                condition, env: env, keyword: "if")
+            guard let thenExpr = try compileBlock(
+                thenBody, env: env, continuation: afterBranch),
+                let elseExpr = try compileBlock(
+                    elseBody, env: env, continuation: afterBranch)
+            else { return nil }
+            return Expr(
+                .conditional(condition: resolved, then: thenExpr, else: elseExpr),
+                line: statement.line)
+        case .ifLet(let name, let value, let thenBody, let elseBody):
+            let (resolved, wrapped) = try optionalBinding(
+                name: name, value: value, env: env, line: statement.line)
+            var thenEnv = env
+            thenEnv.bindings.append((
+                name: name,
+                value: Expr(.unwrap(resolved), line: statement.line)))
+            thenEnv.localTypes[name] = wrapped
+            guard let thenExpr = try compileBlock(
+                thenBody, env: thenEnv, continuation: afterBranch),
+                let elseExpr = try compileBlock(
+                    elseBody, env: env, continuation: afterBranch)
+            else { return nil }
+            return Expr(
+                .conditional(
+                    condition: Expr(
+                        .binary(
+                            .notEqual, resolved,
+                            Expr(.nilLiteral, line: statement.line)),
+                        line: statement.line),
+                    then: thenExpr, else: elseExpr),
+                line: statement.line)
+        case .guardElse(let conditions, let elseBody):
+            guard let elseExpr = try compileBlock(
+                elseBody, env: env, continuation: { _ in nil })
+            else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "a 'guard' else block in \(kindName) "
+                        + "'\(definition.name)' must return a value; it "
+                        + "cannot fall through to the rest of the body"
+                )
+            }
+            guard let successExpr = try compileBlock(
+                rest, env: env, continuation: continuation)
+            else { return nil }
+            var result = successExpr
+            for condition in conditions.reversed() {
+                let resolved = try conditionExpression(
+                    condition, env: env, keyword: "guard")
+                result = Expr(
+                    .conditional(
+                        condition: resolved, then: result, else: elseExpr),
+                    line: statement.line)
+            }
+            return result
+        case .guardLet(let name, let value, let elseBody):
+            let (resolved, wrapped) = try optionalBinding(
+                name: name, value: value, env: env, line: statement.line)
+            guard let elseExpr = try compileBlock(
+                elseBody, env: env, continuation: { _ in nil })
+            else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "a 'guard let' else block in \(kindName) "
+                        + "'\(definition.name)' must return a value; it "
+                        + "cannot fall through to the rest of the body"
+                )
+            }
+            var successEnv = env
+            successEnv.bindings.append((
+                name: name,
+                value: Expr(.unwrap(resolved), line: statement.line)))
+            successEnv.localTypes[name] = wrapped
+            guard let successExpr = try compileBlock(
+                rest, env: successEnv, continuation: continuation)
+            else { return nil }
+            return Expr(
+                .conditional(
+                    condition: Expr(
+                        .binary(
+                            .notEqual, resolved,
+                            Expr(.nilLiteral, line: statement.line)),
+                        line: statement.line),
+                    then: successExpr, else: elseExpr),
+                line: statement.line)
+        case .switchStmt(let subject, let cases):
+            var path = ActionPath()
+            path.bindings = env.bindings
+            path.localTypes = env.localTypes
+            let guards = try switchCaseGuards(
+                subject: subject, cases: cases, into: path,
+                line: statement.line, context: context)
+            var caseExprs: [Expr] = []
+            for switchCase in cases {
+                guard let caseExpr = try compileBlock(
+                    switchCase.body, env: env, continuation: afterBranch)
+                else { return nil }
+                caseExprs.append(caseExpr)
+            }
+            // The default case, wherever it stands, is the
+            // fallback; without one the switch is exhaustive,
+            // so the last case is.
+            let defaultIndex = guards.firstIndex { $0.isDefault }
+            var result = caseExprs[defaultIndex ?? caseExprs.count - 1]
+            for index in cases.indices.reversed() {
+                if index == defaultIndex { continue }
+                if defaultIndex == nil, index == cases.count - 1 { continue }
+                guard let guardCondition = guards[index].guard else { continue }
+                result = Expr(
+                    .conditional(
+                        condition: guardCondition, then: caseExprs[index],
+                        else: result),
+                    line: cases[index].line)
+            }
+            return result
+        case .forIn(let name, let iterable, let body):
+            if name != "_",
+               reservedNames.contains(name) || variableNames.contains(name)
+                || constantNames.contains(name) || computedNames.contains(name)
+                || functionNames.contains(name) || parameterNames.contains(name)
+                || enums[name] != nil || env.localTypes[name] != nil {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "loop variable '\(name)' collides with an existing name; "
+                        + "rename it (locals do not shadow in a model)"
+                )
+            }
+            var path = ActionPath()
+            path.bindings = env.bindings
+            path.localTypes = env.localTypes
+            let elements: [(Expr, ValueType)]
+            switch try forExpansion(
+                iterable: iterable, into: path, line: statement.line,
+                context: context
+            ) {
+            case .elements(let staticElements):
+                elements = staticElements
+            case .dynamicSet(_, let elementType):
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "iterating a Set<\(elementType.swiftName)> in "
+                        + "\(kindName) '\(definition.name)' is not supported; "
+                        + "its iteration order is unspecified, and one "
+                        + "returned value cannot branch over the orders as "
+                        + "an action does. Iterate allCases, a literal, or "
+                        + "a range instead"
+                )
+            }
+            // Unroll from the last iteration backwards: each
+            // iteration's continuation is the next iteration,
+            // then the rest of the block.
+            var next: (Env) throws(TLAError) -> Expr? = { loopEnv in
+                try compileBlock(rest, env: loopEnv, continuation: continuation)
+            }
+            for (element, elementType) in elements.reversed() {
+                let following = next
+                next = { (loopEnv: Env) throws(TLAError) -> Expr? in
+                    var iterationEnv = loopEnv
+                    if name != "_" {
+                        iterationEnv.bindings.append(
+                            (name: name, value: element))
+                        iterationEnv.localTypes[name] = elementType
+                    }
+                    return try compileBlock(
+                        body, env: iterationEnv,
+                        continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
+                            try following(branchEnv.stripping(
+                                to: Set(loopEnv.localTypes.keys)))
+                        })
+                }
+            }
+            return try next(env)
         }
     }
-    throw TLAError.semantic(
-        line: definition.line,
-        message: "\(kindName) '\(definition.name)' must return a "
-            + "\(definition.returnType.swiftName) expression"
-    )
+
+    var body = definition.body
+    // A final expression statement is the implicit return, as
+    // a computed property's single expression is.
+    if let last = body.last, case .expression(let value) = last.kind,
+       !isLocalMutationCall(value) {
+        body[body.count - 1] = Stmt(.returnValue(value), line: last.line)
+    }
+    guard let expression = try compileBlock(
+        body, env: Env(), continuation: { _ in nil })
+    else {
+        throw TLAError.semantic(
+            line: definition.line,
+            message: "\(kindName) '\(definition.name)' may finish without "
+                + "returning a \(definition.returnType.swiftName) value; "
+                + "every path must return"
+        )
+    }
+    return expression
 }
 
 /// What statement expansion needs to know about the model. One value, so
@@ -3288,6 +3763,172 @@ private func expandBody(
     }
 }
 
+/// What a `for` loop iterates over, resolved once: a static
+/// sequence of element expressions (a range, `allCases`, a
+/// literal), or a dynamic set, whose iteration order is
+/// unspecified. An action branches over every order of a
+/// dynamic set; a pure body returns one value and cannot, so
+/// it rejects that case instead.
+private enum ForExpansion {
+    case elements([(Expr, ValueType)])
+    case dynamicSet(resolved: Expr, elementType: ValueType)
+}
+
+private func forExpansion(
+    iterable: ForIterable,
+    into path: ActionPath,
+    line: Int,
+    context: AnalysisContext
+) throws(TLAError) -> ForExpansion {
+    let types = context.types.merging(path.localTypes) { _, local in local }
+    let enums = context.enums
+    switch iterable {
+    case .range(let lower, let upper, let inclusive):
+        func bound(_ expression: Expr, _ which: String) throws(TLAError) -> Int {
+            let resolved = try resolveEnumLiterals(
+                substituting(expression, assignments: path.substitutions),
+                expected: .int, types: types, enums: enums, operators: context.operators
+            )
+            do throws(TLAError) {
+                let value = try evaluate(resolved, environment: Environment(context.constantValues))
+                guard case .int(let int) = value else {
+                    throw TLAError.semantic(
+                        line: expression.line,
+                        message: "for loop \(which) bound must be an Int"
+                    )
+                }
+                return int
+            } catch {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "for loop \(which) bound must be a literal or constant; "
+                        + "a state-dependent range is not supported yet"
+                )
+            }
+        }
+        let lowerValue = try bound(lower, "lower")
+        let upperValue = try bound(upper, "upper")
+        let end = inclusive ? upperValue + 1 : upperValue
+        guard lowerValue <= end else {
+            throw TLAError.semantic(
+                line: line,
+                message: "for loop range \(lowerValue)\(inclusive ? "..." : "..<")\(upperValue) "
+                    + "is invalid (Swift traps on a reversed range)"
+            )
+        }
+        guard end - lowerValue <= 100 else {
+            throw TLAError.semantic(
+                line: line,
+                message: "for loop unrolls at most 100 iterations; "
+                    + "this range has \(end - lowerValue)"
+            )
+        }
+        return .elements(
+            (lowerValue..<end).map { (Expr(.literal(.int($0)), line: line), ValueType.int) }
+        )
+    case .expression(let expression):
+        if case .memberAccess(let typeName, "allCases") = expression.kind {
+            guard let typeName, let enumDecl = enums[typeName] else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(typeName ?? "").allCases' requires an enum declared in the model"
+                )
+            }
+            let elementType = ValueType.enumeration(name: enumDecl.name, cases: enumDecl.cases)
+            return .elements(enumDecl.cases.map {
+                (Expr(.literal(.enumeration(typeName: enumDecl.name, caseName: $0)), line: line),
+                 elementType)
+            })
+        }
+        let substituted = substituting(expression, assignments: path.substitutions)
+        if case .arrayLiteral(let elements) = substituted.kind {
+            if elements.isEmpty {
+                // Nothing iterates; the element type is unknowable, so
+                // the body cannot be validated. It also cannot run.
+                return .elements([])
+            }
+            // `[.alice, .bob]`: find the one enum containing every
+            // unqualified case, if there is exactly one.
+            var expectedElement: ValueType?
+            let unqualified = elements.compactMap { element -> String? in
+                if case .memberAccess(nil, let caseName) = element.kind { return caseName }
+                return nil
+            }
+            if !unqualified.isEmpty {
+                // A nested enum sits in the table under both
+                // spellings; it is one candidate, not two.
+                var seenNames: Set<String> = []
+                let candidates = enums.values.filter { enumDecl in
+                    seenNames.insert(enumDecl.name).inserted
+                        && unqualified.allSatisfy {
+                            enumDecl.cases.contains($0)
+                        }
+                }
+                if candidates.count == 1, let only = candidates.first {
+                    expectedElement = .enumeration(name: only.name, cases: only.cases)
+                }
+            }
+            var resolvedElements: [(Expr, ValueType)] = []
+            for element in elements {
+                let resolved = try resolveEnumLiterals(
+                    element, expected: expectedElement, types: types, enums: enums,
+                    operators: context.operators
+                )
+                guard let elementType = try inferType(
+                    of: resolved, types: types, enums: enums, operators: context.operators
+                ) else {
+                    throw TLAError.semantic(
+                        line: element.line,
+                        message: "cannot infer the type of a for loop element; "
+                            + "qualify enum cases ('Account.alice')"
+                    )
+                }
+                if let first = resolvedElements.first,
+                   !equalityCompatible(first.1, elementType) {
+                    throw TLAError.semantic(
+                        line: element.line,
+                        message: "for loop elements must all have the same type; "
+                            + "found \(first.1.swiftName) and \(elementType.swiftName)"
+                    )
+                }
+                resolvedElements.append((resolved, elementType))
+            }
+            return .elements(resolvedElements)
+        }
+        let resolved = try resolveEnumLiterals(
+            substituted, expected: nil, types: types, enums: enums,
+            operators: context.operators
+        )
+        let iterableType = try inferType(
+            of: resolved, types: types, enums: enums, operators: context.operators
+        )
+        switch iterableType {
+        case .set(let elementType):
+            return .dynamicSet(resolved: resolved, elementType: elementType)
+        case .array:
+            throw TLAError.semantic(
+                line: line,
+                message: "iterating a dynamic array is not supported yet; its length "
+                    + "is state-dependent. Iterate allCases, a literal, a range, "
+                    + "or a set, or index with a guard on count"
+            )
+        case .dictionary:
+            throw TLAError.semantic(
+                line: line,
+                message: "iterating a dictionary is not supported yet; "
+                    + "iterate its key enum's allCases and subscript instead"
+            )
+        default:
+            throw TLAError.semantic(
+                line: line,
+                message: "for loop requires a finite sequence (allCases, an array or "
+                    + "set literal, a range, or a set), found "
+                    + (iterableType?.swiftName ?? "an unknown type")
+            )
+        }
+    }
+}
+
 /// A `for` loop unrolls over a finite sequence. The sequence is
 /// evaluated once, before the body runs (as in Swift): element
 /// expressions and a dynamic set's snapshot are captured in pre-loop
@@ -3308,7 +3949,6 @@ private func expandForIn(
     line: Int,
     context: AnalysisContext
 ) throws(TLAError) -> [ActionPath] {
-    let types = context.types.merging(path.localTypes) { _, local in local }
     let enums = context.enums
     if name != "_",
        reservedNames.contains(name) || context.variableNames.contains(name)
@@ -3357,194 +3997,57 @@ private func expandForIn(
         return paths
     }
 
-    switch iterable {
-    case .range(let lower, let upper, let inclusive):
-        func bound(_ expression: Expr, _ which: String) throws(TLAError) -> Int {
-            let resolved = try resolveEnumLiterals(
-                substituting(expression, assignments: path.substitutions),
-                expected: .int, types: types, enums: enums, operators: context.operators
-            )
-            do throws(TLAError) {
-                let value = try evaluate(resolved, environment: Environment(context.constantValues))
-                guard case .int(let int) = value else {
-                    throw TLAError.semantic(
-                        line: expression.line,
-                        message: "for loop \(which) bound must be an Int"
-                    )
-                }
-                return int
-            } catch {
-                throw TLAError.semantic(
-                    line: expression.line,
-                    message: "for loop \(which) bound must be a literal or constant; "
-                        + "a state-dependent range is not supported yet"
-                )
-            }
-        }
-        let lowerValue = try bound(lower, "lower")
-        let upperValue = try bound(upper, "upper")
-        let end = inclusive ? upperValue + 1 : upperValue
-        guard lowerValue <= end else {
+    switch try forExpansion(
+        iterable: iterable, into: path, line: line, context: context
+    ) {
+    case .elements(let elements):
+        return try expandStatic(elements)
+    case .dynamicSet(let resolved, let elementType):
+        let domain = elementType.domain
+        guard domain.count <= 4 else {
             throw TLAError.semantic(
                 line: line,
-                message: "for loop range \(lowerValue)\(inclusive ? "..." : "..<")\(upperValue) "
-                    + "is invalid (Swift traps on a reversed range)"
+                message: "iterating a Set<\(elementType.swiftName)> would branch over "
+                    + "every order of its \(domain.count)-value domain; "
+                    + "iterate an enum's allCases or a literal instead"
             )
         }
-        guard end - lowerValue <= 100 else {
-            throw TLAError.semantic(
-                line: line,
-                message: "for loop unrolls at most 100 iterations; "
-                    + "this range has \(end - lowerValue)"
+        if path.terminated {
+            guard let first = domain.first else { return [path] }
+            _ = try expandIteration(
+                binding: Expr(.literal(first), line: line),
+                elementType: elementType, into: path
             )
+            return [path]
         }
-        return try expandStatic(
-            (lowerValue..<end).map { (Expr(.literal(.int($0)), line: line), ValueType.int) }
-        )
-    case .expression(let expression):
-        if case .memberAccess(let typeName, "allCases") = expression.kind {
-            guard let typeName, let enumDecl = enums[typeName] else {
-                throw TLAError.semantic(
-                    line: expression.line,
-                    message: "'\(typeName ?? "").allCases' requires an enum declared in the model"
+        var results: [ActionPath] = []
+        for order in permutations(domain) {
+            var paths = [path]
+            for value in order {
+                let contains = Expr(
+                    .call(
+                        base: resolved, method: "contains",
+                        arguments: [Expr(.literal(value), line: line)]
+                    ),
+                    line: line
                 )
+                var next: [ActionPath] = []
+                for current in paths {
+                    var presentPath = current
+                    presentPath.guards.append(contains)
+                    next.append(contentsOf: try expandIteration(
+                        binding: Expr(.literal(value), line: line),
+                        elementType: elementType, into: presentPath
+                    ))
+                    var absentPath = current
+                    absentPath.guards.append(negated(contains))
+                    next.append(absentPath)
+                }
+                paths = next
             }
-            let elementType = ValueType.enumeration(name: enumDecl.name, cases: enumDecl.cases)
-            return try expandStatic(enumDecl.cases.map {
-                (Expr(.literal(.enumeration(typeName: enumDecl.name, caseName: $0)), line: line),
-                 elementType)
-            })
+            results.append(contentsOf: paths)
         }
-        let substituted = substituting(expression, assignments: path.substitutions)
-        if case .arrayLiteral(let elements) = substituted.kind {
-            if elements.isEmpty {
-                // Nothing iterates; the element type is unknowable, so
-                // the body cannot be validated. It also cannot run.
-                return [path]
-            }
-            // `[.alice, .bob]`: find the one enum containing every
-            // unqualified case, if there is exactly one.
-            var expectedElement: ValueType?
-            let unqualified = elements.compactMap { element -> String? in
-                if case .memberAccess(nil, let caseName) = element.kind { return caseName }
-                return nil
-            }
-            if !unqualified.isEmpty {
-                // A nested enum sits in the table under both
-                // spellings; it is one candidate, not two.
-                var seenNames: Set<String> = []
-                let candidates = enums.values.filter { enumDecl in
-                    seenNames.insert(enumDecl.name).inserted
-                        && unqualified.allSatisfy {
-                            enumDecl.cases.contains($0)
-                        }
-                }
-                if candidates.count == 1, let only = candidates.first {
-                    expectedElement = .enumeration(name: only.name, cases: only.cases)
-                }
-            }
-            var resolvedElements: [(Expr, ValueType)] = []
-            for element in elements {
-                let resolved = try resolveEnumLiterals(
-                    element, expected: expectedElement, types: types, enums: enums,
-                    operators: context.operators
-                )
-                guard let elementType = try inferType(
-                    of: resolved, types: types, enums: enums, operators: context.operators
-                ) else {
-                    throw TLAError.semantic(
-                        line: element.line,
-                        message: "cannot infer the type of a for loop element; "
-                            + "qualify enum cases ('Account.alice')"
-                    )
-                }
-                if let first = resolvedElements.first,
-                   !equalityCompatible(first.1, elementType) {
-                    throw TLAError.semantic(
-                        line: element.line,
-                        message: "for loop elements must all have the same type; "
-                            + "found \(first.1.swiftName) and \(elementType.swiftName)"
-                    )
-                }
-                resolvedElements.append((resolved, elementType))
-            }
-            return try expandStatic(resolvedElements)
-        }
-        let resolved = try resolveEnumLiterals(
-            substituted, expected: nil, types: types, enums: enums,
-            operators: context.operators
-        )
-        let iterableType = try inferType(
-            of: resolved, types: types, enums: enums, operators: context.operators
-        )
-        switch iterableType {
-        case .set(let elementType):
-            let domain = elementType.domain
-            guard domain.count <= 4 else {
-                throw TLAError.semantic(
-                    line: line,
-                    message: "iterating a Set<\(elementType.swiftName)> would branch over "
-                        + "every order of its \(domain.count)-value domain; "
-                        + "iterate an enum's allCases or a literal instead"
-                )
-            }
-            if path.terminated {
-                guard let first = domain.first else { return [path] }
-                _ = try expandIteration(
-                    binding: Expr(.literal(first), line: line),
-                    elementType: elementType, into: path
-                )
-                return [path]
-            }
-            var results: [ActionPath] = []
-            for order in permutations(domain) {
-                var paths = [path]
-                for value in order {
-                    let contains = Expr(
-                        .call(
-                            base: resolved, method: "contains",
-                            arguments: [Expr(.literal(value), line: line)]
-                        ),
-                        line: line
-                    )
-                    var next: [ActionPath] = []
-                    for current in paths {
-                        var presentPath = current
-                        presentPath.guards.append(contains)
-                        next.append(contentsOf: try expandIteration(
-                            binding: Expr(.literal(value), line: line),
-                            elementType: elementType, into: presentPath
-                        ))
-                        var absentPath = current
-                        absentPath.guards.append(negated(contains))
-                        next.append(absentPath)
-                    }
-                    paths = next
-                }
-                results.append(contentsOf: paths)
-            }
-            return results
-        case .array:
-            throw TLAError.semantic(
-                line: line,
-                message: "iterating a dynamic array is not supported yet; its length "
-                    + "is state-dependent. Iterate allCases, a literal, a range, "
-                    + "or a set, or index with a guard on count"
-            )
-        case .dictionary:
-            throw TLAError.semantic(
-                line: line,
-                message: "iterating a dictionary is not supported yet; "
-                    + "iterate its key enum's allCases and subscript instead"
-            )
-        default:
-            throw TLAError.semantic(
-                line: line,
-                message: "for loop requires a finite sequence (allCases, an array or "
-                    + "set literal, a range, or a set), found "
-                    + (iterableType?.swiftName ?? "an unknown type")
-            )
-        }
+        return results
     }
 }
 
@@ -3566,13 +4069,21 @@ private func permutations(_ values: [Value]) -> [[Value]] {
 /// `default` is the negation of every other pattern. Exhaustiveness
 /// follows the Swift compiler: enum and Bool switches must cover every
 /// value or have a default; Int and String switches require a default.
-private func expandSwitch(
+/// The enabling condition of each switch case, in case order:
+/// `subject = pattern` (several patterns disjoin) for a case,
+/// and for `default` the negation of every other pattern (nil
+/// when there are no other patterns, so it always runs).
+/// Exhaustiveness follows the Swift compiler: enum and Bool
+/// switches must cover every value or have a default; Int and
+/// String switches require a default. Shared by action paths
+/// and pure bodies, so both spellings check the same switch.
+private func switchCaseGuards(
     subject: Expr,
     cases: [SwitchCase],
     into path: ActionPath,
     line: Int,
     context: AnalysisContext
-) throws(TLAError) -> [ActionPath] {
+) throws(TLAError) -> [(isDefault: Bool, guard: Expr?)] {
     let types = context.types.merging(path.localTypes) { _, local in local }
     let enums = context.enums
     let resolvedSubject = try resolveEnumLiterals(
@@ -3588,11 +4099,11 @@ private func expandSwitch(
 
     var defaultCount = 0
     var covered: [Value] = []
-    var patternGuards: [Expr?] = []
+    var patternGuards: [(isDefault: Bool, guard: Expr?)] = []
     for switchCase in cases {
         guard let patterns = switchCase.patterns else {
             defaultCount += 1
-            patternGuards.append(nil)
+            patternGuards.append((isDefault: true, guard: nil))
             continue
         }
         var equalities: [Expr] = []
@@ -3613,7 +4124,7 @@ private func expandSwitch(
                 .binary(.equal, resolvedSubject, resolved), line: pattern.line
             ))
         }
-        patternGuards.append(disjunction(equalities))
+        patternGuards.append((isDefault: false, guard: disjunction(equalities)))
     }
     guard defaultCount <= 1 else {
         throw TLAError.semantic(line: line, message: "switch has more than one 'default' case")
@@ -3656,24 +4167,38 @@ private func expandSwitch(
             )
         }
     }
+    if defaultCount == 1, !covered.isEmpty {
+        let equalities = covered.map { value in
+            Expr(.binary(.equal, resolvedSubject, Expr(.literal(value), line: line)), line: line)
+        }
+        let defaultGuard = negated(disjunction(equalities))
+        patternGuards = patternGuards.map {
+            $0.isDefault ? (isDefault: true, guard: defaultGuard) : $0
+        }
+    }
+    return patternGuards
+}
 
+private func expandSwitch(
+    subject: Expr,
+    cases: [SwitchCase],
+    into path: ActionPath,
+    line: Int,
+    context: AnalysisContext
+) throws(TLAError) -> [ActionPath] {
+    let patternGuards = try switchCaseGuards(
+        subject: subject, cases: cases, into: path, line: line,
+        context: context)
     var results: [ActionPath] = []
     for (switchCase, patternGuard) in zip(cases, patternGuards) {
         var casePath = path
-        if let patternGuard {
-            if !path.terminated { casePath.guards.append(patternGuard) }
-        } else if !covered.isEmpty {
-            // default: none of the other patterns matched.
-            let equalities = covered.map { value in
-                Expr(.binary(.equal, resolvedSubject, Expr(.literal(value), line: line)), line: line)
-            }
-            if !path.terminated { casePath.guards.append(negated(disjunction(equalities))) }
+        if let guardCondition = patternGuard.guard, !path.terminated {
+            casePath.guards.append(guardCondition)
         }
         results.append(contentsOf: try expandBody(switchCase.body, into: casePath, context: context))
     }
     return results
 }
-
 /// The value a switch pattern matches. Only literals, enum cases, and
 /// constants may be patterns; a variable or parameter pattern would be a
 /// value binding in Swift, which is not supported yet.
@@ -4938,8 +5463,17 @@ func inferType(
             )
         }
         return valueType
-    case .dictionaryUpdate(let base, _, _):
-        return try inferType(of: base, types: types, enums: enums, operators: operators)
+    case .dictionaryUpdate(let base, let key, let value):
+        if let baseType = try inferType(
+            of: base, types: types, enums: enums, operators: operators) {
+            return baseType
+        }
+        guard let keyType = try inferType(
+                of: key, types: types, enums: enums, operators: operators),
+              let valueType = try inferType(
+                of: value, types: types, enums: enums, operators: operators)
+        else { return nil }
+        return .dictionary(key: keyType, value: valueType, keys: [])
     case .arrayLiteral(let elements), .setLiteral(let elements):
         guard !elements.isEmpty else { return nil }
         var accumulated: ValueType?
@@ -4991,6 +5525,26 @@ func inferType(
         }
         return .array(element: accumulated)
     case .member(let base, let name):
+        // An empty collection literal has no element type to
+        // infer, but its count and emptiness are known: a
+        // local `var seen: [Int] = []` substituted into a
+        // branch that never appended still counts.
+        if name == "count" || name == "isEmpty" {
+            let isEmptyLiteral: Bool
+            switch base.kind {
+            case .arrayLiteral(let elements), .setLiteral(let elements):
+                isEmptyLiteral = elements.isEmpty
+            case .literal(.array(let elements)):
+                isEmptyLiteral = elements.isEmpty
+            case .literal(.set(let elements)):
+                isEmptyLiteral = elements.isEmpty
+            default:
+                isEmptyLiteral = false
+            }
+            if isEmptyLiteral {
+                return name == "count" ? .int : .bool
+            }
+        }
         let baseType = try inferType(of: base, types: types, enums: enums, operators: operators)
         switch (name, baseType) {
         case ("count", .array), ("count", .set):
@@ -5157,9 +5711,34 @@ func inferType(
                     + "reduce(0, +), and allSatisfy { $0 >= 0 }"
             )
         }
-    case .append(let base, _), .tail(let base), .arrayUpdate(let base, _, _),
-         .setInsert(let base, _), .setRemove(let base, _):
+    case .append(let base, let element):
+        if let baseType = try inferType(
+            of: base, types: types, enums: enums, operators: operators) {
+            return baseType
+        }
+        // An empty literal base carries no element type; the
+        // appended element does.
+        return try inferType(
+            of: element, types: types, enums: enums, operators: operators
+        ).map { .array(element: $0) }
+    case .tail(let base):
         return try inferType(of: base, types: types, enums: enums, operators: operators)
+    case .arrayUpdate(let base, _, let value):
+        if let baseType = try inferType(
+            of: base, types: types, enums: enums, operators: operators) {
+            return baseType
+        }
+        return try inferType(
+            of: value, types: types, enums: enums, operators: operators
+        ).map { .array(element: $0) }
+    case .setInsert(let base, let element), .setRemove(let base, let element):
+        if let baseType = try inferType(
+            of: base, types: types, enums: enums, operators: operators) {
+            return baseType
+        }
+        return try inferType(
+            of: element, types: types, enums: enums, operators: operators
+        ).map { .set(element: $0) }
     case .coalesce(let left, let right):
         let leftType = try inferType(of: left, types: types, enums: enums, operators: operators)
         let rightType = try inferType(of: right, types: types, enums: enums, operators: operators)
