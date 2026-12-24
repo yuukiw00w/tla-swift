@@ -1004,9 +1004,10 @@ domain-inference scope and caps).
       5 verdict-differences; site generation succeeds
       (9 pages + llms.txt)
 - [ ] Live in-browser checking remains open: the size
-      work above (macro-declaration split, Foundation
-      removal / source-only target) is the next step, not
-      a port of the checker
+      work above (Foundation removal / source-only target;
+      the macro-declaration split landed in the
+      eighty-seventh slice) is the next step, not a port
+      of the checker
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted, with slices 41-85)
@@ -3549,3 +3550,40 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted)
+
+## Eighty-seventh slice: macro declarations split from the core
+
+- [x] The macro declarations (`@Model`, `@ModelEnum`, the tag
+      attributes) moved out of the core target into their own
+      product, `TLASwiftMacros`
+      (`Sources/TLASwiftMacros/Macros.swift`), which re-exports
+      the core (`@_exported import TLASwift`) so macro users
+      keep a single import and the generated
+      `TLASwift.`-qualified construction code resolves. The
+      implementation target is renamed `TLASwiftMacrosPlugin`;
+      the core `TLASwift` target and the `tla` CLI have no
+      macro dependency at all, so source/DSL/CLI/Wasm
+      consumers never compile the SwiftSyntax plugin.
+      Migration for macro users: `import TLASwift` ->
+      `import TLASwiftMacros` (and depend on the
+      `TLASwiftMacros` product); source/DSL users are
+      unchanged. Pinned by Slice87Tests (written first): a
+      file importing only `TLASwiftMacros` spells, checks,
+      and compiles a model. SwiftPM still fetches the
+      swift-syntax checkout during package resolution even
+      for a core-only build; what is gone is compiling it
+- [x] Clean-scratch core build verified: `swift build
+      --target TLASwift` compiles only the core (no
+      SwiftSyntax or plugin artifacts), and the Wasm build
+      (`swift build --swift-sdk swift-6.4.3-RELEASE_wasm
+      --target TLASwift`, clean scratch) likewise builds no
+      macro plugin. This is step (1) of the slice-86 Wasm
+      integration design; Foundation removal / a
+      source-only target is the remaining size work
+- [x] VM full suite 939 tests pass (938 + 1); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted, with slices 41-86)

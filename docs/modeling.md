@@ -165,12 +165,17 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    (`balances[from, default: 0]`), and the macro drops the
    default because the model dictionary is total over its key
    domain; the source frontend, parsing its own subset, accepts
-   the bare spelling. The target code must import TLASwift and
-   carry the annotations, and the package gains a SwiftSyntax
-   dependency for the macro plugin (604.0.0, the toolchain's
-   major version; the library and CLI do not link it, but the
-   first plugin build is minutes on a small VM), so this is a
-   library-integration story rather than the zero-setup
+   the bare spelling. The target code must import
+   TLASwiftMacros (the declaration product, which re-exports
+   the TLASwift core) and carry the annotations. Importing it
+   is what pulls the SwiftSyntax macro plugin (604.0.0, the
+   toolchain's major version; the first plugin build is
+   minutes on a small VM) into a build: since the
+   eighty-seventh slice the declarations live in their own
+   target and the core library, the DSL, and the CLI have no
+   macro dependency, so source/DSL-only consumers never build
+   SwiftSyntax. This is a library-integration story rather
+   than the zero-setup
    `tla file.swift` CLI story. The priority decided on
    2026-12-20 was source-frontend parity first, then the DSL,
    then macros, all over the same IR.

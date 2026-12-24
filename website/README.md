@@ -67,13 +67,17 @@ versions of both).
   world. Debug builds also overflow the default JS call
   stack in the recursive rewrite/evaluate paths (release
   frames fit; the linker stack size is set with
-  `-Xlinker -z -Xlinker stack-size=8388608`). And because
-  the `TLASwift` target depends on the macro target, any
-  consumer build first compiles the SwiftSyntax macro
-  plugin for the host (minutes, gigabytes) even for a
-  source-only playground. Integration design, in order:
-  (1) split the macro declarations out of the core target so
-  a playground build never builds SwiftSyntax; (2) drop the
+  `-Xlinker -z -Xlinker stack-size=8388608`). At the time,
+  the `TLASwift` target also depended on the macro target,
+  so any consumer build first compiled the SwiftSyntax
+  macro plugin for the host (minutes, gigabytes) even for a
+  source-only playground; the eighty-seventh slice split
+  the declarations into their own product (`TLASwiftMacros`,
+  re-exporting the core), so a core-only build -- host or
+  Wasm, clean scratch -- compiles no SwiftSyntax at all
+  (SwiftPM still fetches the checkout during resolution).
+  Integration design, in order:
+  (1) done, the macro-declaration split; (2) drop the
   core's Foundation dependency (the remaining uses are
   locks, path trimming, and file reads in the JSON/Toolbox
   corners -- replace or gate them) and/or split a
@@ -84,8 +88,7 @@ versions of both).
   behind a small JS/WASI shim, keep the pre-generated
   results as the no-JS/first-paint fallback, and pin the
   module's verdicts against `playground.json` in CI. Until
-  (1) and (2) land, the static page above is the honest
-  shape.
+  (2) lands, the static page above is the honest shape.
 - Bug showcase: `content/showcase.md` plus `showcase.json`, six
   classic bugs as broken/fixed pairs of shipped examples (negative
   balance, check-then-act race, lock-order deadlock, starvation

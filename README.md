@@ -868,7 +868,7 @@ place it cannot mean anything is a macro diagnostic, not
 silently ignored:
 
 ```swift
-import TLASwift
+import TLASwiftMacros
 
 @ModelEnum
 enum Account { case alice, bob }
@@ -902,8 +902,12 @@ syntax is the model subset and anything outside it — `while`
 loops, value-binding switch patterns, recursive helpers — is a
 macro diagnostic, not a silent misreading. Annotated code must be valid Swift, so a dictionary
 read carries the `default:` Swift requires (the model dictionary
-is total, so the default is dropped). The package gains a
-SwiftSyntax dependency for the macro plugin. See
+is total, so the default is dropped). The macro declarations are
+a separate product, `TLASwiftMacros`, which re-exports the core
+library; importing it is what pulls the SwiftSyntax macro plugin
+into a build. The core product, `TLASwift` (source frontend,
+DSL, CLI), has no macro dependency, so source/DSL-only users
+never build SwiftSyntax. See
 `Examples/macro-bank.swift` and [docs/modeling.md](docs/modeling.md).
 
 ## TLA+ input

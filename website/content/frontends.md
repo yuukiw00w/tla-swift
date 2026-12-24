@@ -85,8 +85,12 @@ annotated code is real Swift, so dictionary reads need the
 total.
 
 The macro frontend is the only part that depends on swift-syntax
-(pinned to the toolchain's major version); the library and CLI do not
-link it beyond the plugin.
+(pinned to the toolchain's major version). Its declarations are a
+separate product, `TLASwiftMacros`, which re-exports the core
+library; importing it is what pulls the macro plugin into a build.
+The core product (`TLASwift`: source frontend, DSL, CLI) has no
+macro dependency, so source/DSL-only users never build
+SwiftSyntax.
 
 Explicit parameter domains are spelled in all three frontends
 (the source `@bounded` tag, the DSL's `Param(..., in:)`, the
