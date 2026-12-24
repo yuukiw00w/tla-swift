@@ -77,18 +77,30 @@ versions of both).
   Wasm, clean scratch -- compiles no SwiftSyntax at all
   (SwiftPM still fetches the checkout during resolution).
   Integration design, in order:
-  (1) done, the macro-declaration split; (2) drop the
-  core's Foundation dependency (the remaining uses are
-  locks, path trimming, and file reads in the JSON/Toolbox
-  corners -- replace or gate them) and/or split a
-  source-frontend-only target (parser, semantics, checker,
-  codegen) from the prover/DSL/TLA+ frontend, targeting a
-  low-single-digit-MB gzipped module; (3) build it in the
-  Pages workflow with the Wasm SDK, run it in a Web Worker
+  (1) done, the macro-declaration split; (2) done in the
+  eighty-eighth slice, the core's Foundation dependency:
+  locks are a POSIX mutex (`CoreLock`, a no-op on
+  single-threaded WASI), path trimming, string trimming
+  and replacing, environment and executable lookup, and
+  the JSON/Toolbox file corners are stdlib/POSIX
+  equivalents in `Sources/TLASwift/Platform.swift`, and
+  the two host-only facilities (worker threads, the SMT
+  solver subprocess) import Foundation only behind
+  `#if !os(WASI)`, so the Wasm build links no Foundation
+  at all. Same spike, same flags (`-c release -Osize
+  --strip-all`, linker stack size 8 MiB), measured on the
+  Linux VM: 58,147,408 bytes -> 11,664,775 bytes, gzip -9
+  20,425,702 -> 3,504,013 bytes, and the module still
+  produces the host's verdicts under Node's WASI host
+  (4 / 3 states exhausted, violation at 24, deep model
+  exhausted). A source-frontend-only target split could
+  shrink it further but is no longer needed to reach
+  low-single-digit-MB gzipped; (3) build it in the Pages
+  workflow with the Wasm SDK, run it in a Web Worker
   behind a small JS/WASI shim, keep the pre-generated
   results as the no-JS/first-paint fallback, and pin the
   module's verdicts against `playground.json` in CI. Until
-  (2) lands, the static page above is the honest shape.
+  (3) lands, the static page above is the honest shape.
 - Bug showcase: `content/showcase.md` plus `showcase.json`, six
   classic bugs as broken/fixed pairs of shipped examples (negative
   balance, check-then-act race, lock-order deadlock, starvation

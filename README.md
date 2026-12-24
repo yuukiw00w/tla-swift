@@ -1080,9 +1080,10 @@ runs and pinned by tests; the source is editable in the browser,
 editing marks the outputs stale, and the edited model downloads
 for a local `swift run tla` (the checker does not run in the
 browser yet; the eighty-sixth slice verified it compiles and
-runs as WebAssembly, but the ~56 MB module -- mostly Foundation
-data -- is too large to ship, and website/README.md records the
-measurements and the integration design). Its
+runs as WebAssembly, and the eighty-eighth dropped the core's
+Foundation dependency, shrinking the stripped module from
+~58 MB to ~12 MB, ~3.5 MB gzipped; website/README.md records
+the measurements and the remaining integration step). Its
 bug showcase page pairs six classic bugs (negative balance,
 check-then-act race, lock-order deadlock, starvation without
 fairness, duplicate delivery, unbounded growth) as broken/fixed

@@ -3587,3 +3587,45 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted, with slices 41-86)
+
+## Eighty-eighth slice: core Foundation dependency removed
+
+- [x] The core's Foundation uses replaced or gated so the
+      Wasm build links no Foundation at all: locks are a
+      POSIX mutex (`CoreLock` in
+      `Sources/TLASwift/Platform.swift`, a no-op on
+      single-threaded WASI, which has no pthread), path
+      trimming (`lastPathComponent` and friends), string
+      trimming/replacing (including the one
+      regular-expression replacement, now a hand scan),
+      environment and executable lookup (`environ` /
+      `getenv`, `access`), and the JSON/Toolbox file
+      corners (POSIX stdio, `mkdir -p`) are stdlib/POSIX
+      equivalents. Worker threads (Execution, the
+      parallel search pool -- serial stub on WASI) and the
+      SMT solver subprocess import Foundation only behind
+      `#if !os(WASI)`; macOS additionally reads the
+      environment dictionary through Foundation (no
+      `environ` in scope there), where the host gates
+      already link it. `SMTBackendOptions
+      .discoverExecutable` defaults became nil-means-real
+      (the internal helpers cannot be spelled in a public
+      default argument). Pinned by Slice88Tests (written
+      first): no core file imports Foundation without a
+      non-WASI gate, and the replacements match the
+      Foundation spellings they replaced
+- [x] Wasm module size measured, same spike and flags
+      (`-c release -Osize --strip-all`, linker stack size
+      8 MiB, Linux VM): 58,147,408 -> 11,664,775 bytes,
+      gzip -9 20,425,702 -> 3,504,013 bytes; the module
+      still produces the host's verdicts under Node's
+      WASI host. This is step (2) of the slice-86 Wasm
+      integration design; step (3) is building it in the
+      Pages workflow behind a Web Worker
+- [x] VM full suite 944 tests pass (939 + 5); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted, with slices 41-87)

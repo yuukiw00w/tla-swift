@@ -174,7 +174,15 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    eighty-seventh slice the declarations live in their own
    target and the core library, the DSL, and the CLI have no
    macro dependency, so source/DSL-only consumers never build
-   SwiftSyntax. This is a library-integration story rather
+   SwiftSyntax. Since the eighty-eighth slice the core
+   also has no Foundation dependency on WASI (locks, path
+   and string trimming, environment/executable lookup, and
+   the JSON/Toolbox file corners are stdlib/POSIX
+   equivalents in `Platform.swift`; worker threads and
+   the SMT subprocess import Foundation only off WASI),
+   which shrank the stripped Wasm spike module from
+   ~58 MB to ~12 MB (~3.5 MB gzipped). This is a
+   library-integration story rather
    than the zero-setup
    `tla file.swift` CLI story. The priority decided on
    2026-12-20 was source-frontend parity first, then the DSL,
