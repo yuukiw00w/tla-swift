@@ -207,7 +207,7 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
-| Dictionary parameters, dynamic-array iteration, `break` / `continue`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
+| Dictionary parameters, `break` / `continue`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a
@@ -568,12 +568,11 @@ follows it without growing the IR:
   could miss a violation another order reaches, and a model checker
   must not silently pick the convenient order. That branching is only
   feasible for a small element domain (at most 4 values), so larger
-  domains are a clear error. Iterating a *dynamic array* is a clear
-  error: its length is state-dependent and unbounded, and unrolling
-  to an arbitrary cap would silently stop checking past it. That
-  waits for TLA+ quantification or recursive operators. Dictionary
-  iteration likewise waits (iterate the key enum's `allCases` and
-  subscript instead).
+  domains are a clear error. Iterating a *dynamic array* unrolls by
+  index against the entry snapshot, capped at 100 iterations as a
+  `while` loop is (ninety-third slice below): a longer array traps
+  instead of silently truncating. Dictionary iteration still waits
+  (iterate the key enum's `allCases` and subscript instead).
 - **Struct sugar**: one top-level `struct`, plus enum declarations,
   desugars to exactly the declarations the top-level spelling would
   produce — stored properties are state (initial values are `Init`),
@@ -4586,3 +4585,62 @@ pending the next build-Mac permission (the 2026-12-24
 permission covered slices 41-90; slice 91 was docs only);
 the new example has not been through the real TLC/SANY
 re-verification yet.
+
+## Ninety-third slice: dynamic-array iteration
+
+`for value in queue` over a state array joins the model
+subset in all three frontends. The loop unrolls at
+analysis time, as `while` does: each index branches on
+the length condition against the array as it stood at
+loop entry -- Swift evaluates the sequence once, so
+appending to or clearing the array in the body changes
+neither what is iterated nor how many iterations run --
+so an action gets one exit path per length and a pure
+body gets the nested conditional it means. The DSL
+spells it `ForEach(name, in: queue.term)` and the macros
+translate `for` over an array variable to that; neither
+needed a new spelling, since both already lowered to the
+same statement the source frontend builds.
+
+The unrolling is capped at 100 iterations, the `while`
+cap. A longer array traps: the check crashes with a
+trace naming the limit instead of silently truncating
+the iteration (which could hide a violation) or
+disabling the action. In the generated TLA+ the cap
+path's trap prints as `FALSE`, so TLC sees no successor
+there where the checker crashes. The accumulated length
+conditions simplify to one guard per exit -- exiting at
+depth `d` is exactly `Len(queue) = d` -- inserted where
+the first length condition stood, so a guard the body
+branched on (which may read the element the length
+condition bounds) still evaluates after it, and guards
+that preceded the loop still evaluate before it. A body
+that returns early exits at that depth under the single
+strongest length condition; exit depths that assign
+identically merge, as a while loop's do.
+
+What does not change: a dynamic set still branches over
+every iteration order in an action and is still an error
+in a pure body (one returned value cannot branch over
+the orders), and iterating a dictionary is still an
+error -- their order is unspecified, so no length
+condition can spell them. Iterate the key enum's
+`allCases` and subscript instead.
+
+Slice93Tests (6 tests, written first) pins the same
+model in the source frontend, the DSL, and the macros to
+byte-identical TLA+ and identical check results (17
+states exhausted), the entry snapshot (appending in the
+body does not extend the iteration), body guards and
+early return under the simplified length guard, the cap
+crash in an action and in a predicate, the clear errors
+(dictionary, dynamic set in a pure body, non-collection),
+and the example. Slice6Tests' old clear-error
+expectation for dynamic arrays was updated with the
+reason recorded. VM full suite 961 tests pass (955 + 6);
+corpus 900 batch 895/900 (99.4%) unchanged, failures
+still the 5 verdict-differences. macOS verification of
+this slice is pending the next build-Mac permission (the
+2026-12-24 permission covered slices 41-90; slice 91 was
+docs only); the new example has not been through the
+real TLC/SANY re-verification yet.

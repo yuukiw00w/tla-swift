@@ -732,8 +732,14 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - `for` loops: `for account in Account.allCases`, array/set literals,
   and static ranges (`1...3`, `0..<3`) unroll sequentially. Iterating
   a dynamic set branches over every iteration order (Swift leaves the
-  order unspecified, so checking one order could miss a violation);
-  iterating a dynamic array or a dictionary is a clear error for now.
+  order unspecified, so checking one order could miss a violation).
+  Iterating a dynamic array unrolls by index against the array as it
+  stood at loop entry (mutating it in the body changes neither what
+  is iterated nor how many iterations run), capped at 100 iterations
+  like a `while` loop: a longer array crashes the check with a trace
+  naming the limit instead of silently truncating. Iterating a
+  dictionary is a clear error (iterate its key enum's `allCases` and
+  subscript instead). See `Examples/dynamic-array-iteration.swift`.
 - `while` loops: `while` and `repeat`-`while` unroll up to 100
   iterations (the cap counts body executions), in actions and in
   pure bodies alike, with the same condition clauses as `if`
@@ -787,7 +793,7 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): dynamic-array iteration, `break` / `continue`, enum raw /
+item): `break` / `continue`, enum raw /
 associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point, string interpolation,

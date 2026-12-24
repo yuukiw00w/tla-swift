@@ -217,9 +217,9 @@ struct spelling of the counter). Decisions recorded up front:
 - `for` unrolls over a statically enumerable sequence. A dynamic set
   iterates over its element domain in every order (Swift leaves set
   iteration order unspecified, so checking one order could miss a
-  violation; permutations are paths, capped). A dynamic array's
-  length is state-dependent and unbounded, so iterating one is a
-  clear error until quantification/recursive operators land.
+  violation; permutations are paths, capped). A dynamic array
+  unrolls by index against its entry length, capped like a
+  `while` loop (ninety-third slice, below).
 - One top-level `struct` (plus enum declarations) desugars to the IR:
   stored properties are state, `mutating` methods are actions,
   computed properties and `-> Bool` methods are as above. A struct
@@ -241,7 +241,8 @@ struct spelling of the counter). Decisions recorded up front:
       need), printed as TLA+ `IF ... THEN ... ELSE ...`
 - [x] `for x in Account.allCases`, array/set literals, and static
       ranges unroll sequentially; a dynamic set branches over element
-      orders; a dynamic array / dictionary is a clear error
+      orders; a dynamic array unrolls by index (ninety-third
+      slice); a dictionary is a clear error
 - [x] Struct sugar: one struct desugars to the IR, `self.` accepted,
       `mutating` required for actions; identical TLA+ to the
       top-level spelling of the same model (equivalence test)
@@ -1088,10 +1089,11 @@ then implement smallest-first:
       Int / Bool / String; other types arrive with their own slices
 - [x] `while` / `repeat`-`while` loops by bounded unrolling
       (ninety-second slice, below)
-- [ ] Dynamic-array iteration (TLA+ quantification /
-      recursive operators); `for` over allCases, literals, static ranges,
-      and dynamic sets landed in the sixth slice, `guard` / early
-      `return` in the second, `switch` in the third
+- [x] Dynamic-array iteration by bounded unrolling against the
+      entry length (ninety-third slice, below); `for` over allCases,
+      literals, static ranges, and dynamic sets landed in the sixth
+      slice, `guard` / early `return` in the second, `switch` in
+      the third
 - [ ] Enums with associated values and raw values (plain enums landed in
       the third slice), tuples. Optionals landed in the fourth slice
 - [x] Arrays and sets: literals, indexing, mutation; sequences / sets
@@ -3832,3 +3834,38 @@ then implement smallest-first:
       permission; 2026-12-24 covered slices 41-90, slice
       91 docs only) and real TLC/SANY re-verification
       including `Examples/while-loops.swift`
+
+## Ninety-third slice (dynamic-array iteration)
+
+- [x] `for value in queue` over a state array in actions
+      and pure bodies, unrolled at analysis time by index
+      against the entry snapshot (Swift evaluates the
+      sequence once, so mutating the array in the body
+      changes neither what is iterated nor how many
+      iterations run); cap 100 iterations, a longer array
+      crashes the check with a trace naming the limit
+      (generated TLA+ prints the cap path as `FALSE`, so
+      the checker is stricter than TLC, as with `while`).
+      Exit depths simplify to one `count == depth` guard
+      (inserted where the first length condition stood, so
+      body guards reading the element evaluate after it);
+      identical-assignment exits merge; a body that returns
+      early exits at that depth. A dynamic set keeps
+      branching over every order in an action and stays an
+      error in a pure body; a dictionary stays an error
+- [x] DSL `ForEach` over an array term and macro
+      translation of `for` over an array variable needed
+      no new spelling (both already lowered to the same
+      statement); source/DSL/macro byte-identical TLA+ and
+      check results pinned (Slice93Tests, 6 tests;
+      `Examples/dynamic-array-iteration.swift`, 17 states,
+      lint clean). Slice6Tests' old clear-error expectation
+      updated with the reason recorded (semantics change,
+      not a weakening)
+- [x] VM full suite 961 tests pass (955 + 6); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only) and real TLC/SANY re-verification
+      including `Examples/dynamic-array-iteration.swift`
