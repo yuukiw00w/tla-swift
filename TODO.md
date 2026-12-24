@@ -3770,3 +3770,30 @@ then implement smallest-first:
       wrong; nothing had run on the Mac then). Real
       z3/cvc5 remain unverified on macOS (not installed
       there; fake-solver and solver-absent paths only)
+
+## Ninety-first slice (real TLC/SANY re-verification)
+
+- [x] Re-ran `Conformance/verify_with_tlc.py` over all
+      Examples with official tla2tools v1.8.0 and Temurin
+      JRE 21 (fetched to temp, not committed; TMPDIR and
+      `-Djava.io.tmpdir` pointed at disk-backed storage):
+      **63/63 models agree** (45 generated Swift models +
+      18 hand-written `.tla` modules), SANY acceptance,
+      verdict, and distinct-state count wherever both
+      exhaust; unbounded prover examples depth-bounded
+      (`-dfid 8`) as before. Includes the six generated
+      models added since slice 77: nested-enum (3 states),
+      bounded-deposit (4), multi-condition (12),
+      predicate-statements (48), record-view (5),
+      nested-struct (9). No defect in the generated TLA+
+      or the harness; no code changed
+- [x] Liveness differential re-run:
+      `verify_liveness_with_tlc.py` still **46/46**
+      (23 models x 2 modes)
+- [x] VM full suite 950 tests pass; corpus 900 batch
+      895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences. Conformance/README,
+      docs/modeling.md, and website conformance page
+      updated (57/57 -> 63/63)
+- [ ] macOS verification of this slice (docs only; no
+      code change, so no Mac run needed)

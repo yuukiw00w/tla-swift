@@ -903,6 +903,17 @@ the harness, which now:
 Harness logic is now pinned by `Conformance/test_verify_with_tlc.py`
 (15 tests).
 
+Re-run again in the ninety-first slice (2026-12-24, same tla2tools
+v1.8.0 / Temurin JRE 21) over all Examples, including the six
+generated models added since the seventy-seventh slice
+(`nested-enum`, `bounded-deposit`, `multi-condition`,
+`predicate-statements`, `record-view`, `nested-struct`):
+**63/63 models agree** (45 generated Swift models + 18 hand-written
+`.tla` modules), SANY acceptance, verdict, and distinct-state
+count wherever both exhaust, and the liveness differential below
+still agrees 46/46. No defect surfaced in the generated TLA+ or
+the harness; no code changed in this slice.
+
 `verify_liveness_with_tlc.py` differential-tests liveness verdicts
 specifically, comparing the verdict category (ok / invariant /
 temporal / deadlock) rather than just ok-vs-violation: the 18

@@ -1468,7 +1468,12 @@ including every prover module added since (BY facts, USE/HIDE,
 nested ASSUME, step structure, tuple binders, library lemmas,
 div/mod, subset/product, Seq closure/elements/decomposition):
 57/57 models agree (39 generated + 18 hand-written), liveness
-still 46/46, no generated-TLA+ defect. Unbounded prover examples
+still 46/46, no generated-TLA+ defect. Re-run again in the
+ninety-first slice over all Examples, including the six generated
+models added since (nested enum, bounded deposit, multi-condition
+`if`, predicate statements, record view, nested struct): 63/63
+models agree (45 generated + 18 hand-written), liveness still
+46/46, no defect in the generated TLA+ or the harness. Unbounded prover examples
 are cross-checked depth-bounded (`-dfid 8`) rather than exhausted.
 Three proof-syntax extensions are unknown to SANY and accepted
 only as documented extensions: `BY SMTT`, bare library-lemma

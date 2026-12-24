@@ -37,7 +37,7 @@ models are opt-in.
 
 Every generated module from the shipped Swift examples, and every
 hand-written TLA+ example, is parsed by SANY and checked by TLC
-(official tla2tools): 57/57 models agree on the verdict, and on
+(official tla2tools): 63/63 models agree on the verdict, and on
 the distinct-state count wherever both exhaust the state space
 (unbounded prover examples are cross-checked to a bounded depth). The three benchmark specs run under real TLC also
 reproduce 282,251 / 128,889 / 44,044 exactly. The verification script
