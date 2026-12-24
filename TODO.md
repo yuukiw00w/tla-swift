@@ -4235,3 +4235,41 @@ then implement smallest-first:
 - [ ] Next candidates: CommunityModules subset (Functions,
       SequencesExt), subset-subscript fairness, FlashProtocol
       symmetry reduction, INSTANCE unknown-name shapes
+
+## Slice 102: CommunityModules subset
+- [x] Bundled Folds, Functions, FiniteSetsExt, SequencesExt,
+      UndirectedGraphs, VectorClocks, SVG as equivalent
+      formulations (AllSubSeqs index-ordered,
+      ReplaceAllSubSeqs as a scan, AreConnectedIn /
+      ConnectedComponents path-length bounded; SVGSerialize
+      returns TRUE and writes no frame, unlike TLC's
+      override — verdict and counts unchanged). Proof-only
+      theorem modules accepted empty
+- [x] Defects found by those models, fixed test-first: LET
+      binding shadowing a state variable; PreparedModel
+      inlining capturing LET/definition arguments; operator
+      arguments dynamically scoped (captured operators and
+      environment now); membership expansion capturing
+      argument free names; fairness over a definition
+      disjunction, an existential over instances, and Next
+      itself (combined parameterless action, not
+      per-instance); .cfg constants resolving in any order;
+      IOEnv; SUBSET codomain membership without enumerating
+      the powerset
+- [x] Examples conformance 45/90 -> 49/90 (MCDieHardest,
+      DiningPhilosophers_anim, MCtcp now match; YoYo x2,
+      EWD998ChanTrace, Hanoi_anim remain for non-
+      CommunityModules reasons, recorded in
+      Conformance/README.md)
+- [x] Slice102Tests, 15 tests written first. VM full suite
+      1027 tests pass (1012 + 15); corpus 900 batch 895/900
+      (99.4%) unchanged; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-102 pending)
+- [ ] Next candidates: action-extraction LET inside IF
+      branches and ENABLED Next in invariants (YoYo),
+      subset-subscript fairness, FlashProtocol symmetry
+      reduction, INSTANCE unknown-name shapes, infix
+      operator definitions (Bits/Bitwise)

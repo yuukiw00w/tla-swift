@@ -988,3 +988,45 @@ temporal-property classification (2), and a binder
 rebinding TLC accepts (1). No intentional deviation was
 added in this slice; the corpus deviation above is
 unchanged (900 batch still 895/900).
+
+Slice 102 (2026-12-25) bundled the CommunityModules the
+models use — Folds, Functions, FiniteSetsExt, SequencesExt,
+UndirectedGraphs, VectorClocks, SVG (equivalent formulations;
+three operators rewritten to evaluable forms with the same
+value on finite inputs: `AllSubSeqs` in index order,
+`ReplaceAllSubSeqs` as a left-to-right scan instead of a
+bounded-sequence search, `AreConnectedIn` /
+`ConnectedComponents` with path length bounded by the node
+count; `SVGSerialize` returns TRUE and writes nothing, where
+TLC's override also writes the animation frame — verdict and
+state count are the same). The same models surfaced four
+older defects, fixed with regression tests: a LET binding did
+not shadow a state variable of the same name; PreparedModel
+inlining could capture a LET-bound or definition-name
+argument under the callee's binders; an operator argument
+(`FoldLeft(op(_,_), ...)` passed on through a LAMBDA) was
+dynamically scoped and could rebind to itself; and membership
+expansion could capture an argument's free names under the
+definition's binders. Fairness targets are now expanded as
+expressions — a definition naming a disjunction
+(`WF_vars(System)`), an existential over instances
+(`WF_vars(\E p \in Peers : Close(p))`), and Next itself
+(`WF_vars(Next)`) all become fairness on the combined
+parameterless action rather than per-instance fairness;
+`.cfg` constant assignments and substitutions may now depend
+on each other in any order; `IOEnv` is the process
+environment record; and membership in a function/record set
+whose codomain contains `SUBSET` is checked symbolically
+instead of enumerating the powerset.
+
+After slice 102: **49/90 match**. Of the seven
+CommunityModules models, MCDieHardest, DiningPhilosophers_anim
+(58 states, as recorded), and MCtcp (1,182 states) now match.
+The other four fail for reasons outside CommunityModules:
+the YoYo models on action extraction with LET bindings
+inside an IF branch (`unknown name 'upMsgs'`) and on
+`ENABLED Next` inside an invariant (the predicate solver
+cannot bound a primed variable there), EWD998ChanTrace on a
+trace-file path relative to the Examples root rather than the
+module directory, and Hanoi_anim on the `Bits` module's
+infix `&` operator definition (parser gap cluster).

@@ -5130,3 +5130,63 @@ site generation succeeds (9 pages + llms.txt). macOS
 verification of this slice is pending the next build-Mac
 permission (2026-12-24 covered slices 41-90; slice 91 was
 docs only; slices 92-101 pending).
+
+## Hundred-and-second slice: CommunityModules
+
+The CommunityModules the tlaplus/Examples models extend are
+now bundled the way the standard modules are — Folds,
+Functions, FiniteSetsExt, SequencesExt, UndirectedGraphs,
+VectorClocks, and SVG, in equivalent formulations. Three
+operators are rewritten to evaluable forms with the same
+value on finite inputs (upstream `AllSubSeqs` folds in
+CHOOSE order, `ReplaceAllSubSeqs` searches a bounded-sequence
+space, and `AreConnectedIn` quantifies over all sequences;
+here the first is index-ordered, the second a left-to-right
+scan, the third bounded by the node count, a simple path
+being a connectivity witness). `SVGSerialize` returns TRUE
+and writes nothing where TLC's override also writes the
+animation frame; verdicts and state counts are the same, the
+frames are not produced.
+
+Those models also exposed four older defects, each fixed
+with a regression test: a LET binding did not shadow a state
+variable of the same name (the identifier read preferred the
+environment, so `LET x == 5 IN x` read the variable);
+PreparedModel inlining could capture a LET-bound or
+definition-name argument under the callee's binders (only
+plain environment reads inline now); an operator argument
+passed on through a LAMBDA was dynamically scoped, so
+`FoldLeft(op(_,_), ...)` could rebind `op` to the lambda
+itself (operator arguments now capture their operators, and
+LAMBDA and function-constructor arguments their
+environment); and membership expansion substituted arguments
+under the definition's binders, capturing free names (it now
+falls back to plain evaluation when capture is possible).
+Fairness targets are expanded as expressions: a definition
+naming a disjunction (`WF_vars(System)`), an existential
+over instances (`WF_vars(\E p \in Peers : Close(p))`), and
+Next itself (`WF_vars(Next)`) are fairness on the combined
+parameterless action, where parameterised actions were
+previously given stronger per-instance fairness. `.cfg`
+constant assignments and substitutions resolve in any order,
+`IOEnv` is the process environment record, and membership
+in a function or record set whose codomain contains
+`SUBSET` is checked symbolically instead of enumerating the
+powerset.
+
+Examples conformance goes from 45/90 to 49/90:
+MCDieHardest, DiningPhilosophers_anim, and MCtcp now match,
+state counts included. The remaining four
+CommunityModules models fail elsewhere — YoYo on LET
+bindings inside an IF branch during action extraction and
+on `ENABLED Next` in an invariant, EWD998ChanTrace on a
+trace path relative to the Examples root, Hanoi_anim on the
+infix `&` definition in `Bits`.
+
+Pinned by Slice102Tests (15 tests, written first). VM full
+suite 1027 tests pass (1012 + 15); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5 verdict-differences;
+site generation succeeds (9 pages + llms.txt). macOS
+verification of this slice is pending the next build-Mac
+permission (2026-12-24 covered slices 41-90; slice 91 was
+docs only; slices 92-102 pending).

@@ -1054,7 +1054,9 @@ Check: no violation; state space exhausted (explored 9 states)
 `Examples/TwoPhaseCommit.tla` / `.cfg` is a hand-written reduced
 two-phase commit. The parser covers the module shape tla-swift
 generates plus typical hand-written specs: `EXTENDS` of Integers /
-Naturals / Sequences / FiniteSets / TLC, constants and variables,
+Naturals / Sequences / FiniteSets / TLC and the CommunityModules
+Folds / Functions / FiniteSetsExt / SequencesExt /
+UndirectedGraphs / VectorClocks / SVG, constants and variables,
 operators with arguments (including operator parameters `f(_)` and
 `LAMBDA`), sets, ranges, tuples, records, functions, `EXCEPT`,
 `IF` / `CASE` / `LET`, quantifiers and `CHOOSE` (tuple binders
