@@ -3629,3 +3629,48 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
       there when permitted, with slices 41-87)
+
+## Eighty-ninth slice: solver subprocess I/O robustness
+
+- [x] The SMT solver's stdin write no longer rides
+      `DispatchQueue.global()`. On macOS the full parallel
+      suite failed three times in the fake-solver tests
+      (slices 44/45/65): the tests hit the 10-second solver
+      timeout starting ~93-107 s in and the test runner
+      died with signal 13 (SIGPIPE), leaving tests
+      unfinished, while the same tests alone passed in
+      0.34 s. The global queue's worker pool saturates
+      with blocked threads under the parallel suite, so
+      the queued write could starve until the timeout
+      terminated the solver, and the late write into the
+      closed pipe then raised SIGPIPE in the host. Both
+      pipe ends now run on dedicated threads; the writer
+      blocks SIGPIPE in its own thread (plus
+      `F_SETNOSIGPIPE` on macOS) and writes with POSIX
+      `write` in a poll loop bounded by the solver
+      deadline and a stop flag, and the reader is the
+      same poll shape publishing incrementally, so a
+      solver exiting without reading its stdin yields
+      EPIPE inside the backend and no I/O thread outlives
+      the run. The soundness contract is unchanged
+      (unsat proves, sat refutes only after exact
+      verification, unknown/timeout stays unproven).
+      Pinned by Slice89Tests (written first; before the
+      fix a solver exiting without reading a script
+      larger than the pipe buffer killed the VM test
+      runner with signal 13): that exit shape, stdin
+      closed early then hanging (timeout reason kept),
+      and 24 concurrent solver runs all delivering stdin
+- [x] VM full suite 947 tests pass (944 + 3); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences
+- [ ] macOS verification of this slice, with slices
+      41-88: bundle-synced to the build Mac at da36932
+      on 2026-12-24 under the user's permission for that
+      day, but the full parallel `swift test` there has
+      not run yet (stopped on an execution-risk notice
+      over the synced content, awaiting explicit
+      confirmation to run it). This is the run that
+      closes the fake-solver timeout/SIGPIPE failure and
+      covers slice 88's macOS paths (`pthread_mutex`
+      `CoreLock`, the Foundation environment dictionary)

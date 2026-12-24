@@ -4454,3 +4454,51 @@ pending (Mac permission not obtained), with slices 41-84,
 as does real TLC/SANY re-verification including the new
 example (no Java in the VM; its generated module is the
 flat spelling's, whose shapes slice 77 verified).
+
+## Eighty-ninth slice: solver subprocess I/O robustness
+
+The SMT backend's stdin write rode
+`DispatchQueue.global()`. On macOS the full parallel
+suite failed three times in the fake-solver tests
+(slices 44/45/65): the tests hit the 10-second solver
+timeout starting ~93-107 s in and the test runner died
+with signal 13 (SIGPIPE), leaving tests unfinished,
+while the same tests alone passed in 0.34 s. Under the
+parallel suite the global queue's worker pool saturates
+with blocked threads, so the queued write could starve
+until the timeout terminated the solver, and the late
+write into the closed pipe then raised SIGPIPE in the
+host process.
+
+Both pipe ends now run on dedicated threads, as the
+stdout reader already did. The writer blocks SIGPIPE
+in its own thread (and sets `F_SETNOSIGPIPE` on macOS)
+and writes with POSIX `write` in a poll loop bounded
+by the solver deadline and a stop flag; the reader is
+the same poll shape and publishes its bytes
+incrementally, so a grandchild holding the pipe cannot
+pin it past the run. A solver that exits without
+reading a script larger than the pipe buffer now
+surfaces as EPIPE inside the backend, never as a signal
+in the host. The soundness contract is unchanged:
+`unsat` proves, `sat` refutes only after exact
+verification, `unknown`/timeout stays unproven with
+its reason.
+
+Slice89Tests (3 tests, written first) pins the
+exit-without-reading shape (before the fix it killed
+the VM test runner with signal 13), stdin closed early
+then hanging (the timeout reason is kept), and 24
+concurrent solver runs all delivering stdin. VM full
+suite 947 tests pass (944 + 3); corpus 900 batch
+895/900 (99.4%) unchanged, failures still the 5
+verdict-differences. The code was bundle-synced to
+the build Mac at da36932 on 2026-12-24 under the
+user's permission for that day, but the full parallel
+`swift test` there has not run yet (stopped on an
+execution-risk notice over the synced content,
+awaiting explicit confirmation to run it), so macOS
+verification stays pending with slices 41-88; that run
+is also what covers slice 88's macOS paths (the
+`pthread_mutex` `CoreLock` and the Foundation
+environment dictionary).
