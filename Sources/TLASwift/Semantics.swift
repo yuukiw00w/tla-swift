@@ -14,6 +14,33 @@ struct ActionPath: Equatable, Sendable {
     var mutableLocals: Set<String> = []
     /// The path hit a bare `return`: later statements do not run on it.
     var terminated = false
+    /// The path hit a `break` / `continue` not yet consumed
+    /// by its target loop or switch: later statements in
+    /// the jumped-over region do not run on it, as after a
+    /// `return`, until the target consumes it.
+    var jump: Jump?
+
+    enum Jump: Equatable, Sendable {
+        case breakJump(label: String?)
+        case continueJump(label: String?)
+
+        var label: String? {
+            switch self {
+            case .breakJump(let label), .continueJump(let label):
+                return label
+            }
+        }
+
+        var isBreak: Bool {
+            if case .breakJump = self { return true }
+            return false
+        }
+    }
+
+    /// Nothing more runs on this path until a loop or
+    /// switch consumes its jump (a return is never
+    /// consumed).
+    var inactive: Bool { terminated || jump != nil }
     /// Relational conjuncts over primed variables (`x' > x`,
     /// `x' \in S`), from the TLA+ frontend. When non-empty the
     /// successor states are the predicate solver's solutions for
@@ -27,6 +54,7 @@ struct ActionPath: Equatable, Sendable {
             && lhs.primeConstraints == rhs.primeConstraints
             && lhs.unchangedNames == rhs.unchangedNames
             && lhs.terminated == rhs.terminated
+            && lhs.jump == rhs.jump
             && lhs.localTypes == rhs.localTypes
             && lhs.mutableLocals == rhs.mutableLocals
             && lhs.assignments.count == rhs.assignments.count
@@ -1974,7 +2002,7 @@ private func rewritingBeforeAccesses(
                             body: try rewriteBody(switchCase.body), line: switchCase.line
                         )
                     }
-                ), line: statement.line)
+                ), line: statement.line, label: statement.label)
             case .localDecl(let name, let annotation, let value, let isMutable):
                 if name == parameter {
                     throw TLAError.semantic(
@@ -2001,7 +2029,7 @@ private func rewritingBeforeAccesses(
                 return Stmt(.forIn(
                     name: name, iterable: rewrittenIterable,
                     body: try rewriteBody(loopBody)
-                ), line: statement.line)
+                ), line: statement.line, label: statement.label)
             case .whileLoop(let clauses, let loopBody, let repeatFirst):
                 let rewrittenClauses = try clauses.map {
                     (clause) throws(TLAError) -> ConditionClause in
@@ -2025,8 +2053,8 @@ private func rewritingBeforeAccesses(
                     clauses: rewrittenClauses,
                     body: try rewriteBody(loopBody),
                     repeatFirst: repeatFirst
-                ), line: statement.line)
-            case .returnVoid:
+                ), line: statement.line, label: statement.label)
+            case .returnVoid, .breakJump, .continueJump:
                 return statement
             case .returnValue(let value):
                 return Stmt(.returnValue(try rewrite(value)), line: statement.line)
@@ -2069,7 +2097,8 @@ private func bodyAssignsToState(_ body: [Stmt], variableNames: Set<String>) -> B
             }
         case .forIn(_, _, let loopBody), .whileLoop(_, let loopBody, _):
             if bodyAssignsToState(loopBody, variableNames: variableNames) { return true }
-        case .localDecl, .guardElse, .guardLet, .returnVoid, .returnValue:
+        case .localDecl, .guardElse, .guardLet, .returnVoid, .returnValue,
+             .breakJump, .continueJump:
             break
         }
     }
@@ -2266,7 +2295,7 @@ private func collectNames(
                 }
             }
             collectNames(in: loopBody, calls: &calls, identifiers: &identifiers)
-        case .returnVoid:
+        case .returnVoid, .breakJump, .continueJump:
             break
         }
     }
@@ -2596,6 +2625,47 @@ private func analyzePureBody(
 
     var expansionCount = 0
 
+    /// One enclosing loop or switch while compiling its
+    /// body: where a `break` targeting it goes (the rest
+    /// of the block after it) and where a `continue` goes
+    /// (the next iteration; nil for a switch). Handlers
+    /// compile with the frames outside this one in scope,
+    /// so a jump in the code they compile targets the
+    /// statements enclosing this one.
+    struct JumpFrame {
+        let label: String?
+        let isLoop: Bool
+        let onBreak: (Env) throws(TLAError) -> Expr?
+        let onContinue: ((Env) throws(TLAError) -> Expr?)?
+    }
+
+    var jumpFrames: [JumpFrame] = []
+
+    func withJumpFrame(
+        label: String?, isLoop: Bool,
+        onBreak: @escaping (Env) throws(TLAError) -> Expr?,
+        onContinue: ((Env) throws(TLAError) -> Expr?)? = nil,
+        body: () throws(TLAError) -> Expr?
+    ) throws(TLAError) -> Expr? {
+        let outer = jumpFrames
+        func scoped(
+            _ handler: @escaping (Env) throws(TLAError) -> Expr?
+        ) -> (Env) throws(TLAError) -> Expr? {
+            { branchEnv in
+                let saved = jumpFrames
+                jumpFrames = outer
+                defer { jumpFrames = saved }
+                return try handler(branchEnv)
+            }
+        }
+        jumpFrames.append(JumpFrame(
+            label: label, isLoop: isLoop,
+            onBreak: scoped(onBreak),
+            onContinue: onContinue.map(scoped)))
+        defer { jumpFrames.removeLast() }
+        return try body()
+    }
+
     /// Compiles a block to the expression it returns, with
     /// `continuation` compiling whatever runs after the block
     /// on a path that falls through it. Nil means some path
@@ -2872,6 +2942,41 @@ private func analyzePureBody(
                     + "\(definition.returnType.swiftName) value; a bare 'return' "
                     + "returns nothing"
             )
+        case .breakJump(let label), .continueJump(let label):
+            let isBreak: Bool
+            if case .breakJump = statement.kind {
+                isBreak = true
+            } else {
+                isBreak = false
+            }
+            // Statements after the jump in this block never
+            // run, but they are still checked, as an action's
+            // unreachable statements are.
+            if !rest.isEmpty {
+                _ = try compileBlock(
+                    rest, env: env, continuation: { _ in nil })
+            }
+            // validateJumps has checked the target exists.
+            let frame = label == nil
+                ? (isBreak
+                    ? jumpFrames.last
+                    : jumpFrames.last(where: { $0.isLoop }))
+                : jumpFrames.last(where: { $0.label == label })
+            guard let frame else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "'\(isBreak ? "break" : "continue")' "
+                        + "outside a loop or switch")
+            }
+            if isBreak {
+                return try frame.onBreak(env)
+            }
+            guard let onContinue = frame.onContinue else {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    message: "'continue' cannot target a switch")
+            }
+            return try onContinue(env)
         case .ifElse(let condition, let thenBody, let elseBody):
             let resolved = try conditionExpression(
                 condition, env: env, keyword: "if")
@@ -2974,10 +3079,15 @@ private func analyzePureBody(
                         (name: binding.name, value: binding.value))
                     caseEnv.localTypes[binding.name] = binding.type
                 }
-                guard let caseExpr = try compileBlock(
-                    switchCase.body, env: caseEnv,
-                    continuation: afterBranch)
-                else { return nil }
+                let caseExprValue = try withJumpFrame(
+                    label: statement.label, isLoop: false,
+                    onBreak: afterBranch
+                ) { () throws(TLAError) -> Expr? in
+                    try compileBlock(
+                        switchCase.body, env: caseEnv,
+                        continuation: afterBranch)
+                }
+                guard let caseExpr = caseExprValue else { return nil }
                 caseExprs.append(caseExpr)
             }
             // The default case, wherever it stands, is the
@@ -3056,15 +3166,30 @@ private func analyzePureBody(
                                 line: statement.line)))
                         iterationEnv.localTypes[name] = elementType
                     }
-                    guard let thenExpr = try compileBlock(
-                        body, env: iterationEnv,
-                        continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
-                            try iterate(
-                                index: index + 1,
+                    func nextIteration(
+                        _ branchEnv: Env
+                    ) throws(TLAError) -> Expr? {
+                        try iterate(
+                            index: index + 1,
+                            env: branchEnv.stripping(
+                                to: Set(loopEnv.localTypes.keys)))
+                    }
+                    let thenExprValue = try withJumpFrame(
+                        label: statement.label, isLoop: true,
+                        onBreak: { (branchEnv: Env) throws(TLAError) -> Expr? in
+                            try compileBlock(
+                                rest,
                                 env: branchEnv.stripping(
-                                    to: Set(loopEnv.localTypes.keys)))
-                        })
-                    else { return nil }
+                                    to: Set(env.localTypes.keys)),
+                                continuation: continuation)
+                        },
+                        onContinue: nextIteration
+                    ) { () throws(TLAError) -> Expr? in
+                        try compileBlock(
+                            body, env: iterationEnv,
+                            continuation: nextIteration)
+                    }
+                    guard let thenExpr = thenExprValue else { return nil }
                     return Expr(
                         .conditional(
                             condition: condition, then: thenExpr,
@@ -3098,12 +3223,27 @@ private func analyzePureBody(
                             (name: name, value: element))
                         iterationEnv.localTypes[name] = elementType
                     }
-                    return try compileBlock(
-                        body, env: iterationEnv,
-                        continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
-                            try following(branchEnv.stripping(
-                                to: Set(loopEnv.localTypes.keys)))
-                        })
+                    func nextIteration(
+                        _ branchEnv: Env
+                    ) throws(TLAError) -> Expr? {
+                        try following(branchEnv.stripping(
+                            to: Set(loopEnv.localTypes.keys)))
+                    }
+                    return try withJumpFrame(
+                        label: statement.label, isLoop: true,
+                        onBreak: { (branchEnv: Env) throws(TLAError) -> Expr? in
+                            try compileBlock(
+                                rest,
+                                env: branchEnv.stripping(
+                                    to: Set(env.localTypes.keys)),
+                                continuation: continuation)
+                        },
+                        onContinue: nextIteration
+                    ) { () throws(TLAError) -> Expr? in
+                        try compileBlock(
+                            body, env: iterationEnv,
+                            continuation: nextIteration)
+                    }
                 }
             }
             return try next(env)
@@ -3127,15 +3267,24 @@ private func analyzePureBody(
                 depth: Int, env loopEnv: Env, checkFirst: Bool
             ) throws(TLAError) -> Expr? {
                 if !checkFirst {
-                    return try compileBlock(
-                        body, env: loopEnv,
-                        continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
-                            try iterate(
-                                depth: depth + 1,
-                                env: branchEnv.stripping(
-                                    to: Set(loopEnv.localTypes.keys)),
-                                checkFirst: true)
-                        })
+                    func nextIteration(
+                        _ branchEnv: Env
+                    ) throws(TLAError) -> Expr? {
+                        try iterate(
+                            depth: depth + 1,
+                            env: branchEnv.stripping(
+                                to: Set(loopEnv.localTypes.keys)),
+                            checkFirst: true)
+                    }
+                    return try withJumpFrame(
+                        label: statement.label, isLoop: true,
+                        onBreak: exitExpr,
+                        onContinue: nextIteration
+                    ) { () throws(TLAError) -> Expr? in
+                        try compileBlock(
+                            body, env: loopEnv,
+                            continuation: nextIteration)
+                    }
                 }
                 func apply(
                     _ remaining: ArraySlice<ConditionClause>,
@@ -3148,15 +3297,24 @@ private func analyzePureBody(
                                     repeatFirst: repeatFirst)),
                                 line: statement.line)
                         }
-                        return try compileBlock(
-                            body, env: clauseEnv,
-                            continuation: { (branchEnv: Env) throws(TLAError) -> Expr? in
-                                try iterate(
-                                    depth: depth + 1,
-                                    env: branchEnv.stripping(
-                                        to: Set(loopEnv.localTypes.keys)),
-                                    checkFirst: true)
-                            })
+                        func nextIteration(
+                            _ branchEnv: Env
+                        ) throws(TLAError) -> Expr? {
+                            try iterate(
+                                depth: depth + 1,
+                                env: branchEnv.stripping(
+                                    to: Set(loopEnv.localTypes.keys)),
+                                checkFirst: true)
+                        }
+                        return try withJumpFrame(
+                            label: statement.label, isLoop: true,
+                            onBreak: exitExpr,
+                            onContinue: nextIteration
+                        ) { () throws(TLAError) -> Expr? in
+                            try compileBlock(
+                                body, env: clauseEnv,
+                                continuation: nextIteration)
+                        }
                     }
                     switch clause {
                     case .expression(let condition):
@@ -3210,6 +3368,7 @@ private func analyzePureBody(
         }
     }
 
+    try validateJumps(definition.body)
     var body = definition.body
     // A final expression statement is the implicit return, as
     // a computed property's single expression is.
@@ -3547,6 +3706,127 @@ private func valueMatches(_ value: Value, type: ValueType) -> Bool {
     }
 }
 
+
+/// Checks every `break` / `continue` in a body names a
+/// target that exists: an unlabelled jump needs an
+/// enclosing loop (or, for `break`, switch), a labelled
+/// one needs an enclosing statement with that label, and
+/// `continue` cannot target a switch. A label reused on
+/// an enclosing statement is an error, as in Swift, so a
+/// labelled jump is never ambiguous. Expansion then
+/// consumes jumps at their targets without re-checking.
+private func validateJumps(_ body: [Stmt]) throws(TLAError) {
+    struct Frame {
+        let label: String?
+        let isLoop: Bool
+    }
+    func walk(_ statements: [Stmt], frames: [Frame]) throws(TLAError) {
+        for statement in statements {
+            func checkLabel() throws(TLAError) {
+                if let label = statement.label,
+                   frames.contains(where: { $0.label == label }) {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        column: statement.column > 0
+                            ? statement.column : nil,
+                        message: "label '\(label)' is already used "
+                            + "on an enclosing loop or switch; "
+                            + "rename one of them")
+                }
+            }
+            switch statement.kind {
+            case .forIn(_, _, let loopBody),
+                 .whileLoop(_, let loopBody, _):
+                try checkLabel()
+                try walk(
+                    loopBody,
+                    frames: frames + [Frame(
+                        label: statement.label, isLoop: true)])
+            case .switchStmt(_, let cases):
+                try checkLabel()
+                for switchCase in cases {
+                    try walk(
+                        switchCase.body,
+                        frames: frames + [Frame(
+                            label: statement.label, isLoop: false)])
+                }
+            case .ifElse(_, let thenBody, let elseBody),
+                 .ifLet(_, _, let thenBody, let elseBody):
+                try walk(thenBody, frames: frames)
+                try walk(elseBody, frames: frames)
+            case .guardElse(_, let elseBody),
+                 .guardLet(_, _, let elseBody):
+                try walk(elseBody, frames: frames)
+            case .breakJump(let label):
+                if let label {
+                    guard frames.contains(where: {
+                        $0.label == label
+                    }) else {
+                        throw TLAError.semantic(
+                            line: statement.line,
+                            column: statement.column > 0
+                                ? statement.column : nil,
+                            message: "'break \(label)' has no target: "
+                                + "no enclosing loop or switch is "
+                                + "labelled '\(label)'")
+                    }
+                } else if frames.isEmpty {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        column: statement.column > 0
+                            ? statement.column : nil,
+                        message: "'break' outside a loop or switch; "
+                            + "it exits the innermost enclosing one")
+                }
+            case .continueJump(let label):
+                if let label {
+                    guard let frame = frames.last(where: {
+                        $0.label == label
+                    }) else {
+                        throw TLAError.semantic(
+                            line: statement.line,
+                            column: statement.column > 0
+                                ? statement.column : nil,
+                            message: "'continue \(label)' has no "
+                                + "target: no enclosing loop is "
+                                + "labelled '\(label)'")
+                    }
+                    guard frame.isLoop else {
+                        throw TLAError.semantic(
+                            line: statement.line,
+                            column: statement.column > 0
+                                ? statement.column : nil,
+                            message: "'continue \(label)' cannot "
+                                + "target the switch labelled "
+                                + "'\(label)'; 'continue' proceeds "
+                                + "to a loop's next iteration "
+                                + "(use 'break \(label)' to exit "
+                                + "the switch)")
+                    }
+                } else if !frames.contains(where: { $0.isLoop }) {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        column: statement.column > 0
+                            ? statement.column : nil,
+                        message: "'continue' outside a loop; it "
+                            + "proceeds to the innermost enclosing "
+                            + "loop's next iteration")
+                }
+            case .assign, .assignIndex, .localDecl, .returnVoid,
+                 .returnValue, .expression:
+                if let label = statement.label {
+                    throw TLAError.semantic(
+                        line: statement.line,
+                        message: "label '\(label)' does not name a "
+                            + "loop or switch; only those can be "
+                            + "'break' / 'continue' targets")
+                }
+            }
+        }
+    }
+    try walk(body, frames: [])
+}
+
 private func analyzeAction(
     _ function: FunctionDecl,
     model: Model,
@@ -3602,6 +3882,7 @@ private func analyzeAction(
         constantValues: constantValues,
         operators: signatures
     )
+    try validateJumps(function.body)
     var paths = [ActionPath()]
     for statement in function.body {
         var next: [ActionPath] = []
@@ -3629,6 +3910,406 @@ private func analyzeAction(
         paths: paths,
         line: function.line
     )
+}
+
+/// Merges loop-iteration paths that proceed to the next
+/// iteration, so a branching body (a `continue` beside a
+/// fallthrough, an if/else assigning on both sides) does
+/// not double the paths at every unrolled depth. Two
+/// paths merge when their outcomes are identical (guards
+/// disjoin) or when their guards past the common prefix
+/// are complementary single conditions (the merged value
+/// is the conditional the branch means, and the guards
+/// reduce to the prefix). Overlapping paths that are
+/// neither stay separate: merging them would drop a
+/// transition. A value both paths share as a strict
+/// subexpression is factored into a `LET`, so the merged
+/// conditional does not duplicate the previous iteration's
+/// expression at every depth.
+private func mergingProceedPaths(
+    _ paths: [ActionPath], line: Int
+) -> [ActionPath] {
+    var result = paths
+    var mergedAny = true
+    while mergedAny {
+        mergedAny = false
+        outer: for i in result.indices {
+            for j in result.indices where j > i {
+                if let merged = mergeProceedPair(
+                    result[i], result[j], line: line) {
+                    result[i] = merged
+                    result.remove(at: j)
+                    mergedAny = true
+                    break outer
+                }
+            }
+        }
+    }
+    return result
+}
+
+private func mergeProceedPair(
+    _ a: ActionPath, _ b: ActionPath, line: Int
+) -> ActionPath? {
+    guard !a.inactive, !b.inactive,
+          a.bindings.map(\.name) == b.bindings.map(\.name),
+          a.localTypes == b.localTypes,
+          a.mutableLocals == b.mutableLocals,
+          a.primeConstraints == b.primeConstraints,
+          a.unchangedNames == b.unchangedNames
+    else { return nil }
+    var prefixCount = 0
+    while prefixCount < a.guards.count,
+          prefixCount < b.guards.count,
+          a.guards[prefixCount] == b.guards[prefixCount] {
+        prefixCount += 1
+    }
+    let prefix = Array(a.guards[..<prefixCount])
+    let suffixA = Array(a.guards[prefixCount...])
+    let suffixB = Array(b.guards[prefixCount...])
+    // A variable one path assigns and the other does not
+    // keeps its pre-state value on the other, as the
+    // identifier it reads as.
+    let assignmentNames = a.assignments.map(\.name)
+        + b.assignments.map(\.name).filter {
+            !a.assignments.map(\.name).contains($0)
+        }
+    func assignmentValue(
+        _ path: ActionPath, _ name: String
+    ) -> Expr {
+        path.assignments.first { $0.name == name }?.value
+            ?? Expr(.identifier(name), line: line)
+    }
+    let identical = assignmentNames.allSatisfy {
+        assignmentValue(a, $0) == assignmentValue(b, $0)
+    } && zip(a.bindings, b.bindings)
+        .allSatisfy { $0.value == $1.value }
+    var result = a
+    if identical {
+        func conjunction(_ guards: [Expr]) -> Expr? {
+            guards.reduce(nil) { accumulated, guardExpr in
+                guard let accumulated else { return guardExpr }
+                return Expr(
+                    .binary(.and, accumulated, guardExpr), line: line)
+            }
+        }
+        switch (conjunction(suffixA), conjunction(suffixB)) {
+        case (nil, _), (_, nil):
+            result.guards = prefix
+        case (let lhs?, let rhs?):
+            result.guards = prefix + [
+                Expr(.binary(.or, lhs, rhs), line: line)
+            ]
+        }
+        result.assignments = assignmentNames.map { name in
+            (name: name, value: assignmentValue(a, name))
+        }
+        return result
+    }
+    // Complementary single-condition suffixes: the branch
+    // the two paths came from.
+    guard suffixA.count == 1, suffixB.count == 1,
+          negated(suffixA[0]) == suffixB[0]
+            || negated(suffixB[0]) == suffixA[0]
+    else { return nil }
+    let condition = suffixA[0]
+    result.guards = prefix
+    // Names the factored LET must not capture.
+    var usedNames: Set<String> = []
+    var calls: Set<String> = []
+    for expr in a.guards + b.guards
+        + a.assignments.map(\.value) + b.assignments.map(\.value)
+        + a.bindings.map(\.value) + b.bindings.map(\.value) {
+        collectNames(in: expr, calls: &calls, identifiers: &usedNames)
+    }
+    usedNames.formUnion(a.assignments.map(\.name))
+    usedNames.formUnion(a.bindings.map(\.name))
+    func mergedValue(_ valueA: Expr, _ valueB: Expr) -> Expr {
+        if valueA == valueB { return valueA }
+        let conditional = Expr(
+            .conditional(
+                condition: condition, then: valueA, else: valueB),
+            line: line)
+        guard let shared = largestCommonStrictSubtree(valueA, valueB),
+              exprSize(shared) >= 3
+        else { return conditional }
+        var number = 1
+        while usedNames.contains("tlaMergedValue\(number)") {
+            number += 1
+        }
+        let name = "tlaMergedValue\(number)"
+        usedNames.insert(name)
+        let reference = Expr(.identifier(name), line: line)
+        return Expr(
+            .letIn(
+                bindings: [TLALetBinding(
+                    name: name, parameters: [], value: shared)],
+                body: Expr(
+                    .conditional(
+                        condition: condition,
+                        then: replacingSubtree(
+                            shared, with: reference, in: valueA),
+                        else: replacingSubtree(
+                            shared, with: reference, in: valueB)),
+                    line: line)),
+            line: line)
+    }
+    result.assignments = assignmentNames.map { name in
+        (name: name, value: mergedValue(
+            assignmentValue(a, name), assignmentValue(b, name)))
+    }
+    result.bindings = zip(a.bindings, b.bindings).map {
+        (name: $0.name, value: mergedValue($0.value, $1.value))
+    }
+    return result
+}
+
+/// The largest expression occurring in a strict position
+/// (always evaluated when the whole is) in both values:
+/// factoring it into a `LET` evaluates it exactly where
+/// both paths would have, under the merged guard.
+private func largestCommonStrictSubtree(
+    _ a: Expr, _ b: Expr
+) -> Expr? {
+    // Candidates near the roots: the shared previous
+    // iteration value is a whole side or a few levels
+    // down (`prev + 1` beside `prev + 2`). Searching
+    // every subtree would be quadratic in the unroll
+    // depth, whose expressions already grow with it.
+    func candidates(_ expr: Expr, depth: Int) -> [Expr] {
+        guard depth > 0 else { return [expr] }
+        return [expr] + strictChildren(expr).flatMap {
+            candidates($0, depth: depth - 1)
+        }
+    }
+    let fromA = candidates(a, depth: 3)
+    let fromB = Set(candidates(b, depth: 3))
+    return fromA
+        .filter { fromB.contains($0) }
+        .max { exprSize($0) < exprSize($1) }
+}
+
+private func exprSize(_ expr: Expr) -> Int {
+    1 + allChildren(expr).map(exprSize).reduce(0, +)
+}
+
+/// Children always evaluated when `expr` is, for the
+/// expression forms the Swift frontend builds; other
+/// forms report none, so nothing inside them is factored.
+private func strictChildren(_ expr: Expr) -> [Expr] {
+    switch expr.kind {
+    case .unary(_, let inner), .unwrap(let inner),
+         .tail(let inner), .enumPayload(let inner, _, _),
+         .enumCaseMatch(let inner, _, _):
+        return [inner]
+    case .binary(let op, let left, let right):
+        return (op == .and || op == .or) ? [left] : [left, right]
+    case .index(let base, let key), .append(let base, let key),
+         .setInsert(let base, let key), .setRemove(let base, let key):
+        return [base, key]
+    case .dictionaryUpdate(let base, let key, let value),
+         .arrayUpdate(let base, let key, let value):
+        return [base, key, value]
+    case .coalesce(let left, _):
+        return [left]
+    case .conditional(let condition, _, _):
+        return [condition]
+    case .member(let base, _), .allSatisfy(let base, _):
+        return [base]
+    case .call(let base, _, let arguments):
+        return [base] + arguments
+    case .functionCall(_, let arguments),
+         .enumCase(_, _, let arguments),
+         .tupleLiteral(let arguments):
+        return arguments.map(\.value)
+    case .arrayLiteral(let elements), .setLiteral(let elements):
+        return elements
+    case .dictionaryLiteral(let entries):
+        return entries.flatMap { [$0.key, $0.value] }
+    case .letIn(_, let body):
+        return [body]
+    case .quantified(_, let binders, _):
+        return binders.map(\.domain)
+    default:
+        return []
+    }
+}
+
+private func allChildren(_ expr: Expr) -> [Expr] {
+    switch expr.kind {
+    case .conditional(let condition, let thenExpr, let elseExpr):
+        return [condition, thenExpr, elseExpr]
+    case .coalesce(let left, let right):
+        return [left, right]
+    case .binary(_, let left, let right):
+        return [left, right]
+    case .allSatisfy(let base, let predicate):
+        return [base, predicate]
+    case .letIn(let bindings, let body):
+        return bindings.map(\.value) + [body]
+    case .quantified(_, let binders, let body):
+        return binders.map(\.domain) + [body]
+    default:
+        return strictChildren(expr)
+    }
+}
+
+/// `expr` with every occurrence of `target` replaced.
+/// Forms `strictChildren` does not descend into are left
+/// as they are: an occurrence there stays, which is
+/// correct, only larger.
+private func replacingSubtree(
+    _ target: Expr, with replacement: Expr, in expr: Expr
+) -> Expr {
+    if expr == target { return replacement }
+    func map(_ inner: Expr) -> Expr {
+        replacingSubtree(target, with: replacement, in: inner)
+    }
+    let kind: Expr.Kind
+    switch expr.kind {
+    case .unary(let op, let inner):
+        kind = .unary(op, map(inner))
+    case .binary(let op, let left, let right):
+        kind = .binary(op, map(left), map(right))
+    case .index(let base, let key):
+        kind = .index(base: map(base), key: map(key))
+    case .append(let base, let element):
+        kind = .append(base: map(base), element: map(element))
+    case .setInsert(let base, let element):
+        kind = .setInsert(base: map(base), element: map(element))
+    case .setRemove(let base, let element):
+        kind = .setRemove(base: map(base), element: map(element))
+    case .dictionaryUpdate(let base, let key, let value):
+        kind = .dictionaryUpdate(
+            base: map(base), key: map(key), value: map(value))
+    case .arrayUpdate(let base, let index, let value):
+        kind = .arrayUpdate(
+            base: map(base), index: map(index), value: map(value))
+    case .coalesce(let left, let right):
+        kind = .coalesce(map(left), map(right))
+    case .unwrap(let inner):
+        kind = .unwrap(map(inner))
+    case .tail(let inner):
+        kind = .tail(base: map(inner))
+    case .conditional(let condition, let thenExpr, let elseExpr):
+        kind = .conditional(
+            condition: map(condition), then: map(thenExpr),
+            else: map(elseExpr))
+    case .member(let base, let name):
+        kind = .member(base: map(base), name: name)
+    case .call(let base, let method, let arguments):
+        kind = .call(
+            base: map(base), method: method,
+            arguments: arguments.map(map))
+    case .allSatisfy(let base, let predicate):
+        kind = .allSatisfy(base: map(base), predicate: map(predicate))
+    case .functionCall(let name, let arguments):
+        kind = .functionCall(
+            name: name,
+            arguments: arguments.map {
+                CallArgument(label: $0.label, value: map($0.value))
+            })
+    case .enumCase(let typeName, let caseName, let arguments):
+        kind = .enumCase(
+            typeName: typeName, caseName: caseName,
+            arguments: arguments.map {
+                CallArgument(label: $0.label, value: map($0.value))
+            })
+    case .enumPayload(let base, let caseName, let index):
+        kind = .enumPayload(
+            base: map(base), caseName: caseName, index: index)
+    case .enumCaseMatch(let subject, let typeName, let caseName):
+        kind = .enumCaseMatch(
+            subject: map(subject), typeName: typeName,
+            caseName: caseName)
+    case .arrayLiteral(let elements):
+        kind = .arrayLiteral(elements.map(map))
+    case .setLiteral(let elements):
+        kind = .setLiteral(elements.map(map))
+    case .tupleLiteral(let elements):
+        kind = .tupleLiteral(elements.map {
+            CallArgument(label: $0.label, value: map($0.value))
+        })
+    case .dictionaryLiteral(let entries):
+        kind = .dictionaryLiteral(entries.map {
+            DictionaryLiteralEntry(key: map($0.key), value: map($0.value))
+        })
+    case .letIn(let bindings, let body):
+        kind = .letIn(
+            bindings: bindings.map {
+                TLALetBinding(
+                    name: $0.name, parameters: $0.parameters,
+                    value: map($0.value),
+                    operatorParameters: $0.operatorParameters)
+            },
+            body: map(body))
+    case .quantified(let isUniversal, let binders, let body):
+        kind = .quantified(
+            isUniversal: isUniversal,
+            binders: binders.map {
+                TLABinder(
+                    name: $0.name, domain: map($0.domain),
+                    tupleNames: $0.tupleNames)
+            },
+            body: map(body))
+    default:
+        return expr
+    }
+    return Expr(kind, line: expr.line, column: expr.column)
+}
+
+/// The jump a statement is, when it is exactly `break` or
+/// `continue` (a `guard` else block's whole content).
+/// Whether a statement may be a `guard` else block's
+/// whole content: `return`, `break`, or `continue`.
+private func isGuardExit(_ statement: Stmt) -> Bool {
+    if case .returnVoid = statement.kind { return true }
+    return jumpOf(statement) != nil
+}
+
+private func jumpOf(_ statement: Stmt) -> ActionPath.Jump? {
+    switch statement.kind {
+    case .breakJump(let label): return .breakJump(label: label)
+    case .continueJump(let label): return .continueJump(label: label)
+    default: return nil
+    }
+}
+
+/// Whether a jump targets the loop or switch labelled
+/// `label` (nil for an unlabelled statement): an
+/// unlabelled jump targets the innermost enclosing one,
+/// which is this statement when the jump reaches it
+/// unconsumed, and a labelled jump targets its label.
+private func jumpTargets(_ jump: ActionPath.Jump, label: String?) -> Bool {
+    jump.label == nil || jump.label == label
+}
+
+/// Splits one loop iteration's paths: those that proceed
+/// to the next iteration (falling through, or a `continue`
+/// targeting this loop, consumed) and those that leave
+/// the loop (a `break` targeting it, consumed; a jump to
+/// an outer statement or a `return`, propagated).
+private func partitionLoopPaths(
+    _ paths: [ActionPath], label: String?
+) -> (proceed: [ActionPath], exits: [ActionPath]) {
+    var proceed: [ActionPath] = []
+    var exits: [ActionPath] = []
+    for path in paths {
+        if let jump = path.jump, jumpTargets(jump, label: label) {
+            var consumed = path
+            consumed.jump = nil
+            if jump.isBreak {
+                exits.append(consumed)
+            } else {
+                proceed.append(consumed)
+            }
+        } else if path.inactive {
+            exits.append(path)
+        } else {
+            proceed.append(path)
+        }
+    }
+    return (proceed, exits)
 }
 
 private func expand(
@@ -3662,7 +4343,7 @@ private func expand(
                         + "of type \(expected.swiftName)"
                 )
             }
-            if path.terminated { return [path] }
+            if path.inactive { return [path] }
             var result = path
             if let existing = result.bindings.firstIndex(where: { $0.name == name }) {
                 result.bindings[existing] = (name: name, value: substituted)
@@ -3708,7 +4389,7 @@ private func expand(
                 message: "cannot assign nil to '\(name)' of type \(expected.swiftName)"
             )
         }
-        if path.terminated {
+        if path.inactive {
             return [path]
         }
         var result = path
@@ -3808,7 +4489,7 @@ private func expand(
                     + "of type \(valueType.swiftName)"
             )
         }
-        if path.terminated {
+        if path.inactive {
             return [path]
         }
         // Sequential semantics: the base is the dictionary as already
@@ -3884,10 +4565,11 @@ private func expand(
         results.append(contentsOf: try expandBody(elseBody, into: elsePath, context: context))
         return results
     case .guardLet(let name, let value, let elseBody):
-        guard elseBody.count == 1, case .returnVoid = elseBody[0].kind else {
+        guard elseBody.count == 1, isGuardExit(elseBody[0]) else {
             throw TLAError.semantic(
                 line: statement.line,
-                message: "a 'guard let' else block must be exactly 'return'"
+                message: "a 'guard let' else block must be exactly "
+                    + "'return', 'break', or 'continue'"
             )
         }
         let (resolved, wrapped) = try resolveOptionalBinding(
@@ -3895,7 +4577,7 @@ private func expand(
             line: statement.line
         )
         var result = path
-        if !path.terminated {
+        if !path.inactive {
             result.guards.append(Expr(
                 .binary(.notEqual, resolved, Expr(.nilLiteral, line: statement.line)),
                 line: statement.line
@@ -3905,20 +4587,32 @@ private func expand(
             )
             result.localTypes[name] = wrapped
         }
+        if let jump = jumpOf(elseBody[0]), !path.inactive {
+            var failure = path
+            failure.guards.append(Expr(
+                .binary(.equal, resolved, Expr(.nilLiteral, line: statement.line)),
+                line: statement.line
+            ))
+            failure.jump = jump
+            return [result, failure]
+        }
         return [result]
     case .switchStmt(let subject, let cases):
         return try expandSwitch(
-            subject: subject, cases: cases, into: path, line: statement.line, context: context
+            subject: subject, cases: cases, label: statement.label,
+            into: path, line: statement.line, context: context
         )
     case .guardElse(let conditions, let elseBody):
-        guard elseBody.count == 1, case .returnVoid = elseBody[0].kind else {
+        guard elseBody.count == 1, isGuardExit(elseBody[0]) else {
             throw TLAError.semantic(
                 line: statement.line,
-                message: "a 'guard' else block must be exactly 'return'; "
+                message: "a 'guard' else block must be exactly "
+                    + "'return', 'break', or 'continue'; "
                     + "write the condition the other way around instead"
             )
         }
         var result = path
+        var resolvedConditions: [Expr] = []
         for condition in conditions {
             let substituted = try resolveEnumLiterals(
                 substituting(condition, assignments: path.substitutions),
@@ -3931,9 +4625,26 @@ private func expand(
                     message: "'guard' condition must be Bool, found \(type.swiftName)"
                 )
             }
-            if !path.terminated {
+            resolvedConditions.append(substituted)
+            if !path.inactive {
                 result.guards.append(substituted)
             }
+        }
+        if let jump = jumpOf(elseBody[0]), !path.inactive {
+            // The else block runs where a condition first
+            // fails: earlier conditions held, this one did
+            // not, as the clauses apply left to right.
+            var results = [result]
+            for index in resolvedConditions.indices {
+                var failure = path
+                failure.guards.append(
+                    contentsOf: resolvedConditions[..<index])
+                failure.guards.append(
+                    negated(resolvedConditions[index]))
+                failure.jump = jump
+                results.append(failure)
+            }
+            return results
         }
         return [result]
     case .localDecl(let name, let annotation, let value, let isMutable):
@@ -3971,7 +4682,7 @@ private func expand(
                     + "but its value is \(inferred.swiftName)"
             )
         }
-        if path.terminated { return [path] }
+        if path.inactive { return [path] }
         var result = path
         result.bindings.append((name: name, value: substituted))
         result.localTypes[name] = type
@@ -3980,13 +4691,25 @@ private func expand(
     case .forIn(let name, let iterable, let body):
         return try expandForIn(
             name: name, iterable: iterable, body: body,
+            label: statement.label,
             into: path, line: statement.line, context: context
         )
     case .whileLoop(let clauses, let body, let repeatFirst):
         return try expandWhile(
             clauses: clauses, body: body, repeatFirst: repeatFirst,
+            label: statement.label,
             into: path, line: statement.line, context: context
         )
+    case .breakJump(let label):
+        if path.inactive { return [path] }
+        var result = path
+        result.jump = .breakJump(label: label)
+        return [result]
+    case .continueJump(let label):
+        if path.inactive { return [path] }
+        var result = path
+        result.jump = .continueJump(label: label)
+        return [result]
     case .returnVoid:
         var result = path
         result.terminated = true
@@ -4095,7 +4818,7 @@ private func expandMutatingCall(
         }
         resolvedArgument = substituted
     }
-    if path.terminated {
+    if path.inactive {
         return [path]
     }
     let currentValue = substituting(
@@ -4437,6 +5160,7 @@ private func expandForIn(
     name: String,
     iterable: ForIterable,
     body: [Stmt],
+    label: String?,
     into path: ActionPath,
     line: Int,
     context: AnalysisContext
@@ -4470,13 +5194,14 @@ private func expandForIn(
     func expandStatic(
         _ elements: [(Expr, ValueType)]
     ) throws(TLAError) -> [ActionPath] {
-        if path.terminated {
+        if path.inactive {
             // Validate the body once; nothing runs after a return.
             guard let first = elements.first else { return [path] }
             _ = try expandIteration(binding: first.0, elementType: first.1, into: path)
             return [path]
         }
         var paths = [path]
+        var exits: [ActionPath] = []
         for (element, elementType) in elements {
             var next: [ActionPath] = []
             for current in paths {
@@ -4484,9 +5209,11 @@ private func expandForIn(
                     binding: element, elementType: elementType, into: current
                 ))
             }
-            paths = next
+            let partitioned = partitionLoopPaths(next, label: label)
+            paths = mergingProceedPaths(partitioned.proceed, line: line)
+            exits.append(contentsOf: partitioned.exits)
         }
-        return paths
+        return exits + paths
     }
 
     switch try forExpansion(
@@ -4495,7 +5222,7 @@ private func expandForIn(
     case .elements(let elements):
         return try expandStatic(elements)
     case .dynamicArray(let resolved, let elementType):
-        if path.terminated {
+        if path.inactive {
             // Validate the body once; nothing runs after a return.
             _ = try expandIteration(
                 binding: dynamicArrayElement(
@@ -4534,7 +5261,7 @@ private func expandForIn(
             index: Int, into current: ActionPath,
             loopGuardIndices: [Int]
         ) throws(TLAError) -> [ActionPath] {
-            if current.terminated {
+            if current.inactive {
                 if index == 0 {
                     return [current]
                 }
@@ -4566,11 +5293,23 @@ private func expandForIn(
                 return [exitPath, trapPath]
             }
             var results = [exitPath]
-            for expanded in try expandIteration(
-                binding: dynamicArrayElement(
-                    resolved: resolved, index: index, line: line),
-                elementType: elementType, into: enterPath
-            ) {
+            let partitioned = partitionLoopPaths(
+                try expandIteration(
+                    binding: dynamicArrayElement(
+                        resolved: resolved, index: index, line: line),
+                    elementType: elementType, into: enterPath),
+                label: label)
+            // A path that leaves the loop here (break, an
+            // outer jump, a return) entered this iteration,
+            // so its length conditions simplify to that.
+            for exited in partitioned.exits {
+                results.append(lengthGuard(
+                    condition, into: exited,
+                    loopGuardIndices: loopGuardIndices
+                        + [current.guards.count]))
+            }
+            for expanded in mergingProceedPaths(
+                partitioned.proceed, line: line) {
                 results.append(contentsOf: try iterate(
                     index: index + 1, into: expanded,
                     loopGuardIndices: loopGuardIndices
@@ -4599,7 +5338,7 @@ private func expandForIn(
                     + "iterate an enum's allCases or a literal instead"
             )
         }
-        if path.terminated {
+        if path.inactive {
             guard let first = domain.first else { return [path] }
             _ = try expandIteration(
                 binding: Expr(.literal(first), line: line),
@@ -4610,6 +5349,7 @@ private func expandForIn(
         var results: [ActionPath] = []
         for order in permutations(domain) {
             var paths = [path]
+            var exits: [ActionPath] = []
             for value in order {
                 let contains = Expr(
                     .call(
@@ -4630,9 +5370,12 @@ private func expandForIn(
                     absentPath.guards.append(negated(contains))
                     next.append(absentPath)
                 }
-                paths = next
+                let partitioned = partitionLoopPaths(next, label: label)
+                paths = mergingProceedPaths(
+                    partitioned.proceed, line: line)
+                exits.append(contentsOf: partitioned.exits)
             }
-            results.append(contentsOf: paths)
+            results.append(contentsOf: exits + paths)
         }
         return results
     }
@@ -4678,14 +5421,14 @@ private func branchWhileClauses(
                 continue
             }
             var exitPath = enter
-            if !path.terminated {
+            if !path.inactive {
                 exitPath.guards.append(negated(substituted))
             }
             exits.append(strippingLocals(Set(bindingNames), from: exitPath))
             if case .literal(.bool(false)) = substituted.kind {
                 return (enter, false, exits)
             }
-            if !path.terminated {
+            if !path.inactive {
                 enter.guards.append(substituted)
             }
         case .binding(let name, let value, _):
@@ -4694,7 +5437,7 @@ private func branchWhileClauses(
                 context: context, line: line
             )
             var exitPath = enter
-            if !path.terminated {
+            if !path.inactive {
                 exitPath.guards.append(Expr(
                     .binary(
                         .equal, resolved,
@@ -4702,7 +5445,7 @@ private func branchWhileClauses(
                     line: line))
             }
             exits.append(strippingLocals(Set(bindingNames), from: exitPath))
-            if !path.terminated {
+            if !path.inactive {
                 enter.guards.append(Expr(
                     .binary(
                         .notEqual, resolved,
@@ -4733,6 +5476,7 @@ private func expandWhile(
     clauses: [ConditionClause],
     body: [Stmt],
     repeatFirst: Bool,
+    label: String?,
     into path: ActionPath,
     line: Int,
     context: AnalysisContext
@@ -4744,7 +5488,7 @@ private func expandWhile(
     func iterate(
         depth: Int, into current: ActionPath, checkFirst: Bool
     ) throws(TLAError) -> [ActionPath] {
-        if current.terminated {
+        if current.inactive {
             // Validate the clauses and body once; nothing
             // runs after a return.
             let (enter, _, _) = try branchWhileClauses(
@@ -4754,8 +5498,12 @@ private func expandWhile(
         }
         if !checkFirst {
             var results: [ActionPath] = []
-            for expanded in try expandBody(
-                body, into: current, context: context) {
+            let partitioned = partitionLoopPaths(
+                try expandBody(body, into: current, context: context),
+                label: label)
+            results.append(contentsOf: partitioned.exits)
+            for expanded in mergingProceedPaths(
+                partitioned.proceed, line: line) {
                 results.append(contentsOf: try iterate(
                     depth: depth + 1, into: expanded, checkFirst: true))
                 if results.count > 10_000 {
@@ -4787,9 +5535,13 @@ private func expandWhile(
             results.append(strippingLocals(bindingNames, from: crashed))
             return results
         }
-        for expanded in try expandBody(
-            body, into: enter, context: context) {
-            let stripped = strippingLocals(bindingNames, from: expanded)
+        let partitioned = partitionLoopPaths(
+            try expandBody(body, into: enter, context: context)
+                .map { strippingLocals(bindingNames, from: $0) },
+            label: label)
+        results.append(contentsOf: partitioned.exits)
+        for stripped in mergingProceedPaths(
+            partitioned.proceed, line: line) {
             results.append(contentsOf: try iterate(
                 depth: depth + 1, into: stripped, checkFirst: true))
             if results.count > 10_000 {
@@ -4834,6 +5586,7 @@ private func mergingWhileExits(
         var primeConstraints: [Expr]
         var unchangedNames: [String]
         var terminated: Bool
+        var jump: String
         var localTypes: String
         var mutableLocals: [String]
     }
@@ -4846,6 +5599,10 @@ private func mergingWhileExits(
             primeConstraints: path.primeConstraints,
             unchangedNames: path.unchangedNames,
             terminated: path.terminated,
+            jump: path.jump.map {
+                ($0.isBreak ? "break" : "continue")
+                    + ($0.label.map { " \($0)" } ?? "")
+            } ?? "",
             localTypes: path.localTypes
                 .sorted { $0.key < $1.key }
                 .map { "\($0.key):\($0.value.swiftName)" }
@@ -5195,6 +5952,7 @@ private func switchCaseGuards(
 private func expandSwitch(
     subject: Expr,
     cases: [SwitchCase],
+    label: String?,
     into path: ActionPath,
     line: Int,
     context: AnalysisContext
@@ -5205,7 +5963,7 @@ private func expandSwitch(
     var results: [ActionPath] = []
     for (switchCase, patternGuard) in zip(cases, patternGuards) {
         var casePath = path
-        if let guardCondition = patternGuard.guard, !path.terminated {
+        if let guardCondition = patternGuard.guard, !path.inactive {
             casePath.guards.append(guardCondition)
         }
         for binding in patternGuard.bindings {
@@ -5213,7 +5971,20 @@ private func expandSwitch(
                 (name: binding.name, value: binding.value))
             casePath.localTypes[binding.name] = binding.type
         }
-        results.append(contentsOf: try expandBody(switchCase.body, into: casePath, context: context))
+        let bindingNames = Set(patternGuard.bindings.map(\.name))
+        for expanded in try expandBody(
+            switchCase.body, into: casePath, context: context) {
+            var result = strippingLocals(bindingNames, from: expanded)
+            // An unlabelled break here breaks the switch
+            // (the innermost enclosing statement), as in
+            // Swift; a continue, or a jump to an outer
+            // label, propagates.
+            if let jump = result.jump, jump.isBreak,
+               jumpTargets(jump, label: label) {
+                result.jump = nil
+            }
+            results.append(result)
+        }
     }
     return results
 }

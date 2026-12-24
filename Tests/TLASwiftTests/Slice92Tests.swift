@@ -16,9 +16,10 @@ import TLASwiftMacros
 // violation) or disabling the action. The same model in the
 // source frontend, the DSL (`While` / `WhileLet` /
 // `RepeatWhile`), and the macros generates byte-identical
-// TLA+ and identical check results. `break` / `continue`
-// stay diagnostics, as do non-Bool conditions and
-// `while let` over a non-optional.
+// TLA+ and identical check results. Non-Bool conditions
+// and `while let` over a non-optional are diagnostics.
+// (`break` / `continue` were diagnostics in this slice;
+// the ninety-ninth slice supports them.)
 
 private let whileSource = """
     var count = 0
@@ -328,31 +329,10 @@ private struct S92MacroMulti {
             func small() -> Bool { count <= 3 }
             """, moduleName: "Drain")
     }
-    // `break` / `continue` stay diagnostics with guidance.
-    #expect(throws: TLAError.self) {
-        try compile(source: """
-            var count = 0
-            func drain() {
-                while count > 0 {
-                    if count == 1 { break }
-                    count -= 1
-                }
-            }
-            func small() -> Bool { count <= 3 }
-            """, moduleName: "Drain")
-    }
-    #expect(throws: TLAError.self) {
-        try compile(source: """
-            var count = 0
-            func drain() {
-                while count > 0 {
-                    count -= 1
-                    continue
-                }
-            }
-            func small() -> Bool { count <= 3 }
-            """, moduleName: "Drain")
-    }
+    // `break` / `continue` were diagnostics here; since
+    // the ninety-ninth slice they are supported
+    // (Slice99Tests), so this slice no longer expects
+    // them to throw.
     // A repeat-while without its condition.
     #expect(throws: TLAError.self) {
         try compile(source: """

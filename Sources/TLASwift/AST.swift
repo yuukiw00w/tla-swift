@@ -732,17 +732,28 @@ struct Stmt: Equatable, Sendable {
         case returnVoid
         case returnValue(Expr)
         case expression(Expr)
+        /// `break` / `break label`: exits the innermost
+        /// enclosing loop or switch, or the labelled one.
+        case breakJump(label: String?)
+        /// `continue` / `continue label`: proceeds to the
+        /// next iteration of the innermost enclosing loop,
+        /// or the labelled one.
+        case continueJump(label: String?)
     }
 
     let kind: Kind
     let line: Int
     /// 1-based source column, 0 when unknown (see `Expr`).
     let column: Int
+    /// The statement label (`search: for ...`), on a loop
+    /// or switch statement; nil elsewhere.
+    let label: String?
 
-    init(_ kind: Kind, line: Int, column: Int = 0) {
+    init(_ kind: Kind, line: Int, column: Int = 0, label: String? = nil) {
         self.kind = kind
         self.line = line
         self.column = column
+        self.label = label
     }
 }
 

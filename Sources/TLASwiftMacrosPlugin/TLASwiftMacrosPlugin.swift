@@ -3852,6 +3852,49 @@ func translateStatements(
         return lines
 
     case .stmt(let stmt):
+        if let breakStmt = stmt.as(BreakStmtSyntax.self) {
+            let label = breakStmt.label.map {
+                "label: \"\($0.text)\""
+            } ?? ""
+            return ["TLASwift.Break(\(label))"]
+                + (try translateStatements(rest, context: context))
+        }
+        if let continueStmt = stmt.as(ContinueStmtSyntax.self) {
+            let label = continueStmt.label.map {
+                "label: \"\($0.text)\""
+            } ?? ""
+            return ["TLASwift.Continue(\(label))"]
+                + (try translateStatements(rest, context: context))
+        }
+        if let labeled = stmt.as(LabeledStmtSyntax.self) {
+            let label = labeled.label.text
+            let inner = labeled.statement
+            let lines: [String]
+            if let forStmt = inner.as(ForStmtSyntax.self) {
+                lines = try translateFor(
+                    forStmt, label: label, context: context)
+            } else if let whileStmt = inner.as(WhileStmtSyntax.self) {
+                lines = try translateWhile(
+                    whileStmt, label: label, context: context)
+            } else if let repeatStmt = inner.as(RepeatStmtSyntax.self) {
+                lines = try translateRepeat(
+                    repeatStmt, label: label, context: context)
+            } else if let expressionStmt = inner
+                .as(ExpressionStmtSyntax.self),
+                let switchExpr = expressionStmt.expression
+                    .as(SwitchExprSyntax.self) {
+                lines = try translateSwitch(
+                    switchExpr, label: label, context: context)
+            } else {
+                throw ModelDiagnostic(
+                    node: Syntax(labeled),
+                    message: "label '\(label)' does not name a "
+                        + "loop or switch; only those can be "
+                        + "'break' / 'continue' targets")
+            }
+            return lines
+                + (try translateStatements(rest, context: context))
+        }
         if let forStmt = stmt.as(ForStmtSyntax.self) {
             let lines = try translateFor(forStmt, context: context)
             return lines + (try translateStatements(rest, context: context))
@@ -3861,13 +3904,8 @@ func translateStatements(
             return lines + (try translateStatements(rest, context: context))
         }
         if let repeatStmt = stmt.as(RepeatStmtSyntax.self) {
-            let body = try translateStatements(
-                Array(repeatStmt.body.statements), context: context)
-            let condition = try translateExpr(
-                repeatStmt.condition, context: context)
-            var lines = ["TLASwift.RepeatWhile(\(condition)) {"]
-            lines += body.map { "    \($0)" }
-            lines.append("}")
+            let lines = try translateRepeat(
+                repeatStmt, label: nil, context: context)
             return lines + (try translateStatements(rest, context: context))
         }
         if let guardStmt = stmt.as(GuardStmtSyntax.self) {
@@ -3928,8 +3966,25 @@ func translateStatements(
 /// A switch in an action body, as the DSL `Switch`: each case is
 /// a path whose enabling condition is subject == pattern, and
 /// analysis checks exhaustiveness, as in the source frontend.
+/// A `repeat`-`while` loop, as the DSL `RepeatWhile`.
+func translateRepeat(
+    _ repeatStmt: RepeatStmtSyntax, label: String?,
+    context: ExprContext
+) throws -> [String] {
+    let body = try translateStatements(
+        Array(repeatStmt.body.statements), context: context)
+    let condition = try translateExpr(
+        repeatStmt.condition, context: context)
+    let labelArg = label.map { ", label: \"\($0)\"" } ?? ""
+    var lines = ["TLASwift.RepeatWhile(\(condition)\(labelArg)) {"]
+    lines += body.map { "    \($0)" }
+    lines.append("}")
+    return lines
+}
+
 func translateSwitch(
-    _ switchExpr: SwitchExprSyntax, context: ExprContext
+    _ switchExpr: SwitchExprSyntax, label: String? = nil,
+    context: ExprContext
 ) throws -> [String] {
     let subject = switchExpr.subject
     // An implicit enum-case pattern (`.alice`) needs the
@@ -3942,7 +3997,8 @@ func translateSwitch(
             ?? context.localTypes[name]
     }
     let subjectTerm = try translateExpr(subject, context: context)
-    var lines = ["TLASwift.Switch(\(subjectTerm)) {"]
+    let labelArg = label.map { ", label: \"\($0)\"" } ?? ""
+    var lines = ["TLASwift.Switch(\(subjectTerm)\(labelArg)) {"]
     for element in switchExpr.cases {
         guard let switchCase = element.as(SwitchCaseSyntax.self) else {
             throw unsupported(element, "this switch case")
@@ -4160,7 +4216,8 @@ func translatePattern(
 /// or a literal. Expansion and its limits are analysis's, as in
 /// the source frontend.
 func translateFor(
-    _ forStmt: ForStmtSyntax, context: ExprContext
+    _ forStmt: ForStmtSyntax, label: String? = nil,
+    context: ExprContext
 ) throws -> [String] {
     guard forStmt.whereClause == nil else {
         throw unsupported(forStmt, "a 'where' clause in a for loop")
@@ -4218,7 +4275,10 @@ func translateFor(
         header = "TLASwift.ForEach(\"\(name)\", "
             + "in: \(try translateExpr(sequence, context: context)))"
     }
-    var lines = ["\(header) { \(name) in"]
+    let labelledHeader = label.map {
+        String(header.dropLast()) + ", label: \"\($0)\")"
+    } ?? header
+    var lines = ["\(labelledHeader) { \(name) in"]
     lines += body.map { "    \($0)" }
     lines.append("}")
     return lines
@@ -4232,7 +4292,8 @@ func translateFor(
 /// crashes the check past the cap, as in the source
 /// frontend.
 func translateWhile(
-    _ whileStmt: WhileStmtSyntax, context: ExprContext
+    _ whileStmt: WhileStmtSyntax, label: String? = nil,
+    context: ExprContext
 ) throws -> [String] {
     let conditions = Array(whileStmt.conditions)
     if let first = conditions.first,
@@ -4270,6 +4331,9 @@ func translateWhile(
             header += ", conditions: { \(name) in "
                 + "[\(extraConditions.joined(separator: ", "))] }"
         }
+        if let label {
+            header += ", label: \"\(label)\""
+        }
         header += ") { \(name) in"
         var lines = [header]
         lines += body.map { "    \($0)" }
@@ -4295,8 +4359,9 @@ func translateWhile(
     }
     let body = try translateStatements(
         Array(whileStmt.body.statements), context: context)
+    let labelArg = label.map { ", label: \"\($0)\"" } ?? ""
     var lines = [
-        "TLASwift.While(\(terms.joined(separator: ", "))) {"
+        "TLASwift.While(\(terms.joined(separator: ", "))\(labelArg)) {"
     ]
     lines += body.map { "    \($0)" }
     lines.append("}")
@@ -4387,9 +4452,16 @@ func translateGuard(
     }
     let isReturn = elseStatements.count == 1
         && elseStatements[0].item.as(ReturnStmtSyntax.self)?.expression == nil
-    guard isReturn else {
+    let jumpLines: [String]? = elseStatements.count == 1
+        && (elseStatements[0].item.as(BreakStmtSyntax.self) != nil
+            || elseStatements[0].item.as(ContinueStmtSyntax.self) != nil)
+        ? try translateStatements(elseStatements, context: context)
+        : nil
+    guard isReturn || jumpLines != nil else {
         throw unsupported(
-            guardStmt, "a guard whose else does not just return")
+            guardStmt,
+            "a guard whose else does not just return, break, "
+                + "or continue")
     }
     // Conditions apply in order; an optional binding wraps the
     // remaining conditions and the rest of the block.
@@ -4401,6 +4473,17 @@ func translateGuard(
         }
         switch first.condition {
         case .expression(let expr):
+            if let jumpLines {
+                var lines = [
+                    "TLASwift.Guard(\(try translateExpr(expr, context: context))) {"
+                ]
+                lines += jumpLines.map { "    \($0)" }
+                lines.append("}")
+                return lines
+                    + (try apply(
+                        Array(conditions.dropFirst()),
+                        context: context))
+            }
             return ["TLASwift.Guard(\(try translateExpr(expr, context: context)))"]
                 + (try apply(Array(conditions.dropFirst()), context: context))
         case .optionalBinding(let binding):
@@ -4424,6 +4507,10 @@ func translateGuard(
                     + "\(try translateExpr(value, context: context))) { \(name) in"
             ]
             lines += body.map { "    \($0)" }
+            if let jumpLines {
+                lines.append("} else: {")
+                lines += jumpLines.map { "    \($0)" }
+            }
             lines.append("}")
             return lines
         default:

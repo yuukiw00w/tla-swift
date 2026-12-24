@@ -985,7 +985,8 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                 }
                 result.append(Stmt(.switchStmt(
                     subject: try rewrite(subject),
-                    cases: rewrittenCases), line: statement.line))
+                    cases: rewrittenCases), line: statement.line,
+                    label: statement.label))
             case .localDecl(let name, let annotation, let value, let isMutable):
                 try rejectStructAnnotation(
                     annotation, line: statement.line,
@@ -1007,7 +1008,8 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                 }
                 result.append(Stmt(.forIn(
                     name: name, iterable: rewritten,
-                    body: try rewriteBody(body)), line: statement.line))
+                    body: try rewriteBody(body)), line: statement.line,
+                    label: statement.label))
             case .whileLoop(let clauses, let body, let repeatFirst):
                 let rewrittenClauses = try clauses.map {
                     (clause) throws(TLAError) -> ConditionClause in
@@ -1023,8 +1025,9 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                 result.append(Stmt(.whileLoop(
                     clauses: rewrittenClauses,
                     body: try rewriteBody(body),
-                    repeatFirst: repeatFirst), line: statement.line))
-            case .returnVoid:
+                    repeatFirst: repeatFirst), line: statement.line,
+                    label: statement.label))
+            case .returnVoid, .breakJump, .continueJump:
                 result.append(statement)
             case .returnValue(let value):
                 result.append(Stmt(

@@ -2469,6 +2469,27 @@ public func Return(line: Int = #line) -> ActionStatement {
     ActionStatement(stmts: [Stmt(.returnVoid, line: line)], refs: [])
 }
 
+/// `break` / `break label`: exits the innermost enclosing
+/// loop or switch, or the one labelled `label`, as in the
+/// source frontend. Analysis checks the target exists.
+public func Break(
+    label: String? = nil, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.breakJump(label: label), line: line)], refs: [])
+}
+
+/// `continue` / `continue label`: proceeds to the next
+/// iteration of the innermost enclosing loop, or the one
+/// labelled `label`, as in the source frontend. Analysis
+/// checks the target exists and is a loop.
+public func Continue(
+    label: String? = nil, line: Int = #line
+) -> ActionStatement {
+    ActionStatement(
+        stmts: [Stmt(.continueJump(label: label), line: line)], refs: [])
+}
+
 /// Returns a value from a predicate or helper body. Every
 /// path through the body must return; analysis desugars
 /// the branches to the conditional expression they mean.
@@ -2751,7 +2772,7 @@ public func DefaultCase(
 /// A switch in an action body: each case is a path whose enabling
 /// condition is subject == pattern, as in the source frontend.
 public func Switch<T: ModelValue>(
-    _ subject: Term<T>, line: Int = #line,
+    _ subject: Term<T>, label: String? = nil, line: Int = #line,
     @SwitchBuilder cases: () -> [SwitchCaseClause]
 ) -> ActionStatement {
     let clauses = cases()
@@ -2765,7 +2786,7 @@ public func Switch<T: ModelValue>(
                         body: $0.statements.flatMap(\.stmts),
                         line: $0.line)
                 }),
-            line: line
+            line: line, label: label
         )],
         refs: mergedRefs(
             [subject.refs] + clauses.map(\.patternRefs)
@@ -2788,14 +2809,14 @@ public func AllCases<E: ModelEnum>(_ type: E.Type) -> Term<[E]> {
 
 private func forEachStatement(
     name: String, iterable: ForIterable, refs: [DeclRef],
-    statements: [ActionStatement], line: Int
+    statements: [ActionStatement], label: String?, line: Int
 ) -> ActionStatement {
     ActionStatement(
         stmts: [Stmt(
             .forIn(
                 name: name, iterable: iterable,
                 body: statements.flatMap(\.stmts)),
-            line: line
+            line: line, label: label
         )],
         refs: mergedRefs([refs] + statements.map(\.refs))
     )
@@ -2809,27 +2830,30 @@ private func forEachStatement(
 /// like a `while` loop, and a dictionary is a semantic
 /// error, as in the source frontend.
 public func ForEach<E: ModelValue>(
-    _ name: String, in iterable: Term<[E]>, line: Int = #line,
+    _ name: String, in iterable: Term<[E]>, label: String? = nil,
+    line: Int = #line,
     @ActionBuilder body: (Term<E>) -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<E>(expr: Expr(.identifier(name), line: line), refs: [])
     return forEachStatement(
         name: name, iterable: .expression(iterable.expr),
-        refs: iterable.refs, statements: body(bound), line: line)
+        refs: iterable.refs, statements: body(bound), label: label, line: line)
 }
 
 public func ForEach<E: ModelValue>(
-    _ name: String, in iterable: Term<Set<E>>, line: Int = #line,
+    _ name: String, in iterable: Term<Set<E>>, label: String? = nil,
+    line: Int = #line,
     @ActionBuilder body: (Term<E>) -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<E>(expr: Expr(.identifier(name), line: line), refs: [])
     return forEachStatement(
         name: name, iterable: .expression(iterable.expr),
-        refs: iterable.refs, statements: body(bound), line: line)
+        refs: iterable.refs, statements: body(bound), label: label, line: line)
 }
 
 public func ForEach(
-    _ name: String, in range: ClosedRange<Int>, line: Int = #line,
+    _ name: String, in range: ClosedRange<Int>, label: String? = nil,
+    line: Int = #line,
     @ActionBuilder body: (Term<Int>) -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<Int>(expr: Expr(.identifier(name), line: line), refs: [])
@@ -2838,12 +2862,12 @@ public func ForEach(
         iterable: .range(
             lower: Term(range.lowerBound).expr,
             upper: Term(range.upperBound).expr, inclusive: true),
-        refs: [], statements: body(bound), line: line)
+        refs: [], statements: body(bound), label: label, line: line)
 }
 
 public func ForEach(
     _ name: String, from lower: Term<Int>, through upper: Term<Int>,
-    line: Int = #line,
+    label: String? = nil, line: Int = #line,
     @ActionBuilder body: (Term<Int>) -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<Int>(expr: Expr(.identifier(name), line: line), refs: [])
@@ -2852,12 +2876,12 @@ public func ForEach(
         iterable: .range(
             lower: lower.expr, upper: upper.expr, inclusive: true),
         refs: mergedRefs([lower.refs, upper.refs]),
-        statements: body(bound), line: line)
+        statements: body(bound), label: label, line: line)
 }
 
 public func ForEach(
     _ name: String, from lower: Term<Int>, upTo upper: Term<Int>,
-    line: Int = #line,
+    label: String? = nil, line: Int = #line,
     @ActionBuilder body: (Term<Int>) -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<Int>(expr: Expr(.identifier(name), line: line), refs: [])
@@ -2866,7 +2890,7 @@ public func ForEach(
         iterable: .range(
             lower: lower.expr, upper: upper.expr, inclusive: false),
         refs: mergedRefs([lower.refs, upper.refs]),
-        statements: body(bound), line: line)
+        statements: body(bound), label: label, line: line)
 }
 
 /// A `while` loop in an action or predicate body, unrolled
@@ -2876,7 +2900,8 @@ public func ForEach(
 /// not exited at the unroll cap crashes the check instead
 /// of silently truncating its transitions.
 public func While(
-    _ conditions: Term<Bool>..., line: Int = #line,
+    _ conditions: Term<Bool>..., label: String? = nil,
+    line: Int = #line,
     @ActionBuilder body: () -> [ActionStatement]
 ) -> ActionStatement {
     let statements = body()
@@ -2886,7 +2911,7 @@ public func While(
                 clauses: conditions.map { .expression($0.expr) },
                 body: statements.flatMap(\.stmts),
                 repeatFirst: false),
-            line: line
+            line: line, label: label
         )],
         refs: mergedRefs(
             conditions.map(\.refs) + statements.map(\.refs))
@@ -2900,7 +2925,7 @@ public func While(
 public func WhileLet<T: ModelValue>(
     _ name: String, _ optional: Term<T?>,
     conditions: (Term<T>) -> [Term<Bool>] = { _ in [] },
-    line: Int = #line,
+    label: String? = nil, line: Int = #line,
     @ActionBuilder body: (Term<T>) -> [ActionStatement]
 ) -> ActionStatement {
     let bound = Term<T>(expr: Expr(.identifier(name), line: line), refs: [])
@@ -2913,7 +2938,7 @@ public func WhileLet<T: ModelValue>(
                     + extraConditions.map { .expression($0.expr) },
                 body: statements.flatMap(\.stmts),
                 repeatFirst: false),
-            line: line
+            line: line, label: label
         )],
         refs: mergedRefs(
             [optional.refs] + extraConditions.map(\.refs)
@@ -2925,7 +2950,8 @@ public func WhileLet<T: ModelValue>(
 /// before the first check, as in the source frontend. The
 /// unroll cap counts body executions either way.
 public func RepeatWhile(
-    _ condition: Term<Bool>, line: Int = #line,
+    _ condition: Term<Bool>, label: String? = nil,
+    line: Int = #line,
     @ActionBuilder body: () -> [ActionStatement]
 ) -> ActionStatement {
     let statements = body()
@@ -2935,7 +2961,7 @@ public func RepeatWhile(
                 clauses: [.expression(condition.expr)],
                 body: statements.flatMap(\.stmts),
                 repeatFirst: true),
-            line: line
+            line: line, label: label
         )],
         refs: mergedRefs(
             [condition.refs] + statements.map(\.refs))

@@ -1274,6 +1274,30 @@ struct Parser {
 
     private mutating func parseSingleStatement() throws(TLAError) -> Stmt {
         let line = current.line
+        // A statement label: `search: for ...`,
+        // `pick: switch ...`. Only a loop or switch can be
+        // named, as those are the jump targets.
+        if case .identifier(let name) = current.kind,
+           isSymbol(":", at: 1),
+           !["for", "while", "repeat", "switch", "if", "guard",
+             "break", "continue", "return", "case", "default",
+             "let", "var", "else"].contains(name) {
+            guard isKeyword("for", at: 2) || isKeyword("while", at: 2)
+                || isKeyword("repeat", at: 2) || isKeyword("switch", at: 2)
+            else {
+                throw TLAError.parse(
+                    line: line, column: current.column,
+                    message: "label '\(name)' does not name a loop or "
+                        + "switch; only those can be 'break' / "
+                        + "'continue' targets"
+                )
+            }
+            index += 2
+            let statement = try parseSingleStatement()
+            return Stmt(
+                statement.kind, line: statement.line,
+                column: statement.column, label: name)
+        }
         if isKeyword("let") || isKeyword("var") {
             let isMutable = isKeyword("var")
             index += 1
@@ -1407,21 +1431,26 @@ struct Parser {
                     + "or combine the cases ('case .alice, .bob:')"
             )
         }
-        if isKeyword("break") {
-            throw TLAError.parse(
-                line: line,
-                message: "'break' is not supported yet; a switch case ends at the next case, "
-                    + "a for loop runs over its whole finite sequence, and a "
-                    + "while loop exits on its condition (fold the break "
-                    + "condition into it)"
-            )
-        }
-        if isKeyword("continue") {
-            throw TLAError.parse(
-                line: line,
-                message: "'continue' is not supported yet; wrap the rest of the "
-                    + "loop body in an 'if' instead"
-            )
+        if isKeyword("break") || isKeyword("continue") {
+            let keyword = isKeyword("break") ? "break" : "continue"
+            index += 1
+            // An optional label on the same line:
+            // `break search`. Analysis checks it names an
+            // enclosing loop or switch.
+            var label: String?
+            if case .identifier(let name) = current.kind,
+               current.line == line,
+               !["for", "while", "repeat", "switch", "if", "guard",
+                 "break", "continue", "return", "case", "default",
+                 "let", "var", "else"].contains(name) {
+                label = name
+                index += 1
+            }
+            return Stmt(
+                keyword == "break"
+                    ? .breakJump(label: label)
+                    : .continueJump(label: label),
+                line: line)
         }
         if isKeyword("return") {
             index += 1
