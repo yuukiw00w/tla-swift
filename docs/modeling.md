@@ -4502,3 +4502,16 @@ verification stays pending with slices 41-88; that run
 is also what covers slice 88's macOS paths (the
 `pthread_mutex` `CoreLock` and the Foundation
 environment dictionary).
+
+macOS verification closed 2026-12-24: under the user's
+explicit confirmation that day, HEAD 6265053 (slice 90)
+was bundle-synced to the build Mac (macOS 27.2.1, Apple
+Swift 6.4.4) and the full parallel `swift test` ran
+there: 950 tests in 28 suites passed, with no
+fake-solver timeouts and no SIGPIPE runner crash. That
+closes the pending macOS range from slice 41 (the slice
+41-43 "both platforms" and slice 44 "Mac fake-solver
+failure" reports were wrong; nothing had run on the Mac
+then) and covers slice 88's macOS paths and slice 90's
+`tla-wasm` Darwin build. Real z3/cvc5 on macOS remain
+unverified (not installed there).

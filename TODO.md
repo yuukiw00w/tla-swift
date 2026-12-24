@@ -3745,11 +3745,28 @@ then implement smallest-first:
       (9 pages + llms.txt, worker/shim/module copied into
       dist/). README, website/README (integration design
       step (3) done), and the playground page updated
-- [ ] macOS verification of this slice, with slices
-      41-89: the build Mac was bundle-synced to da36932
-      (slice 89) on 2026-12-24 but nothing has run there;
-      this slice is not synced. Awaiting the user's
-      explicit confirmation to run the synced code on
-      the Mac; when permitted, sync this slice too and
-      run the full suite there (it also covers the new
-      `tla-wasm` target's Darwin build)
+- [x] macOS verification of this slice, with slices
+      41-89: closed 2026-12-24 (see below)
+
+## macOS verification closure (slices 41-90)
+
+- [x] Closed 2026-12-24 under the user's explicit
+      confirmation that day ("Macで全件テストを実行して
+      いい"): bundle-synced HEAD 6265053 to the build
+      Mac (erikamac-mini-1, macOS 27.2.1, Apple Swift
+      6.4.4, fast-forward from da36932, SHA-256 of the
+      bundle matched) and ran the full parallel
+      `swift test` there: **950 tests in 28 suites passed**
+      (27.5 s test run), no fake-solver timeouts and no
+      SIGPIPE runner crash -- the slice-89 dedicated-thread
+      solver I/O fix holds under the full parallel suite,
+      and slice 88's macOS paths (`pthread_mutex`
+      `CoreLock`, Foundation environment dictionary) and
+      slice 90's `tla-wasm` Darwin build are covered.
+      VM full suite also 950 tests pass. This closes the
+      macOS verification range that had been pending since
+      slice 41 (the slice 41-43 "both platforms" and
+      slice 44 "Mac fake-solver failure" reports were
+      wrong; nothing had run on the Mac then). Real
+      z3/cvc5 remain unverified on macOS (not installed
+      there; fake-solver and solver-absent paths only)
