@@ -366,6 +366,109 @@ public enum CheckResult: Equatable, Sendable {
     }
 }
 
+/// A check result rendered the way the `tla` CLI prints it:
+/// the `Check: ...` block (with any counterexample trace)
+/// and the process exit code that goes with it (0 when no
+/// violation was found, 1 for a violation, deadlock, or
+/// crash). The CLI and the Wasm playground executable share
+/// this rendering so the browser cannot show a verdict in
+/// words the CLI would not use.
+public struct RenderedCheckResult: Equatable, Sendable {
+    public var text: String
+    public var exitCode: Int32
+
+    public init(text: String, exitCode: Int32) {
+        self.text = text
+        self.exitCode = exitCode
+    }
+}
+
+public func renderCheckResult(
+    _ result: CheckResult
+) -> RenderedCheckResult {
+    func traceText(_ trace: [TraceStep]) -> String {
+        trace.map { step in
+            let state = step.state.isEmpty
+                ? "(no state)"
+                : step.state.map { "\($0.name) = \($0.value)" }
+                    .joined(separator: ", ")
+            return "  \(step.action ?? "Init"): \(state)"
+        }.joined(separator: "\n")
+    }
+    switch result {
+    case .violated(let violation):
+        let kind = violation.isProperty
+            ? "temporal property" : "invariant"
+        return RenderedCheckResult(
+            text: "Check: \(kind) \"\(violation.invariant)\" "
+                + "violated (explored "
+                + "\(violation.exploredStates) states)\n"
+                + "Counterexample trace:\n"
+                + traceText(violation.trace),
+            exitCode: 1)
+    case .actionViolated(let violation):
+        return RenderedCheckResult(
+            text: "Check: action property "
+                + "\"\(violation.property)\" violated (explored "
+                + "\(violation.exploredStates) states)\n"
+                + "Counterexample trace:\n"
+                + traceText(violation.trace),
+            exitCode: 1)
+    case .crashed(let crash):
+        return RenderedCheckResult(
+            text: "Check: model crashed: \(crash.message) "
+                + "(explored \(crash.exploredStates) states)\n"
+                + "Trace to the crash:\n"
+                + traceText(crash.trace),
+            exitCode: 1)
+    case .temporalViolated(let violation):
+        var text = "Check: temporal property "
+            + "\"\(violation.property)\" violated (explored "
+            + "\(violation.exploredStates) states)\n"
+            + "Counterexample trace:\n"
+            + traceText(violation.trace)
+        if let loopBackToState = violation.loopBackToState {
+            text += "\n  Back to state \(loopBackToState): "
+                + (violation.loopAction ?? "")
+        }
+        return RenderedCheckResult(text: text, exitCode: 1)
+    case .postconditionViolated(let violation):
+        return RenderedCheckResult(
+            text: "Check: postcondition \"\(violation.name)\" "
+                + "violated (explored "
+                + "\(violation.exploredStates) states)",
+            exitCode: 1)
+    case .deadlocked(let deadlock):
+        return RenderedCheckResult(
+            text: "Check: deadlock reached (explored "
+                + "\(deadlock.exploredStates) states)\n"
+                + "Trace to the deadlock:\n"
+                + traceText(deadlock.trace),
+            exitCode: 1)
+    case .temporalUndecidedWithinBound(
+        let exploredStates, let bound, let properties):
+        return RenderedCheckResult(
+            text: "Check: no violation within bound of "
+                + "\(bound) states (explored \(exploredStates) "
+                + "states; search was cut off, this is not a "
+                + "proof; temporal properties undecided: "
+                + "\(properties.joined(separator: ", ")))",
+            exitCode: 0)
+    case .noViolationWithinBound(let exploredStates, let bound):
+        return RenderedCheckResult(
+            text: "Check: no violation within bound of "
+                + "\(bound) states (explored \(exploredStates) "
+                + "states; search was cut off, this is not a "
+                + "proof)",
+            exitCode: 0)
+    case .noViolationExhausted(let exploredStates):
+        return RenderedCheckResult(
+            text: "Check: no violation; state space exhausted "
+                + "(explored \(exploredStates) states)",
+            exitCode: 0)
+    }
+}
+
 /// Errors thrown by `compile` and `check`.
 public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
     /// The source is not in the supported Swift subset. Line is 1-based.

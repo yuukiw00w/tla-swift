@@ -735,67 +735,8 @@ if options.simulation?.statistics == true {
     try? dot.write(toFile: dotPath, atomically: true, encoding: .utf8)
 }
 
-func printTrace(_ trace: [TraceStep]) {
-    for step in trace {
-        let state = step.state.isEmpty
-            ? "(no state)"
-            : step.state.map { "\($0.name) = \($0.value)" }.joined(separator: ", ")
-        print("  \(step.action ?? "Init"): \(state)")
-    }
-}
-
-switch result {
-case .violated(let violation):
-    if violation.isProperty {
-        print("Check: temporal property \"\(violation.invariant)\" violated "
-            + "(explored \(violation.exploredStates) states)")
-    } else {
-        print("Check: invariant \"\(violation.invariant)\" violated "
-            + "(explored \(violation.exploredStates) states)")
-    }
-    print("Counterexample trace:")
-    printTrace(violation.trace)
-    exit(1)
-case .actionViolated(let violation):
-    print("Check: action property \"\(violation.property)\" violated "
-        + "(explored \(violation.exploredStates) states)")
-    print("Counterexample trace:")
-    printTrace(violation.trace)
-    exit(1)
-case .crashed(let crash):
-    print("Check: model crashed: \(crash.message) "
-        + "(explored \(crash.exploredStates) states)")
-    print("Trace to the crash:")
-    printTrace(crash.trace)
-    exit(1)
-case .temporalViolated(let violation):
-    print("Check: temporal property \"\(violation.property)\" violated "
-        + "(explored \(violation.exploredStates) states)")
-    print("Counterexample trace:")
-    printTrace(violation.trace)
-    if let loopBackToState = violation.loopBackToState {
-        print("  Back to state \(loopBackToState): \(violation.loopAction ?? "")")
-    }
-    exit(1)
-case .postconditionViolated(let violation):
-    print("Check: postcondition \"\(violation.name)\" violated "
-        + "(explored \(violation.exploredStates) states)")
-    exit(1)
-case .deadlocked(let deadlock):
-    print("Check: deadlock reached (explored \(deadlock.exploredStates) states)")
-    print("Trace to the deadlock:")
-    printTrace(deadlock.trace)
-    exit(1)
-case .temporalUndecidedWithinBound(let exploredStates, let bound, let properties):
-    print("Check: no violation within bound of \(bound) states "
-        + "(explored \(exploredStates) states; search was cut off, this is not a proof; "
-        + "temporal properties undecided: \(properties.joined(separator: ", ")))")
-    exit(0)
-case .noViolationWithinBound(let exploredStates, let bound):
-    print("Check: no violation within bound of \(bound) states "
-        + "(explored \(exploredStates) states; search was cut off, this is not a proof)")
-    exit(0)
-case .noViolationExhausted(let exploredStates):
-    print("Check: no violation; state space exhausted (explored \(exploredStates) states)")
-    exit(0)
-}
+// The verdict block and its exit code are the library's
+// rendering, shared with the Wasm playground executable.
+let rendered = renderCheckResult(result)
+print(rendered.text)
+exit(rendered.exitCode)

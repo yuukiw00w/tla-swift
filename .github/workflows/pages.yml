@@ -1,10 +1,18 @@
 name: Pages
 
-# GitHub Pages deployment for website/. Prepared before the GitHub
-# repository exists, like ci.yml: the build step is validated
-# locally and in CI's site job, but this workflow has not run on
-# GitHub yet. It needs Pages enabled with "GitHub Actions" as the
-# source in the repository settings.
+# GitHub Pages deployment for website/, including the live
+# Wasm playground: the checker is built for
+# wasm32-unknown-wasip1 (website/build-playground-wasm.sh,
+# which installs the pinned Swift Wasm SDK), its verdicts are
+# pinned against website/playground.json through the same
+# JS/WASI shim the browser runs
+# (website/check-playground-wasm.mjs), and only then is the
+# site built and deployed. Prepared before the GitHub
+# repository exists, like ci.yml: every command is validated
+# locally on Linux, but this workflow has not run on GitHub
+# yet (the setup-swift step and the SDK download in
+# particular). It needs Pages enabled with "GitHub Actions"
+# as the source in the repository settings.
 
 on:
   push:
@@ -12,6 +20,8 @@ on:
     paths:
       - "website/**"
       - "Examples/**"
+      - "Sources/**"
+      - "Package.swift"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -27,13 +37,19 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.4.3"
+      - run: sh website/build-playground-wasm.sh
+      - run: node website/check-playground-wasm.mjs
       - run: python3 website/build_site.py
+      - run: test -f website/dist/tla-playground.wasm
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

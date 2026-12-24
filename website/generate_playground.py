@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Regenerate website/playground.json from the shipped examples.
 
-The playground is static: the browser does not run the checker
-(see website/README.md for why there is no Wasm build). Each entry
-therefore carries the example source, the TLA+ the CLI generates
+The playground's first paint is static: each entry carries the example source, the TLA+ the CLI generates
 for it, and the CLI's check output, all captured here from a real
 `tla` run. Slice63Tests pins the committed JSON against Examples/
 and the library's compile/check, so stale data fails `swift test`;
-rerun this script to refresh it.
+rerun this script to refresh it. Since slice 90 the page also
+runs the checker live in the browser (WebAssembly); this data
+is the no-JS/first-paint fallback, and
+website/check-playground-wasm.mjs pins the built module's
+verdicts against it.
 
 Usage: swift build && python3 website/generate_playground.py
        [--tla PATH]   (default: .build/debug/tla, then release)

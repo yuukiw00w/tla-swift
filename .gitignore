@@ -8,3 +8,6 @@
 # Generated website output (website/build_site.py).
 /website/dist/
 __pycache__/
+
+# Built playground checker module (website/build-playground-wasm.sh).
+/website/wasm/

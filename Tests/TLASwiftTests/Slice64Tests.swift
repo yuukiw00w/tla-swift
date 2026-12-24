@@ -55,62 +55,12 @@ private func showcaseData() throws -> ShowcaseData {
     return try JSONDecoder().decode(ShowcaseData.self, from: data)
 }
 
-private func traceText(_ trace: [TraceStep]) -> String {
-    trace.map { step in
-        let state = step.state.isEmpty
-            ? "(no state)"
-            : step.state.map { "\($0.name) = \($0.value)" }
-                .joined(separator: ", ")
-        return "  \(step.action ?? "Init"): \(state)"
-    }.joined(separator: "\n")
-}
-
-/// The CLI's check rendering (Sources/tla/main.swift), reproduced so
-/// the pre-generated text is pinned to the library result. Mirrors
-/// the copy in Slice63Tests.
+/// The CLI's check rendering, now the library's
+/// `renderCheckResult` (shared with the Wasm playground
+/// executable since slice 90), so the pre-generated text
+/// is pinned to the library result.
 private func checkText(_ result: CheckResult) -> String {
-    switch result {
-    case .violated(let violation):
-        let kind = violation.isProperty ? "temporal property" : "invariant"
-        return "Check: \(kind) \"\(violation.invariant)\" violated "
-            + "(explored \(violation.exploredStates) states)\n"
-            + "Counterexample trace:\n" + traceText(violation.trace)
-    case .actionViolated(let violation):
-        return "Check: action property \"\(violation.property)\" violated "
-            + "(explored \(violation.exploredStates) states)\n"
-            + "Counterexample trace:\n" + traceText(violation.trace)
-    case .crashed(let crash):
-        return "Check: model crashed: \(crash.message) "
-            + "(explored \(crash.exploredStates) states)\n"
-            + "Trace to the crash:\n" + traceText(crash.trace)
-    case .temporalViolated(let violation):
-        var text = "Check: temporal property \"\(violation.property)\" "
-            + "violated (explored \(violation.exploredStates) states)\n"
-            + "Counterexample trace:\n" + traceText(violation.trace)
-        if let loop = violation.loopBackToState {
-            text += "\n  Back to state \(loop): \(violation.loopAction ?? "")"
-        }
-        return text
-    case .postconditionViolated(let violation):
-        return "Check: postcondition \"\(violation.name)\" violated "
-            + "(explored \(violation.exploredStates) states)"
-    case .deadlocked(let deadlock):
-        return "Check: deadlock reached "
-            + "(explored \(deadlock.exploredStates) states)\n"
-            + "Trace to the deadlock:\n" + traceText(deadlock.trace)
-    case .temporalUndecidedWithinBound(let explored, let bound, let properties):
-        return "Check: no violation within bound of \(bound) states "
-            + "(explored \(explored) states; search was cut off, "
-            + "this is not a proof; temporal properties undecided: "
-            + "\(properties.joined(separator: ", ")))"
-    case .noViolationWithinBound(let explored, let bound):
-        return "Check: no violation within bound of \(bound) states "
-            + "(explored \(explored) states; search was cut off, "
-            + "this is not a proof)"
-    case .noViolationExhausted(let explored):
-        return "Check: no violation; state space exhausted "
-            + "(explored \(explored) states)"
-    }
+    renderCheckResult(result).text
 }
 
 private func pin(_ entry: ShowcaseEntry) throws -> CheckResult {

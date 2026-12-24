@@ -23,6 +23,10 @@ let package = Package(
         // product is what pulls the macro plugin into a build.
         .library(name: "TLASwiftMacros", targets: ["TLASwiftMacros"]),
         .executable(name: "tla", targets: ["tla"]),
+        // The playground checker as a stdin/stdout filter,
+        // Foundation-free so the wasm32-unknown-wasip1 build
+        // stays small (website/build-playground-wasm.sh).
+        .executable(name: "tla-wasm", targets: ["tla-wasm"]),
     ],
     dependencies: [
         // The macros frontend's implementation. Pinned to the
@@ -56,6 +60,7 @@ let package = Package(
             swiftSettings: swiftSettings
         ),
         .executableTarget(name: "tla", dependencies: ["TLASwift"], swiftSettings: swiftSettings),
+        .executableTarget(name: "tla-wasm", dependencies: ["TLASwift"], swiftSettings: swiftSettings),
         .testTarget(
             name: "TLASwiftTests",
             dependencies: [
