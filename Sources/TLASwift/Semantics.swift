@@ -384,7 +384,11 @@ private let reservedNames: Set<String> = [
     "ElementSumSeq", "ElementSumSet", "ElementSumValues",
 ]
 
-func analyze(_ model: Model) throws(TLAError) -> AnalyzedModel {
+func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
+    // Nested-struct state properties desugar to flat field
+    // variables first (see NestedStructs.swift), so every
+    // later pass sees only the flat spelling.
+    let model = try expandingNestedStructs(inputModel)
     var declared: [String: Int] = [:]
     func declare(name: String, line: Int) throws(TLAError) {
         if reservedNames.contains(name) {

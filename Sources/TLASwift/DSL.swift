@@ -144,6 +144,7 @@ enum DeclRef: Equatable, Sendable {
     case enumDecl(EnumDecl)
     case computed(ComputedDecl)
     case function(FunctionDecl)
+    case structDecl(StructDecl)
 
     var name: String {
         switch self {
@@ -152,6 +153,7 @@ enum DeclRef: Equatable, Sendable {
         case .enumDecl(let decl): return decl.name
         case .computed(let decl): return decl.name
         case .function(let decl): return decl.name
+        case .structDecl(let decl): return decl.name
         }
     }
 }
@@ -318,6 +320,12 @@ public struct Var<T: ModelValue>: TermConvertible {
     let initialExpr: Expr
     let initialRefs: [DeclRef]
     let line: Int
+    /// A field handle of a `StructVar`: the read expression
+    /// and the declarations it carries (the struct type and
+    /// the whole property, whose expansion declares the
+    /// flat field variable) instead of its own declaration.
+    var termExpr: Expr?
+    var termRefs: [DeclRef]?
 
     public init(_ name: String, initial: T, line: Int = #line) {
         self.name = name
@@ -345,7 +353,15 @@ public struct Var<T: ModelValue>: TermConvertible {
     }
 
     public var term: Term<T> {
-        Term(
+        if let termExpr, let termRefs {
+            return Term(
+                expr: termExpr,
+                refs: mergedRefs([
+                    termRefs,
+                    T.modelType.enumDecls.map(DeclRef.enumDecl),
+                ]))
+        }
+        return Term(
             expr: Expr(.identifier(name), line: line),
             refs: mergedRefs([
                 [.variable(decl)],
@@ -532,6 +548,291 @@ public struct RecordView: Sendable {
     ) -> Term<U> {
         field(member)
     }
+}
+
+/// One field of a `StructVar`: a leaf field with an initial
+/// value, or a nested struct value of its own fields, as a
+/// nested struct's stored field is in the source frontend.
+/// Fields are heterogeneous, so each erases its type; a
+/// field read through the `StructVar` handle is a `Var` of
+/// the field's type.
+public struct StructField: Sendable {
+    let name: String
+    let annotation: TypeAnnotation?
+    let initialExpr: Expr?
+    let initialRefs: [DeclRef]
+    let nestedFields: [StructField]?
+    let line: Int
+
+    public init<T: ModelValue>(
+        _ name: String, initial: T, line: Int = #line
+    ) {
+        self.name = name
+        annotation = T.modelType.annotation
+        initialExpr = literalExpr(initial.modelValue)
+        initialRefs = T.modelType.enumDecls.map(DeclRef.enumDecl)
+        nestedFields = nil
+        self.line = line
+    }
+
+    /// A field whose initial value is a term, as the source
+    /// frontend's field default reading a constant.
+    public init<T: ModelValue>(
+        _ name: String, initialTerm: Term<T>, line: Int = #line
+    ) {
+        self.name = name
+        annotation = T.modelType.annotation
+        initialExpr = initialTerm.expr
+        initialRefs = initialTerm.refs
+        nestedFields = nil
+        self.line = line
+    }
+
+    /// A field holding a nested struct value of its own.
+    public init(
+        _ name: String, fields: [StructField], line: Int = #line
+    ) {
+        self.name = name
+        annotation = nil
+        initialExpr = nil
+        initialRefs = []
+        nestedFields = fields
+        self.line = line
+    }
+
+    /// The leaf fields under this field, by dotted path
+    /// from it (`inner.value`), with each leaf's initial
+    /// expression.
+    var leaves: [(path: String, suffix: String, initial: Expr, refs: [DeclRef])] {
+        if let nestedFields {
+            return nestedFields.flatMap { field in
+                field.leaves.map {
+                    (path: "\(name).\($0.path)",
+                     suffix: capitalisedFieldName(name) + $0.suffix,
+                     initial: $0.initial, refs: $0.refs)
+                }
+            }
+        }
+        return [(
+            path: name, suffix: capitalisedFieldName(name),
+            initial: initialExpr
+                ?? Expr(.literal(.int(0)), line: line),
+            refs: initialRefs)]
+    }
+
+    /// This field as a declaration of the struct type
+    /// `parentType`, with a nested field's own type
+    /// declared inside it.
+    func decl(parentType: String) -> (field: StructFieldDecl, nested: StructDecl?) {
+        if let nestedFields {
+            let typeName = capitalisedFieldName(name)
+            let nested = StructDecl(
+                name: typeName,
+                fields: nestedFields.map {
+                    $0.decl(parentType: typeName).field
+                },
+                nested: nestedFields.compactMap {
+                    $0.decl(parentType: typeName).nested
+                },
+                line: line, tags: [], parentName: parentType)
+            return (
+                StructFieldDecl(
+                    name: name, annotation: .named(typeName),
+                    initial: Expr(
+                        .functionCall(name: typeName, arguments: []),
+                        line: line),
+                    isMutable: true, line: line, tags: []),
+                nested)
+        }
+        return (
+            StructFieldDecl(
+                name: name, annotation: annotation,
+                initial: initialExpr, isMutable: true,
+                line: line, tags: []),
+            nil)
+    }
+}
+
+private func capitalisedFieldName(_ name: String) -> String {
+    guard let first = name.first else { return name }
+    return first.uppercased() + name.dropFirst()
+}
+
+/// A nested-struct state property with a handle, as a
+/// stored property of a nested struct type is in the source
+/// frontend: `let progress = StructVar("progress", fields:
+/// [StructField("done", initial: 0), ...])`, then
+/// `progress.done` is the field's `Var` (the flat variable
+/// `progressDone` in the generated TLA+), `Assign(progress,
+/// fields: [...])` assigns the whole value with omitted
+/// fields at their initial values, and `Declare(progress)`
+/// pins the declaration and its place. The declaration
+/// travels with the field handles, as a `Var`'s does. An
+/// unknown field, or a field read at the wrong type, is a
+/// semantic error naming the fields. DSL fields are all
+/// mutable; a `let` field is the source frontend's.
+@dynamicMemberLookup
+public struct StructVar: Sendable {
+    public let name: String
+    let fields: [StructField]
+    let line: Int
+    /// The flat-name prefix field handles read through:
+    /// the property name at the top, extended by a nested
+    /// field's handle (`wrapperInner`).
+    let flatPrefix: String
+    /// The dotted path from the property, for diagnosing an
+    /// unknown field by the path as written.
+    let dottedPrefix: String
+    let carriedRefs: [DeclRef]?
+
+    public init(
+        _ name: String, fields: [StructField], line: Int = #line
+    ) {
+        self.name = name
+        self.fields = fields
+        self.line = line
+        flatPrefix = name
+        dottedPrefix = name
+        carriedRefs = nil
+    }
+
+    init(
+        name: String, fields: [StructField], line: Int,
+        flatPrefix: String, dottedPrefix: String,
+        carriedRefs: [DeclRef]
+    ) {
+        self.name = name
+        self.fields = fields
+        self.line = line
+        self.flatPrefix = flatPrefix
+        self.dottedPrefix = dottedPrefix
+        self.carriedRefs = carriedRefs
+    }
+
+    var typeName: String { capitalisedFieldName(name) }
+
+    var decl: StructDecl {
+        StructDecl(
+            name: typeName,
+            fields: fields.map { $0.decl(parentType: typeName).field },
+            nested: fields.compactMap {
+                $0.decl(parentType: typeName).nested
+            },
+            line: line, tags: [], parentName: nil)
+    }
+
+    var wholeDecl: VariableDecl {
+        VariableDecl(
+            name: name, annotation: .named(typeName),
+            initial: Expr(
+                .functionCall(name: typeName, arguments: []),
+                line: line),
+            line: line)
+    }
+
+    var refs: [DeclRef] {
+        if let carriedRefs { return carriedRefs }
+        return mergedRefs([
+            [.structDecl(decl), .variable(wholeDecl)],
+            fields.flatMap(\.leaves).flatMap(\.refs),
+        ])
+    }
+
+    /// One leaf field's variable handle.
+    public func field<U: ModelValue>(
+        _ field: String, as type: U.Type = U.self
+    ) -> Var<U> {
+        if let found = fields.first(where: { $0.name == field }),
+           found.nestedFields == nil {
+            var handle = Var<U>(
+                flatPrefix + capitalisedFieldName(field),
+                initialTerm: Term<U>(
+                    expr: found.initialExpr
+                        ?? Expr(.literal(.int(0)), line: line),
+                    refs: found.initialRefs),
+                line: line)
+            handle.termExpr = Expr(
+                .identifier(flatPrefix + capitalisedFieldName(field)),
+                line: line)
+            handle.termRefs = refs
+            return handle
+        }
+        // An unknown field, or a nested value read whole:
+        // the dotted read reaches analysis, which names the
+        // fields there are.
+        var handle = Var<U>(
+            "\(dottedPrefix).\(field)",
+            initialTerm: Term<U>(
+                expr: Expr(.literal(.int(0)), line: line), refs: []),
+            line: line)
+        handle.termExpr = Expr(
+            .memberAccess(typeName: dottedPrefix, caseName: field),
+            line: line)
+        handle.termRefs = refs
+        return handle
+    }
+
+    public subscript<U: ModelValue>(
+        dynamicMember member: String
+    ) -> Var<U> {
+        field(member)
+    }
+
+    /// The handle of a nested struct field, whose own
+    /// fields read through it: `wrapper.structField("inner").value`.
+    public func structField(_ field: String) -> StructVar {
+        let nested = fields.first(where: { $0.name == field })?
+            .nestedFields ?? []
+        return StructVar(
+            name: field, fields: nested, line: line,
+            flatPrefix: flatPrefix + capitalisedFieldName(field),
+            dottedPrefix: "\(dottedPrefix).\(field)",
+            carriedRefs: refs)
+    }
+}
+
+/// Assigning a whole `StructVar` value: one assignment per
+/// leaf field in declaration order, a field named in
+/// `fields` (by name, or by dotted path for a nested
+/// field) at the given term and an omitted field at its
+/// initial value, as the source frontend's memberwise
+/// assignment does. An unknown field name is a semantic
+/// error naming the fields.
+public func Assign(
+    _ variable: StructVar, fields given: [MappingField],
+    line: Int = #line
+) -> ActionStatement {
+    let leaves = variable.fields.flatMap(\.leaves)
+    var statements: [Stmt] = []
+    var refs: [DeclRef] = variable.refs
+    for leaf in leaves {
+        if let field = given.first(where: { $0.name == leaf.path }) {
+            statements.append(Stmt(
+                .assign(
+                    name: variable.flatPrefix + leaf.suffix,
+                    value: field.expr),
+                line: line))
+            refs += field.refs
+        } else {
+            statements.append(Stmt(
+                .assign(
+                    name: variable.flatPrefix + leaf.suffix,
+                    value: leaf.initial),
+                line: line))
+            refs += leaf.refs
+        }
+    }
+    for field in given where !leaves.contains(where: {
+        $0.path == field.name
+    }) {
+        statements.append(Stmt(
+            .assign(
+                name: "\(variable.dottedPrefix).\(field.name)",
+                value: field.expr),
+            line: line))
+        refs += field.refs
+    }
+    return ActionStatement(stmts: statements, refs: mergedRefs([refs]))
 }
 
 /// An action parameter. Its domain is its type's domain (the
@@ -2502,6 +2803,10 @@ public func Declare(_ view: RecordView) -> ModelComponent {
     ModelComponent(kind: .declare, refs: view.refs)
 }
 
+public func Declare(_ variable: StructVar) -> ModelComponent {
+    ModelComponent(kind: .declare, refs: variable.refs)
+}
+
 // MARK: - The model value and its entry points
 
 /// A DSL model: a value, built by a result builder, that
@@ -2533,6 +2838,7 @@ public struct TLAModel: Sendable {
             case .enumDecl(let decl): model.enums.append(decl)
             case .computed(let decl): model.computed.append(decl)
             case .function(let decl): model.functions.append(decl)
+            case .structDecl(let decl): model.structs.append(decl)
             }
         }
         var bounds: [(action: String, name: String, domain: [Value])] = []

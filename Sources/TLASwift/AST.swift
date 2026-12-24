@@ -633,8 +633,51 @@ struct ComputedDecl: Equatable, Sendable {
     var tags: [DeclTag] = []
 }
 
+/// One stored field of a nested struct type. A field with no
+/// default must be given a value by every memberwise
+/// initializer call; its annotation is then required, as
+/// there is no default to infer the type from.
+struct StructFieldDecl: Equatable, Sendable {
+    let name: String
+    let annotation: TypeAnnotation?
+    let initial: Expr?
+    let isMutable: Bool
+    let line: Int
+    var tags: [DeclTag] = []
+}
+
+/// A `struct` type declared inside the model struct (or
+/// inside another nested struct): stored fields only, held
+/// as state through a stored property of this type. The IR
+/// has no record state variable, so analysis desugars a
+/// property of this type to one flat state variable per
+/// field (`progress.done` is the variable `progressDone`),
+/// as the struct sugar itself desugars to the top-level
+/// spelling. The flat name is the identity, so two nested
+/// structs of the same name collide, as nested enums do;
+/// `parentName` only records where it was declared, so the
+/// qualified spelling (`Job.Progress`) resolves to the same
+/// declaration.
+struct StructDecl: Equatable, Sendable {
+    let name: String
+    var fields: [StructFieldDecl] = []
+    var nested: [StructDecl] = []
+    let line: Int
+    var tags: [DeclTag] = []
+    var parentName: String? = nil
+
+    /// `Job.Progress` for a nested struct, `Progress` at top
+    /// level (which the parser does not produce: a top-level
+    /// struct is the model).
+    var qualifiedName: String {
+        parentName.map { "\($0).\(name)" } ?? name
+    }
+}
+
 struct Model: Equatable, Sendable {
     var enums: [EnumDecl] = []
+    /// Nested struct types declared in the model struct.
+    var structs: [StructDecl] = []
     var variables: [VariableDecl] = []
     var constants: [ConstantDecl] = []
     var functions: [FunctionDecl] = []

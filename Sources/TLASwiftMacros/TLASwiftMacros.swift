@@ -184,7 +184,9 @@ public struct ModelMacro: MemberMacro {
         let symmetricTypes = try symmetricArguments(node)
 
         var model = ModelMembers()
-        model.prescan(structDecl.memberBlock.members)
+        model.prescan(
+            structDecl.memberBlock.members,
+            structName: structDecl.name.text)
         for member in structDecl.memberBlock.members {
             try model.collect(member.decl, context: context)
         }
@@ -335,6 +337,267 @@ func recordViewFields(
     return nil
 }
 
+/// One stored field of a nested struct type, as written.
+struct MacroStructField {
+    let name: String
+    let annotation: String?
+    let initial: ExprSyntax?
+    let isVar: Bool
+    let node: Syntax
+}
+
+/// A struct type nested in the `@Model` struct (or in
+/// another nested struct), held as state through a stored
+/// property of that type. As in the source frontend, the
+/// property desugars to one flat handle per leaf field
+/// (`progress.done` is the `progressDone` handle), so the
+/// generated model is the flat spelling's.
+struct MacroStructType {
+    let name: String
+    let fields: [MacroStructField]
+    let node: Syntax
+}
+
+/// One leaf field of a nested-struct value: the flat-name
+/// suffix, the field's annotation spelling, its initial
+/// expression (the memberwise argument where given, the
+/// field default otherwise), and whether a direct field
+/// assignment may write it.
+struct MacroStructLeaf {
+    let suffix: String
+    let annotation: String?
+    let initial: ExprSyntax
+    let isVar: Bool
+}
+
+func capitalisedMacroName(_ name: String) -> String {
+    guard let first = name.first else { return name }
+    return first.uppercased() + name.dropFirst()
+}
+
+/// The nested struct type an annotation spelling names, in
+/// any qualified spelling (`Progress`, `Job.Progress`,
+/// `Self.Progress`), or nil.
+func macroStructType(
+    ofAnnotation annotation: String?,
+    spellings: [String: String]
+) -> String? {
+    guard let annotation else { return nil }
+    return spellings[annotation.filter { $0 != " " }]
+}
+
+/// Whether an annotation spelling mentions a nested struct
+/// type inside a collection, optional, or dictionary.
+func macroAnnotationMentionsStruct(
+    _ annotation: String, spellings: [String: String]
+) -> Bool {
+    let components = annotation.split {
+        !$0.isLetter && !$0.isNumber && $0 != "_"
+    }.map(String.init)
+    return components.contains { spellings[$0] != nil }
+}
+
+/// The nested struct value a constructor call constructs:
+/// the type's flat name and the labelled field arguments.
+func macroConstructor(
+    _ expr: ExprSyntax, spellings: [String: String]
+) -> (type: String, arguments: [(label: String?, value: ExprSyntax)])? {
+    guard let call = expr.as(FunctionCallExprSyntax.self),
+          call.trailingClosure == nil else { return nil }
+    let spelling: String?
+    if let reference = call.calledExpression
+        .as(DeclReferenceExprSyntax.self) {
+        spelling = reference.baseName.text
+    } else if let member = call.calledExpression
+        .as(MemberAccessExprSyntax.self) {
+        spelling = member.trimmedDescription.filter { $0 != " " }
+    } else {
+        spelling = nil
+    }
+    guard let spelling, let type = spellings[spelling] else {
+        return nil
+    }
+    return (type, call.arguments.map {
+        (label: $0.label?.text, value: $0.expression)
+    })
+}
+
+/// The nested struct type of a field, from its annotation
+/// or from the value its default constructs.
+func macroFieldStructType(
+    _ field: MacroStructField, spellings: [String: String]
+) -> String? {
+    macroStructType(ofAnnotation: field.annotation, spellings: spellings)
+        ?? field.initial.flatMap {
+            macroConstructor($0, spellings: spellings)?.type
+        }
+}
+
+/// The leaf fields of a value of `type`, in declaration
+/// order. A recursive type, an unknown or unlabelled
+/// memberwise argument, and a field with neither argument
+/// nor default are diagnostics, as in the source frontend.
+func macroStructLeaves(
+    of type: String,
+    arguments: [(label: String?, value: ExprSyntax)]?,
+    types: [String: MacroStructType],
+    spellings: [String: String],
+    node: Syntax,
+    stack: [String] = []
+) throws -> [MacroStructLeaf] {
+    guard !stack.contains(type) else {
+        throw ModelDiagnostic(
+            node: node,
+            message: "nested struct '\(type)' contains itself; "
+                + "a recursive value would expand to infinitely "
+                + "many field variables")
+    }
+    guard let decl = types[type] else {
+        throw ModelDiagnostic(
+            node: node, message: "unknown nested struct '\(type)'")
+    }
+    var given: [String: ExprSyntax] = [:]
+    for argument in arguments ?? [] {
+        guard let label = argument.label else {
+            throw ModelDiagnostic(
+                node: Syntax(argument.value),
+                message: "memberwise initializer arguments are "
+                    + "labelled by field, as '\(type)(done: 0)'")
+        }
+        guard decl.fields.contains(where: { $0.name == label }) else {
+            throw ModelDiagnostic(
+                node: Syntax(argument.value),
+                message: "'\(type)' has no field '\(label)'; its "
+                    + "fields are "
+                    + decl.fields.map(\.name).joined(separator: ", "))
+        }
+        guard given[label] == nil else {
+            throw ModelDiagnostic(
+                node: Syntax(argument.value),
+                message: "field '\(label)' of '\(type)' is given twice")
+        }
+        given[label] = argument.value
+    }
+    var result: [MacroStructLeaf] = []
+    for field in decl.fields {
+        let suffix = capitalisedMacroName(field.name)
+        let givenValue = given[field.name]
+        if let fieldType = macroFieldStructType(
+            field, spellings: spellings) {
+            let givenConstructor = givenValue.flatMap {
+                macroConstructor($0, spellings: spellings)
+            }
+            if let givenValue, givenConstructor == nil {
+                throw ModelDiagnostic(
+                    node: Syntax(givenValue),
+                    message: "field '\(field.name)' of '\(type)' "
+                        + "is a '\(fieldType)' value; construct "
+                        + "it as '\(field.name): \(fieldType)(...)'")
+            }
+            if let givenConstructor,
+               givenConstructor.type != fieldType {
+                throw ModelDiagnostic(
+                    node: givenValue.map { Syntax($0) } ?? field.node,
+                    message: "field '\(field.name)' of '\(type)' "
+                        + "is a '\(fieldType)', not a "
+                        + "'\(givenConstructor.type)'")
+            }
+            let defaultConstructor = field.initial.flatMap {
+                macroConstructor($0, spellings: spellings)
+            }
+            if givenValue == nil, field.initial != nil,
+               defaultConstructor == nil {
+                throw ModelDiagnostic(
+                    node: field.node,
+                    message: "field '\(field.name)' of '\(type)' "
+                        + "is a '\(fieldType)' value; its default "
+                        + "must construct one, as '= \(fieldType)()'")
+            }
+            guard let subArguments = givenConstructor?.arguments
+                ?? defaultConstructor?.arguments else {
+                throw ModelDiagnostic(
+                    node: node,
+                    message: "field '\(field.name)' of '\(type)' "
+                        + "has no default; give it a value, as "
+                        + "'\(field.name): \(fieldType)()'")
+            }
+            let subLeaves = try macroStructLeaves(
+                of: fieldType, arguments: subArguments,
+                types: types, spellings: spellings, node: node,
+                stack: stack + [type])
+            result += subLeaves.map {
+                MacroStructLeaf(
+                    suffix: suffix + $0.suffix,
+                    annotation: $0.annotation, initial: $0.initial,
+                    isVar: field.isVar && $0.isVar)
+            }
+            continue
+        }
+        if let annotation = field.annotation,
+           macroAnnotationMentionsStruct(
+               annotation, spellings: spellings) {
+            throw ModelDiagnostic(
+                node: field.node,
+                message: "field '\(field.name)' of '\(type)' "
+                    + "cannot hold a collection or optional of "
+                    + "nested struct values; declare the value "
+                    + "as its own field")
+        }
+        if let givenValue,
+           macroConstructor(givenValue, spellings: spellings) != nil {
+            throw ModelDiagnostic(
+                node: Syntax(givenValue),
+                message: "field '\(field.name)' of '\(type)' is "
+                    + "not a nested struct value; give it a "
+                    + "value of its own type")
+        }
+        guard let initial = givenValue ?? field.initial else {
+            throw ModelDiagnostic(
+                node: node,
+                message: "field '\(field.name)' of '\(type)' has "
+                    + "no default; give it a value, as "
+                    + "'\(field.name): 0'")
+        }
+        result.append(MacroStructLeaf(
+            suffix: suffix, annotation: field.annotation,
+            initial: initial, isVar: field.isVar))
+    }
+    return result
+}
+
+/// The flat-name suffixes and annotations of a type's leaf
+/// fields, without needing field values.
+func macroLeafSuffixes(
+    of type: String,
+    types: [String: MacroStructType],
+    spellings: [String: String],
+    node: Syntax,
+    stack: [String] = []
+) throws -> [(suffix: String, annotation: String?)] {
+    guard !stack.contains(type) else {
+        throw ModelDiagnostic(
+            node: node,
+            message: "nested struct '\(type)' contains itself; "
+                + "a recursive value would expand to infinitely "
+                + "many field variables")
+    }
+    guard let decl = types[type] else { return [] }
+    var result: [(suffix: String, annotation: String?)] = []
+    for field in decl.fields {
+        let suffix = capitalisedMacroName(field.name)
+        if let fieldType = macroFieldStructType(
+            field, spellings: spellings) {
+            result += try macroLeafSuffixes(
+                of: fieldType, types: types, spellings: spellings,
+                node: node, stack: stack + [type]
+            ).map { (suffix: suffix + $0.suffix, annotation: $0.annotation) }
+        } else {
+            result.append((suffix: suffix, annotation: field.annotation))
+        }
+    }
+    return result
+}
+
 /// The classified members of a `@Model` struct.
 struct ModelMembers {
     /// Declaration order, passed as the DSL components' `line:`
@@ -360,16 +623,70 @@ struct ModelMembers {
     /// Helper parameter annotation spellings by helper name,
     /// so a literal argument gets its expected type.
     var helperParameterTypes: [String: [String]] = [:]
+    /// Nested struct types by flat name, and every qualified
+    /// spelling of each (`Job.Progress`) to the flat name.
+    var structTypes: [String: MacroStructType] = [:]
+    var structSpellings: [String: String] = [:]
+    /// Stored properties holding a nested struct value, by
+    /// property name to the type's flat name. The property
+    /// itself is no handle; its leaf fields are, under their
+    /// flat names in `variables` / `constants`.
+    var structStates: [String: String] = [:]
 
     var context: ExprContext {
         ExprContext(
             variables: variables, constants: constants, derived: derived,
             helpers: helpers, recordViews: recordViews, types: types,
             helperParameterTypes: helperParameterTypes,
+            structTypes: structTypes, structSpellings: structSpellings,
+            structStates: structStates,
             parameters: [], parameterTypes: [:], locals: [],
             substitutions: [:], beforeParameter: nil,
             recursingHelper: nil
         )
+    }
+
+    /// Registers a nested struct type and, recursively, the
+    /// struct types nested in it. Best-effort in the prescan;
+    /// `collectNestedStruct` validates the declaration.
+    mutating func registerStructType(
+        _ decl: StructDeclSyntax, parentChain: [String]
+    ) {
+        let name = decl.name.text
+        var fields: [MacroStructField] = []
+        for member in decl.memberBlock.members {
+            if let nested = member.decl.as(StructDeclSyntax.self) {
+                registerStructType(
+                    nested, parentChain: parentChain + [name])
+            } else if let variable = member.decl
+                .as(VariableDeclSyntax.self),
+                variable.bindings.count == 1,
+                let binding = variable.bindings.first,
+                let fieldName = binding.pattern
+                    .as(IdentifierPatternSyntax.self)?.identifier.text,
+                binding.accessorBlock == nil {
+                fields.append(MacroStructField(
+                    name: fieldName,
+                    annotation: binding.typeAnnotation?.type
+                        .trimmedDescription,
+                    initial: binding.initializer?.value,
+                    isVar: variable.bindingSpecifier.text == "var",
+                    node: Syntax(member.decl)))
+            }
+        }
+        if structTypes[name] == nil {
+            structTypes[name] = MacroStructType(
+                name: name, fields: fields, node: Syntax(decl))
+        }
+        structSpellings[name] = name
+        for start in parentChain.indices {
+            let spelling = (Array(parentChain[start...]) + [name])
+                .joined(separator: ".")
+            structSpellings[spelling] = name
+        }
+        if parentChain.count == 1 {
+            structSpellings["Self.\(name)"] = name
+        }
     }
 
     /// Registers member names and annotation spellings before any
@@ -377,7 +694,16 @@ struct ModelMembers {
     /// computed property, or helper declared below it, as in the
     /// source frontend. Classification here is best-effort;
     /// `collect` re-checks each member and diagnoses properly.
-    mutating func prescan(_ members: MemberBlockItemListSyntax) {
+    mutating func prescan(
+        _ members: MemberBlockItemListSyntax, structName: String
+    ) {
+        // Nested struct types first, so a stored property of
+        // such a type is recognised wherever it stands.
+        for member in members {
+            if let nested = member.decl.as(StructDeclSyntax.self) {
+                registerStructType(nested, parentChain: [structName])
+            }
+        }
         for member in members {
             // A record view's fields, registered before any
             // body is translated so a field read is recognised
@@ -397,6 +723,44 @@ struct ModelMembers {
                     }
                     if binding.accessorBlock != nil {
                         derived.insert(name)
+                    } else if let structType = macroStructType(
+                        ofAnnotation: binding.typeAnnotation?.type
+                            .trimmedDescription,
+                        spellings: structSpellings)
+                        ?? (binding.initializer?.value).flatMap({
+                            macroConstructor(
+                                $0, spellings: structSpellings)?.type
+                        }) {
+                        // A nested-struct property: its leaf
+                        // fields are the handles, under their
+                        // flat names. Best-effort here;
+                        // `collectVariable` diagnoses the
+                        // declaration properly.
+                        structStates[name] = structType
+                        types[name] = nil
+                        let arguments = (binding.initializer?.value)
+                            .flatMap {
+                                macroConstructor(
+                                    $0, spellings: structSpellings)?
+                                    .arguments
+                            }
+                        if let leaves = try? macroStructLeaves(
+                            of: structType, arguments: arguments,
+                            types: structTypes,
+                            spellings: structSpellings,
+                            node: Syntax(binding)) {
+                            for leaf in leaves {
+                                let flat = name + leaf.suffix
+                                if isVar {
+                                    variables.insert(flat)
+                                } else {
+                                    constants.insert(flat)
+                                }
+                                if let annotation = leaf.annotation {
+                                    types[flat] = annotation
+                                }
+                            }
+                        }
                     } else if isVar {
                         variables.insert(name)
                     } else {
@@ -436,6 +800,8 @@ struct ModelMembers {
             try collectFunction(function)
         } else if let enumDecl = decl.as(EnumDeclSyntax.self) {
             try collectNestedEnum(enumDecl)
+        } else if let structDecl = decl.as(StructDeclSyntax.self) {
+            try collectNestedStruct(structDecl)
         } else if decl.is(InitializerDeclSyntax.self) {
             // The model reads initial values from property
             // defaults; an explicit initializer is real-code
@@ -503,6 +869,96 @@ struct ModelMembers {
         }
     }
 
+    /// A nested struct type: stored fields only, held as
+    /// state through a property of the type, whose leaf
+    /// fields are the handles. It generates no handle or
+    /// component itself; this validates the declaration, so
+    /// a method, computed property, tag, or nested enum
+    /// inside it is a diagnostic, never silently ignored.
+    mutating func collectNestedStruct(
+        _ decl: StructDeclSyntax
+    ) throws {
+        order += 1
+        let name = decl.name.text
+        let tags = try Tags(decl.attributes)
+        if let tag = tags.names.first {
+            throw ModelDiagnostic(
+                node: Syntax(decl.structKeyword),
+                message: "@\(tag) cannot annotate nested struct "
+                    + "'\(name)'; tags go above an action or a "
+                    + "Bool predicate")
+        }
+        if decl.genericParameterClause != nil {
+            throw unsupported(decl, "a generic nested struct")
+        }
+        var seenFields: Set<String> = []
+        for member in decl.memberBlock.members {
+            if let nested = member.decl.as(StructDeclSyntax.self) {
+                try collectNestedStruct(nested)
+                continue
+            }
+            if member.decl.is(EnumDeclSyntax.self) {
+                throw ModelDiagnostic(
+                    node: Syntax(member.decl),
+                    message: "a nested enum inside '\(name)' is "
+                        + "not supported; declare it in the "
+                        + "@Model struct with '@ModelEnum'")
+            }
+            guard let variable = member.decl
+                .as(VariableDeclSyntax.self) else {
+                throw ModelDiagnostic(
+                    node: Syntax(member.decl),
+                    message: "nested struct '\(name)' holds "
+                        + "stored fields only; methods and "
+                        + "initializers are not part of the model")
+            }
+            let fieldTags = try Tags(variable.attributes)
+            if let tag = fieldTags.names.first {
+                throw ModelDiagnostic(
+                    node: Syntax(variable),
+                    message: "@\(tag) cannot annotate a field "
+                        + "of nested struct '\(name)'; tags go "
+                        + "above an action or a Bool predicate")
+            }
+            if variable.modifiers.contains(where: {
+                ["static", "class", "lazy"].contains($0.name.text)
+            }) {
+                throw unsupported(
+                    variable, "a static or lazy field")
+            }
+            for binding in variable.bindings {
+                guard let fieldName = binding.pattern
+                    .as(IdentifierPatternSyntax.self)?
+                    .identifier.text else {
+                    throw unsupported(
+                        binding.pattern, "this field pattern")
+                }
+                guard binding.accessorBlock == nil else {
+                    throw ModelDiagnostic(
+                        node: Syntax(variable),
+                        message: "field '\(fieldName)' of "
+                            + "'\(name)' is computed; a nested "
+                            + "struct holds stored fields only")
+                }
+                guard seenFields.insert(fieldName).inserted else {
+                    throw ModelDiagnostic(
+                        node: Syntax(variable),
+                        message: "nested struct '\(name)' "
+                            + "declares field '\(fieldName)' twice")
+                }
+                if binding.typeAnnotation == nil,
+                   binding.initializer == nil {
+                    throw ModelDiagnostic(
+                        node: Syntax(variable),
+                        message: "field '\(fieldName)' of "
+                            + "'\(name)' needs a type annotation "
+                            + "or a default value, as "
+                            + "'var \(fieldName): Int'")
+                }
+            }
+        }
+    }
+
     mutating func collectVariable(_ decl: VariableDeclSyntax) throws {
         let tags = try Tags(decl.attributes)
         if decl.modifiers.contains(where: {
@@ -533,6 +989,16 @@ struct ModelMembers {
                 }
                 let annotation = binding.typeAnnotation?.type
                     .trimmedDescription
+                if let annotation,
+                   macroAnnotationMentionsStruct(
+                       annotation, spellings: structSpellings) {
+                    throw ModelDiagnostic(
+                        node: Syntax(decl),
+                        message: "a nested struct value cannot "
+                            + "be a computed property; it is held "
+                            + "as state through a stored property "
+                            + "and read field by field")
+                }
                 if tags.view,
                    annotation.map(compactType) == "[String:Any]" {
                     handles.append(Handle(
@@ -598,6 +1064,70 @@ struct ModelMembers {
                 )
             }
             let annotation = binding.typeAnnotation?.type.trimmedDescription
+            let annotatedStruct = macroStructType(
+                ofAnnotation: annotation, spellings: structSpellings)
+            let constructed = macroConstructor(
+                initial, spellings: structSpellings)
+            if annotatedStruct != nil || constructed != nil {
+                // A nested-struct property: one flat handle
+                // per leaf field, in declaration order, at
+                // the property's place. A `let` field of a
+                // `var` value is still a variable (assigning
+                // the whole value replaces it); only a direct
+                // field assignment is refused, in translation.
+                guard let structType = annotatedStruct
+                    ?? constructed?.type else { continue }
+                guard let constructed else {
+                    throw ModelDiagnostic(
+                        node: Syntax(binding),
+                        message: "'\(name)' is a '\(structType)' "
+                            + "value; initialise it by "
+                            + "constructing one, as "
+                            + "'= \(structType)()'")
+                }
+                guard constructed.type == structType else {
+                    throw ModelDiagnostic(
+                        node: Syntax(binding),
+                        message: "'\(name)' is annotated "
+                            + "'\(structType)' but initialised "
+                            + "with a '\(constructed.type)'")
+                }
+                let leaves = try macroStructLeaves(
+                    of: structType, arguments: constructed.arguments,
+                    types: structTypes, spellings: structSpellings,
+                    node: Syntax(binding))
+                for (index, leaf) in leaves.enumerated() {
+                    if index > 0 { order += 1 }
+                    let flat = name + leaf.suffix
+                    let generic = leaf.annotation.map { "<\($0)>" } ?? ""
+                    let declaration = try initialDeclaration(
+                        name: flat, annotation: leaf.annotation,
+                        initial: leaf.initial, generic: generic,
+                        isVar: isVar, line: order)
+                    handles.append(Handle(
+                        name: flat, declaration: declaration,
+                        isDerived: false))
+                    if isVar {
+                        variables.insert(flat)
+                    } else {
+                        constants.insert(flat)
+                    }
+                    if let leafAnnotation = leaf.annotation {
+                        types[flat] = leafAnnotation
+                    }
+                }
+                structStates[name] = structType
+                continue
+            }
+            if let annotation,
+               macroAnnotationMentionsStruct(
+                   annotation, spellings: structSpellings) {
+                throw ModelDiagnostic(
+                    node: Syntax(binding),
+                    message: "'\(name)' cannot hold a collection "
+                        + "or optional of nested struct values; "
+                        + "declare the value as its own property")
+            }
             let generic = annotation.map { "<\($0)>" } ?? ""
             let declaration = try initialDeclaration(
                 name: name, annotation: annotation, initial: initial,
@@ -828,6 +1358,26 @@ struct ModelMembers {
         let isMutating = decl.modifiers.contains { $0.name.text == "mutating" }
         let returnType = decl.signature.returnClause?.type.trimmedDescription
         let parameters = Array(decl.signature.parameterClause.parameters)
+        for parameter in parameters
+        where macroAnnotationMentionsStruct(
+            parameter.type.trimmedDescription,
+            spellings: structSpellings) {
+            throw ModelDiagnostic(
+                node: Syntax(parameter),
+                message: "a nested struct value cannot be a "
+                    + "parameter; it is held as state through "
+                    + "a stored property and read field by field")
+        }
+        if let returnType,
+           macroAnnotationMentionsStruct(
+               returnType, spellings: structSpellings) {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "a nested struct value cannot be a "
+                    + "return value; it is held as state "
+                    + "through a stored property and read "
+                    + "field by field")
+        }
 
         if let refines = tags.refines {
             guard parameters.isEmpty, !isMutating else {
@@ -1524,6 +2074,11 @@ struct ExprContext {
     /// Annotation spellings by member name, where written.
     var types: [String: String]
     var helperParameterTypes: [String: [String]] = [:]
+    /// Nested struct types, their spellings, and the stored
+    /// properties holding such a value (see ModelMembers).
+    var structTypes: [String: MacroStructType] = [:]
+    var structSpellings: [String: String] = [:]
+    var structStates: [String: String] = [:]
     var parameters: Set<String>
     var parameterTypes: [String: String]
     var locals: Set<String>
@@ -1606,11 +2161,144 @@ func expectedDictionaryTypes(
 /// literal beside it in an equality takes this as its
 /// expected type, as Swift's inference would give it.
 func knownType(of expr: ExprSyntax, context: ExprContext) -> String? {
+    if let path = macroStructPath(of: expr, context: context),
+       path.count > 1,
+       let resolved = try? macroResolvePath(
+           path, context: context, node: Syntax(expr)),
+       case .leaf(let flatName, let annotation, _, let remaining)
+           = resolved,
+       remaining.isEmpty {
+        return annotation ?? context.types[flatName]
+    }
     guard let reference = expr.as(DeclReferenceExprSyntax.self)
     else { return nil }
     let name = reference.baseName.text
     return context.types[name] ?? context.parameterTypes[name]
         ?? context.localTypes[name]
+}
+
+/// The field path an expression reads from a nested-struct
+/// state property, when it is one: `progress`,
+/// `self.progress`, `progress.inner`, `progress.done`.
+func macroStructPath(
+    of expr: ExprSyntax, context: ExprContext
+) -> [String]? {
+    if let reference = expr.as(DeclReferenceExprSyntax.self) {
+        let name = reference.baseName.text
+        return context.structStates[name] == nil ? nil : [name]
+    }
+    if let member = expr.as(MemberAccessExprSyntax.self),
+       let base = member.base {
+        let name = member.declName.baseName.text
+        if base.as(DeclReferenceExprSyntax.self)?.baseName.text
+            == "self" {
+            return context.structStates[name] == nil ? nil : [name]
+        }
+        guard let path = macroStructPath(of: base, context: context)
+        else { return nil }
+        return path + [name]
+    }
+    return nil
+}
+
+/// A resolved field path: a leaf field's flat handle name
+/// (plus member names read off the leaf value itself, as
+/// `progress.queue.count`), or the sub-struct node it names.
+enum MacroResolvedPath {
+    case leaf(flatName: String, annotation: String?, isVar: Bool, remaining: [String])
+    case node(type: String, flatPrefix: String)
+}
+
+func macroResolvePath(
+    _ path: [String], context: ExprContext, node: Syntax
+) throws -> MacroResolvedPath {
+    let root = path[0]
+    guard let rootType = context.structStates[root] else {
+        throw ModelDiagnostic(
+            node: node,
+            message: "'\(path.joined(separator: "."))' is not a "
+                + "nested-struct state property")
+    }
+    var type = rootType
+    var flatPrefix = root
+    var isVar = true
+    for (index, component) in path.dropFirst().enumerated() {
+        guard let decl = context.structTypes[type] else { break }
+        guard let field = decl.fields.first(
+            where: { $0.name == component }) else {
+            let prefix = path[..<(index + 1)].joined(separator: ".")
+            throw ModelDiagnostic(
+                node: node,
+                message: "'\(prefix)' has no field "
+                    + "'\(component)'; the fields of '\(type)' "
+                    + "are "
+                    + decl.fields.map(\.name).joined(separator: ", "))
+        }
+        flatPrefix += capitalisedMacroName(component)
+        isVar = isVar && field.isVar
+        guard let fieldType = macroFieldStructType(
+            field, spellings: context.structSpellings) else {
+            return .leaf(
+                flatName: flatPrefix, annotation: field.annotation,
+                isVar: isVar,
+                remaining: Array(path[(index + 2)...]))
+        }
+        if index == path.count - 2 {
+            return .node(type: fieldType, flatPrefix: flatPrefix)
+        }
+        type = fieldType
+    }
+    return .node(type: type, flatPrefix: flatPrefix)
+}
+
+func macroWholeReadDiagnostic(
+    _ name: String, type: String, context: ExprContext,
+    node: Syntax
+) -> ModelDiagnostic {
+    let fields = context.structTypes[type]?.fields.map(\.name) ?? []
+    return ModelDiagnostic(
+        node: node,
+        message: "'\(name)' is a '\(type)' value and is read "
+            + "field by field, as "
+            + "'\(name).\(fields.first ?? "field")'; its "
+            + "fields are " + fields.joined(separator: ", "))
+}
+
+/// The leaf terms of a whole nested-struct value: a state
+/// property's flat handles, or a constructor's field
+/// values, each with its flat-name suffix and annotation.
+/// Nil when the expression is neither.
+func macroWholeLeaves(
+    _ expr: ExprSyntax, context: ExprContext
+) throws -> (type: String, leaves: [(suffix: String, annotation: String?, term: String)])? {
+    if let reference = expr.as(DeclReferenceExprSyntax.self),
+       let type = context.structStates[reference.baseName.text] {
+        let name = reference.baseName.text
+        let leaves = try macroLeafSuffixes(
+            of: type, types: context.structTypes,
+            spellings: context.structSpellings, node: Syntax(expr))
+        return (type, leaves.map {
+            (suffix: $0.suffix, annotation: $0.annotation,
+             term: "\(name + $0.suffix).term")
+        })
+    }
+    if let constructed = macroConstructor(
+        expr, spellings: context.structSpellings) {
+        let leaves = try macroStructLeaves(
+            of: constructed.type, arguments: constructed.arguments,
+            types: context.structTypes,
+            spellings: context.structSpellings, node: Syntax(expr))
+        var whole: [(suffix: String, annotation: String?, term: String)] = []
+        for leaf in leaves {
+            whole.append((
+                suffix: leaf.suffix, annotation: leaf.annotation,
+                term: try translateExpr(
+                    leaf.initial, context: context,
+                    expectedType: leaf.annotation)))
+        }
+        return (constructed.type, whole)
+    }
+    return nil
 }
 
 /// Translates a model expression to DSL term code. Identifiers
@@ -1704,6 +2392,18 @@ func translateExpr(
                     + "by field, as '\(name)[\"\(fields.first ?? "field")\"] "
                     + "as? Int ?? 0'; its fields are "
                     + fields.joined(separator: ", "))
+        }
+        if let type = context.structStates[name] {
+            throw macroWholeReadDiagnostic(
+                name, type: type, context: context,
+                node: Syntax(expr))
+        }
+        if context.structTypes[name] != nil {
+            throw ModelDiagnostic(
+                node: Syntax(expr),
+                message: "'\(name)' is a nested struct type, "
+                    + "not a value; construct one as "
+                    + "'\(name)()' where a value is held")
         }
         if context.isHandle(name) {
             return "\(name).term"
@@ -1802,6 +2502,30 @@ func translateMember(
         }
         return "TLASwift.Term(.\(name))"
     }
+    // A nested-struct field read: the flat handle's term,
+    // with any member of the leaf value itself after it
+    // (`progress.queue.count`).
+    if let path = macroStructPath(
+        of: ExprSyntax(member), context: context), path.count > 1 {
+        switch try macroResolvePath(
+            path, context: context, node: Syntax(member)) {
+        case .leaf(let flatName, _, _, let remaining):
+            var term = "\(flatName).term"
+            for memberName in remaining {
+                guard ["count", "isEmpty", "first"]
+                    .contains(memberName) else {
+                    throw unsupported(
+                        member, "the member '.\(memberName)'")
+                }
+                term += ".\(memberName)"
+            }
+            return term
+        case .node(let type, _):
+            throw macroWholeReadDiagnostic(
+                path.joined(separator: "."), type: type,
+                context: context, node: Syntax(member))
+        }
+    }
     if let reference = base.as(DeclReferenceExprSyntax.self) {
         let baseName = reference.baseName.text
         if baseName == context.beforeParameter {
@@ -1875,6 +2599,14 @@ func translateMember(
 func translateCall(
     _ call: FunctionCallExprSyntax, context: ExprContext
 ) throws -> String {
+    if let constructed = macroConstructor(
+        ExprSyntax(call), spellings: context.structSpellings) {
+        throw ModelDiagnostic(
+            node: Syntax(call),
+            message: "a '\(constructed.type)' value is held as "
+                + "state and read field by field; it cannot be "
+                + "passed, returned, or stored in a collection")
+    }
     if let reference = call.calledExpression
         .as(DeclReferenceExprSyntax.self) {
         let name = reference.baseName.text
@@ -2168,6 +2900,40 @@ func translateSequence(
         if operands[0].is(NilLiteralExprSyntax.self) {
             let base = try translateExpr(operands[1], context: context)
             return op == "==" ? "\(base).isNil" : "(!\(base).isNil)"
+        }
+    }
+
+    // Comparing two whole nested-struct values is the
+    // conjunction of the field comparisons, as in the
+    // source frontend.
+    if operators.count == 1, case .binary(let op, _) = operators[0],
+       op == "==" || op == "!=" {
+        let leftWhole = try macroWholeLeaves(
+            operands[0], context: context)
+        let rightWhole = try macroWholeLeaves(
+            operands[1], context: context)
+        if let leftWhole, let rightWhole {
+            guard leftWhole.type == rightWhole.type else {
+                throw ModelDiagnostic(
+                    node: Syntax(operands[0]),
+                    message: "cannot compare a "
+                        + "'\(leftWhole.type)' value with a "
+                        + "'\(rightWhole.type)' value")
+            }
+            let equalities = zip(leftWhole.leaves, rightWhole.leaves)
+                .map { "(\($0.term) == \($1.term))" }
+            let conjunction = equalities.isEmpty
+                ? "TLASwift.Term(true)"
+                : equalities.joined(separator: " && ")
+            return op == "=="
+                ? "(\(conjunction))" : "(!(\(conjunction)))"
+        }
+        if leftWhole != nil || rightWhole != nil {
+            throw ModelDiagnostic(
+                node: Syntax(operands[0]),
+                message: "a nested struct value compares only "
+                    + "with another value of the same type, "
+                    + "field by field")
         }
     }
 
@@ -2492,6 +3258,17 @@ func translateStatements(
               let value = binding.initializer?.value
         else {
             throw unsupported(decl, "this declaration in an action")
+        }
+        if let annotation = binding.typeAnnotation?.type
+            .trimmedDescription,
+           macroAnnotationMentionsStruct(
+               annotation, spellings: context.structSpellings) {
+            throw ModelDiagnostic(
+                node: Syntax(decl),
+                message: "a nested struct value cannot be a "
+                    + "local binding; it is held as state "
+                    + "through a stored property and read "
+                    + "field by field")
         }
         let mutable = variable.bindingSpecifier.text == "var"
         var inner = context
@@ -3017,6 +3794,59 @@ func translateActionExpression(
             throw unsupported(call, "the method '\(method)'")
         }
     }
+    if let call = expr.as(FunctionCallExprSyntax.self),
+       let member = call.calledExpression.as(MemberAccessExprSyntax.self),
+       let base = member.base,
+       let path = macroStructPath(of: base, context: context),
+       path.count > 1 {
+        // A collection field's mutation:
+        // `queue.items.append(x)` assigns the flat handle.
+        let resolved = try macroResolvePath(
+            path, context: context, node: Syntax(call))
+        guard case .leaf(let flatName, _, let isVar, let remaining)
+            = resolved, remaining.isEmpty else {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "'\(path.joined(separator: "."))' is "
+                    + "not a collection field that can be mutated")
+        }
+        if context.pure {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "a predicate body cannot mutate state "
+                    + "'\(path.joined(separator: "."))'; only a "
+                    + "local 'var' may be mutated there")
+        }
+        guard isVar, context.variables.contains(flatName) else {
+            throw ModelDiagnostic(
+                node: Syntax(call),
+                message: "cannot mutate "
+                    + "'\(path.joined(separator: "."))'; the "
+                    + "field is a 'let'")
+        }
+        let method = member.declName.baseName.text
+        switch method {
+        case "append", "insert", "remove":
+            guard call.arguments.count == 1,
+                  let argument = call.arguments.first,
+                  argument.label == nil
+            else {
+                throw unsupported(call, "this \(method) call")
+            }
+            let element = try translateExpr(
+                argument.expression, context: context)
+            let constructor = method == "append" ? "Append"
+                : method == "insert" ? "Insert" : "Remove"
+            return "TLASwift.\(constructor)(\(flatName), \(element))"
+        case "removeFirst":
+            guard call.arguments.isEmpty else {
+                throw unsupported(call, "removeFirst with an argument")
+            }
+            return "TLASwift.RemoveFirst(\(flatName))"
+        default:
+            throw unsupported(call, "the method '\(method)'")
+        }
+    }
     if context.pure {
         throw unsupported(
             expr,
@@ -3046,6 +3876,57 @@ func translateAssign(
 
     if let reference = target.as(DeclReferenceExprSyntax.self) {
         let name = reference.baseName.text
+        if let type = context.structStates[name] {
+            // Assigning the whole value: one assignment per
+            // leaf field, in declaration order. A `let`
+            // field changes here, as replacing the whole
+            // value replaces it in Swift.
+            guard compound == nil else {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "'\(name)' is a '\(type)' value; "
+                        + "assign the whole value with '=', or "
+                        + "assign its fields")
+            }
+            if context.pure {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "a predicate body cannot assign "
+                        + "state '\(name)'; only a local 'var' "
+                        + "may be assigned there")
+            }
+            let leaves = try macroLeafSuffixes(
+                of: type, types: context.structTypes,
+                spellings: context.structSpellings,
+                node: Syntax(target))
+            guard leaves.allSatisfy({
+                context.variables.contains(name + $0.suffix)
+            }) else {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "cannot assign to '\(name)'; it "
+                        + "is a 'let' constant")
+            }
+            guard let whole = try macroWholeLeaves(
+                value, context: context) else {
+                throw ModelDiagnostic(
+                    node: Syntax(value),
+                    message: "'\(name)' is a '\(type)' value; "
+                        + "assign a constructed value, as "
+                        + "'\(name) = \(type)()', a copy of "
+                        + "another '\(type)' property, or "
+                        + "assign its fields")
+            }
+            guard whole.type == type else {
+                throw ModelDiagnostic(
+                    node: Syntax(value),
+                    message: "'\(name)' is a '\(type)' value, "
+                        + "not a '\(whole.type)'")
+            }
+            return whole.leaves.map {
+                "TLASwift.Assign(\(name + $0.suffix), \($0.term))"
+            }.joined(separator: "\n")
+        }
         if context.variables.contains(name) {
             if context.pure {
                 throw ModelDiagnostic(
@@ -3091,6 +3972,92 @@ func translateAssign(
                 baseName: .identifier(member.declName.baseName.text))),
             value: value, compound: compound, context: context
         )
+    }
+    if let path = macroStructPath(of: target, context: context),
+       path.count > 1 {
+        switch try macroResolvePath(
+            path, context: context, node: Syntax(target)) {
+        case .leaf(let flatName, let annotation, let isVar, let remaining)
+            where remaining.isEmpty:
+            if context.pure {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "a predicate body cannot assign "
+                        + "state '\(path.joined(separator: "."))'; "
+                        + "only a local 'var' may be assigned there")
+            }
+            guard isVar, context.variables.contains(flatName) else {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "cannot assign to "
+                        + "'\(path.joined(separator: "."))'; "
+                        + "the field is a 'let', so assign the "
+                        + "whole value or declare the field 'var'")
+            }
+            if compound == nil, value.is(NilLiteralExprSyntax.self) {
+                return "TLASwift.Assign(\(flatName), nil)"
+            }
+            if compound == nil,
+               let array = value.as(ArrayExprSyntax.self),
+               array.elements.isEmpty {
+                return "TLASwift.Assign(\(flatName), [])"
+            }
+            if compound == nil,
+               let dictionary = value.as(DictionaryExprSyntax.self),
+               case .colon = dictionary.content {
+                return "TLASwift.Assign(\(flatName), [:])"
+            }
+            let term = try assignedTerm(
+                current: "\(flatName).term",
+                expectedType: annotation ?? context.types[flatName])
+            return "TLASwift.Assign(\(flatName), \(term))"
+        case .leaf:
+            throw ModelDiagnostic(
+                node: Syntax(target),
+                message: "cannot assign to "
+                    + "'\(path.joined(separator: "."))'; it is "
+                    + "a member of a field value, not a field")
+        case .node(let type, _):
+            throw ModelDiagnostic(
+                node: Syntax(target),
+                message: "'\(path.joined(separator: "."))' is a "
+                    + "'\(type)' value; assign its fields")
+        }
+    }
+    if let subscriptCall = target.as(SubscriptCallExprSyntax.self),
+       let path = macroStructPath(
+           of: subscriptCall.calledExpression, context: context),
+       path.count > 1,
+       let keyExpr = subscriptKey(subscriptCall) {
+        switch try macroResolvePath(
+            path, context: context, node: Syntax(target)) {
+        case .leaf(let flatName, _, let isVar, let remaining)
+            where remaining.isEmpty:
+            if context.pure {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "a predicate body cannot assign "
+                        + "state '\(path.joined(separator: "."))'; "
+                        + "only a local 'var' may be assigned there")
+            }
+            guard isVar, context.variables.contains(flatName) else {
+                throw ModelDiagnostic(
+                    node: Syntax(target),
+                    message: "cannot assign into "
+                        + "'\(path.joined(separator: "."))'; "
+                        + "the field is a 'let'")
+            }
+            let key = try translateExpr(keyExpr, context: context)
+            let term = try assignedTerm(
+                current: "\(flatName).term[\(key)]")
+            return "TLASwift.Assign(\(flatName), \(key), \(term))"
+        case .leaf, .node:
+            throw ModelDiagnostic(
+                node: Syntax(target),
+                message: "'\(path.joined(separator: "."))' is "
+                    + "not a collection field that can be "
+                    + "assigned into")
+        }
     }
     if let subscriptCall = target.as(SubscriptCallExprSyntax.self),
        let reference = subscriptCall.calledExpression

@@ -392,11 +392,15 @@ struct Parser {
                 )
             }
             if isKeyword("struct") {
-                throw TLAError.parse(
-                    line: current.line,
-                    message: "nested structs are not supported yet; "
-                        + "declare state directly in '\(name)'"
-                )
+                if modifiers.isMutating {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'mutating' does not apply to a struct")
+                }
+                var structDecl = try parseNestedStruct(parentChain: [name])
+                structDecl.tags = tags
+                model.structs.append(structDecl)
+                continue
             }
             if isKeyword("enum") {
                 if modifiers.isMutating {
@@ -449,6 +453,120 @@ struct Parser {
             }
         }
         try expectSymbol("}")
+    }
+
+    /// A nested struct type: stored fields only, held as
+    /// state through a stored property of this type.
+    /// Analysis desugars that property to one flat state
+    /// variable per field. A method or computed property
+    /// inside is not state, so it is diagnosed rather than
+    /// dropped; a nested enum belongs in the model struct,
+    /// where its qualified spelling resolves.
+    private mutating func parseNestedStruct(
+        parentChain: [String]
+    ) throws(TLAError) -> StructDecl {
+        let line = advance().line // struct
+        let (name, _) = try expectIdentifier(what: "a struct name")
+        if isSymbol("<") {
+            throw TLAError.parse(
+                line: current.line,
+                message: "a generic nested struct is not supported; "
+                    + "'\(name)' must name concrete field types")
+        }
+        if isSymbol(":") {
+            // Protocol conformances do not change the model.
+            index += 1
+            while true {
+                _ = try expectIdentifier(what: "a protocol name")
+                if isSymbol(",") { index += 1 } else { break }
+            }
+        }
+        try expectSymbol("{")
+        var decl = StructDecl(
+            name: name, line: line,
+            parentName: parentChain.joined(separator: "."))
+        while !isSymbol("}"), current.kind != .endOfFile {
+            if isSymbol(";") {
+                index += 1
+                continue
+            }
+            let (tags, lastDocLine) = try parseDocTags()
+            try checkTagAdjacency(
+                tags: tags, lastDocLine: lastDocLine,
+                declarationLine: current.line)
+            let modifiers = try parseModifiers()
+            if modifiers.isStatic {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'static' members are not supported "
+                        + "in a nested struct")
+            }
+            if isKeyword("struct") {
+                if modifiers.isMutating {
+                    throw TLAError.parse(
+                        line: current.line,
+                        message: "'mutating' does not apply to a struct")
+                }
+                var nested = try parseNestedStruct(
+                    parentChain: parentChain + [name])
+                nested.tags = tags
+                decl.nested.append(nested)
+                continue
+            }
+            if isKeyword("enum") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "an enum inside nested struct "
+                        + "'\(name)' is not supported; declare it "
+                        + "in the model struct, where its qualified "
+                        + "spelling resolves")
+            }
+            if isKeyword("func") || isKeyword("init") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "a nested struct holds stored fields "
+                        + "only; methods and initializers on "
+                        + "'\(name)' are not part of the model, so "
+                        + "declare the action or predicate in the "
+                        + "model struct")
+            }
+            guard isKeyword("var") || isKeyword("let") else {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "expected a stored field or a nested "
+                        + "struct in '\(name)', found "
+                        + "\(current.description)")
+            }
+            if modifiers.isMutating {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'mutating' does not apply to a property")
+            }
+            let isMutable = isKeyword("var")
+            let fieldLine = advance().line // var / let
+            let (fieldName, _) = try expectIdentifier(
+                what: "a field name")
+            let annotation = try parseAnnotation()
+            if isSymbol("{") {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "computed property '\(fieldName)' "
+                        + "inside nested struct '\(name)' is not "
+                        + "supported; declare it in the model "
+                        + "struct, reading the field")
+            }
+            var initial: Expr?
+            if isSymbol("=") {
+                index += 1
+                initial = try parseExpression()
+            }
+            decl.fields.append(StructFieldDecl(
+                name: fieldName, annotation: annotation,
+                initial: initial, isMutable: isMutable,
+                line: fieldLine, tags: tags))
+        }
+        try expectSymbol("}")
+        return decl
     }
 
     private enum VarDecl {
@@ -1014,6 +1132,63 @@ struct Parser {
                || isSymbol("[", at: 3) {
             index += 2 // self.
         }
+        // A field assignment on a nested-struct state
+        // property: `progress.done += 1`,
+        // `progress.detail.done = 0`,
+        // `queue.balances[.busy] += 1` (also `self.`-prefixed).
+        // Encoded as an `assignIndex` whose name is the field
+        // path, which analysis desugars to the flat field
+        // variable; a dotted path that is not a nested-struct
+        // state property is diagnosed there.
+        if let dotted = dottedAssignment() {
+            let operatorSymbol: String
+            if case .symbol(let symbol) = peek(dotted.operatorOffset).kind {
+                operatorSymbol = symbol
+            } else {
+                operatorSymbol = "="
+            }
+            let key: Expr
+            let read: Expr
+            if let keyOffset = dotted.keyOffset {
+                index += keyOffset + 1 // path and '['
+                key = try parseExpression()
+                try expectSymbol("]")
+                index += 1 // assignment operator
+                read = Expr(
+                    .index(
+                        base: Expr(
+                            .memberAccess(
+                                typeName: dotted.path.dropLast()
+                                    .joined(separator: "."),
+                                caseName: dotted.path[dotted.path.count - 1]),
+                            line: line),
+                        key: key),
+                    line: line)
+            } else {
+                key = Expr(
+                    .literal(.string(dotted.path[dotted.path.count - 1])),
+                    line: line)
+                index += dotted.operatorOffset + 1
+                read = Expr(
+                    .memberAccess(
+                        typeName: dotted.path.dropLast()
+                            .joined(separator: "."),
+                        caseName: dotted.path[dotted.path.count - 1]),
+                    line: line)
+            }
+            let value = try parseExpression()
+            let assigned: Expr
+            if let compound = Self.compoundOperator(operatorSymbol) {
+                assigned = Expr(
+                    .binary(compound, read, value), line: line)
+            } else {
+                assigned = value
+            }
+            let name = dotted.path.joined(separator: ".")
+            return Stmt(
+                .assignIndex(name: name, key: key, value: assigned),
+                line: line)
+        }
         if case .identifier(let name) = current.kind, isSymbol("[", at: 1),
            let operatorOffset = subscriptAssignmentOperatorOffset() {
             let operatorSymbol: String
@@ -1081,6 +1256,54 @@ struct Parser {
         case "/=": return .divide
         case "%=": return .remainder
         default: return nil
+        }
+    }
+
+    /// A dotted assignment target at the statement start:
+    /// `progress.done`, `progress.detail.done`, or
+    /// `queue.balances[key]`, each optionally `self.`-prefixed,
+    /// followed by an assignment operator. The path excludes
+    /// `self`; `keyOffset` is the `[` token's offset for the
+    /// subscript form, nil for a plain field assignment.
+    private func dottedAssignment()
+        -> (path: [String], operatorOffset: Int, keyOffset: Int?)?
+    {
+        var offset = 0
+        if isKeyword("self"), isSymbol(".", at: 1) {
+            offset = 2
+        }
+        var path: [String] = []
+        guard case .identifier(let first) = peek(offset).kind else {
+            return nil
+        }
+        path.append(first)
+        offset += 1
+        while isSymbol(".", at: offset),
+              case .identifier(let component) = peek(offset + 1).kind {
+            path.append(component)
+            offset += 2
+        }
+        guard path.count >= 2 else { return nil }
+        if isAssignmentOperator(at: offset) {
+            return (path, offset, nil)
+        }
+        guard isSymbol("[", at: offset) else { return nil }
+        var depth = 0
+        var scan = offset
+        while true {
+            let token = peek(scan)
+            if token.kind == .endOfFile { return nil }
+            if token.kind == .symbol("[") { depth += 1 }
+            if token.kind == .symbol("]") {
+                depth -= 1
+                if depth == 0 {
+                    guard isAssignmentOperator(at: scan + 1) else {
+                        return nil
+                    }
+                    return (path, scan + 1, offset)
+                }
+            }
+            scan += 1
         }
     }
 
@@ -1297,6 +1520,32 @@ struct Parser {
                 // named like a collection member stays
                 // unwritable qualified, as it already is
                 // plainly (`Phase.count`).
+                // A qualified nested-struct constructor:
+                // `Job.Progress(done: 1)`, `Job.Progress()`.
+                // A labelled first argument, or no argument
+                // under a capitalised type name, tells it from
+                // a value member call (`queue.append(x)`).
+                if components.count == 2, isSymbol("(", at: offset) {
+                    let labelled: Bool
+                    if case .identifier = peek(offset + 1).kind,
+                       isSymbol(":", at: offset + 2) {
+                        labelled = true
+                    } else {
+                        labelled = false
+                    }
+                    let emptyCapitalised = isSymbol(")", at: offset + 1)
+                        && components[1].first?.isUppercase == true
+                    if labelled || emptyCapitalised {
+                        index += offset
+                        let arguments = try parseCallArguments()
+                        return try parsePostfix(Expr(
+                            .functionCall(
+                                name: components.joined(separator: "."),
+                                arguments: arguments),
+                            line: token.line
+                        ))
+                    }
+                }
                 let valueMembers = [
                     "count", "isEmpty", "first", "values",
                     "allSatisfy",

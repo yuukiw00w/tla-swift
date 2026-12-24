@@ -370,13 +370,17 @@ import Testing
     """
     #expect(throws: TLAError.self) { try compile(source: twoStructs, moduleName: "M") }
 
+    // A nested struct type is supported since the
+    // eighty-fifth slice, held as state through a property
+    // of the type (Slice85Tests); declaring one without
+    // holding it is not an error.
     let nested = """
     struct A {
         struct B { var y = 0 }
         var x = 0
     }
     """
-    #expect(throws: TLAError.self) { try compile(source: nested, moduleName: "M") }
+    #expect(throws: Never.self) { try compile(source: nested, moduleName: "M") }
 
     let mixed = """
     var count = 0
