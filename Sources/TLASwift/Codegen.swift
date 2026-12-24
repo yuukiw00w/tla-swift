@@ -17,7 +17,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     // constant to itself (CONSTANTS Null = Null, u1 = u1, ...).
     var modelValues: [String] = modelUsesNull(model) ? ["Null"] : []
     for enumDecl in model.enums where symmetric.contains(enumDecl.name) {
-        modelValues += enumDecl.cases
+        modelValues += enumDecl.caseNames
     }
     if !modelValues.isEmpty {
         lines.append("CONSTANTS \(modelValues.joined(separator: ", "))")
@@ -166,7 +166,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     // values, named in a SYMMETRY comment the TLA+ frontend reads
     // back; for TLC it is a .cfg SYMMETRY entry.
     for enumDecl in model.enums where !enumDecl.tags.isEmpty {
-        let cases = enumDecl.cases.joined(separator: ", ")
+        let cases = enumDecl.caseNames.joined(separator: ", ")
         lines.append(
             "\(enumDecl.name)Symmetry == Permutations({\(cases)})"
         )
@@ -370,12 +370,24 @@ private func print(
         case .int(let int): return String(int)
         case .bool(let bool): return bool ? "TRUE" : "FALSE"
         case .string(let string): return "\"\(escapeTLAString(string))\""
-        case .enumeration(let typeName, let caseName):
-            // Cases are strings in TLA+, as tla-ts prints a literal
-            // union -- except a `@symmetric` enum's, which are model
-            // values so TLC accepts the SYMMETRY set over them.
-            if symmetric.contains(typeName) { return caseName }
-            return "\"\(escapeTLAString(caseName))\""
+        case .enumeration(let typeName, let caseName, let payloads):
+            // Plain cases are strings in TLA+, as tla-ts prints
+            // a literal union -- except a `@symmetric` enum's,
+            // which are model values so TLC accepts the
+            // SYMMETRY set over them. A payload case is a
+            // record carrying its tag and payload fields.
+            if payloads.isEmpty {
+                if symmetric.contains(typeName) { return caseName }
+                return "\"\(escapeTLAString(caseName))\""
+            }
+            var fields = ["tag |-> \"\(escapeTLAString(caseName))\""]
+            for (index, payload) in payloads.enumerated() {
+                let field = payload.label ?? "arg\(index + 1)"
+                fields.append(
+                    "\(field) |-> "
+                        + tlaLiteralValue(payload.value, symmetric: symmetric))
+            }
+            return "[" + fields.joined(separator: ", ") + "]"
         case .dictionary(let entries):
             return tlaDictionaryLiteral(
                 entries.map {
@@ -397,6 +409,66 @@ private func print(
     case .memberAccess(_, let caseName):
         // Resolved to a literal during analysis; this is only a fallback.
         return "\"\(escapeTLAString(caseName))\""
+    case .enumCase(_, let caseName, let arguments):
+        if arguments.isEmpty {
+            return "\"\(escapeTLAString(caseName))\""
+        }
+        var fields = ["tag |-> \"\(escapeTLAString(caseName))\""]
+        for (index, argument) in arguments.enumerated() {
+            let field = argument.label ?? "arg\(index + 1)"
+            fields.append(
+                "\(field) |-> "
+                    + print(
+                        argument.value, types: types,
+                        parentPrecedence: 0, isRightChild: false,
+                        symmetric: symmetric))
+        }
+        return "[" + fields.joined(separator: ", ") + "]"
+    case .enumCaseMatch(let subject, _, let caseName):
+        // Membership in the case's record set: a plain case's
+        // string is simply not a member, where `subject.tag`
+        // would error in TLC.
+        let subjectText = print(
+            subject, types: types, parentPrecedence: 8,
+            isRightChild: false, symmetric: symmetric)
+        let text: String
+        if let subjectType = inferredType(of: subject, types: types),
+           case .enumeration(_, let cases) = subjectType,
+           let enumCase = cases.first(where: { $0.name == caseName }) {
+            text = "\(subjectText) \\in "
+                + enumCase.recordSet(
+                    binder: freshDomainBinder(types), symmetric: symmetric,
+                    full: true)
+        } else {
+            text = "\(subjectText).tag = \"\(escapeTLAString(caseName))\""
+        }
+        return parentPrecedence
+            > BinaryOperator.membership.precedence
+            ? "(\(text))" : text
+    case .enumPayload(let base, let caseName, let index):
+        // Guarded by the case match so reading a payload off
+        // a plain case's string (the untaken switch branch,
+        // which TLC still evaluates in an IF) yields the
+        // payload type's default instead of an error.
+        let baseText = print(
+            base, types: types, parentPrecedence: 8,
+            isRightChild: false, symmetric: symmetric)
+        guard let baseType = inferredType(of: base, types: types),
+              case .enumeration(_, let cases) = baseType,
+              let enumCase = cases.first(where: { $0.name == caseName }),
+              enumCase.payloads.indices.contains(index)
+        else {
+            return "\(baseText).arg\(index + 1)"
+        }
+        let payload = enumCase.payloads[index]
+        let field = payload.fieldName(index: index)
+        let text = "IF \(baseText) \\in "
+            + enumCase.recordSet(
+                binder: freshDomainBinder(types), symmetric: symmetric,
+                full: true)
+            + " THEN \(baseText).\(field) ELSE "
+            + tlaDefaultValue(payload.type, symmetric: symmetric)
+        return parentPrecedence > 0 ? "(\(text))" : text
     case .nilLiteral:
         return "Null"
     case .dictionaryLiteral(let entries):
@@ -868,6 +940,56 @@ private func escapeTLAString(_ string: String) -> String {
 }
 
 
+/// A binder stem for a domain's array-length variable that
+/// no declared name uses, so a switch guard's record set
+/// cannot capture a state variable.
+private func freshDomainBinder(_ types: [String: ValueType]) -> String {
+    var candidate = "payload"
+    var suffix = 1
+    while types["length_\(candidate)"] != nil {
+        suffix += 1
+        candidate = "payload\(suffix)"
+    }
+    return candidate
+}
+
+/// A value of the type, for the untaken branch of a payload
+/// read: any value works, since the guard already decided.
+private func tlaDefaultValue(
+    _ type: ValueType, symmetric: Set<String>
+) -> String {
+    switch type {
+    case .int: return "0"
+    case .bool: return "FALSE"
+    case .string: return "\"\""
+    case .enumeration(let name, let cases):
+        guard let first = cases.first else { return "\"\"" }
+        if first.payloads.isEmpty {
+            return symmetric.contains(name)
+                ? first.name : "\"\(escapeTLAString(first.name))\""
+        }
+        var fields = ["tag |-> \"\(escapeTLAString(first.name))\""]
+        for (index, payload) in first.payloads.enumerated() {
+            fields.append(
+                "\(payload.fieldName(index: index)) |-> "
+                    + tlaDefaultValue(payload.type, symmetric: symmetric))
+        }
+        return "[" + fields.joined(separator: ", ") + "]"
+    case .optional: return "Null"
+    case .array: return "<<>>"
+    case .set: return "{}"
+    case .dictionary: return "[key \\in {} |-> key]"
+    case .record(let fields):
+        let body = fields.map {
+            "\($0.name) |-> "
+                + ($0.type.map {
+                    tlaDefaultValue($0, symmetric: symmetric)
+                } ?? "0")
+        }.joined(separator: ", ")
+        return "[\(body)]"
+    }
+}
+
 private func tlaLiteralValue(_ value: Value, symmetric: Set<String>) -> String {
     tlaExpression(
         Expr(.literal(value), line: 0), types: [:], symmetric: symmetric)
@@ -891,8 +1013,8 @@ private func tlaDictionaryLiteral(
     }
     let fieldNames: [String?] = entries.map { entry in
         switch entry.key {
-        case .enumeration(let typeName, let caseName)
-        where !symmetric.contains(typeName):
+        case .enumeration(let typeName, let caseName, let payloads)
+        where !symmetric.contains(typeName) && payloads.isEmpty:
             // A symmetric enum's cases are model values, and a record
             // field is a string, so those dictionaries take the CASE
             // function form below.
@@ -1007,7 +1129,11 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
         case .array(let element), .set(let element): return typeUsesNull(element)
         case .record(let fields):
             return fields.contains { $0.type.map(typeUsesNull) ?? false }
-        case .int, .bool, .string, .enumeration: return false
+        case .enumeration(_, let cases):
+            return cases.contains { enumCase in
+                enumCase.payloads.contains { typeUsesNull($0.type) }
+            }
+        case .int, .bool, .string: return false
         }
     }
     if model.variableTypes.values.contains(where: typeUsesNull) { return true }
@@ -1023,8 +1149,23 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
         case .nilLiteral, .member(_, "first"):
             return true
         case .literal(let value):
-            if case .optional(nil) = value { return true }
-            return false
+            func valueUsesNull(_ value: Value) -> Bool {
+                switch value {
+                case .optional(let wrapped):
+                    return wrapped.map(valueUsesNull) ?? true
+                case .enumeration(_, _, let payloads):
+                    return payloads.contains { valueUsesNull($0.value) }
+                case .array(let elements), .set(let elements):
+                    return elements.contains(where: valueUsesNull)
+                case .dictionary(let entries):
+                    return entries.contains {
+                        valueUsesNull($0.key) || valueUsesNull($0.value)
+                    }
+                case .int, .bool, .string, .modelValue, .infiniteSet:
+                    return false
+                }
+            }
+            return valueUsesNull(value)
         case .identifier, .memberAccess, .member:
             return false
         case .unary(_, let inner), .unwrap(let inner), .tail(let inner):
@@ -1093,6 +1234,11 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
         case .lambda(_, let body), .label(_, let body),
              .subexpression(let body, _):
             return expressionUsesNull(body)
+        case .enumCase(_, _, let arguments):
+            return arguments.contains { expressionUsesNull($0.value) }
+        case .enumPayload(let base, _, _),
+             .enumCaseMatch(let base, _, _):
+            return expressionUsesNull(base)
         }
     }
     if model.variables.contains(where: { expressionUsesNull($0.initial) }) { return true }
@@ -1212,6 +1358,20 @@ private func primed(
             return Expr(.functionCall(name: name, arguments: arguments.map {
                 CallArgument(label: $0.label, value: rewrite($0.value))
             }), line: inner.line)
+        case .enumCase(let typeName, let caseName, let arguments):
+            return Expr(.enumCase(
+                typeName: typeName, caseName: caseName,
+                arguments: arguments.map {
+                    CallArgument(label: $0.label, value: rewrite($0.value))
+                }), line: inner.line)
+        case .enumPayload(let base, let caseName, let index):
+            return Expr(.enumPayload(
+                base: rewrite(base), caseName: caseName, index: index),
+                line: inner.line)
+        case .enumCaseMatch(let subject, let typeName, let caseName):
+            return Expr(.enumCaseMatch(
+                subject: rewrite(subject), typeName: typeName,
+                caseName: caseName), line: inner.line)
         case .quantified, .setBuilder, .functionConstructor, .functionSet,
              .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
              .unchanged, .always, .eventually, .leadsTo, .actionBox,

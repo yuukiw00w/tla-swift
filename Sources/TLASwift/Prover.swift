@@ -469,7 +469,8 @@ private func lemmaAtoms(
         uniquingKeysWith: { first, _ in first })
     func keyRendered(_ key: Value, tla: Bool) -> String? {
         switch key {
-        case .enumeration(_, let caseName):
+        case .enumeration(_, let caseName, let payloads)
+        where payloads.isEmpty:
             return tla ? "\"\(caseName)\"" : ".\(caseName)"
         case .string(let string):
             let escaped = replacingOccurrences(
@@ -3062,7 +3063,7 @@ private func literalEqualityDomain(
     }
     let enumLiterals = literals.compactMap {
         value -> (typeName: String, caseName: String)? in
-        if case .enumeration(let typeName, let caseName) = value {
+        if case .enumeration(let typeName, let caseName, _) = value {
             return (typeName, caseName)
         }
         return nil
@@ -3763,6 +3764,32 @@ func substituting(
             return replace(name) ?? expr
         case .literal, .memberAccess, .nilLiteral, .trap:
             return expr
+        case .enumCase(let typeName, let caseName, let arguments):
+            var newArguments: [CallArgument] = []
+            for argument in arguments {
+                guard let value = rebuild(argument.value, bound)
+                else { return nil }
+                newArguments.append(
+                    CallArgument(label: argument.label, value: value))
+            }
+            return Expr(
+                .enumCase(
+                    typeName: typeName, caseName: caseName,
+                    arguments: newArguments),
+                line: expr.line)
+        case .enumPayload(let base, let caseName, let index):
+            return rebuild(base, bound).map {
+                Expr(
+                    .enumPayload(base: $0, caseName: caseName, index: index),
+                    line: expr.line)
+            }
+        case .enumCaseMatch(let subject, let typeName, let caseName):
+            return rebuild(subject, bound).map {
+                Expr(
+                    .enumCaseMatch(
+                        subject: $0, typeName: typeName, caseName: caseName),
+                    line: expr.line)
+            }
         case .unary(let op, let inner):
             return rebuild(inner, bound).map {
                 Expr(.unary(op, $0), line: expr.line)
@@ -8200,12 +8227,14 @@ extension Prover {
                           || $0.qualifiedName == typeName
                   })
             else { return nil }
-            return decl.cases.map {
+            if decl.hasPayloads { return nil }
+            return decl.caseNames.map {
                 .enumeration(typeName: decl.name, caseName: $0)
             }
         case .identifier(let name):
             if let decl = model.enums.first(where: { $0.name == name }) {
-                return decl.cases.map {
+                if decl.hasPayloads { return nil }
+                return decl.caseNames.map {
                     .enumeration(typeName: name, caseName: $0)
                 }
             }
@@ -11592,8 +11621,16 @@ private func defaultElement(of type: ValueType?) -> Value {
     case .string:
         return .string("")
     case .enumeration(let name, let cases):
+        guard let first = cases.first else {
+            return .enumeration(typeName: name, caseName: "")
+        }
         return .enumeration(
-            typeName: name, caseName: cases.first ?? "")
+            typeName: name, caseName: first.name,
+            payloads: first.payloads.map {
+                EnumPayloadValue(
+                    label: $0.label,
+                    value: defaultElement(of: $0.type))
+            })
     case .optional:
         return .optional(nil)
     case .array:

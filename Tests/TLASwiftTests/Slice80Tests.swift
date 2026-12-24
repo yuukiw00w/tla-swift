@@ -328,7 +328,7 @@ private struct S80MacroUsers {
     )
 }
 
-@Test func nestedEnumErrorsAreSemantic() {
+@Test func nestedEnumErrorsAreSemantic() throws {
     // A nested enum and a top-level enum of the same name are
     // one flat name declared twice.
     #expect(throws: TLAError.self) {
@@ -377,7 +377,11 @@ private struct S80MacroUsers {
             }
             """, moduleName: "Job")
     }
-    // Raw and associated values stay semantic errors nested.
+    // Raw values stay a semantic error nested. Associated
+    // values landed in slice 94, nested enums included, so
+    // the nested payload enum compiles (this expectation
+    // replaces slice 80's error expectation, which the new
+    // semantics supersedes).
     #expect(throws: TLAError.self) {
         try compile(source: """
             struct Job {
@@ -386,14 +390,12 @@ private struct S80MacroUsers {
             }
             """, moduleName: "Job")
     }
-    #expect(throws: TLAError.self) {
-        try compile(source: """
-            struct Job {
-                enum Phase { case idle, failed(code: Int) }
-                var phase: Phase = .idle
-            }
-            """, moduleName: "Job")
-    }
+    _ = try compile(source: """
+        struct Job {
+            enum Phase { case idle, failed(code: Int) }
+            var phase: Phase = .failed(code: 1)
+        }
+        """, moduleName: "Job")
     // A tag other than @symmetric cannot annotate a nested enum.
     #expect(throws: TLAError.self) {
         try compile(source: """

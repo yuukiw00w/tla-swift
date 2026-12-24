@@ -3144,6 +3144,13 @@ private struct TheoremEngine {
             return "identifier:\(name)"
         case .memberAccess(let typeName, let caseName):
             return "memberAccess:\(typeName ?? ""):\(caseName)"
+        case .enumCase(let typeName, let caseName, let arguments):
+            return "enumCase:\(typeName ?? ""):\(caseName)"
+                + ":\(arguments.count)"
+        case .enumPayload(_, let caseName, let index):
+            return "enumPayload:\(caseName):\(index)"
+        case .enumCaseMatch(_, let typeName, let caseName):
+            return "enumCaseMatch:\(typeName):\(caseName)"
         case .unary(let op, _):
             return "unary:\(op)"
         case .binary(let op, _, _):

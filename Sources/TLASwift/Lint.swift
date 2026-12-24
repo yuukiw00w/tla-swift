@@ -475,6 +475,13 @@ private func collectReads(
         collectReads(body, into: &reads, calls: &calls)
     case .subexpression(let base, _):
         collectReads(base, into: &reads, calls: &calls)
+    case .enumCase(_, _, let arguments):
+        for argument in arguments {
+            collectReads(argument.value, into: &reads, calls: &calls)
+        }
+    case .enumPayload(let base, _, _),
+         .enumCaseMatch(let base, _, _):
+        collectReads(base, into: &reads, calls: &calls)
     }
 }
 
@@ -549,6 +556,13 @@ private func collectPrimed(
     case .actionBox(let body, _, _), .actionDiamond(let body, _),
          .fairness(_, _, let body):
         collectPrimed(body, into: &assigned)
+    case .enumCase(_, _, let arguments):
+        for argument in arguments {
+            collectPrimed(argument.value, into: &assigned)
+        }
+    case .enumPayload(let base, _, _),
+         .enumCaseMatch(let base, _, _):
+        collectPrimed(base, into: &assigned)
     case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
         break
     }
@@ -785,5 +799,24 @@ private func structuralHash(_ expression: Expr, into hasher: inout Hasher) {
         hasher.combine(44)
         hash(base)
         hasher.combine(selector)
+    case .enumCase(let typeName, let caseName, let arguments):
+        hasher.combine(45)
+        hasher.combine(typeName)
+        hasher.combine(caseName)
+        hasher.combine(arguments.count)
+        for argument in arguments {
+            hasher.combine(argument.label)
+            hash(argument.value)
+        }
+    case .enumPayload(let base, let caseName, let index):
+        hasher.combine(46)
+        hash(base)
+        hasher.combine(caseName)
+        hasher.combine(index)
+    case .enumCaseMatch(let subject, let typeName, let caseName):
+        hasher.combine(47)
+        hash(subject)
+        hasher.combine(typeName)
+        hasher.combine(caseName)
     }
 }

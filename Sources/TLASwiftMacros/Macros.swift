@@ -52,10 +52,15 @@ public macro Model(symmetric: Any.Type...) =
     #externalMacro(module: "TLASwiftMacrosPlugin", type: "ModelMacro")
 
 /// Marks an enum as a finite model domain: generates the
-/// `ModelEnum` conformance (the cases are the domain), so the
-/// enum can appear in a `@Model` struct's properties and action
-/// parameters.
-@attached(extension, conformances: ModelEnum)
+/// `ModelEnum` conformance for a plain enum (the cases are
+/// the domain), or the `ModelPayloadEnum` conformance and
+/// its case declaration for an enum with associated values
+/// (the domain is every case/payload combination over the
+/// payload types' bounds; the enum must be `Hashable`), so
+/// the enum can appear in a `@Model` struct's properties
+/// and action parameters. Raw values are diagnosed, as in
+/// the source frontend.
+@attached(extension, conformances: ModelEnum, ModelPayloadEnum, names: arbitrary)
 public macro ModelEnum() =
     #externalMacro(module: "TLASwiftMacrosPlugin", type: "ModelEnumMacro")
 

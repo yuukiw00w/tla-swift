@@ -559,6 +559,19 @@ func normalizingRecordSelections(
         kind = .label(name: name, body: child(body))
     case .subexpression(let base, let selector):
         kind = .subexpression(base: child(base), selector: selector)
+    case .enumCase(let typeName, let caseName, let arguments):
+        kind = .enumCase(
+            typeName: typeName, caseName: caseName,
+            arguments: arguments.map {
+                CallArgument(label: $0.label, value: child($0.value))
+            })
+    case .enumPayload(let base, let caseName, let index):
+        kind = .enumPayload(
+            base: child(base), caseName: caseName, index: index)
+    case .enumCaseMatch(let subject, let typeName, let caseName):
+        kind = .enumCaseMatch(
+            subject: child(subject), typeName: typeName,
+            caseName: caseName)
     case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
         return expression
     }
@@ -2496,7 +2509,8 @@ struct TemporalProver {
                         then: Expr(.literal(.int(1)), line: 0),
                         else: Expr(.literal(.int(0)), line: 0)),
                     line: variable.line))
-            case .enumeration(let typeName, let cases):
+            case .enumeration(let typeName, let cases)
+            where cases.allSatisfy({ $0.payloads.isEmpty }):
                 var ordinal = Expr(
                     .literal(.int(cases.count - 1)), line: 0)
                 for (index, caseName) in cases.enumerated().reversed()
@@ -2509,7 +2523,7 @@ struct TemporalProver {
                                     Expr(
                                         .literal(.enumeration(
                                             typeName: typeName,
-                                            caseName: caseName)),
+                                            caseName: caseName.name)),
                                         line: 0)),
                                 line: 0),
                             then: Expr(.literal(.int(index)), line: 0),
@@ -2529,7 +2543,7 @@ struct TemporalProver {
                                     Expr(
                                         .literal(.enumeration(
                                             typeName: typeName,
-                                            caseName: caseName)),
+                                            caseName: caseName.name)),
                                         line: 0)),
                                 line: 0),
                             then: Expr(

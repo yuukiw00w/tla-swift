@@ -552,6 +552,11 @@ func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
             return reads(body)
         case .subexpression(let base, _):
             return reads(base)
+        case .enumCase(_, _, let arguments):
+            return arguments.contains { reads($0.value) }
+        case .enumPayload(let base, _, _),
+             .enumCaseMatch(let base, _, _):
+            return reads(base)
         }
     }
     if model.allOperators.contains(where: { reads($0.expression) }) {
@@ -2871,7 +2876,14 @@ func infiniteSetName(in value: borrowing Value) -> String? {
             if let name = infiniteSetName(in: element) { return name }
         }
         return nil
-    case .int, .bool, .string, .enumeration, .modelValue:
+    case .enumeration(_, _, let payloads):
+        for payload in payloads {
+            if let name = infiniteSetName(in: payload.value) {
+                return name
+            }
+        }
+        return nil
+    case .int, .bool, .string, .modelValue:
         return nil
     }
 }

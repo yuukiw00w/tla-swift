@@ -440,8 +440,19 @@ func fingerprintKey(_ value: Value) -> String {
         return bool ? "b1;" : "b0;"
     case .string(let string):
         return "s\(string.count):\(string);"
-    case .enumeration(_, let caseName):
-        return "s\(caseName.count):\(caseName);"
+    case .enumeration(_, let caseName, let payloads):
+        if payloads.isEmpty {
+            return "s\(caseName.count):\(caseName);"
+        }
+        // A payload case fingerprints as the record it
+        // prints as in TLA+.
+        return fingerprintKey(.dictionary(
+            [DictionaryEntry(key: .string("tag"), value: .string(caseName))]
+                + payloads.enumerated().map { index, payload in
+                    DictionaryEntry(
+                        key: .string(payload.label ?? "arg\(index + 1)"),
+                        value: payload.value)
+                }))
     case .modelValue(let name):
         return "m\(name.count):\(name);"
     case .optional(let wrapped):
@@ -499,8 +510,15 @@ func jsonText(of value: Value) throws(TLAError) -> String {
         return bool ? "true" : "false"
     case .modelValue(let name):
         return jsonString(name)
-    case .enumeration(_, let caseName):
-        return jsonString(caseName)
+    case .enumeration(_, let caseName, let payloads):
+        if payloads.isEmpty { return jsonString(caseName) }
+        return try jsonText(of: .dictionary(
+            [DictionaryEntry(key: .string("tag"), value: .string(caseName))]
+                + payloads.enumerated().map { index, payload in
+                    DictionaryEntry(
+                        key: .string(payload.label ?? "arg\(index + 1)"),
+                        value: payload.value)
+                }))
     case .optional(let wrapped):
         guard let wrapped else {
             throw TLAError.evaluation(
@@ -557,7 +575,8 @@ private func jsonObjectText(entries: [DictionaryEntry]) throws(TLAError) -> Stri
         switch entry.key {
         case .string(let string):
             key = string
-        case .enumeration(_, let caseName):
+        case .enumeration(_, let caseName, let payloads)
+        where payloads.isEmpty:
             key = caseName
         default:
             key = tlaToString(entry.key)

@@ -704,12 +704,14 @@ struct Parser {
         return base
     }
 
-    /// `enum Account { case alice, bob }`, several `case` lines allowed.
-    /// A raw type (`enum E: String`), raw values (`case a = "a"`), and
-    /// associated values (`case deposit(amount: Int)`) are recorded in
-    /// `unsupported` so analysis rejects them as a semantic error.
-    /// `CaseIterable` conformance is accepted and ignored: the domain is
-    /// the cases either way.
+    /// `enum Account { case alice, bob }`, several `case` lines
+    /// allowed. Associated values (`case deposit(amount: Int)`)
+    /// are payloads; the domain is every case/payload
+    /// combination over the payload types' bounds. A raw type
+    /// (`enum E: String`) and raw values (`case a = "a"`) are
+    /// recorded in `unsupported` so analysis rejects them as a
+    /// semantic error. `CaseIterable` conformance is accepted
+    /// and ignored: the domain is the cases either way.
     private mutating func parseEnum() throws(TLAError) -> EnumDecl {
         let line = advance().line // enum
         let (name, _) = try expectIdentifier(what: "an enum name")
@@ -726,7 +728,7 @@ struct Parser {
             }
         }
         try expectSymbol("{")
-        var cases: [String] = []
+        var cases: [EnumCaseDecl] = []
         while !isSymbol("}"), current.kind != .endOfFile {
             if isSymbol(";") {
                 index += 1
@@ -749,15 +751,30 @@ struct Parser {
             }
             index += 1
             while true {
-                let (caseName, _) = try expectIdentifier(what: "a case name")
-                cases.append(caseName)
+                let (caseName, caseLine) = try expectIdentifier(what: "a case name")
+                var payloads: [EnumPayloadDecl] = []
                 if isSymbol("(") {
-                    if unsupported == nil {
-                        unsupported = "enum case '\(caseName)' has associated values; "
-                            + "associated values are not supported yet"
+                    index += 1
+                    while !isSymbol(")"), current.kind != .endOfFile {
+                        var label: String?
+                        if case .identifier(let candidate) = current.kind,
+                           isSymbol(":", at: 1) {
+                            label = candidate
+                            index += 2
+                        }
+                        payloads.append(EnumPayloadDecl(
+                            label: label,
+                            annotation: try parseType()))
+                        if isSymbol(",") {
+                            index += 1
+                        } else {
+                            break
+                        }
                     }
-                    try skipBalancedParentheses()
+                    try expectSymbol(")")
                 }
+                cases.append(EnumCaseDecl(
+                    name: caseName, payloads: payloads, line: caseLine))
                 if isSymbol("=") {
                     if unsupported == nil {
                         unsupported = "enum case '\(caseName)' has a raw value; "
@@ -1365,17 +1382,10 @@ struct Parser {
                 index += 1
             } else if isKeyword("case") {
                 let caseLine = advance().line
-                if isKeyword("let") || isKeyword("var") {
-                    throw TLAError.parse(
-                        line: caseLine,
-                        message: "value-binding switch patterns ('case let value') "
-                            + "are not supported yet"
-                    )
-                }
-                var patterns = [try parseExpression()]
+                var patterns = [try parseSwitchPattern()]
                 while isSymbol(",") {
                     index += 1
-                    patterns.append(try parseExpression())
+                    patterns.append(try parseSwitchPattern())
                 }
                 if isKeyword("where") {
                     throw TLAError.parse(
@@ -1404,6 +1414,157 @@ struct Parser {
             throw TLAError.parse(line: line, message: "'switch' must have at least one case")
         }
         return Stmt(.switchStmt(subject: subject, cases: cases), line: line)
+    }
+
+    /// One switch pattern: an expression, or an enum case with
+    /// payload bindings — `.failed(let code)`,
+    /// `.failed(code: let code)`, `case let .failed(code)`,
+    /// `.failed(_)` — and literal payloads `.failed(3)`.
+    private mutating func parseSwitchPattern() throws(TLAError) -> SwitchPattern {
+        var bareBindings = false
+        if isKeyword("let") || isKeyword("var") {
+            let line = advance().line
+            bareBindings = true
+            guard enumCasePatternAhead() else {
+                throw TLAError.parse(
+                    line: line,
+                    message: "value-binding switch patterns "
+                        + "('case let value') are not supported; "
+                        + "bind an enum payload instead, as in "
+                        + "'case .failed(let code)'")
+            }
+        }
+        guard enumCasePatternAhead() else {
+            return SwitchPattern(expr: try parseExpression())
+        }
+        let line = current.line
+        var typeName: String?
+        let caseName: String
+        if isSymbol(".") {
+            index += 1
+            (caseName, _) = try expectIdentifier(
+                what: "a case name after '.'")
+        } else {
+            var components: [String] = []
+            while true {
+                let (component, _) = try expectIdentifier(
+                    what: "a case name")
+                components.append(component)
+                if isSymbol("."), case .identifier = peek(1).kind,
+                   !isSymbol("(", at: 2) {
+                    index += 1
+                    continue
+                }
+                break
+            }
+            // The last component is the case; everything before
+            // it qualifies the type. `Status.failed(` reaches
+            // here with one component consumed and `.failed(`
+            // still ahead.
+            if isSymbol("."), case .identifier(let last) = peek(1).kind {
+                index += 2
+                caseName = last
+                typeName = components.joined(separator: ".")
+            } else {
+                caseName = components[components.count - 1]
+                typeName = components.dropLast().isEmpty
+                    ? nil : components.dropLast().joined(separator: ".")
+            }
+        }
+        let arguments = try parsePatternArguments(
+            bareBindings: bareBindings)
+        return SwitchPattern(
+            expr: Expr(
+                .enumCase(
+                    typeName: typeName, caseName: caseName,
+                    arguments: arguments.map(\.argument)),
+                line: line),
+            bindings: arguments.compactMap(\.binding))
+    }
+
+    /// Whether the tokens ahead spell an enum case pattern
+    /// with payload parentheses: `.failed(`, `Status.failed(`,
+    /// `Job.Phase.failed(`. A value member call
+    /// (`queue.append(`) is not: its base is lowercase.
+    private func enumCasePatternAhead() -> Bool {
+        if isSymbol("."),
+           case .identifier = peek(1).kind,
+           isSymbol("(", at: 2) {
+            return true
+        }
+        guard case .identifier(let first) = current.kind,
+              first.first?.isUppercase == true else { return false }
+        var offset = 1
+        var components = 1
+        while isSymbol(".", at: offset),
+              case .identifier = peek(offset + 1).kind,
+              components < 3 {
+            components += 1
+            offset += 2
+        }
+        return components >= 2 && isSymbol("(", at: offset)
+    }
+
+    private mutating func parsePatternArguments(
+        bareBindings: Bool
+    ) throws(TLAError) -> [(argument: CallArgument, binding: SwitchBinding?)] {
+        try expectSymbol("(")
+        var result: [(argument: CallArgument, binding: SwitchBinding?)] = []
+        if !isSymbol(")") {
+            while true {
+                var label: String?
+                if case .identifier(let candidate) = current.kind,
+                   candidate != "let", candidate != "var",
+                   isSymbol(":", at: 1) {
+                    label = candidate
+                    index += 2
+                }
+                let position = result.count
+                if isKeyword("let") || isKeyword("var") {
+                    index += 1
+                    let (name, nameLine) = try expectIdentifier(
+                        what: "a binding name after 'let'")
+                    result.append((
+                        argument: CallArgument(
+                            label: label,
+                            value: Expr(
+                                .literal(.int(0)), line: nameLine)),
+                        binding: SwitchBinding(
+                            name: name, index: position)))
+                } else if isSymbol("_") {
+                    let line = advance().line
+                    result.append((
+                        argument: CallArgument(
+                            label: label,
+                            value: Expr(.literal(.int(0)), line: line)),
+                        binding: SwitchBinding(
+                            name: "_", index: position)))
+                } else if bareBindings,
+                          case .identifier(let name) = current.kind,
+                          !["true", "false", "nil"].contains(name),
+                          isSymbol(",", at: 1) || isSymbol(")", at: 1) {
+                    let line = advance().line
+                    result.append((
+                        argument: CallArgument(
+                            label: label,
+                            value: Expr(.literal(.int(0)), line: line)),
+                        binding: SwitchBinding(
+                            name: name, index: position)))
+                } else {
+                    result.append((
+                        argument: CallArgument(
+                            label: label, value: try parseExpression()),
+                        binding: nil))
+                }
+                if isSymbol(",") {
+                    index += 1
+                } else {
+                    break
+                }
+            }
+        }
+        try expectSymbol(")")
+        return result
     }
 
     mutating func parseExpression() throws(TLAError) -> Expr {
@@ -1545,6 +1706,27 @@ struct Parser {
                 // A labelled first argument, or no argument
                 // under a capitalised type name, tells it from
                 // a value member call (`queue.append(x)`).
+                // A qualified enum case with payloads:
+                // `Status.failed(code: 3)`, `Job.Phase.failed(3)`.
+                // The case name is lowercase and the type name
+                // capitalised, which tells it from a value
+                // member call (`queue.append(x)`) and from a
+                // struct constructor (`Job.Progress(done: 1)`,
+                // capitalised last component).
+                if components.count >= 2, isSymbol("(", at: offset),
+                   components[0].first?.isUppercase == true,
+                   components[components.count - 1].first?.isLowercase == true {
+                    index += offset
+                    let arguments = try parseCallArguments()
+                    return try parsePostfix(Expr(
+                        .enumCase(
+                            typeName: components.dropLast()
+                                .joined(separator: "."),
+                            caseName: components[components.count - 1],
+                            arguments: arguments),
+                        line: token.line
+                    ))
+                }
                 if components.count == 2, isSymbol("(", at: offset) {
                     let labelled: Bool
                     if case .identifier = peek(offset + 1).kind,
@@ -1589,6 +1771,14 @@ struct Parser {
             return try parsePostfix(Expr(.identifier(name), line: token.line))
         case .symbol("."):
             let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
+            if isSymbol("(") {
+                let arguments = try parseCallArguments()
+                return try parsePostfix(Expr(
+                    .enumCase(
+                        typeName: nil, caseName: caseName,
+                        arguments: arguments),
+                    line: token.line))
+            }
             return Expr(.memberAccess(typeName: nil, caseName: caseName), line: token.line)
         case .symbol("("):
             let expression = try parseExpression()

@@ -723,6 +723,24 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
             }
             return Expr(.functionCall(
                 name: name, arguments: rewritten), line: expr.line)
+        case .enumCase(let typeName, let caseName, let arguments):
+            var rewritten: [CallArgument] = []
+            for argument in arguments {
+                rewritten.append(CallArgument(
+                    label: argument.label,
+                    value: try rewrite(argument.value)))
+            }
+            return Expr(.enumCase(
+                typeName: typeName, caseName: caseName,
+                arguments: rewritten), line: expr.line)
+        case .enumPayload(let base, let caseName, let index):
+            return Expr(.enumPayload(
+                base: try rewrite(base), caseName: caseName,
+                index: index), line: expr.line)
+        case .enumCaseMatch(let subject, let typeName, let caseName):
+            return Expr(.enumCaseMatch(
+                subject: try rewrite(subject), typeName: typeName,
+                caseName: caseName), line: expr.line)
         case .quantified, .setBuilder, .functionConstructor,
              .functionSet, .recordSet, .except, .tlaIndex,
              .choose, .letIn, .prime, .unchanged, .always,
@@ -928,9 +946,14 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
             case .switchStmt(let subject, let cases):
                 var rewrittenCases: [SwitchCase] = []
                 for switchCase in cases {
-                    var patterns: [Expr]?
+                    var patterns: [SwitchPattern]?
                     if let given = switchCase.patterns {
-                        patterns = try rewriteAll(given)
+                        patterns = []
+                        for pattern in given {
+                            patterns?.append(SwitchPattern(
+                                expr: try rewrite(pattern.expr),
+                                bindings: pattern.bindings))
+                        }
                     }
                     rewrittenCases.append(SwitchCase(
                         patterns: patterns,

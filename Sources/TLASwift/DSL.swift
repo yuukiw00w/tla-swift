@@ -46,7 +46,10 @@ extension ModelEnum {
             annotation: .named(String(describing: Self.self)),
             enumDecls: [EnumDecl(
                 name: String(describing: Self.self),
-                cases: allCases.map { String(describing: $0) },
+                cases: allCases.map {
+                    EnumCaseDecl(
+                        name: String(describing: $0), payloads: [], line: 1)
+                },
                 unsupported: nil, line: 1
             )]
         )
@@ -57,6 +60,214 @@ extension ModelEnum {
             typeName: String(describing: Self.self),
             caseName: String(describing: self)
         )
+    }
+}
+
+/// One payload of a `ModelPayloadEnum` case: its label (nil
+/// for an unlabeled payload) and its model type.
+public struct Payload: Sendable {
+    let label: String?
+    let annotation: TypeAnnotation
+    let enumDecls: [EnumDecl]
+
+    public init<P: ModelValue>(label: String, type: P.Type) {
+        self.label = label
+        annotation = P.modelType.annotation
+        enumDecls = P.modelType.enumDecls
+    }
+
+    public init<P: ModelValue>(type: P.Type) {
+        label = nil
+        annotation = P.modelType.annotation
+        enumDecls = P.modelType.enumDecls
+    }
+}
+
+/// One case of a `ModelPayloadEnum`: plain, or carrying
+/// payloads. The declaration is the domain: a parameter of
+/// the enum type ranges over every case/payload combination
+/// over the payload types' bounds, as in the source
+/// frontend.
+public struct PayloadEnumCase: Sendable {
+    let name: String
+    let payloads: [Payload]
+
+    public static func plain(_ name: String) -> PayloadEnumCase {
+        PayloadEnumCase(name: name, payloads: [])
+    }
+
+    public static func payload(
+        _ name: String, _ payloads: [Payload]
+    ) -> PayloadEnumCase {
+        PayloadEnumCase(name: name, payloads: payloads)
+    }
+}
+
+/// A Swift enum with associated values as a finite model
+/// domain. `payloadEnumCases` declares the cases and payload
+/// types (the `@ModelEnum` macro generates it from the enum
+/// declaration); a value's case and payloads are read back
+/// with `Mirror`, so `Term(.failed(code: 1))` and a `Var`
+/// initial value work as they do for a plain `ModelEnum`.
+/// Constructing a case from terms is `Term.case`, reading a
+/// payload in a switch is `Case(_:binding:payload:)`, and
+/// `allCases` does not exist, as in Swift.
+public protocol ModelPayloadEnum: ModelValue, Hashable {
+    static var payloadEnumCases: [PayloadEnumCase] { get }
+}
+
+extension ModelPayloadEnum {
+    public static var modelType: ModelType {
+        ModelType(
+            annotation: .named(String(describing: Self.self)),
+            enumDecls: [EnumDecl(
+                name: String(describing: Self.self),
+                cases: payloadEnumCases.map { enumCase in
+                    EnumCaseDecl(
+                        name: enumCase.name,
+                        payloads: enumCase.payloads.map {
+                            EnumPayloadDecl(
+                                label: $0.label,
+                                annotation: $0.annotation)
+                        },
+                        line: 1)
+                },
+                unsupported: nil, line: 1
+            )] + payloadEnumCases.flatMap { enumCase in
+                enumCase.payloads.flatMap(\.enumDecls)
+            }
+        )
+    }
+
+    public var modelValue: Value {
+        let mirror = Mirror(reflecting: self)
+        guard let child = mirror.children.first,
+              let caseName = child.label,
+              let enumCase = Self.payloadEnumCases.first(
+                where: { $0.name == caseName })
+        else {
+            return .enumeration(
+                typeName: String(describing: Self.self),
+                caseName: String(describing: self))
+        }
+        // A single unlabeled payload mirrors as the value
+        // itself; anything else mirrors as a tuple.
+        let values: [Any]
+        if enumCase.payloads.count == 1,
+           enumCase.payloads[0].label == nil {
+            values = [child.value]
+        } else {
+            values = Mirror(reflecting: child.value).children.map(\.value)
+        }
+        return .enumeration(
+            typeName: String(describing: Self.self),
+            caseName: caseName,
+            payloads: zip(enumCase.payloads, values).map { payload, value in
+                EnumPayloadValue(
+                    label: payload.label,
+                    value: (value as? any ModelValue)?.modelValue
+                        ?? .string(String(describing: value)))
+            })
+    }
+}
+
+/// One payload argument of `Term.case`: the payload label
+/// (nil for an unlabeled payload) and the term carrying it.
+public struct EnumPayloadTerm: Sendable {
+    let label: String?
+    let expr: Expr
+    let refs: [DeclRef]
+
+    public init<P: ModelValue>(_ label: String?, _ term: Term<P>) {
+        self.label = label
+        expr = term.expr
+        refs = term.refs
+    }
+}
+
+extension Term where T: ModelPayloadEnum {
+    /// A payload case built from terms:
+    /// `Term<Status>.case("failed", payloads: [EnumPayloadTerm("code", code)])`,
+    /// as the source frontend's `.failed(code: code)`.
+    /// Analysis checks the case name, labels, and payload
+    /// types against the declaration.
+    public static func `case`(
+        _ caseName: String, payloads: [EnumPayloadTerm]
+    ) -> Term<T> {
+        Term(
+            expr: Expr(
+                .enumCase(
+                    typeName: String(describing: T.self),
+                    caseName: caseName,
+                    arguments: payloads.map {
+                        CallArgument(label: $0.label, value: $0.expr)
+                    }),
+                line: 1),
+            refs: mergedRefs(
+                [T.modelType.enumDecls.map(DeclRef.enumDecl)]
+                    + payloads.map(\.refs)))
+    }
+
+    /// The payload term a switch `Case` binds:
+    /// `status.term.payload("code", as: Int.self)` names the
+    /// payload by label; when two cases carry the same
+    /// label, `payload(case:label:as:)` names the case too.
+    /// The term is only meaningful inside that `Case`, where
+    /// the subject is known to be the case.
+    public func payload<P: ModelValue>(
+        _ label: String, as type: P.Type
+    ) -> Term<P> {
+        for enumCase in T.payloadEnumCases {
+            if let index = enumCase.payloads.firstIndex(
+                where: { $0.label == label }) {
+                return payloadTerm(
+                    caseName: enumCase.name, index: index)
+            }
+        }
+        return payloadTerm(caseName: "", index: 0)
+    }
+
+    /// The payload term with its type inferred from the
+    /// `Case` body that binds it: the spelling the macros
+    /// frontend generates, since a macro sees the pattern
+    /// but not the payload's type.
+    public func payload<P: ModelValue>(_ label: String) -> Term<P> {
+        payload(label, as: P.self)
+    }
+
+    /// The payload term naming its case too, type inferred
+    /// from the binding `Case` body: the macros spelling.
+    public func payload<P: ModelValue>(
+        case caseName: String, label: String?
+    ) -> Term<P> {
+        payload(case: caseName, label: label, as: P.self)
+    }
+
+    /// An unlabeled payload named by case and position.
+    public func payload<P: ModelValue>(
+        case caseName: String, index: Int
+    ) -> Term<P> {
+        payloadTerm(caseName: caseName, index: index)
+    }
+
+    public func payload<P: ModelValue>(
+        case caseName: String, label: String?, as type: P.Type
+    ) -> Term<P> {
+        let index = T.payloadEnumCases
+            .first { $0.name == caseName }?.payloads
+            .firstIndex { $0.label == label } ?? 0
+        return payloadTerm(caseName: caseName, index: index)
+    }
+
+    private func payloadTerm<P: ModelValue>(
+        caseName: String, index: Int
+    ) -> Term<P> {
+        Term<P>(
+            expr: Expr(
+                .enumPayload(
+                    base: expr, caseName: caseName, index: index),
+                line: 1),
+            refs: refs)
     }
 }
 
@@ -213,9 +424,20 @@ func literalExpr(_ value: Value) -> Expr {
     switch value {
     case .int, .bool, .string:
         return Expr(.literal(value), line: 1)
-    case .enumeration(let typeName, let caseName):
+    case .enumeration(let typeName, let caseName, let payloads):
+        if payloads.isEmpty {
+            return Expr(
+                .memberAccess(typeName: typeName, caseName: caseName),
+                line: 1)
+        }
         return Expr(
-            .memberAccess(typeName: typeName, caseName: caseName), line: 1)
+            .enumCase(
+                typeName: typeName, caseName: caseName,
+                arguments: payloads.map {
+                    CallArgument(
+                        label: $0.label, value: literalExpr($0.value))
+                }),
+            line: 1)
     case .dictionary(let entries):
         return Expr(.dictionaryLiteral(entries.map {
             DictionaryLiteralEntry(
@@ -1716,7 +1938,7 @@ public func AssignLocal<T: ModelValue>(
 /// One `case` of a DSL `Switch`: patterns (nil for the default
 /// case) and the statements that run when the subject matches.
 public struct SwitchCaseClause: Sendable {
-    let patterns: [Expr]?
+    let patterns: [SwitchPattern]?
     let patternRefs: [DeclRef]
     let statements: [ActionStatement]
     let line: Int
@@ -1752,9 +1974,103 @@ public func Case<T: ModelValue>(
     @ActionBuilder body: () -> [ActionStatement]
 ) -> SwitchCaseClause {
     SwitchCaseClause(
-        patterns: patterns.map(\.expr),
+        patterns: patterns.map { SwitchPattern(expr: $0.expr) },
         patternRefs: mergedRefs(patterns.map(\.refs)),
         statements: body(), line: line)
+}
+
+/// A `case` clause binding one payload, as the source
+/// frontend's `case .failed(let code)`: the payload term
+/// (`status.term.payload("code", as: Int.self)`) names the
+/// payload, and the body receives it as a term.
+public func Case<P: ModelValue>(
+    _ caseName: String, binding: String, payload: Term<P>,
+    line: Int = #line,
+    @ActionBuilder body: (Term<P>) -> [ActionStatement]
+) -> SwitchCaseClause {
+    bindingCaseClause(
+        caseName: caseName,
+        bindings: [(name: binding, payload: payload)],
+        line: line, statements: body(
+            Term<P>(
+                expr: Expr(.identifier(binding), line: line),
+                refs: [])))
+}
+
+/// A `case` clause binding two payloads, as
+/// `case .pair(let first, let second)`.
+public func Case<P: ModelValue, Q: ModelValue>(
+    _ caseName: String,
+    binding firstName: String, payload first: Term<P>,
+    binding secondName: String, payload second: Term<Q>,
+    line: Int = #line,
+    @ActionBuilder body: (Term<P>, Term<Q>) -> [ActionStatement]
+) -> SwitchCaseClause {
+    // The two payload terms are heterogeneous; the clause
+    // is built from their expressions directly.
+    var indices: [(name: String, index: Int)] = []
+    var refs: [DeclRef] = []
+    for (name, expr, termRefs) in [
+        (firstName, first.expr, first.refs),
+        (secondName, second.expr, second.refs),
+    ] {
+        if case .enumPayload(_, _, let index) = expr.kind {
+            indices.append((name: name, index: index))
+        }
+        refs = mergedRefs([refs, termRefs])
+    }
+    return SwitchCaseClause(
+        patterns: [bindingPattern(caseName: caseName, indices: indices)],
+        patternRefs: refs,
+        statements: body(
+            Term<P>(
+                expr: Expr(.identifier(firstName), line: line), refs: []),
+            Term<Q>(
+                expr: Expr(.identifier(secondName), line: line), refs: [])),
+        line: line)
+}
+
+private func bindingCaseClause<P: ModelValue>(
+    caseName: String,
+    bindings: [(name: String, payload: Term<P>)],
+    line: Int,
+    statements: [ActionStatement]
+) -> SwitchCaseClause {
+    var indices: [(name: String, index: Int)] = []
+    var refs: [DeclRef] = []
+    for binding in bindings {
+        if case .enumPayload(_, _, let index) = binding.payload.expr.kind {
+            indices.append((name: binding.name, index: index))
+        }
+        refs = mergedRefs([refs, binding.payload.refs])
+    }
+    return SwitchCaseClause(
+        patterns: [bindingPattern(caseName: caseName, indices: indices)],
+        patternRefs: refs, statements: statements, line: line)
+}
+
+/// The pattern expression for a binding case: placeholder
+/// arguments up to the last bound payload. Positions the
+/// pattern does not mention are wildcards in analysis, so
+/// a case with more payloads than bindings still matches
+/// the whole case.
+private func bindingPattern(
+    caseName: String, indices: [(name: String, index: Int)]
+) -> SwitchPattern {
+    let count = (indices.map(\.index).max() ?? -1) + 1
+    return SwitchPattern(
+        expr: Expr(
+            .enumCase(
+                typeName: nil, caseName: caseName,
+                arguments: (0..<count).map { _ in
+                    CallArgument(
+                        label: nil,
+                        value: Expr(.literal(.int(0)), line: 1))
+                }),
+            line: 1),
+        bindings: indices.map {
+            SwitchBinding(name: $0.name, index: $0.index)
+        })
 }
 
 /// The `default` clause of a `Switch`: taken when no other
@@ -2365,7 +2681,9 @@ public func Symmetric<E: ModelEnum>(
 ) -> ModelComponent {
     var decl = EnumDecl(
         name: String(describing: E.self),
-        cases: E.allCases.map { String(describing: $0) },
+        cases: E.allCases.map {
+            EnumCaseDecl(name: String(describing: $0), payloads: [], line: 1)
+        },
         unsupported: nil, line: line
     )
     decl.tags = [DeclTag(name: "symmetric", argument: nil, line: line)]

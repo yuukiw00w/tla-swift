@@ -40,10 +40,13 @@ public struct TagMacro: PeerMacro {
     }
 }
 
-/// `@ModelEnum`: the `ModelEnum` conformance for a plain enum,
-/// at top level or nested in a `@Model` struct. The domain is
-/// the cases, so a raw type, raw values, and associated values
-/// are diagnosed here, as the source frontend rejects them,
+/// `@ModelEnum`: the `ModelEnum` conformance for a plain
+/// enum, or the `ModelPayloadEnum` conformance and case
+/// declaration for an enum with associated values, at top
+/// level or nested in a `@Model` struct. The domain is the
+/// cases (every case/payload combination over the payload
+/// types' bounds), so a raw type and raw values are
+/// diagnosed here, as the source frontend rejects them,
 /// rather than silently dropped from the domain.
 public struct ModelEnumMacro: ExtensionMacro {
     public static func expansion(
@@ -59,45 +62,55 @@ public struct ModelEnumMacro: ExtensionMacro {
                 message: "@ModelEnum can only be applied to an enum"
             )
         }
-        try validateModelEnum(enumDecl)
+        let cases = try validateModelEnum(enumDecl)
+        guard cases.contains(where: { !$0.payloads.isEmpty }) else {
+            return [try ExtensionDeclSyntax(
+                "extension \(type.trimmed): TLASwift.ModelEnum {}"
+            )]
+        }
+        let declarations = cases.map { enumCase -> String in
+            if enumCase.payloads.isEmpty {
+                return ".plain(\"\(enumCase.name)\")"
+            }
+            let payloads = enumCase.payloads.map { payload in
+                if let label = payload.label {
+                    return "TLASwift.Payload(label: \"\(label)\", "
+                        + "type: \(payload.type).self)"
+                }
+                return "TLASwift.Payload(type: \(payload.type).self)"
+            }.joined(separator: ", ")
+            return ".payload(\"\(enumCase.name)\", [\(payloads)])"
+        }.joined(separator: ", ")
         return [try ExtensionDeclSyntax(
-            "extension \(type.trimmed): TLASwift.ModelEnum {}"
+            """
+            extension \(type.trimmed): TLASwift.ModelPayloadEnum {
+                public static var payloadEnumCases: [TLASwift.PayloadEnumCase] {
+                    [\(raw: declarations)]
+                }
+            }
+            """
         )]
     }
 }
 
-/// A model enum is plain cases only: no raw type (the
-/// `CaseIterable` conformance the domain reads is accepted),
-/// no raw or associated values, at least one case, no case
-/// declared twice.
-func validateModelEnum(_ decl: EnumDeclSyntax) throws {
+/// A model enum's cases, with their payloads: no raw type
+/// or raw values (the `CaseIterable` conformance a plain
+/// enum's domain reads is accepted, as are the
+/// `Hashable`/`Equatable`/`Sendable` conformances a payload
+/// enum carries), at least one case, no case declared
+/// twice, no payload default values.
+func validateModelEnum(
+    _ decl: EnumDeclSyntax
+) throws -> [(name: String, payloads: [(label: String?, type: String)])] {
     let name = decl.name.text
     if decl.genericParameterClause != nil {
         throw unsupported(decl, "a generic model enum")
     }
-    for inherited in decl.inheritanceClause?.inheritedTypes ?? [] {
-        let typeName = inherited.type.trimmedDescription
-        guard typeName == "CaseIterable" else {
-            throw ModelDiagnostic(
-                node: Syntax(decl.enumKeyword),
-                message: "enum '\(name)' has raw type '\(typeName)'; "
-                    + "raw values are not supported yet"
-            )
-        }
-    }
-    var cases: [String] = []
+    var cases: [(name: String, payloads: [(label: String?, type: String)])] = []
     for member in decl.memberBlock.members {
         guard let caseDecl = member.decl.as(EnumCaseDeclSyntax.self)
         else { continue }
         for element in caseDecl.elements {
-            if element.parameterClause != nil {
-                throw ModelDiagnostic(
-                    node: Syntax(decl.enumKeyword),
-                    message: "enum case '\(element.name.text)' has "
-                        + "associated values; associated values "
-                        + "are not supported yet"
-                )
-            }
             if element.rawValue != nil {
                 throw ModelDiagnostic(
                     node: Syntax(decl.enumKeyword),
@@ -106,7 +119,46 @@ func validateModelEnum(_ decl: EnumDeclSyntax) throws {
                         + "supported yet"
                 )
             }
-            cases.append(element.name.text)
+            var payloads: [(label: String?, type: String)] = []
+            for parameter in element.parameterClause?.parameters ?? [] {
+                if parameter.defaultValue != nil {
+                    throw ModelDiagnostic(
+                        node: Syntax(decl.enumKeyword),
+                        message: "enum case '\(element.name.text)' "
+                            + "payload has a default value; "
+                            + "payload defaults are not "
+                            + "supported yet"
+                    )
+                }
+                let label = parameter.firstName?.text
+                payloads.append((
+                    label: label == "_" ? nil : label,
+                    type: parameter.type.trimmedDescription))
+            }
+            cases.append((name: element.name.text, payloads: payloads))
+        }
+    }
+    let hasPayloads = cases.contains { !$0.payloads.isEmpty }
+    for inherited in decl.inheritanceClause?.inheritedTypes ?? [] {
+        let typeName = inherited.type.trimmedDescription
+        if hasPayloads, typeName == "CaseIterable" {
+            throw ModelDiagnostic(
+                node: Syntax(decl.enumKeyword),
+                message: "enum '\(name)' has associated values, "
+                    + "so it is not CaseIterable; remove the "
+                    + "conformance (the domain is every "
+                    + "case/payload combination)"
+            )
+        }
+        let accepted = hasPayloads
+            ? ["Hashable", "Equatable", "Sendable"]
+            : ["CaseIterable"]
+        guard accepted.contains(typeName) else {
+            throw ModelDiagnostic(
+                node: Syntax(decl.enumKeyword),
+                message: "enum '\(name)' has raw type '\(typeName)'; "
+                    + "raw values are not supported yet"
+            )
         }
     }
     if cases.isEmpty {
@@ -117,12 +169,13 @@ func validateModelEnum(_ decl: EnumDeclSyntax) throws {
         )
     }
     var seen: Set<String> = []
-    for caseName in cases where !seen.insert(caseName).inserted {
+    for enumCase in cases where !seen.insert(enumCase.name).inserted {
         throw ModelDiagnostic(
             node: Syntax(decl.enumKeyword),
-            message: "enum '\(name)' declares case '\(caseName)' twice"
+            message: "enum '\(name)' declares case '\(enumCase.name)' twice"
         )
     }
+    return cases
 }
 
 struct ModelDiagnostic: Error {
@@ -2596,6 +2649,50 @@ func translateMember(
     return "\(try translateExpr(base, context: context)).\(name)"
 }
 
+/// The root identifier of a member-access chain
+/// (`Job.Phase` roots at `Job`), nil for any other base.
+func rootReference(of expr: ExprSyntax) -> String? {
+    if let reference = expr.as(DeclReferenceExprSyntax.self) {
+        return reference.baseName.text
+    }
+    if let member = expr.as(MemberAccessExprSyntax.self),
+       let base = member.base {
+        return rootReference(of: base)
+    }
+    return nil
+}
+
+/// A payload case construction as the DSL `Term.case`:
+/// `.failed(code: code)` is
+/// `Term.case("failed", payloads: [EnumPayloadTerm("code", code)])`,
+/// with the enum type spelled when the case is qualified
+/// and inferred from context when it is not. Analysis
+/// checks the case, labels, and payload types.
+func translateEnumCaseConstruction(
+    caseName: String, typeName: String?,
+    call: FunctionCallExprSyntax, context: ExprContext
+) throws -> String {
+    guard call.trailingClosure == nil else {
+        throw unsupported(call, "an enum case with a closure")
+    }
+    var payloads: [String] = []
+    for argument in call.arguments {
+        let term = try translateExpr(
+            argument.expression, context: context)
+        if let label = argument.label?.text {
+            payloads.append(
+                "TLASwift.EnumPayloadTerm(\"\(label)\", \(term))")
+        } else {
+            payloads.append(
+                "TLASwift.EnumPayloadTerm(nil, \(term))")
+        }
+    }
+    let head = typeName.map { "TLASwift.Term<\($0)>" }
+        ?? "TLASwift.Term"
+    return "\(head).case(\"\(caseName)\", payloads: "
+        + "[\(payloads.joined(separator: ", "))])"
+}
+
 func translateCall(
     _ call: FunctionCallExprSyntax, context: ExprContext
 ) throws -> String {
@@ -2646,11 +2743,37 @@ func translateCall(
         }
         return "\(name)(\(arguments.joined(separator: ", ")))"
     }
+    if let member = call.calledExpression
+            .as(MemberAccessExprSyntax.self),
+       member.base == nil {
+        // `.failed(code: code)`: a payload case construction.
+        // The enum type is inferred from where the term is
+        // used, as Swift infers it.
+        return try translateEnumCaseConstruction(
+            caseName: member.declName.baseName.text,
+            typeName: nil, call: call, context: context)
+    }
     guard let member = call.calledExpression
             .as(MemberAccessExprSyntax.self),
           let base = member.base
     else {
         throw unsupported(call, "this call")
+    }
+    // `Status.failed(code: 1)` / `Job.Phase.failed(1)`: a
+    // qualified payload case, when the base names a type
+    // (no handle, parameter, or local) and the case name is
+    // lowercase, as in the source frontend.
+    if let root = rootReference(of: base),
+       !context.isHandle(root)
+        && !context.parameters.contains(root)
+        && !context.locals.contains(root)
+        && context.substitutions[root] == nil
+        && root != "self",
+       member.declName.baseName.text.first?.isLowercase == true {
+        return try translateEnumCaseConstruction(
+            caseName: member.declName.baseName.text,
+            typeName: base.trimmedDescription,
+            call: call, context: context)
     }
     let method = member.declName.baseName.text
     // A `.values` base is the dictionary-values reading:
@@ -3381,45 +3504,176 @@ func translateSwitch(
         subjectType = context.parameterTypes[name] ?? context.types[name]
             ?? context.localTypes[name]
     }
-    var lines = [
-        "TLASwift.Switch(\(try translateExpr(subject, context: context))) {"
-    ]
+    let subjectTerm = try translateExpr(subject, context: context)
+    var lines = ["TLASwift.Switch(\(subjectTerm)) {"]
     for element in switchExpr.cases {
         guard let switchCase = element.as(SwitchCaseSyntax.self) else {
             throw unsupported(element, "this switch case")
         }
-        let body = try translateStatements(
-            Array(switchCase.statements), context: context)
         switch switchCase.label {
         case .case(let label):
             var patterns: [String] = []
+            var bindingCase: (
+                caseName: String,
+                bindings: [(name: String, label: String?, index: Int)]
+            )?
             for item in label.caseItems {
                 guard item.whereClause == nil else {
                     throw unsupported(
                         item, "a 'where' clause in a switch case")
+                }
+                if let binding = try switchBindingPattern(
+                    item.pattern, context: context) {
+                    guard label.caseItems.count == 1 else {
+                        throw unsupported(
+                            item.pattern,
+                            "a payload-binding pattern beside "
+                                + "other patterns (split the "
+                                + "case)")
+                    }
+                    bindingCase = binding
+                    continue
                 }
                 guard let pattern = item.pattern
                     .as(ExpressionPatternSyntax.self)
                 else {
                     throw unsupported(
                         item.pattern,
-                        "this switch pattern (value-binding "
-                            + "patterns are not supported)")
+                        "this switch pattern (bind an enum "
+                            + "payload, as in "
+                            + "'case .failed(let code)')")
                 }
                 patterns.append(try translatePattern(
                     pattern.expression, subjectType: subjectType,
                     context: context))
             }
-            lines.append(
-                "    TLASwift.Case(\(patterns.joined(separator: ", "))) {")
+            var inner = context
+            if let bindingCase {
+                for binding in bindingCase.bindings {
+                    inner.locals.insert(binding.name)
+                }
+                let body = try translateStatements(
+                    Array(switchCase.statements), context: inner)
+                func payloadTerm(
+                    _ binding: (name: String, label: String?, index: Int)
+                ) -> String {
+                    if let label = binding.label {
+                        return "\(subjectTerm).payload(case: "
+                            + "\"\(bindingCase.caseName)\", "
+                            + "label: \"\(label)\")"
+                    }
+                    return "\(subjectTerm).payload(case: "
+                        + "\"\(bindingCase.caseName)\", "
+                        + "index: \(binding.index))"
+                }
+                if bindingCase.bindings.count == 1,
+                   let only = bindingCase.bindings.first {
+                    lines.append(
+                        "    TLASwift.Case(\"\(bindingCase.caseName)\", "
+                            + "binding: \"\(only.name)\", payload: "
+                            + "\(payloadTerm(only))) "
+                            + "{ \(only.name) in")
+                } else if bindingCase.bindings.count == 2 {
+                    let first = bindingCase.bindings[0]
+                    let second = bindingCase.bindings[1]
+                    lines.append(
+                        "    TLASwift.Case(\"\(bindingCase.caseName)\", "
+                            + "binding: \"\(first.name)\", payload: "
+                            + "\(payloadTerm(first)), "
+                            + "binding: \"\(second.name)\", payload: "
+                            + "\(payloadTerm(second))) "
+                            + "{ \(first.name), \(second.name) in")
+                } else {
+                    throw unsupported(
+                        switchCase.label,
+                        "a switch case binding "
+                            + "\(bindingCase.bindings.count) payloads "
+                            + "(bind one or two, or use the DSL)")
+                }
+                lines += body.map { "        \($0)" }
+                lines.append("    }")
+            } else {
+                let body = try translateStatements(
+                    Array(switchCase.statements), context: context)
+                lines.append(
+                    "    TLASwift.Case(\(patterns.joined(separator: ", "))) {")
+                lines += body.map { "        \($0)" }
+                lines.append("    }")
+            }
         case .default:
+            let body = try translateStatements(
+                Array(switchCase.statements), context: context)
             lines.append("    TLASwift.DefaultCase {")
+            lines += body.map { "        \($0)" }
+            lines.append("    }")
         }
-        lines += body.map { "        \($0)" }
-        lines.append("    }")
     }
     lines.append("}")
     return lines
+}
+
+/// A payload-binding switch pattern, `.failed(let code)` /
+/// `case let .pair(first, second)` / `.pair(_, let second)`:
+/// the case name and the bound payloads in order, each with
+/// its written label (nil when unlabeled; the DSL payload
+/// term then names it by position through the empty label,
+/// which analysis resolves against the case). Nil when the
+/// pattern binds nothing. A literal payload beside a
+/// binding is not supported here; the source frontend and
+/// the DSL cover it.
+func switchBindingPattern(
+    _ pattern: PatternSyntax, context: ExprContext
+) throws -> (caseName: String, bindings: [(name: String, label: String?, index: Int)])? {
+    var bareBindings = false
+    var inner = pattern
+    if let binding = pattern.as(ValueBindingPatternSyntax.self) {
+        bareBindings = true
+        inner = binding.pattern
+    }
+    guard let expression = inner.as(ExpressionPatternSyntax.self),
+          let call = expression.expression.as(FunctionCallExprSyntax.self),
+          let member = call.calledExpression
+            .as(MemberAccessExprSyntax.self)
+    else { return nil }
+    var bindings: [(name: String, label: String?, index: Int)] = []
+    for (index, argument) in call.arguments.enumerated() {
+        let label = argument.label?.text
+        if argument.expression.is(DiscardAssignmentExprSyntax.self) {
+            continue
+        }
+        if let patternExpr = argument.expression
+            .as(PatternExprSyntax.self) {
+            if let binding = patternExpr.pattern
+                .as(ValueBindingPatternSyntax.self),
+               let identifier = binding.pattern
+                .as(IdentifierPatternSyntax.self) {
+                bindings.append((
+                    name: identifier.identifier.text, label: label,
+                    index: index))
+                continue
+            }
+            if bareBindings,
+               let identifier = patternExpr.pattern
+                .as(IdentifierPatternSyntax.self) {
+                bindings.append((
+                    name: identifier.identifier.text, label: label,
+                    index: index))
+                continue
+            }
+            throw unsupported(
+                argument.expression, "this switch pattern")
+        }
+        if !bindings.isEmpty || bareBindings {
+            throw unsupported(
+                argument.expression,
+                "a literal payload beside a binding in a "
+                    + "switch pattern")
+        }
+        return nil
+    }
+    if bindings.isEmpty { return nil }
+    return (
+        caseName: member.declName.baseName.text, bindings: bindings)
 }
 
 func translatePattern(
@@ -3440,6 +3694,26 @@ func translatePattern(
         }
         return "TLASwift.Term<\(subjectType)>"
             + "(\(member.trimmedDescription))"
+    }
+    if let call = expr.as(FunctionCallExprSyntax.self),
+       let member = call.calledExpression
+        .as(MemberAccessExprSyntax.self),
+       member.base == nil {
+        // A literal payload pattern, `.failed(2)`.
+        guard let subjectType else {
+            throw ModelDiagnostic(
+                node: Syntax(expr),
+                message: "the switch subject's type cannot be "
+                    + "determined from its annotation, so the "
+                    + "implicit case pattern "
+                    + "'.\(member.declName.baseName.text)(...)' "
+                    + "cannot be spelled; annotate the subject "
+                    + "or write the qualified case"
+            )
+        }
+        return try translateEnumCaseConstruction(
+            caseName: member.declName.baseName.text,
+            typeName: subjectType, call: call, context: context)
     }
     return try translateExpr(expr, context: context)
 }

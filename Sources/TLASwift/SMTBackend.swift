@@ -1213,7 +1213,7 @@ private struct SMTTranslator {
                       }
                       if case .memberAccess(_, let caseName)
                           = $0.key.kind,
-                         case .enumeration(_, let keyCase) = keyValue {
+                         case .enumeration(_, let keyCase, _) = keyValue {
                           return caseName == keyCase
                       }
                       return false

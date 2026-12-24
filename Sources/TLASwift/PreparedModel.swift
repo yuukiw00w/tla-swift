@@ -96,7 +96,11 @@ private func valueNodeCount(_ value: Value, cap: Int) -> Int {
         case .nat, .int, .string, .interval, .any:
             return 1
         }
-    case .int, .bool, .string, .enumeration, .modelValue:
+    case .enumeration(_, _, let payloads):
+        return 1 + payloads.reduce(0) {
+            $0 + valueNodeCount($1.value, cap: cap)
+        }
+    case .int, .bool, .string, .modelValue:
         return 1
     }
 }

@@ -463,12 +463,43 @@ func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
             )
         }
         var seenCases: Set<String> = []
-        for caseName in enumDecl.cases where !seenCases.insert(caseName).inserted {
+        for enumCase in enumDecl.cases
+        where !seenCases.insert(enumCase.name).inserted {
             throw TLAError.semantic(
                 line: enumDecl.line,
-                message: "enum '\(enumDecl.name)' declares case '\(caseName)' twice"
+                message: "enum '\(enumDecl.name)' declares case '\(enumCase.name)' twice"
             )
         }
+        for enumCase in enumDecl.cases {
+            var seenLabels: Set<String> = []
+            for (index, payload) in enumCase.payloads.enumerated() {
+                let field = payload.label ?? "arg\(index + 1)"
+                if field == "tag" {
+                    throw TLAError.semantic(
+                        line: enumCase.line,
+                        message: "enum case '\(enumCase.name)' has an "
+                            + "associated value labelled 'tag'; "
+                            + "'tag' is the record field the case "
+                            + "itself prints as in TLA+, so rename "
+                            + "the label")
+                }
+                if !seenLabels.insert(field).inserted {
+                    throw TLAError.semantic(
+                        line: enumCase.line,
+                        message: "enum case '\(enumCase.name)' declares "
+                            + "the associated value label "
+                            + "'\(field)' twice")
+                }
+            }
+        }
+        // Resolve every enum's payload types once here, so a
+        // recursive or unsupported payload is an error even
+        // when nothing else mentions the enum.
+        _ = try enumValueType(
+            enumDecl,
+            enums: Dictionary(
+                model.enums.map { ($0.name, $0) },
+                uniquingKeysWith: { first, _ in first }))
         enums[enumDecl.name] = enumDecl
         // A nested enum also resolves under its qualified
         // spellings (`Job.Phase`, `Self.Phase` inside the
@@ -576,7 +607,15 @@ func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
             symmetricEnums.append(enumDecl)
             // A symmetric case prints as a TLA+ model-value constant,
             // so its name joins the module's declared names.
-            for caseName in enumDecl.cases {
+            if enumDecl.hasPayloads {
+                throw TLAError.semantic(
+                    line: enumDecl.line,
+                    message: "@symmetric cannot annotate enum "
+                        + "'\(enumDecl.name)': its cases carry "
+                        + "associated values, and a SYMMETRY set "
+                        + "permutes model values, not records")
+            }
+            for caseName in enumDecl.caseNames {
                 try declare(name: caseName, line: enumDecl.line)
             }
             if declared[enumDecl.name + "Symmetry"] != nil {
@@ -1508,7 +1547,7 @@ func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
     // SYMMETRY set is applied as given instead; see Symmetry.swift.
     var symmetryPermutations: [Permutation] = [[]]
     for enumDecl in symmetricEnums {
-        let cases = enumDecl.cases.map {
+        let cases = enumDecl.caseNames.map {
             Value.enumeration(typeName: enumDecl.name, caseName: $0)
         }
         let permutations = allPermutations(of: cases)
@@ -1831,6 +1870,23 @@ private func rewritingBeforeAccesses(
             }), line: expression.line)
         case .identifier:
             return expression
+        case .enumCase(let typeName, let caseName, let arguments):
+            return Expr(.enumCase(
+                typeName: typeName, caseName: caseName,
+                arguments: try arguments.map {
+                    (argument) throws(TLAError) in
+                    CallArgument(
+                        label: argument.label,
+                        value: try rewrite(argument.value))
+                }), line: expression.line)
+        case .enumPayload(let base, let caseName, let index):
+            return Expr(.enumPayload(
+                base: try rewrite(base), caseName: caseName,
+                index: index), line: expression.line)
+        case .enumCaseMatch(let subject, let typeName, let caseName):
+            return Expr(.enumCaseMatch(
+                subject: try rewrite(subject), typeName: typeName,
+                caseName: caseName), line: expression.line)
         case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
             return expression
         }
@@ -1888,7 +1944,10 @@ private func rewritingBeforeAccesses(
                     cases: try cases.map { (switchCase) throws(TLAError) in
                         SwitchCase(
                             patterns: try switchCase.patterns?.map {
-                                (pattern) throws(TLAError) in try rewrite(pattern)
+                                (pattern) throws(TLAError) in
+                                SwitchPattern(
+                                    expr: try rewrite(pattern.expr),
+                                    bindings: pattern.bindings)
                             },
                             body: try rewriteBody(switchCase.body), line: switchCase.line
                         )
@@ -2110,6 +2169,15 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
         collectNames(in: body, calls: &calls, identifiers: &identifiers)
     case .enabled(let inner):
         collectNames(in: inner, calls: &calls, identifiers: &identifiers)
+    case .enumCase(_, _, let arguments):
+        for argument in arguments {
+            collectNames(
+                in: argument.value, calls: &calls,
+                identifiers: &identifiers)
+        }
+    case .enumPayload(let base, _, _),
+         .enumCaseMatch(let base, _, _):
+        collectNames(in: base, calls: &calls, identifiers: &identifiers)
     }
 }
 
@@ -2144,7 +2212,9 @@ private func collectNames(
             collectNames(in: subject, calls: &calls, identifiers: &identifiers)
             for switchCase in cases {
                 for pattern in switchCase.patterns ?? [] {
-                    collectNames(in: pattern, calls: &calls, identifiers: &identifiers)
+                    collectNames(
+                        in: pattern.expr, calls: &calls,
+                        identifiers: &identifiers)
                 }
                 collectNames(in: switchCase.body, calls: &calls, identifiers: &identifiers)
             }
@@ -2843,9 +2913,16 @@ private func analyzePureBody(
                 subject: subject, cases: cases, into: path,
                 line: statement.line, context: context)
             var caseExprs: [Expr] = []
-            for switchCase in cases {
+            for (switchCase, patternGuard) in zip(cases, guards) {
+                var caseEnv = env
+                for binding in patternGuard.bindings {
+                    caseEnv.bindings.append(
+                        (name: binding.name, value: binding.value))
+                    caseEnv.localTypes[binding.name] = binding.type
+                }
                 guard let caseExpr = try compileBlock(
-                    switchCase.body, env: env, continuation: afterBranch)
+                    switchCase.body, env: caseEnv,
+                    continuation: afterBranch)
                 else { return nil }
                 caseExprs.append(caseExpr)
             }
@@ -3378,9 +3455,15 @@ private func valueMatches(_ value: Value, type: ValueType) -> Bool {
     switch (value, type) {
     case (.int, .int), (.bool, .bool), (.string, .string):
         return true
-    case (.enumeration(let typeName, let caseName),
+    case (.enumeration(let typeName, let caseName, let payloads),
           .enumeration(let name, let cases)):
-        return typeName == name && cases.contains(caseName)
+        guard typeName == name,
+              let enumCase = cases.first(where: { $0.name == caseName }),
+              enumCase.payloads.count == payloads.count
+        else { return false }
+        return zip(enumCase.payloads, payloads).allSatisfy {
+            $0.label == $1.label && valueMatches($1.value, type: $0.type)
+        }
     case (.optional(let wrapped), .optional(let wrappedType)):
         return wrapped.map { valueMatches($0, type: wrappedType) } ?? true
     case (.array(let elements), .array(let element)):
@@ -4146,8 +4229,17 @@ private func forExpansion(
                     message: "'\(typeName ?? "").allCases' requires an enum declared in the model"
                 )
             }
-            let elementType = ValueType.enumeration(name: enumDecl.name, cases: enumDecl.cases)
-            return .elements(enumDecl.cases.map {
+            if enumDecl.hasPayloads {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(enumDecl.name).allCases' is not "
+                        + "available: '\(enumDecl.name)' has "
+                        + "associated values, so it is not "
+                        + "CaseIterable; switch over the value "
+                        + "or take it as a parameter instead")
+            }
+            let elementType = try enumValueType(enumDecl, enums: enums)
+            return .elements(enumDecl.caseNames.map {
                 (Expr(.literal(.enumeration(typeName: enumDecl.name, caseName: $0)), line: line),
                  elementType)
             })
@@ -4173,11 +4265,11 @@ private func forExpansion(
                 let candidates = enums.values.filter { enumDecl in
                     seenNames.insert(enumDecl.name).inserted
                         && unqualified.allSatisfy {
-                            enumDecl.cases.contains($0)
+                            enumDecl.caseNames.contains($0)
                         }
                 }
                 if candidates.count == 1, let only = candidates.first {
-                    expectedElement = .enumeration(name: only.name, cases: only.cases)
+                    expectedElement = try enumValueType(only, enums: enums)
                 }
             }
             var resolvedElements: [(Expr, ValueType)] = []
@@ -4731,7 +4823,10 @@ private func switchCaseGuards(
     into path: ActionPath,
     line: Int,
     context: AnalysisContext
-) throws(TLAError) -> [(isDefault: Bool, guard: Expr?)] {
+) throws(TLAError) -> [(
+    isDefault: Bool, guard: Expr?,
+    bindings: [(name: String, value: Expr, type: ValueType)]
+)] {
     let types = context.types.merging(path.localTypes) { _, local in local }
     let enums = context.enums
     let resolvedSubject = try resolveEnumLiterals(
@@ -4747,51 +4842,231 @@ private func switchCaseGuards(
 
     var defaultCount = 0
     var covered: [Value] = []
-    var patternGuards: [(isDefault: Bool, guard: Expr?)] = []
+    var coveredCases: Set<String> = []
+    var allGuards: [Expr] = []
+    var patternGuards: [(
+        isDefault: Bool, guard: Expr?,
+        bindings: [(name: String, value: Expr, type: ValueType)]
+    )] = []
     for switchCase in cases {
         guard let patterns = switchCase.patterns else {
             defaultCount += 1
-            patternGuards.append((isDefault: true, guard: nil))
+            patternGuards.append((isDefault: true, guard: nil, bindings: []))
             continue
         }
-        var equalities: [Expr] = []
-        for pattern in patterns {
-            let resolved = try resolveEnumLiterals(
-                pattern, expected: subjectType, types: types, enums: enums, operators: context.operators
-            )
-            let patternType = try inferType(of: resolved, types: types, enums: enums, operators: context.operators)
-            if let patternType, patternType != subjectType {
-                throw TLAError.semantic(
-                    line: pattern.line,
-                    message: "switch pattern is \(patternType.swiftName) "
-                        + "but the subject is \(subjectType.swiftName)"
-                )
-            }
-            covered.append(try patternValue(resolved, context: context))
-            equalities.append(Expr(
-                .binary(.equal, resolvedSubject, resolved), line: pattern.line
-            ))
+        if patterns.count > 1,
+           patterns.contains(where: { !$0.bindings.isEmpty }) {
+            throw TLAError.semantic(
+                line: switchCase.line,
+                message: "a switch case with payload bindings "
+                    + "takes one pattern; split the patterns "
+                    + "into separate cases")
         }
-        patternGuards.append((isDefault: false, guard: disjunction(equalities)))
+        var equalities: [Expr] = []
+        var caseBindings: [(name: String, value: Expr, type: ValueType)] = []
+        for pattern in patterns {
+            if pattern.bindings.isEmpty,
+               case .enumCase(let typeName, let caseName, let arguments)
+                = pattern.expr.kind,
+               case .enumeration(let subjectEnum, let subjectCases)
+                = subjectType,
+               let subjectCase = subjectCases.first(
+                where: { $0.name == caseName }) {
+                // A literal payload pattern, `.failed(2)`:
+                // labels may be omitted in a pattern, unlike
+                // in an expression.
+                if let typeName, typeName != subjectEnum,
+                   enums[typeName]?.name != subjectEnum {
+                    throw TLAError.semantic(
+                        line: pattern.expr.line,
+                        message: "switch pattern is \(typeName) "
+                            + "but the subject is "
+                            + "\(subjectType.swiftName)")
+                }
+                guard arguments.count == subjectCase.payloads.count else {
+                    throw TLAError.semantic(
+                        line: pattern.expr.line,
+                        message: "enum case '.\(caseName)' takes "
+                            + "\(subjectCase.payloads.count) associated "
+                            + "value(s), found \(arguments.count)")
+                }
+                var resolvedArguments: [CallArgument] = []
+                for (argument, payload) in zip(
+                    arguments, subjectCase.payloads) {
+                    if let label = argument.label, label != payload.label {
+                        throw TLAError.semantic(
+                            line: argument.value.line,
+                            message: "enum case '.\(caseName)' payload "
+                                + "label is "
+                                + "\(payload.label.map { "'\($0):'" } ?? "unlabeled")"
+                                + ", found '\(label):'")
+                    }
+                    resolvedArguments.append(CallArgument(
+                        label: payload.label,
+                        value: try resolveEnumLiterals(
+                            argument.value, expected: payload.type,
+                            types: types, enums: enums,
+                            operators: context.operators)))
+                }
+                let resolved = Expr(
+                    .enumCase(
+                        typeName: subjectEnum, caseName: caseName,
+                        arguments: resolvedArguments),
+                    line: pattern.expr.line)
+                let value = try patternValue(resolved, context: context)
+                covered.append(value)
+                if subjectCase.payloads.isEmpty {
+                    coveredCases.insert(caseName)
+                }
+                equalities.append(Expr(
+                    .binary(.equal, resolvedSubject, resolved),
+                    line: pattern.expr.line))
+                continue
+            }
+            if pattern.bindings.isEmpty {
+                let resolved = try resolveEnumLiterals(
+                    pattern.expr, expected: subjectType, types: types,
+                    enums: enums, operators: context.operators
+                )
+                let patternType = try inferType(
+                    of: resolved, types: types, enums: enums,
+                    operators: context.operators)
+                if let patternType, patternType != subjectType {
+                    throw TLAError.semantic(
+                        line: pattern.expr.line,
+                        message: "switch pattern is \(patternType.swiftName) "
+                            + "but the subject is \(subjectType.swiftName)"
+                    )
+                }
+                let value = try patternValue(resolved, context: context)
+                covered.append(value)
+                if case .enumeration(_, let caseName, let payloads) = value,
+                   payloads.isEmpty {
+                    coveredCases.insert(caseName)
+                }
+                equalities.append(Expr(
+                    .binary(.equal, resolvedSubject, resolved),
+                    line: pattern.expr.line
+                ))
+                continue
+            }
+            // A payload-binding pattern: `.failed(let code)`.
+            // The guard is the case match plus an equality per
+            // literal payload position; bindings read the
+            // payload off the subject.
+            guard case .enumCase(let typeName, let caseName, let arguments)
+                = pattern.expr.kind,
+                  case .enumeration(let subjectEnum, let subjectCases)
+                    = subjectType,
+                  let subjectCase = subjectCases.first(
+                    where: { $0.name == caseName })
+            else {
+                throw TLAError.semantic(
+                    line: pattern.expr.line,
+                    message: "payload bindings need an enum case "
+                        + "pattern over an enum subject, as in "
+                        + "'case .failed(let code)'")
+            }
+            if let typeName, typeName != subjectEnum,
+               enums[typeName]?.name != subjectEnum {
+                throw TLAError.semantic(
+                    line: pattern.expr.line,
+                    message: "switch pattern is \(typeName) "
+                        + "but the subject is \(subjectType.swiftName)")
+            }
+            guard arguments.count <= subjectCase.payloads.count else {
+                throw TLAError.semantic(
+                    line: pattern.expr.line,
+                    message: "enum case '.\(caseName)' takes "
+                        + "\(subjectCase.payloads.count) associated "
+                        + "value(s), found \(arguments.count)")
+            }
+            let boundIndices = Set(pattern.bindings.map(\.index))
+            var conjuncts = [Expr(
+                .enumCaseMatch(
+                    subject: resolvedSubject, typeName: subjectEnum,
+                    caseName: caseName),
+                line: pattern.expr.line)]
+            for (index, argument) in arguments.enumerated() {
+                let payload = subjectCase.payloads[index]
+                if let label = argument.label, label != payload.label {
+                    throw TLAError.semantic(
+                        line: argument.value.line,
+                        message: "enum case '.\(caseName)' payload "
+                            + "label is "
+                            + "\(payload.label.map { "'\($0):'" } ?? "unlabeled")"
+                            + ", found "
+                            + "\(argument.label.map { "'\($0):'" } ?? "unlabeled")")
+                }
+                if boundIndices.contains(index) { continue }
+                let resolved = try resolveEnumLiterals(
+                    argument.value, expected: payload.type,
+                    types: types, enums: enums,
+                    operators: context.operators)
+                _ = try patternValue(resolved, context: context)
+                conjuncts.append(Expr(
+                    .binary(
+                        .equal,
+                        Expr(
+                            .enumPayload(
+                                base: resolvedSubject,
+                                caseName: caseName, index: index),
+                            line: argument.value.line),
+                        resolved),
+                    line: argument.value.line))
+            }
+            if arguments.enumerated().allSatisfy({
+                boundIndices.contains($0.offset)
+            }) {
+                // Every mentioned position binds or wildcards;
+                // unmentioned positions (the DSL spelling)
+                // wildcard too, so the case is covered.
+                coveredCases.insert(caseName)
+            }
+            for binding in pattern.bindings where binding.name != "_" {
+                if types[binding.name] != nil
+                    || enums[binding.name] != nil {
+                    throw TLAError.semantic(
+                        line: pattern.expr.line,
+                        message: "switch binding '\(binding.name)' "
+                            + "collides with an existing name; "
+                            + "rename it (locals do not shadow "
+                            + "in a model)")
+                }
+                caseBindings.append((
+                    name: binding.name,
+                    value: Expr(
+                        .enumPayload(
+                            base: resolvedSubject,
+                            caseName: caseName, index: binding.index),
+                        line: pattern.expr.line),
+                    type: subjectCase.payloads[binding.index].type))
+            }
+            equalities.append(conjuncts.dropFirst().reduce(conjuncts[0]) {
+                Expr(.binary(.and, $0, $1), line: pattern.expr.line)
+            })
+        }
+        let caseGuard = disjunction(equalities)
+        allGuards.append(caseGuard)
+        patternGuards.append((
+            isDefault: false, guard: caseGuard, bindings: caseBindings))
     }
     guard defaultCount <= 1 else {
         throw TLAError.semantic(line: line, message: "switch has more than one 'default' case")
     }
     if defaultCount == 0 {
         switch subjectType {
-        case .enumeration(_, let caseNames):
-            let coveredNames = Set(covered.compactMap { value -> String? in
-                if case .enumeration(_, let caseName) = value { return caseName }
-                return nil
-            })
-            let missing = caseNames.filter { !coveredNames.contains($0) }
+        case .enumeration(_, let cases):
+            let missing = cases.map(\.name).filter {
+                !coveredCases.contains($0)
+            }
             if !missing.isEmpty {
                 throw TLAError.semantic(
                     line: line,
                     message: "switch over \(subjectType.swiftName) is not exhaustive; "
                         + "missing \(missing.map { ".\($0)" }.joined(separator: ", ")) "
-                        + "(add the cases or a 'default')"
-                )
+                        + "(add the cases or a 'default'; a literal "
+                        + "payload pattern covers only that payload)")
             }
         case .bool:
             if !(covered.contains(.bool(true)) && covered.contains(.bool(false))) {
@@ -4815,13 +5090,12 @@ private func switchCaseGuards(
             )
         }
     }
-    if defaultCount == 1, !covered.isEmpty {
-        let equalities = covered.map { value in
-            Expr(.binary(.equal, resolvedSubject, Expr(.literal(value), line: line)), line: line)
-        }
-        let defaultGuard = negated(disjunction(equalities))
+    if defaultCount == 1, !allGuards.isEmpty {
+        let defaultGuard = negated(disjunction(allGuards))
         patternGuards = patternGuards.map {
-            $0.isDefault ? (isDefault: true, guard: defaultGuard) : $0
+            $0.isDefault
+                ? (isDefault: true, guard: defaultGuard, bindings: [])
+                : $0
         }
     }
     return patternGuards
@@ -4843,6 +5117,11 @@ private func expandSwitch(
         if let guardCondition = patternGuard.guard, !path.terminated {
             casePath.guards.append(guardCondition)
         }
+        for binding in patternGuard.bindings {
+            casePath.bindings.append(
+                (name: binding.name, value: binding.value))
+            casePath.localTypes[binding.name] = binding.type
+        }
         results.append(contentsOf: try expandBody(switchCase.body, into: casePath, context: context))
     }
     return results
@@ -4854,6 +5133,16 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
     switch pattern.kind {
     case .literal, .unary(.negate, _):
         return try evaluate(pattern, environment: Environment(context.constantValues))
+    case .enumCase(let typeName, let caseName, let arguments):
+        var payloads: [EnumPayloadValue] = []
+        for argument in arguments {
+            payloads.append(EnumPayloadValue(
+                label: argument.label,
+                value: try patternValue(argument.value, context: context)))
+        }
+        return .enumeration(
+            typeName: typeName ?? "", caseName: caseName,
+            payloads: payloads)
     case .identifier(let name):
         guard let value = context.constantValues[name] else {
             throw TLAError.semantic(
@@ -4867,7 +5156,8 @@ private func patternValue(_ pattern: Expr, context: AnalysisContext) throws(TLAE
          .dictionaryUpdate, .nilLiteral, .coalesce, .unwrap,
          .arrayLiteral, .setLiteral, .member, .call, .append, .tail,
          .arrayUpdate, .setInsert, .setRemove, .conditional, .functionCall, .allSatisfy,
-         .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
+         .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression,
+         .enumPayload, .enumCaseMatch:
         throw TLAError.semantic(
             line: pattern.line,
             message: "switch patterns must be literals, enum cases, or constants"
@@ -4900,6 +5190,32 @@ func substituting(
     switch expression.kind {
     case .literal, .memberAccess, .nilLiteral:
         return expression
+    case .enumCase(let typeName, let caseName, let arguments):
+        return Expr(
+            .enumCase(
+                typeName: typeName, caseName: caseName,
+                arguments: arguments.map {
+                    CallArgument(
+                        label: $0.label,
+                        value: substituting(
+                            $0.value, assignments: assignments,
+                            renaming: renaming))
+                }),
+            line: expression.line)
+    case .enumPayload(let base, let caseName, let index):
+        return Expr(
+            .enumPayload(
+                base: substituting(
+                    base, assignments: assignments, renaming: renaming),
+                caseName: caseName, index: index),
+            line: expression.line)
+    case .enumCaseMatch(let subject, let typeName, let caseName):
+        return Expr(
+            .enumCaseMatch(
+                subject: substituting(
+                    subject, assignments: assignments, renaming: renaming),
+                typeName: typeName, caseName: caseName),
+            line: expression.line)
     case .dictionaryLiteral(let entries):
         return Expr(
             .dictionaryLiteral(entries.map {
@@ -5244,8 +5560,13 @@ func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
     case .int: return .int
     case .bool: return .bool
     case .string: return .string
-    case .enumeration(let typeName, let caseName):
-        return .enumeration(name: typeName, cases: enums[typeName]?.cases ?? [caseName])
+    case .enumeration(let typeName, let caseName, _):
+        if let decl = enums[typeName],
+           let resolved = try? enumValueType(decl, enums: enums) {
+            return resolved
+        }
+        return .enumeration(
+            name: typeName, cases: [EnumCaseType(name: caseName)])
     case .dictionary(let entries):
         guard let first = entries.first else {
             return .dictionary(key: .string, value: .int, keys: [])
@@ -5278,8 +5599,12 @@ func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
 func canonicalKeys(_ keys: [Value], keyType: ValueType) -> [Value] {
     if case .enumeration(_, let cases) = keyType {
         return keys.sorted { left, right in
-            let leftIndex = cases.firstIndex(of: caseName(of: left) ?? "") ?? cases.count
-            let rightIndex = cases.firstIndex(of: caseName(of: right) ?? "") ?? cases.count
+            let leftIndex = cases.firstIndex {
+                $0.name == (caseName(of: left) ?? "")
+            } ?? cases.count
+            let rightIndex = cases.firstIndex {
+                $0.name == (caseName(of: right) ?? "")
+            } ?? cases.count
             return leftIndex < rightIndex
         }
     }
@@ -5287,7 +5612,7 @@ func canonicalKeys(_ keys: [Value], keyType: ValueType) -> [Value] {
 }
 
 private func caseName(of value: Value) -> String? {
-    if case .enumeration(_, let caseName) = value { return caseName }
+    if case .enumeration(_, let caseName, _) = value { return caseName }
     return nil
 }
 
@@ -5436,7 +5761,8 @@ func reconciledType(
 func resolveAnnotation(
     _ annotation: TypeAnnotation,
     line: Int,
-    enums: [String: EnumDecl]
+    enums: [String: EnumDecl],
+    visiting: Set<String> = []
 ) throws(TLAError) -> ValueType {
     switch annotation {
     case .tuple:
@@ -5447,9 +5773,9 @@ func resolveAnnotation(
                 + "e.g. 'func p(before: (count: Int)) -> Bool'"
         )
     case .named(let name):
-        return try resolveType(named: name, line: line, enums: enums)
+        return try resolveType(named: name, line: line, enums: enums, visiting: visiting)
     case .optional(let wrapped):
-        let wrappedType = try resolveAnnotation(wrapped, line: line, enums: enums)
+        let wrappedType = try resolveAnnotation(wrapped, line: line, enums: enums, visiting: visiting)
         switch wrappedType {
         case .optional:
             throw TLAError.semantic(
@@ -5467,7 +5793,7 @@ func resolveAnnotation(
             return .optional(wrappedType)
         }
     case .array(let element), .set(let element):
-        let elementType = try resolveAnnotation(element, line: line, enums: enums)
+        let elementType = try resolveAnnotation(element, line: line, enums: enums, visiting: visiting)
         switch elementType {
         case .dictionary, .array, .set, .record:
             throw TLAError.semantic(
@@ -5483,8 +5809,8 @@ func resolveAnnotation(
         }
         return .set(element: elementType)
     case .dictionary(let key, let value):
-        let keyType = try resolveAnnotation(key, line: line, enums: enums)
-        let valueType = try resolveAnnotation(value, line: line, enums: enums)
+        let keyType = try resolveAnnotation(key, line: line, enums: enums, visiting: visiting)
+        let valueType = try resolveAnnotation(value, line: line, enums: enums, visiting: visiting)
         switch valueType {
         case .dictionary, .array, .set, .record:
             throw TLAError.semantic(
@@ -5495,9 +5821,10 @@ func resolveAnnotation(
         }
         switch keyType {
         case .enumeration(let name, let cases):
+            _ = (name, cases)
             return .dictionary(
                 key: keyType, value: valueType,
-                keys: cases.map { .enumeration(typeName: name, caseName: $0) }
+                keys: keyType.domain
             )
         case .string:
             return .dictionary(key: keyType, value: valueType, keys: [])
@@ -5514,7 +5841,8 @@ func resolveAnnotation(
 func resolveType(
     named name: String,
     line: Int,
-    enums: [String: EnumDecl]
+    enums: [String: EnumDecl],
+    visiting: Set<String> = []
 ) throws(TLAError) -> ValueType {
     if name == "Double" || name == "Float" {
         throw TLAError.semantic(
@@ -5526,13 +5854,60 @@ func resolveType(
     }
     if let builtIn = ValueType(swiftName: name) { return builtIn }
     if let enumDecl = enums[name] {
-        return .enumeration(name: enumDecl.name, cases: enumDecl.cases)
+        return try enumValueType(enumDecl, enums: enums, visiting: visiting)
     }
     throw TLAError.semantic(
         line: line,
         message: "unsupported type '\(name)'; only Int, Bool, String, "
             + "enums declared in the model, and collections of those are supported yet"
     )
+}
+
+/// An enum declaration resolved to its value type: each
+/// case's payload annotations resolved in turn. A payload
+/// that reaches back to the enum itself (directly or
+/// through another enum or a collection) would make the
+/// domain infinite, so it is a semantic error naming the
+/// cycle, as a recursive value type is in Swift without
+/// `indirect`.
+func enumValueType(
+    _ decl: EnumDecl,
+    enums: [String: EnumDecl],
+    visiting: Set<String> = []
+) throws(TLAError) -> ValueType {
+    guard !visiting.contains(decl.name) else {
+        throw TLAError.semantic(
+            line: decl.line,
+            message: "enum '\(decl.name)' has a recursive "
+                + "associated value; its domain would be "
+                + "infinite, so payloads cannot reach back "
+                + "to the enum itself")
+    }
+    var cases: [EnumCaseType] = []
+    for enumCase in decl.cases {
+        var payloads: [EnumPayloadType] = []
+        for payload in enumCase.payloads {
+            let type = try resolveAnnotation(
+                payload.annotation, line: enumCase.line,
+                enums: enums, visiting: visiting.union([decl.name]))
+            switch type {
+            case .dictionary, .record:
+                throw TLAError.semantic(
+                    line: enumCase.line,
+                    message: "enum case '\(enumCase.name)' has a "
+                        + "dictionary associated value; payloads "
+                        + "must be Int, Bool, String, an enum, "
+                        + "an optional, or a collection of those")
+            case .int, .bool, .string, .enumeration, .optional,
+                 .array, .set:
+                break
+            }
+            payloads.append(
+                EnumPayloadType(label: payload.label, type: type))
+        }
+        cases.append(EnumCaseType(name: enumCase.name, payloads: payloads))
+    }
+    return .enumeration(name: decl.name, cases: cases)
 }
 
 /// Rewrites `.alice` / `Account.alice` to enum literals. An unqualified
@@ -5725,6 +6100,104 @@ func resolveEnumLiterals(
             .functionCall(name: name, arguments: resolvedArguments),
             line: expression.line
         )
+    case .enumCase(let typeName, let caseName, let arguments):
+        let enumDecl: EnumDecl
+        if let typeName {
+            guard let found = enums[typeName] else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(typeName)' is not an enum declared in the model"
+                )
+            }
+            enumDecl = found
+            if let expected,
+               !assignmentCompatible(
+                   expected: expected,
+                   actual: try enumValueType(enumDecl, enums: enums)
+               ) {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "cannot use '\(typeName).\(caseName)' where "
+                        + "\(expected.swiftName) is expected"
+                )
+            }
+        } else {
+            guard let expected else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "cannot infer the enum type of "
+                        + "'.\(caseName)(...)'; write the "
+                        + "qualified case or add a type annotation"
+                )
+            }
+            let unwrappedExpected: ValueType
+            if case .optional(let wrapped) = expected {
+                unwrappedExpected = wrapped
+            } else {
+                unwrappedExpected = expected
+            }
+            guard case .enumeration(let name, _) = unwrappedExpected,
+                  let found = enums[name] else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'.\(caseName)' is not a \(expected.swiftName)"
+                )
+            }
+            enumDecl = found
+        }
+        guard let caseDecl = enumDecl.caseDecl(named: caseName) else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "enum '\(enumDecl.name)' has no case "
+                    + "'\(caseName)' (cases: "
+                    + "\(enumDecl.caseNames.joined(separator: ", ")))"
+            )
+        }
+        guard arguments.count == caseDecl.payloads.count else {
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "enum case '.\(caseName)' takes "
+                    + "\(caseDecl.payloads.count) associated "
+                    + "value(s), found \(arguments.count)")
+        }
+        let resolvedType = try enumValueType(enumDecl, enums: enums)
+        guard case .enumeration(_, let resolvedCases) = resolvedType,
+              let resolvedCase = resolvedCases.first(
+                where: { $0.name == caseName }) else {
+            return expression
+        }
+        var resolvedArguments: [CallArgument] = []
+        for (argument, payload) in zip(arguments, resolvedCase.payloads) {
+            guard argument.label == payload.label else {
+                throw TLAError.semantic(
+                    line: argument.value.line,
+                    message: "enum case '.\(caseName)' payload "
+                        + "label is "
+                        + "\(payload.label.map { "'\($0):'" } ?? "unlabeled")"
+                        + ", found "
+                        + "\(argument.label.map { "'\($0):'" } ?? "unlabeled")")
+            }
+            resolvedArguments.append(CallArgument(
+                label: argument.label,
+                value: try resolve(argument.value, payload.type)))
+        }
+        return Expr(
+            .enumCase(
+                typeName: enumDecl.name, caseName: caseName,
+                arguments: resolvedArguments),
+            line: expression.line)
+    case .enumPayload(let base, let caseName, let index):
+        return Expr(
+            .enumPayload(
+                base: try resolve(base, nil), caseName: caseName,
+                index: index),
+            line: expression.line)
+    case .enumCaseMatch(let subject, let typeName, let caseName):
+        return Expr(
+            .enumCaseMatch(
+                subject: try resolve(subject, nil),
+                typeName: typeName, caseName: caseName),
+            line: expression.line)
     case .memberAccess(let typeName, let caseName):
         // `view.open`: the parser cannot tell a record view's
         // field from a qualified enum case, so a base naming
@@ -5748,7 +6221,16 @@ func resolveEnumLiterals(
                     message: "'\(typeName).allCases' requires an "
                         + "enum declared in the model")
             }
-            let elements = enumDecl.cases.map {
+            if enumDecl.hasPayloads {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(enumDecl.name).allCases' is not "
+                        + "available: '\(enumDecl.name)' has "
+                        + "associated values, so it is not "
+                        + "CaseIterable; switch over the value "
+                        + "or take it as a parameter instead")
+            }
+            let elements = enumDecl.caseNames.map {
                 Expr(
                     .literal(.enumeration(
                         typeName: enumDecl.name, caseName: $0)),
@@ -5771,7 +6253,7 @@ func resolveEnumLiterals(
             if let expected,
                !assignmentCompatible(
                    expected: expected,
-                   actual: .enumeration(name: enumDecl.name, cases: enumDecl.cases)
+                   actual: try enumValueType(enumDecl, enums: enums)
                ) {
                 throw TLAError.semantic(
                     line: expression.line,
@@ -5801,12 +6283,23 @@ func resolveEnumLiterals(
             }
             enumDecl = found
         }
-        guard enumDecl.cases.contains(caseName) else {
+        guard let caseDecl = enumDecl.caseDecl(named: caseName) else {
             throw TLAError.semantic(
                 line: expression.line,
                 message: "enum '\(enumDecl.name)' has no case '\(caseName)' "
-                    + "(cases: \(enumDecl.cases.joined(separator: ", ")))"
+                    + "(cases: \(enumDecl.caseNames.joined(separator: ", ")))"
             )
+        }
+        if !caseDecl.payloads.isEmpty {
+            let spelling = caseDecl.payloads.map {
+                ($0.label.map { "\($0): " } ?? "") + $0.annotation.swiftName
+            }.joined(separator: ", ")
+            throw TLAError.semantic(
+                line: expression.line,
+                message: "enum case '.\(caseName)' requires its "
+                    + "associated values: write "
+                    + "'.\(caseName)(\(spelling))' with values "
+                    + "for the payloads")
         }
         return Expr(
             .literal(.enumeration(typeName: enumDecl.name, caseName: caseName)),
@@ -6009,10 +6502,33 @@ func inferType(
             )
         }
         if caseName == "allCases" {
-            return .array(element: .enumeration(
-                name: enumDecl.name, cases: enumDecl.cases))
+            if enumDecl.hasPayloads {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(enumDecl.name).allCases' is not "
+                        + "available: '\(enumDecl.name)' has "
+                        + "associated values, so it is not "
+                        + "CaseIterable")
+            }
+            return .array(
+                element: try enumValueType(enumDecl, enums: enums))
         }
-        return .enumeration(name: enumDecl.name, cases: enumDecl.cases)
+        return try enumValueType(enumDecl, enums: enums)
+    case .enumCase(let typeName, _, _):
+        guard let typeName, let enumDecl = enums[typeName] else {
+            return nil
+        }
+        return try enumValueType(enumDecl, enums: enums)
+    case .enumPayload(let base, let caseName, let index):
+        guard let baseType = try inferType(
+            of: base, types: types, enums: enums, operators: operators),
+              case .enumeration(_, let cases) = baseType,
+              let enumCase = cases.first(where: { $0.name == caseName }),
+              enumCase.payloads.indices.contains(index)
+        else { return nil }
+        return enumCase.payloads[index].type
+    case .enumCaseMatch:
+        return .bool
     case .identifier(let name):
         guard let type = types[name] else {
             throw TLAError.semantic(line: expression.line, message: "unknown name '\(name)'")
@@ -6644,7 +7160,7 @@ func evaluate(
     variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
     switch expression.kind {
-    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _), .allSatisfy(_, _):
+    case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _), .allSatisfy(_, _), .enumCase(_, _, _), .enumPayload(_, _, _), .enumCaseMatch(_, _, _):
         return try evaluatePrimary(
             expression, environment: &environment,
             operators: &operators, depth: depth, variables: variables
@@ -6796,6 +7312,40 @@ private func evaluatePrimary(
         throw TLAError.evaluation(message: "unknown name '\(name)'")
     case .memberAccess(_, let caseName):
         throw TLAError.evaluation(message: "unresolved enum case '.\(caseName)'")
+    case .enumCase(let typeName, let caseName, let arguments):
+        var payloads: [EnumPayloadValue] = []
+        for argument in arguments {
+            payloads.append(EnumPayloadValue(
+                label: argument.label,
+                value: try evaluate(
+                    argument.value, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)))
+        }
+        return .enumeration(
+            typeName: typeName ?? "", caseName: caseName,
+            payloads: payloads)
+    case .enumPayload(let base, let caseName, let index):
+        let value = try evaluate(
+            base, environment: &environment, operators: &operators,
+            depth: depth, variables: variables)
+        guard case .enumeration(_, let actualCase, let payloads) = value,
+              actualCase == caseName,
+              payloads.indices.contains(index)
+        else {
+            throw TLAError.evaluation(
+                message: "payload read of case '.\(caseName)' "
+                    + "from \(value), which is not that case")
+        }
+        return payloads[index].value
+    case .enumCaseMatch(let subject, _, let caseName):
+        let value = try evaluate(
+            subject, environment: &environment, operators: &operators,
+            depth: depth, variables: variables)
+        if case .enumeration(_, let actualCase, _) = value {
+            return .bool(actualCase == caseName)
+        }
+        return .bool(false)
     case .nilLiteral:
         return .optional(nil)
     case .dictionaryLiteral(let entries):
@@ -8012,6 +8562,12 @@ func expressionChildren(of expression: Expr) -> [Expr] {
         return [base, predicate]
     case .functionCall(_, let arguments):
         return arguments.map(\.value)
+    case .enumCase(_, _, let arguments):
+        return arguments.map(\.value)
+    case .enumPayload(let base, _, _):
+        return [base]
+    case .enumCaseMatch(let subject, _, _):
+        return [subject]
     case .quantified(_, let binders, let body),
          .functionConstructor(let binders, let body):
         return binders.map(\.domain) + [body]
@@ -8872,8 +9428,10 @@ func internAwareSortKey(_ value: Value) -> String {
     switch value {
     case .string(let string):
         return "2" + paddedRank(string)
-    case .enumeration(_, let caseName):
-        return "3" + paddedRank(caseName)
+    case .enumeration(_, let caseName, let payloads):
+        return "3" + paddedRank(caseName) + "("
+            + payloads.map { internAwareSortKey($0.value) }
+                .joined(separator: ",") + ")"
     case .modelValue(let name):
         return "45" + paddedRank(name)
     case .optional(let wrapped):
@@ -9664,8 +10222,15 @@ func tlaToString(_ value: Value) -> String {
             escaped.append(character)
         }
         return "\"\(escaped)\""
-    case .enumeration(_, let caseName):
-        return caseName
+    case .enumeration(_, let caseName, let payloads):
+        if payloads.isEmpty { return caseName }
+        var fields = ["tag |-> \"\(caseName)\""]
+        for (index, payload) in payloads.enumerated() {
+            fields.append(
+                "\(payload.label ?? "arg\(index + 1)") |-> "
+                    + tlaToString(payload.value))
+        }
+        return "[" + fields.joined(separator: ", ") + "]"
     case .modelValue(let name):
         return name
     case .infiniteSet(let set):

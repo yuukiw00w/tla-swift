@@ -481,8 +481,17 @@ private func resolveViewRefinement(
 func normalizedMappedValue(_ value: Value, isTLA: Bool) -> Value {
     guard isTLA else { return value }
     switch value {
-    case .enumeration(_, let caseName):
-        return .string(caseName)
+    case .enumeration(_, let caseName, let payloads):
+        if payloads.isEmpty { return .string(caseName) }
+        // A payload case maps to the record it prints as.
+        return .dictionary(
+            [DictionaryEntry(key: .string("tag"), value: .string(caseName))]
+                + payloads.enumerated().map { index, payload in
+                    DictionaryEntry(
+                        key: .string(payload.label ?? "arg\(index + 1)"),
+                        value: normalizedMappedValue(
+                            payload.value, isTLA: true))
+                })
     case .optional(let wrapped):
         return wrapped.map { normalizedMappedValue($0, isTLA: true) }
             ?? .modelValue("Null")

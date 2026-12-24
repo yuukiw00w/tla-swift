@@ -54,10 +54,13 @@ private func mixValue(
     case .string(let string):
         mix(4, into: &hash)
         mixString(string, into: &hash)
-    case .enumeration(let typeName, let caseName):
+    case .enumeration(let typeName, let caseName, let payloads):
         mix(5, into: &hash)
         mixString(typeName, into: &hash)
         mixString(caseName, into: &hash)
+        for payload in payloads {
+            mixValue(payload.value, into: &hash)
+        }
     case .dictionary(let entries):
         mix(6, into: &hash)
         mix(UInt64(entries.count), into: &hash)
@@ -219,10 +222,13 @@ private struct FingerprintMixer {
         case .string(let string):
             mix(4)
             mixString(string)
-        case .enumeration(let typeName, let caseName):
+        case .enumeration(let typeName, let caseName, let payloads):
             mix(5)
             mixString(typeName)
             mixString(caseName)
+            for payload in payloads {
+                mixValue(payload.value)
+            }
         case .dictionary(let entries):
             mix(6)
             mix(UInt64(entries.count))

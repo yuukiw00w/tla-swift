@@ -67,7 +67,16 @@ func permuted(_ value: Value, by permutation: Permutation) -> Value {
         return .set(canonicalSetElements(
             elements.map { permuted($0, by: permutation) }
         ))
-    case .int, .bool, .string, .enumeration, .modelValue, .infiniteSet:
+    case .enumeration(let typeName, let caseName, let payloads):
+        // A payload can hide a symmetric enum's case.
+        return .enumeration(
+            typeName: typeName, caseName: caseName,
+            payloads: payloads.map {
+                EnumPayloadValue(
+                    label: $0.label,
+                    value: permuted($0.value, by: permutation))
+            })
+    case .int, .bool, .string, .modelValue, .infiniteSet:
         return value
     }
 }
@@ -90,8 +99,10 @@ func valueOrderKey(_ value: Value) -> String {
             : "11" + padded
     case .string(let string):
         return "2\(string.count):\(string)"
-    case .enumeration(let typeName, let caseName):
-        return "3\(typeName).\(caseName)"
+    case .enumeration(let typeName, let caseName, let payloads):
+        return "3\(typeName).\(caseName)("
+            + payloads.map { valueOrderKey($0.value) }
+                .joined(separator: ",") + ")"
     case .modelValue(let name):
         return "4\(name)"
     case .optional(let wrapped):

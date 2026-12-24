@@ -8,14 +8,39 @@ struct RecordFieldType: Equatable, Sendable {
     let type: ValueType?
 }
 
+/// One associated value of an enum case, resolved: its label
+/// (`nil` for `case failed(Int)`) and its type. The payload
+/// ranges over the type's bounds-table domain, so a payload
+/// enum is a finite domain like a plain one.
+struct EnumPayloadType: Equatable, Sendable {
+    let label: String?
+    let type: ValueType
+
+    /// The record field the payload prints as in TLA+:
+    /// its label, or `arg1`, `arg2`, ... by position.
+    func fieldName(index: Int) -> String {
+        label ?? "arg\(index + 1)"
+    }
+}
+
+/// One case of a model enum type, resolved: a plain case
+/// has no payloads; a payload case carries its associated
+/// values in declaration order.
+struct EnumCaseType: Equatable, Sendable {
+    let name: String
+    var payloads: [EnumPayloadType] = []
+}
+
 indirect enum ValueType: Equatable, Sendable {
     case int
     case bool
     case string
-    /// A model `enum` type; the domain is exactly its cases. This is the
-    /// Swift analogue of a tla-ts literal union, and how a parameter
-    /// domain is narrowed in the source frontend.
-    case enumeration(name: String, cases: [String])
+    /// A model `enum` type; the domain is exactly its cases,
+    /// a payload case ranging over its payloads' domains.
+    /// This is the Swift analogue of a tla-ts literal union,
+    /// and how a parameter domain is narrowed in the source
+    /// frontend.
+    case enumeration(name: String, cases: [EnumCaseType])
     /// A dictionary: a total function over a finite key domain. `keys`
     /// is that domain (an enum's cases, or a String-keyed dictionary's
     /// initial keys), in canonical order.
@@ -58,7 +83,21 @@ indirect enum ValueType: Equatable, Sendable {
         case .bool: return [.bool(true), .bool(false)]
         case .string: return [.string(""), .string("a"), .string("b")]
         case .enumeration(let name, let cases):
-            return cases.map { .enumeration(typeName: name, caseName: $0) }
+            return cases.flatMap { enumCase in
+                var combinations: [[Value]] = [[]]
+                for payload in enumCase.payloads {
+                    combinations = combinations.flatMap { prefix in
+                        payload.type.domain.map { prefix + [$0] }
+                    }
+                }
+                return combinations.map { values in
+                    Value.enumeration(
+                        typeName: name, caseName: enumCase.name,
+                        payloads: zip(enumCase.payloads, values).map {
+                            EnumPayloadValue(label: $0.label, value: $1)
+                        })
+                }
+            }
         case .dictionary, .record:
             // Dictionary parameters are rejected during analysis; a
             // dictionary domain would be the product of its values.
@@ -97,7 +136,21 @@ indirect enum ValueType: Equatable, Sendable {
         case .int: return 7
         case .bool: return 2
         case .string: return 3
-        case .enumeration(_, let cases): return cases.count
+        case .enumeration(_, let cases):
+            var total = 0
+            for enumCase in cases {
+                var product = 1
+                for payload in enumCase.payloads {
+                    let count = payload.type.domainCount
+                    if count > 0, product > Int.max / count {
+                        product = Int.max
+                        break
+                    }
+                    product *= count
+                }
+                total = total > Int.max - product ? Int.max : total + product
+            }
+            return total
         case .dictionary, .record: return 0
         case .optional(let wrapped): return wrapped.domainCount + 1
         case .array(let element):
@@ -118,13 +171,9 @@ indirect enum ValueType: Equatable, Sendable {
         case .bool: return "BOOLEAN"
         case .string: return "{\"\", \"a\", \"b\"}"
         case .enumeration(let name, let cases):
-            // As tla-ts prints a literal union: {"red", "green"}.
-            // A `@symmetric` enum's cases are model values instead.
-            if symmetric.contains(name) {
-                return "{" + cases.joined(separator: ", ") + "}"
-            }
-            let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
-            return "{" + quoted + "}"
+            return Self.enumerationDomain(
+                name: name, cases: cases, binder: binder,
+                symmetric: symmetric)
         case .dictionary, .record:
             return "{}"
         case .optional(let wrapped):
@@ -133,11 +182,9 @@ indirect enum ValueType: Equatable, Sendable {
             case .bool: return "{Null} \\cup BOOLEAN"
             case .string: return "{Null, \"\", \"a\", \"b\"}"
             case .enumeration(let name, let cases):
-                if symmetric.contains(name) {
-                    return "{Null, " + cases.joined(separator: ", ") + "}"
-                }
-                let quoted = cases.map { "\"" + $0 + "\"" }.joined(separator: ", ")
-                return "{Null, " + quoted + "}"
+                return "{Null} \\cup " + Self.enumerationDomain(
+                    name: name, cases: cases, binder: binder,
+                    symmetric: symmetric)
             case .dictionary, .optional, .array, .set, .record:
                 return "{Null}"
             }
@@ -159,6 +206,61 @@ indirect enum ValueType: Equatable, Sendable {
         }
     }
 
+    /// An enum domain as a TLA+ set: plain cases as their
+    /// strings (model values for a `@symmetric` enum, as
+    /// tla-ts prints a literal union), a payload case as the
+    /// record set over its tag and payload fields, the parts
+    /// unioned in declaration order.
+    static func enumerationDomain(
+        name: String, cases: [EnumCaseType], binder: String,
+        symmetric: Set<String>
+    ) -> String {
+        let plain = cases.filter { $0.payloads.isEmpty }
+        var parts: [String] = []
+        if !plain.isEmpty {
+            if symmetric.contains(name) {
+                parts.append(
+                    "{" + plain.map(\.name).joined(separator: ", ") + "}")
+            } else {
+                let quoted = plain.map { "\"" + $0.name + "\"" }
+                    .joined(separator: ", ")
+                parts.append("{" + quoted + "}")
+            }
+        }
+        for enumCase in cases where !enumCase.payloads.isEmpty {
+            parts.append(enumCase.recordSet(binder: binder, symmetric: symmetric))
+        }
+        return parts.joined(separator: " \\cup ")
+    }
+
+    /// The full TLA+ set of a type's values (`Int`, `BOOLEAN`,
+    /// `STRING`, an enum domain, `Seq(...)`, ...), for a
+    /// payload case's record-set fields and switch guards,
+    /// where a state value may sit outside the parameter
+    /// bounds and the bounds-table domain would be too small.
+    func tlaSet(binder: String, symmetric: Set<String> = []) -> String {
+        switch self {
+        case .int: return "Int"
+        case .bool: return "BOOLEAN"
+        case .string: return "STRING"
+        case .enumeration(let name, let cases):
+            return Self.enumerationDomain(
+                name: name, cases: cases, binder: binder,
+                symmetric: symmetric)
+        case .optional(let wrapped):
+            return "{Null} \\cup ("
+                + wrapped.tlaSet(binder: binder, symmetric: symmetric) + ")"
+        case .array(let element):
+            return "Seq("
+                + element.tlaSet(binder: binder, symmetric: symmetric) + ")"
+        case .set(let element):
+            return "SUBSET ("
+                + element.tlaSet(binder: binder, symmetric: symmetric) + ")"
+        case .dictionary, .record:
+            return "{}"
+        }
+    }
+
     init?(swiftName: String) {
         switch swiftName {
         case "Int": self = .int
@@ -166,6 +268,27 @@ indirect enum ValueType: Equatable, Sendable {
         case "String": self = .string
         default: return nil
         }
+    }
+}
+
+extension EnumCaseType {
+    /// The record set of a payload case over the parameter
+    /// bounds: `[tag: {"failed"}, code: -3..3]`. With
+    /// `full` the payload fields range over their whole
+    /// type sets instead, for a guard over a state value
+    /// that may sit outside the bounds.
+    func recordSet(
+        binder: String, symmetric: Set<String>, full: Bool = false
+    ) -> String {
+        var fields = ["tag: {\"" + name + "\"}"]
+        for (index, payload) in payloads.enumerated() {
+            let domain = full
+                ? payload.type.tlaSet(binder: binder, symmetric: symmetric)
+                : payload.type.tlaDomain(binder: binder, symmetric: symmetric)
+            fields.append(
+                "\(payload.fieldName(index: index)): \(domain)")
+        }
+        return "[" + fields.joined(separator: ", ") + "]"
     }
 }
 
@@ -268,6 +391,25 @@ struct Expr: Equatable, Hashable, Sendable {
         /// `.alice` (typeName nil) or `Account.alice`. Resolved to an enum
         /// literal during analysis, where the expected type is known.
         case memberAccess(typeName: String?, caseName: String)
+        /// `.failed(code: 3)` / `Status.failed(code: 3)`: a
+        /// payload case construction. Analysis resolves the
+        /// type name (nil until then) and checks the labels
+        /// against the case's payloads.
+        case enumCase(
+            typeName: String?, caseName: String,
+            arguments: [CallArgument])
+        /// The payload a switch binding reads, built by
+        /// analysis from `case .failed(let code)`; not
+        /// written in source. Evaluated only under the
+        /// case guard, where the value is that case.
+        indirect case enumPayload(base: Expr, caseName: String, index: Int)
+        /// `subject` is the named payload case, whatever its
+        /// payloads: the guard of a binding switch pattern,
+        /// built by analysis. Prints as record-set
+        /// membership, which is false (not an error) for a
+        /// plain case's string.
+        indirect case enumCaseMatch(
+            subject: Expr, typeName: String, caseName: String)
         indirect case unary(UnaryOperator, Expr)
         indirect case binary(BinaryOperator, Expr, Expr)
         case dictionaryLiteral([DictionaryLiteralEntry])
@@ -519,9 +661,25 @@ enum ForIterable: Equatable, Sendable {
     case range(lower: Expr, upper: Expr, inclusive: Bool)
 }
 
+/// One name a switch pattern binds from a payload case:
+/// `case .failed(let code)` binds `code` to payload 0.
+struct SwitchBinding: Equatable, Sendable {
+    let name: String
+    let index: Int
+}
+
+/// One pattern of a switch case: the expression matched
+/// against the subject (a literal, a plain case, or a
+/// payload construction whose arguments are literals or
+/// `_`), plus the names a payload pattern binds.
+struct SwitchPattern: Equatable, Sendable {
+    let expr: Expr
+    var bindings: [SwitchBinding] = []
+}
+
 /// One `case` of a switch; `patterns` is nil for `default`.
 struct SwitchCase: Equatable, Sendable {
-    let patterns: [Expr]?
+    let patterns: [SwitchPattern]?
     let body: [Stmt]
     let line: Int
 }
@@ -540,6 +698,21 @@ indirect enum TypeAnnotation: Equatable, Sendable {
     /// `(before: { count: number })`. Anywhere else it is a semantic
     /// error.
     case tuple([TupleField])
+
+    var swiftName: String {
+        switch self {
+        case .named(let name): return name
+        case .dictionary(let key, let value):
+            return "[\(key.swiftName): \(value.swiftName)]"
+        case .optional(let wrapped): return "\(wrapped.swiftName)?"
+        case .array(let element): return "[\(element.swiftName)]"
+        case .set(let element): return "Set<\(element.swiftName)>"
+        case .tuple(let fields):
+            return "(" + fields.map {
+                "\($0.label): \($0.annotation.swiftName)"
+            }.joined(separator: ", ") + ")"
+        }
+    }
 }
 
 struct TupleField: Equatable, Sendable {
@@ -602,17 +775,32 @@ struct ParameterDecl: Equatable, Sendable {
     let line: Int
 }
 
+/// One associated value as written: `code: Int`, or a bare
+/// `Int` with no label.
+struct EnumPayloadDecl: Equatable, Sendable {
+    let label: String?
+    let annotation: TypeAnnotation
+}
+
+/// One `case` of an enum declaration, with its associated
+/// values as written (empty for a plain case).
+struct EnumCaseDecl: Equatable, Sendable {
+    let name: String
+    var payloads: [EnumPayloadDecl] = []
+    var line: Int = 1
+}
+
 /// An `enum` declaration, at top level or nested in the model
-/// struct. `unsupported` records a raw type, raw values, or
-/// associated values so analysis can reject them as a semantic
-/// error with a precise message. The IR names enums flatly
+/// struct. `unsupported` records a raw type or raw values so
+/// analysis can reject them as a semantic error with a
+/// precise message. The IR names enums flatly
 /// (`name` is the identity, so a nested `Phase` and a top-level
 /// `Phase` collide); `parentName` only records the struct a
 /// nested enum was declared in, so the qualified spelling
 /// (`Job.Phase`) resolves to the same declaration.
 struct EnumDecl: Equatable, Sendable {
     let name: String
-    let cases: [String]
+    let cases: [EnumCaseDecl]
     let unsupported: String?
     let line: Int
     var tags: [DeclTag] = []
@@ -621,6 +809,14 @@ struct EnumDecl: Equatable, Sendable {
     /// `Job.Phase` for a nested enum, `Phase` at top level.
     var qualifiedName: String {
         parentName.map { "\($0).\(name)" } ?? name
+    }
+
+    var caseNames: [String] { cases.map(\.name) }
+
+    var hasPayloads: Bool { cases.contains { !$0.payloads.isEmpty } }
+
+    func caseDecl(named name: String) -> EnumCaseDecl? {
+        cases.first { $0.name == name }
     }
 }
 
@@ -835,7 +1031,8 @@ func setElementSortKey(_ value: Value) -> String {
         return int < 0 ? "10" + padded.map { String(9 - Int(String($0))!) }.joined()
             : "11" + padded
     case .string(let string): return "2\(string)"
-    case .enumeration(let typeName, let caseName): return "3\(typeName).\(caseName)"
+    case .enumeration(let typeName, let caseName, let payloads):
+        return "3\(typeName).\(caseName)(" + payloads.map { setElementSortKey($0.value) }.joined(separator: ",") + ")"
     case .optional(let wrapped): return wrapped.map { "4" + setElementSortKey($0) } ?? "4"
     case .modelValue(let name): return "45\(name)"
     case .infiniteSet(let set):

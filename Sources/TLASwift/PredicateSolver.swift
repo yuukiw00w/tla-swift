@@ -1620,6 +1620,21 @@ struct PredicateSolver {
             )
         case .enabled(let inner):
             return Expr(.enabled(transform(inner)), line: line)
+        case .enumCase(let typeName, let caseName, let arguments):
+            return Expr(.enumCase(
+                typeName: typeName, caseName: caseName,
+                arguments: arguments.map {
+                    CallArgument(
+                        label: $0.label, value: transform($0.value))
+                }), line: line)
+        case .enumPayload(let base, let caseName, let index):
+            return Expr(.enumPayload(
+                base: transform(base), caseName: caseName,
+                index: index), line: line)
+        case .enumCaseMatch(let subject, let typeName, let caseName):
+            return Expr(.enumCaseMatch(
+                subject: transform(subject), typeName: typeName,
+                caseName: caseName), line: line)
         case .quantified, .setBuilder, .functionConstructor, .choose,
              .letIn, .lambda, .actionBox, .actionDiamond, .fairness,
              .label, .subexpression:
@@ -1687,6 +1702,11 @@ struct PredicateSolver {
         case .lambda(_, let body), .label(_, let body),
              .subexpression(let body, _):
             return [body]
+        case .enumCase(_, _, let arguments):
+            return arguments.map(\.value)
+        case .enumPayload(let base, _, _),
+             .enumCaseMatch(let base, _, _):
+            return [base]
         }
     }
 }

@@ -38,6 +38,18 @@ public enum InfiniteSet: Equatable, Hashable, Sendable {
     case any
 }
 
+/// One associated value of an enum case value: its label
+/// (`nil` for `case failed(Int)`) and the payload value.
+public struct EnumPayloadValue: Equatable, Hashable, Sendable {
+    public let label: String?
+    public let value: Value
+
+    public init(label: String?, value: Value) {
+        self.label = label
+        self.value = value
+    }
+}
+
 public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     case int(Int)
     case bool(Bool)
@@ -47,7 +59,8 @@ public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
     /// prints a literal union. The two-string payload is boxed: inline
     /// it was the widest case and set `Value`'s stride to 40 bytes,
     /// while every other payload fits in 16 bytes plus the tag.
-    indirect case enumeration(typeName: String, caseName: String)
+    indirect case enumeration(
+        typeName: String, caseName: String, payloads: [EnumPayloadValue] = [])
     /// A dictionary: a total function over its key domain, entries in
     /// declaration order. Printed Swift-like: `[.alice: 5, .bob: -1]`.
     case dictionary([DictionaryEntry])
@@ -71,7 +84,11 @@ public enum Value: Equatable, Hashable, Sendable, CustomStringConvertible {
         case .int(let value): return String(value)
         case .bool(let value): return value ? "true" : "false"
         case .string(let value): return "\"\(value)\""
-        case .enumeration(_, let caseName): return ".\(caseName)"
+        case .enumeration(_, let caseName, let payloads):
+            if payloads.isEmpty { return ".\(caseName)" }
+            return ".\(caseName)(" + payloads.map {
+                ($0.label.map { "\($0): " } ?? "") + "\($0.value)"
+            }.joined(separator: ", ") + ")"
         case .dictionary(let entries):
             if entries.isEmpty { return "[:]" }
             let body = entries.map { "\($0.key): \($0.value)" }.joined(separator: ", ")

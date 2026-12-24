@@ -79,15 +79,15 @@ import Testing
     #expect(result == .noViolationExhausted(exploredStates: 2))
 }
 
-@Test func enumRawAndAssociatedValuesAreSemanticErrors() {
+@Test func enumRawValuesAreSemanticErrors() {
+    // Associated values landed in slice 94; raw values
+    // remain a semantic error (this test's associated-value
+    // expectation was superseded by the new semantics).
     #expect(throws: TLAError.self) {
         try compile(source: "enum E: String { case a, b }", moduleName: "E")
     }
     #expect(throws: TLAError.self) {
         try compile(source: "enum E { case a = \"a\" }", moduleName: "E")
-    }
-    #expect(throws: TLAError.self) {
-        try compile(source: "enum E { case deposit(amount: Int) }", moduleName: "E")
     }
     do {
         _ = try compile(source: "enum E: Int { case a }", moduleName: "E")

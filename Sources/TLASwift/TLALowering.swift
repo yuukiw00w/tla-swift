@@ -1609,6 +1609,11 @@ struct TLALowering {
         case .lambda(_, let body), .label(_, let body),
              .subexpression(let body, _):
             return [body]
+        case .enumCase(_, _, let arguments):
+            return arguments.map(\.value)
+        case .enumPayload(let base, _, _),
+             .enumCaseMatch(let base, _, _):
+            return [base]
         }
     }
 
