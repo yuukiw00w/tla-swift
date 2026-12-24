@@ -209,7 +209,8 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
-| Dictionary parameters, `break` / `continue`, enum raw values, floating point | Outside the model subset in every frontend, each a clear error. |
+| Dictionary parameters, `break` / `continue`, floating point | Outside the model subset in every frontend, each a clear error. |
+| Tuples wider than four elements: source spells them, DSL/macros diagnose them | The DSL wrapper types (`Tuple1`...`Tuple4`) bound the arity; the source record lowering does not. |
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a
@@ -4774,3 +4775,74 @@ pending); the new example, its generated
 `UppercasedString` recursion, and the `ToString`
 interpolation form have not been through the real
 TLC/SANY re-verification yet.
+
+
+## Ninety-sixth slice: enum raw values and tuples
+
+An `Int` / `String` raw enum keeps the plain-case domain
+and TLA+ spelling (the case name, or a model value under
+`@symmetric`); the raw values -- explicit, or
+Swift-implicit (Int counts from the previous case,
+String is the case name) -- are type information carried
+on the case type. `priority.rawValue` desugars in
+analysis to a case comparison chain
+(`IF priority = "low" THEN 1 ELSE ...`), because the
+evaluator sees values, not the raw table;
+`Priority(rawValue: raw)` desugars to the optional chain
+ending in `Null`, so `if let` binds it as in Swift.
+Duplicate raw values, raw beside associated values, a
+non-Int/String raw type, a raw value without a raw type,
+a wrong-typed raw value, implicit Int overflow, and
+`.rawValue` / `init?(rawValue:)` on a plain enum are
+diagnostics. The DSL reads the same table through
+`RawRepresentable` (`Term.rawValue`,
+`Term.fromRawValue(_:)`), and the macros accept the raw
+spelling and translate both reads, so all three
+frontends generate the same chains.
+
+A tuple is a finite record value: fields `arg1`,
+`arg2`, ... in TLA+ (`[arg1 |-> 0, arg2 |-> FALSE]`),
+labels kept on the field type as access spelling only,
+so a labelled and an unlabelled tuple of the same field
+types are the same value and generate the same TLA+ in
+every frontend. It can be state, a mutable local
+(element assignment by label or position), a parameter
+(the domain is the field domains' product,
+`[arg1: -3..3, arg2: BOOLEAN]`), a helper or derived
+result, an optional, an array/set element, a dictionary
+value, and an enum payload; equality and switch
+patterns work. A single labelled element is a tuple, a
+single unlabelled one grouping, `()` a diagnostic;
+tuple dictionary keys and dictionaries of tuples are
+diagnosed. The DSL spells the value with `Tuple1`...
+`Tuple4` wrappers (a Swift tuple cannot conform to
+`ModelValue`), `TupleTerm(...)`, `.first`...`.fourth`,
+and `AssignField`; the macros rewrite tuple type
+spellings to the wrappers (arity 5 and up is a macro
+diagnostic; the source frontend takes any arity) and
+translate literals, reads, and element assignment.
+Two seams the example exposed: a substituted local's
+member read (`local.ready`, which the parser spells as a
+qualified-case shape) now moves onto the substituted
+value during substitution, as `local.0` already did;
+and a canonical `argN` field prints in code generation
+even when the base's type does not infer there (a
+helper call's result, `combine(...).arg1`).
+
+Slice96Tests (5 tests, written first) pins the same
+model in the source frontend, the DSL, and the macros
+to byte-identical TLA+ and identical check results,
+implicit and String raw values, local/parameter/result
+tuples with labelled and unlabelled spellings mixed,
+the diagnostics, and the example (100 states exhausted,
+lint clean). EnumTests', Slice80Tests', and
+Slice8Tests' old raw-value/tuple error expectations
+were updated with the reason recorded. VM full suite
+977 tests pass (972 + 5); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5
+verdict-differences. macOS verification of this slice
+is pending the next build-Mac permission (the
+2026-12-24 permission covered slices 41-90; slice 91
+was docs only; slices 92-96 are pending); the new
+example has not been through the real TLC/SANY
+re-verification yet.

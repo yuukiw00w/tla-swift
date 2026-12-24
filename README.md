@@ -628,7 +628,14 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 ## Supported Swift subset
 
 - Enums: top-level `enum Account { case alice, bob }` (several `case`
-  lines allowed; raw values are a semantic error). An enum is the
+  lines allowed). An `Int` or `String` raw type
+  (`enum Priority: Int { case low = 1, normal, high = 5 }`) keeps the
+  plain-case domain and TLA+ spelling; `priority.rawValue` reads the
+  declared or Swift-implicit raw value (Int counts up, String
+  defaults to the case name) and `Priority(rawValue: raw)` is the
+  optional case with that raw value, or nil. Duplicate raw values,
+  a raw type beside associated values, and any other raw type are
+  semantic errors. An enum is the
   Swift analogue of a tla-ts literal union: a parameter of enum type
   ranges over exactly the cases, which is how a domain is narrowed.
   Cases print in TLA+ as strings (`{"alice", "bob"}`), as tla-ts
@@ -644,6 +651,17 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - State: top-level `var count = 0` with an `Int`, `Bool`, `String`, or
   enum initial value (optional type annotation, e.g. `var count: Int = 0`,
   `var owner: Account = .alice`; `.alice` and `Account.alice` both work).
+- Tuples: `var pair: (count: Int, ready: Bool) = (count: 0, ready: false)`
+  as state, a local, a parameter, and a helper/computed result, read
+  by label or position (`pair.count`, `pair.0`) and assigned whole or
+  element by element (`pair.ready = true`). A tuple is a finite
+  record value (`[arg1 |-> 0, arg2 |-> FALSE]` in TLA+; a parameter
+  ranges over the element domains' product); labels are access
+  spelling only, so a labelled and an unlabelled tuple of the same
+  element types are the same value. The DSL spells it
+  `Tuple2<Int, Bool>` (up to `Tuple4`; wider tuples are source-only),
+  the macros take the tuple spelling as written. See
+  `Examples/raw-enum-tuple.swift`.
 - Dictionaries: `var balances: [Account: Int] = [.alice: 2, .bob: 2]`
   (enum keys, or String keys whose domain is the initial keys). A
   dictionary is a total function over its key domain: an enum-keyed one
@@ -814,7 +832,7 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): `break` / `continue`, enum raw values,
+item): `break` / `continue`,
 nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point,

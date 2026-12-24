@@ -1096,7 +1096,8 @@ then implement smallest-first:
       the third
 - [x] Enums with associated values (ninety-fourth slice, below;
       plain enums landed in the third slice)
-- [ ] Enum raw values, tuples. Optionals landed in the fourth slice
+- [x] Enum raw values and tuples (ninety-sixth slice, below).
+      Optionals landed in the fourth slice
 - [x] Arrays and sets: literals, indexing, mutation; sequences / sets
       in TLA+ (fifth slice). Iteration and nested collections remain.
       Dictionaries (total functions over a finite key domain) landed in
@@ -3974,3 +3975,60 @@ then implement smallest-first:
       `Examples/string-operations.swift` (the generated
       `UppercasedString` recursion and `ToString` form have
       not been through real TLC yet)
+
+## Ninety-sixth slice (enum raw values and tuples)
+
+- [x] `Int` / `String` raw enums in the source frontend: the
+      plain-case domain and TLA+ spelling are unchanged, raw
+      values (explicit, or Swift-implicit: Int counts from the
+      previous case, String is the case name) are type
+      information. `priority.rawValue` reads through a case
+      comparison chain; `Priority(rawValue: raw)` is the
+      optional case with that raw value, or `nil`, so
+      `if let` binds it. Diagnosed: duplicate raw values,
+      raw beside associated values, a non-Int/String raw type,
+      a raw value without a raw type, a raw value of the wrong
+      type, implicit Int overflow, `.rawValue` /
+      `init?(rawValue:)` on a plain enum
+- [x] Tuples as finite record values (`[arg1 |-> ..., arg2 |->
+      ...]`; labels are access spelling only, kept on the
+      field type): state, locals (mutable, element assignment
+      by label or position), parameters (the domain is the
+      field domains' product, `[arg1: -3..3, arg2: BOOLEAN]`),
+      helper/derived results, optionals, array/set elements,
+      dictionary values, enum payloads, equality, switch
+      patterns. A single labelled element is a tuple, a single
+      unlabelled one grouping, `()` (Void) a diagnostic;
+      tuple dictionary keys and dictionaries of tuples are
+      diagnosed. A substituted local's member read
+      (`local.ready`) moves onto the substituted value, and a
+      canonical `argN` field prints even when the base type
+      does not infer in code generation (`combine(...).arg1`)
+- [x] DSL: `ModelEnum` reads raw values through
+      `RawRepresentable`; `Term.rawValue` /
+      `Term.fromRawValue(_:)` build the same chains.
+      `Tuple1`...`Tuple4` wrapper values (Swift tuples cannot
+      conform), `TupleTerm(...)` / `Term.tuple(...)`,
+      `.first`...`.fourth`, `AssignField` /
+      `AssignFieldLocal`. Macros: raw enums accepted (other
+      raw types and raw-beside-payload diagnosed), tuple type
+      spellings rewritten to the wrappers (arity 5+ a macro
+      diagnostic; the source frontend takes any arity),
+      tuple literals/label and position reads/element
+      assignment/`.rawValue`/`Type(rawValue:)` translated.
+      Source/DSL/macro byte-identical TLA+ and check results
+      pinned (Slice96Tests, 5 tests;
+      `Examples/raw-enum-tuple.swift`, 100 states, lint clean,
+      CLI exit 0). EnumTests', Slice80Tests', and
+      Slice8Tests' old raw-value/tuple error expectations
+      updated with the reason recorded (semantics change, not
+      a weakening)
+- [x] VM full suite 977 tests pass (972 + 5); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-96 pending) and real
+      TLC/SANY re-verification including
+      `Examples/raw-enum-tuple.swift`

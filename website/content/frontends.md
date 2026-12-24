@@ -14,7 +14,8 @@ the [Quickstart](quickstart.html) shows. It needs no imports and no
 annotations beyond the doc-comment [tags](tags.html).
 
 The supported subset covers enums as finite domains (including
-associated values — a payload ranges over its type's bounds, a
+`Int` / `String` raw values — `rawValue` reads and
+`init?(rawValue:)` included — associated values — a payload ranges over its type's bounds, a
 parameter of the enum type over every case/payload combination,
 and switch binds the payload — and an enum nested in the struct,
 spelled plainly or qualified as `Job.Phase`), a struct nested in the struct (or in another
@@ -27,7 +28,9 @@ domain, arrays as TLA+ sequences, sets, optionals (`nil` is the TLC
 model value `Null`), guards and early returns as enabling
 conditions (several in one `if` / `guard`, applied left to
 right, a later one reading an earlier optional binding),
-`switch`, local bindings, pure helper functions,
+`switch`, tuples as finite record values (state, locals,
+parameters, and results, labelled or not), local bindings,
+pure helper functions,
 computed properties, and bounded `for`-in -- including inside
 predicate, helper, and computed-property bodies, where
 branches return early, a `guard` else returns the failing
