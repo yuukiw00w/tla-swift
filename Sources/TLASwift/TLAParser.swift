@@ -356,13 +356,16 @@ private struct TLALexer {
                 continue
             }
             if ["=>", "~>", "..", "->", "<<", ">>", "[]", "<>", "/\\", "\\/",
-                "<=", ">=", "/=", ":>", "@@", "<-", "=<"].contains(two) {
+                "<=", ">=", "/=", ":>", "@@", "<-", "=<",
+                // Definable infix operator symbols (Bits' &,
+                // language concatenation **, bag cup ++, ...).
+                "&&", "||", "**", "++", "$$", "??"].contains(two) {
                 advance()
                 advance()
                 tokens.append(token(.symbol(two)))
                 continue
             }
-            if "<>+-*%^()[]{},:;.'!@~|#_\\".contains(character) {
+            if "<>+-*%^()[]{},:;.'!@~|#_\\&$?".contains(character) {
                 advance()
                 tokens.append(token(.symbol(String(character))))
                 continue
@@ -792,20 +795,6 @@ struct TLAParser {
             )
         }
         let (name, line) = try expectIdentifier()
-        // Infix definition with a two-token symbol: `a ++ b == ...`.
-        if isSymbol("+"), isSymbol("+", at: 1),
-           case .identifier = peek(2).kind, isSymbol("==", at: 3) {
-            advance()
-            advance()
-            let right = try expectIdentifier().name
-            try expectSymbol("==")
-            let body = try parseExpr(minPrecedence: 0, bullet: nil)
-            userInfixOperators["++"] = 11
-            return TLAModule.Definition(
-                name: "++", parameters: [name, right], body: body,
-                line: line
-            )
-        }
         // Recursive function definition: `F[x \in S] == body`,
         // a function constructor bound to F (self-reference inside
         // the body applies F at a point, lazily).
@@ -825,21 +814,36 @@ struct TLAParser {
             )
         }
         // Infix operator definition: `a \\oplus b == body`,
-        // `a (+) b == body`, or redefining a builtin: `a + b == 7`
+        // `a (+) b == body`, `x & y == body` (the Bits module),
+        // `A ** B == body`, or redefining a builtin: `a + b == 7`
         // (without EXTENDS Naturals, + is the user's to define).
+        // The symbol may span two tokens (`a - - b` is not one;
+        // the lexer joins the common pairs, so one token is the
+        // norm, but `^ +` style spellings still join here).
         if case .symbol(let symbol) = current.kind,
-           symbol != "==", symbol != "(",
-           case .identifier = peek(1).kind, isSymbol("==", at: 2) {
-            advance()
-            let right = try expectIdentifier().name
-            try expectSymbol("==")
-            let body = try parseExpr(minPrecedence: 0, bullet: nil)
-            userInfixOperators[symbol] =
-                Self.binaryOperators[symbol]?.1 ?? 11
-            return TLAModule.Definition(
-                name: symbol, parameters: [name, right], body: body,
-                line: line
-            )
+           symbol != "==", symbol != "(" {
+            var joined = symbol
+            var width = 1
+            if case .symbol(let second) = peek(1).kind,
+               second != "==",
+               case .identifier = peek(2).kind, isSymbol("==", at: 3),
+               Self.definableInfixSymbols.contains(symbol + second) {
+                joined = symbol + second
+                width = 2
+            }
+            if case .identifier = peek(width).kind,
+               isSymbol("==", at: width + 1) {
+                for _ in 0..<width { advance() }
+                let right = try expectIdentifier().name
+                try expectSymbol("==")
+                let body = try parseExpr(minPrecedence: 0, bullet: nil)
+                userInfixOperators[joined] =
+                    Self.userInfixPrecedence(joined)
+                return TLAModule.Definition(
+                    name: joined, parameters: [name, right], body: body,
+                    line: line
+                )
+            }
         }
         // Postfix operator definition: `a ^+ == a + 1`. The symbol
         // may lex as two tokens (^ then +); join them.
@@ -948,58 +952,60 @@ struct TLAParser {
         "\\ominus": (.bagDiff, 11, false),
     ]
 
+    /// Infix symbols a definition may introduce beyond the
+    /// builtins, with their precedences on the binaryOperators
+    /// scale. `&`/`&&`/`**` sit with `*` (they group inside
+    /// `+` and conflict with `*` unparenthesized in SANY);
+    /// `++`/`||` sit with `+`. `$`/`?` conflict with both in
+    /// SANY, so either level is a choice; `+` level it is.
+    static func userInfixPrecedence(_ symbol: String) -> Int {
+        if let builtin = binaryOperators[symbol] { return builtin.1 }
+        switch symbol {
+        case "&", "&&", "**": return 12
+        default: return 11
+        }
+    }
+
+    /// Two-token spellings a definition may join (`a ^ ^ b`);
+    /// the lexer already joins the common pairs into one token.
+    static let definableInfixSymbols: Set<String> = [
+        "&&", "||", "**", "++", "$$", "??", "##", "!!", "//",
+        "%%", "^^", "--", ":=", "=|", "|-", "<:", ":<",
+    ]
+
+    static let definableInfixUseSymbols: Set<String> = [
+        "&", "&&", "||", "**", "++", "$$", "??", "$", "?",
+    ]
+
     mutating func parseExpr(
         minPrecedence: Int, bullet: Int?
     ) throws(TLAError) -> Expr {
         var left = try parsePrefix(bullet: bullet)
-        // A user postfix operator binds tightest: `1^+`.
-        while case .symbol(let first) = current.kind {
-            var symbol = first
-            var width = 1
+        // One precedence-climbing loop for user postfix, user
+        // infix, and builtin infix operators, so mixed forms
+        // (`a + b & c`, `x & y = z`) group by precedence rather
+        // than by which loop ran first.
+        while case .symbol(let symbol) = current.kind {
+            // A user postfix operator binds tightest: `1^+`.
+            var postfix = symbol
+            var postfixWidth = 1
             if case .symbol(let second) = peek(1).kind,
-               userPostfixOperators.contains(first + second) {
-                symbol = first + second
-                width = 2
+               userPostfixOperators.contains(symbol + second) {
+                postfix = symbol + second
+                postfixWidth = 2
             }
-            guard userPostfixOperators.contains(symbol) else { break }
-            let line = current.line
-            for _ in 0..<width { advance() }
-            left = Expr(.functionCall(name: symbol, arguments: [
-                CallArgument(label: nil, value: left),
-            ]), line: line)
-        }
-        while case .symbol(let symbol) = current.kind,
-              let precedence = userInfixOperators[symbol],
-              precedence >= minPrecedence {
-            let line = current.line
-            advance()
-            let right = try parseExpr(
-                minPrecedence: precedence + 1, bullet: bullet)
-            left = Expr(.functionCall(name: symbol, arguments: [
-                CallArgument(label: nil, value: left),
-                CallArgument(label: nil, value: right),
-            ]), line: line)
-        }
-        while isSymbol("+"), isSymbol("+", at: 1),
-              let precedence = userInfixOperators["++"],
-              precedence >= minPrecedence {
-            let line = current.line
-            advance()
-            advance()
-            let right = try parseExpr(
-                minPrecedence: precedence + 1, bullet: bullet)
-            left = Expr(.functionCall(name: "++", arguments: [
-                CallArgument(label: nil, value: left),
-                CallArgument(label: nil, value: right),
-            ]), line: line)
-        }
-        while case .symbol(let symbol) = current.kind,
-              let (binaryOperator, precedence, rightAssoc)
-                = Self.binaryOperators[symbol],
-              precedence >= minPrecedence {
-            // A bullet at or left of the enclosing list's column ends
-            // this item; the list parser consumes it.
-            if (symbol == "/\\" || symbol == "\\/"), current.isFirstOnLine,
+            if userPostfixOperators.contains(postfix) {
+                let line = current.line
+                for _ in 0..<postfixWidth { advance() }
+                left = Expr(.functionCall(name: postfix, arguments: [
+                    CallArgument(label: nil, value: left),
+                ]), line: line)
+                continue
+            }
+            // A bullet at or left of the enclosing list's column
+            // ends this item; the list parser consumes it.
+            if (symbol == "/\\" || symbol == "\\/"),
+               current.isFirstOnLine,
                let bullet, current.column <= bullet {
                 break
             }
@@ -1008,6 +1014,29 @@ struct TLAParser {
             if symbol == "<", isProofStepStart(at: 0) {
                 break
             }
+            // A definable symbol reads as a user infix operator
+            // even when its definition lives in an EXTENDed
+            // module this parser has not seen (Hanoi uses Bits'
+            // `&`); lowering rejects it if nothing defines it.
+            let userPrecedence = userInfixOperators[symbol]
+                ?? (Self.definableInfixUseSymbols.contains(symbol)
+                    ? Self.userInfixPrecedence(symbol) : nil)
+            if let precedence = userPrecedence,
+               precedence >= minPrecedence {
+                let line = current.line
+                advance()
+                let right = try parseExpr(
+                    minPrecedence: precedence + 1, bullet: bullet)
+                left = Expr(.functionCall(name: symbol, arguments: [
+                    CallArgument(label: nil, value: left),
+                    CallArgument(label: nil, value: right),
+                ]), line: line)
+                continue
+            }
+            guard let (binaryOperator, precedence, rightAssoc)
+                    = Self.binaryOperators[symbol],
+                  precedence >= minPrecedence
+            else { break }
             let line = current.line
             advance()
             let right = try parseExpr(
@@ -1052,10 +1081,9 @@ struct TLAParser {
                     .unary(.negate, operand), line: token.line)),
                 line: token.line)
         }
-        if isSymbol("+"), isSymbol("+", at: 1),
+        if isSymbol("++"),
            userInfixOperators["++"] != nil,
-           isSymbol(",", at: 2) || isSymbol(")", at: 2) {
-            advance()
+           isSymbol(",", at: 1) || isSymbol(")", at: 1) {
             advance()
             let left = Expr(.identifier("_op_a"), line: token.line)
             let right = Expr(.identifier("_op_b"), line: token.line)

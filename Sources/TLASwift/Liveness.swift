@@ -107,6 +107,26 @@ struct TemporalCheck {
     let values: [Bool]
     let targetName: String?
     let targetValues: [Bool]?
+    /// `P => <>Q`: false when P fails in the initial state,
+    /// and the property holds vacuously.
+    var initialHolds = true
+    /// Edges the violating cycle may not traverse: the
+    /// A-steps of a `[]<><<A>>_e` property, whose absence
+    /// from a fair cycle is the violation.
+    var excludedEdges: Set<EdgeKey> = []
+    /// The predicate is TRUE everywhere and the step edges
+    /// carry the property, so the allowed subgraph is every
+    /// state, not the (empty) ¬P states.
+    var isStepProperty = false
+}
+
+/// One directed edge of the state graph, by endpoints and
+/// call (parallel edges between the same states differ by
+/// call).
+struct EdgeKey: Hashable {
+    let from: Int
+    let to: Int
+    let call: String
 }
 
 private enum TemporalOutcome {
@@ -147,9 +167,11 @@ private func checkTemporalProperty(
         }
         var values: [Bool] = []
         for index in 0..<graph.count {
-            // Bodies are retained whenever values were not
-            // precomputed (impure models).
-            let state = graph.bodies[index]!
+            // Bodies replay from the parent chain where the
+            // search dropped them (a predicate whose values
+            // were not precomputed at insertion, like an
+            // implication's initial condition).
+            let state = graph.stateBody(at: index, model: model)
             do throws(TLAError) {
                 let value = try evaluate(
                     predicate.expression,
@@ -185,17 +207,50 @@ private func checkTemporalProperty(
         if let crash = target.crash { return .crashed(crash) }
         targetValues = target.values
     }
-    return checkTemporal(
-        TemporalCheck(
-            name: property.name, kind: property.kind, values: values,
-            targetName: property.targetName, targetValues: targetValues),
-        model: model, graph: graph)
+    var check = TemporalCheck(
+        name: property.name, kind: property.kind, values: values,
+        targetName: property.targetName, targetValues: targetValues)
+    if let initialName = property.initialPredicateName {
+        let initial = predicateValues(named: initialName)
+        if let crash = initial.crash { return .crashed(crash) }
+        check.initialHolds = initial.values?.first ?? true
+    }
+    if let step = property.stepExpression,
+       let subscriptExpression = property.stepSubscriptExpression {
+        check.isStepProperty = true
+        // The A-steps: edges satisfying A with e changed.
+        // Bodies replay from the parent chain where dropped.
+        let operators = model.operatorTable
+        for from in 0..<graph.count {
+            for edge in graph.edges[from] where edge.to != from {
+                let result = formulaStepTaken(
+                    step: step,
+                    subscriptExpression: subscriptExpression,
+                    model: model,
+                    before: graph.stateBody(at: from, model: model),
+                    after: graph.stateBody(at: edge.to, model: model),
+                    operators: operators)
+                if let crash = result.crash {
+                    return .crashed(Crash(
+                        message: crash,
+                        trace: graph.traceSteps(to: from, model: model),
+                        exploredStates: graph.count))
+                }
+                if result.taken {
+                    check.excludedEdges.insert(EdgeKey(
+                        from: from, to: edge.to, call: edge.call))
+                }
+            }
+        }
+    }
+    return checkTemporal(check, model: model, graph: graph)
 }
 
 private func checkTemporal(
     _ check: TemporalCheck, model: AnalyzedModel, graph: StateGraph
 ) -> TemporalOutcome {
     let property = check
+    guard check.initialHolds else { return .holds }
     let values = check.values
     let allNodes = Set(0..<graph.count)
 
@@ -210,15 +265,20 @@ private func checkTemporal(
     case .eventually:
         kind = .eventually
         designated = nil
-        let notPredicate = Set(allNodes.filter { !values[$0] })
+        let notPredicate = check.isStepProperty
+            ? allNodes
+            : Set(allNodes.filter { !values[$0] })
         prefixSteps = restrictedPrefixes(
-            from: [0], within: notPredicate, graph: graph, model: model
+            from: [0], within: notPredicate, graph: graph, model: model,
+            excludedEdges: check.excludedEdges
         )
         allowed = Set(prefixSteps.keys)
     case .alwaysEventually:
         kind = .alwaysEventually
         designated = nil
-        allowed = Set(allNodes.filter { !values[$0] })
+        allowed = check.isStepProperty
+            ? allNodes
+            : Set(allNodes.filter { !values[$0] })
         prefixSteps = Dictionary(uniqueKeysWithValues: allowed.map {
             ($0, graph.traceSteps(to: $0, model: model))
         })
@@ -260,7 +320,8 @@ private func checkTemporal(
     }
 
     guard let cycle = fairCycle(
-        within: allowed, designated: designated, graph: graph
+        within: allowed, designated: designated, graph: graph,
+        excludedEdges: check.excludedEdges
     ) else {
         return .holds
     }
@@ -302,7 +363,8 @@ private func restrictedPrefixes(
     from sources: [Int],
     within allowed: Set<Int>,
     graph: StateGraph,
-    model: AnalyzedModel
+    model: AnalyzedModel,
+    excludedEdges: Set<EdgeKey> = []
 ) -> [Int: [TraceStep]] {
     var steps: [Int: [TraceStep]] = [:]
     var queue: [Int] = []
@@ -315,7 +377,9 @@ private func restrictedPrefixes(
         let node = queue[head]
         head += 1
         for edge in graph.edges[node]
-        where allowed.contains(edge.to) && steps[edge.to] == nil {
+        where allowed.contains(edge.to) && steps[edge.to] == nil
+            && !excludedEdges.contains(EdgeKey(
+                from: node, to: edge.to, call: edge.call)) {
             steps[edge.to] = (steps[node] ?? []) + [
                 graph.traceStep(nodeIndex: edge.to, action: edge.call, model: model)
             ]
@@ -337,12 +401,19 @@ private struct FairCycle {
 private func fairCycle(
     within allowed: Set<Int>,
     designated: Set<Int>?,
-    graph: StateGraph
+    graph: StateGraph,
+    excludedEdges: Set<EdgeKey> = []
 ) -> FairCycle? {
+    func traversable(_ from: Int, _ edge: GraphEdge) -> Bool {
+        !excludedEdges.contains(EdgeKey(
+            from: from, to: edge.to, call: edge.call))
+    }
     var remaining = allowed
     var components: [[Int]] = []
     while true {
-        components = stronglyConnectedComponents(within: remaining, graph: graph)
+        components = stronglyConnectedComponents(
+            within: remaining, graph: graph,
+            excludedEdges: excludedEdges)
         var removals: Set<Int> = []
         for component in components {
             let componentSet = Set(component)
@@ -351,7 +422,8 @@ private func fairCycle(
             for node in component {
                 enabledInstances.formUnion(graph.enabledFairInstances[node] ?? [])
                 for edge in graph.edges[node]
-                where edge.to != node && componentSet.contains(edge.to) {
+                where edge.to != node && componentSet.contains(edge.to)
+                    && traversable(node, edge) {
                     for instance in edge.fairInstances
                     where graph.fairnessByInstance[instance] != nil {
                         takenInstances.insert(instance)
@@ -414,7 +486,8 @@ private func fairCycle(
     for node in component {
         enabledInstances.formUnion(graph.enabledFairInstances[node] ?? [])
         for edge in graph.edges[node]
-        where edge.to != node && componentSet.contains(edge.to) {
+        where edge.to != node && componentSet.contains(edge.to)
+            && traversable(node, edge) {
             for instance in edge.fairInstances
             where graph.fairnessByInstance[instance] != nil
                 && takenEdges[instance] == nil {
@@ -426,7 +499,8 @@ private func fairCycle(
     var current = start
     func walkTo(_ target: Int) {
         for step in shortestPath(
-            from: current, to: target, within: componentSet, graph: graph
+            from: current, to: target, within: componentSet, graph: graph,
+            excludedEdges: excludedEdges
         ) {
             walk.append(step)
             current = step.to
@@ -458,7 +532,8 @@ private func shortestPath(
     from source: Int,
     to target: Int,
     within allowed: Set<Int>,
-    graph: StateGraph
+    graph: StateGraph,
+    excludedEdges: Set<EdgeKey> = []
 ) -> [(call: String, to: Int)] {
     if source == target { return [] }
     var parent: [Int: (from: Int, call: String)] = [:]
@@ -469,7 +544,9 @@ private func shortestPath(
         head += 1
         for edge in graph.edges[node]
         where edge.to != node && allowed.contains(edge.to)
-            && parent[edge.to] == nil && edge.to != source {
+            && parent[edge.to] == nil && edge.to != source
+            && !excludedEdges.contains(EdgeKey(
+                from: node, to: edge.to, call: edge.call)) {
             parent[edge.to] = (node, edge.call)
             if edge.to == target {
                 var steps: [(call: String, to: Int)] = []
@@ -490,7 +567,8 @@ private func shortestPath(
 /// stack. Self-loop edges are ignored: stuttering is handled by the
 /// fairness pruning, not by graph structure.
 private func stronglyConnectedComponents(
-    within allowed: Set<Int>, graph: StateGraph
+    within allowed: Set<Int>, graph: StateGraph,
+    excludedEdges: Set<EdgeKey> = []
 ) -> [[Int]] {
     var indexByNode: [Int: Int] = [:]
     var lowLink: [Int: Int] = [:]
@@ -510,6 +588,8 @@ private func stronglyConnectedComponents(
             let node = frame.node
             let edges = graph.edges[node].filter {
                 $0.to != node && allowed.contains($0.to)
+                    && !excludedEdges.contains(EdgeKey(
+                        from: node, to: $0.to, call: $0.call))
             }
             if frame.edgeIndex < edges.count {
                 work[work.count - 1].edgeIndex += 1

@@ -86,9 +86,32 @@ struct PredicateSolver {
         domains: [String: Domain],
         depth: Int
     ) throws(TLAError) -> [[String: Value]] {
-        let expanded = try expand(
-            expression, environment: environment, bound: bound, depth: depth
-        )
+        // Expand definition references until a structural shape
+        // appears: `ENABLED Next` with `Next == Up` expands to
+        // the identifier Up first, and only the next layer is
+        // the action conjunction. One layer left the identifier
+        // to the leaf solver, which enumerated every primed
+        // variable the definition mentions from context domains
+        // that do not exist.
+        var expanded = expression
+        var expandDepth = depth
+        while true {
+            let next = try expand(
+                expanded, environment: environment, bound: bound,
+                depth: expandDepth
+            )
+            if next == expanded { break }
+            expanded = next
+            expandDepth += 1
+            switch expanded.kind {
+            case .identifier, .functionCall, .letIn, .label,
+                 .subexpression, .tlaIndex:
+                continue
+            default:
+                break
+            }
+            break
+        }
         switch expanded.kind {
         case .binary(.and, _, _):
             return try solveConjunction(
@@ -180,6 +203,36 @@ struct PredicateSolver {
                 environment: environment, bound: bound,
                 assignment: assignment, domains: domains, depth: depth + 1
             )
+        case .letIn(let bindings, let body):
+            // Parameterized LET operators (YoYo's senders /
+            // valSent) register in the operator table for the
+            // body, as evaluate() does, so the body's
+            // conjunction / existential / IF structure is
+            // solved structurally instead of falling to a leaf
+            // that cannot enumerate the primed variables the
+            // LET body assigns. Parameterless bindings were
+            // substituted into the body by expand(); they are
+            // registered too because a parameterized value may
+            // still read them.
+            let saved = operators.savedOperators(
+                forIDs: bindings.map { NameInterner.id(for: $0.name) })
+            for binding in bindings {
+                operators[binding.name] = AnalyzedOperator(
+                    name: binding.name, kind: .helper,
+                    parameters: binding.parameters.map {
+                        AnalyzedParameter(
+                            label: nil, name: $0, type: .int,
+                            line: expanded.line)
+                    },
+                    returnType: .int, expression: binding.value,
+                    line: expanded.line,
+                    operatorParameters: binding.operatorParameters)
+            }
+            defer { operators.restore(saved) }
+            return try solveRewritten(
+                body, environment: environment, bound: bound,
+                assignment: assignment, domains: domains,
+                depth: depth + 1)
         case .always, .eventually, .leadsTo, .fairness:
             throw temporalError(expanded)
         case .enabled(let inner):
@@ -1264,26 +1317,40 @@ struct PredicateSolver {
                 rewritten,
                 assignments: [(name: binders[0].name, value: key)])
         case .letIn(let bindings, let body):
-            var result = body
-            for binding in bindings where binding.parameters.isEmpty
-                && binding.operatorParameters.isEmpty {
-                result = substituting(
-                    result,
-                    assignments: [(
+            let parameterless = bindings
+                .filter {
+                    $0.parameters.isEmpty
+                        && $0.operatorParameters.isEmpty
+                }
+                .map { binding in
+                    TLALetBinding(
                         name: binding.name,
+                        parameters: binding.parameters,
                         value: rewriteTargets(
                             binding.value,
-                            bound: bound.union(bindings.map(\.name))
-                        )
-                    )]
-                )
-            }
-            let parameterized = bindings.filter { !$0.parameters.isEmpty }
+                            bound: bound.union(bindings.map(\.name))))
+                }
+            let result = substitutingLetBindings(
+                body, bindings: parameterless)
+            // A parameterized value may read a parameterless
+            // binding (YoYo's senders reads downMsgs): fold
+            // those in too, or the registered operator's body
+            // names a binding that no longer exists.
+            let parameterized = bindings
+                .filter { !$0.parameters.isEmpty }
+                .map { binding in
+                    var copy = TLALetBinding(
+                        name: binding.name,
+                        parameters: binding.parameters,
+                        value: substitutingLetBindings(
+                            binding.value, bindings: parameterless))
+                    copy.operatorParameters = binding.operatorParameters
+                    return copy
+                }
             if parameterized.isEmpty { return result }
-            // Parameterized LET operators evaluate through a local
-            // operator table in evaluate(); the solver keeps the
-            // LET when its body mentions targets by expanding the
-            // call sites it can see.
+            // Parameterized LET operators register in the
+            // operator table in solveRewritten, as in
+            // evaluate(); the LET stays until then.
             return Expr(
                 .letIn(bindings: parameterized, body: result),
                 line: expression.line, column: expression.column
@@ -1491,160 +1558,10 @@ struct PredicateSolver {
         return rewrite(expression, bound)
     }
 
-    /// Rebuilds an expression with every child replaced, for the
-    /// shapes without shadowing or special operands.
     private func rebuilding(
         _ expression: Expr, _ transform: (Expr) -> Expr
     ) -> Expr {
-        let line = expression.line
-        switch expression.kind {
-        case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
-            return expression
-        case .unary(let unaryOperator, let inner):
-            return Expr(.unary(unaryOperator, transform(inner)), line: line)
-        case .binary(let binaryOperator, let left, let right):
-            return Expr(
-                .binary(binaryOperator, transform(left), transform(right)),
-                line: line
-            )
-        case .dictionaryLiteral(let entries):
-            return Expr(.dictionaryLiteral(entries.map {
-                DictionaryLiteralEntry(
-                    key: transform($0.key), value: transform($0.value)
-                )
-            }), line: line)
-        case .index(let base, let key):
-            return Expr(
-                .index(base: transform(base), key: transform(key)), line: line
-            )
-        case .dictionaryUpdate(let base, let key, let value):
-            return Expr(.dictionaryUpdate(
-                base: transform(base), key: transform(key),
-                value: transform(value)
-            ), line: line)
-        case .coalesce(let left, let right):
-            return Expr(
-                .coalesce(transform(left), transform(right)), line: line
-            )
-        case .unwrap(let inner):
-            return Expr(.unwrap(transform(inner)), line: line)
-        case .arrayLiteral(let elements):
-            return Expr(.arrayLiteral(elements.map(transform)), line: line)
-        case .setLiteral(let elements):
-            return Expr(.setLiteral(elements.map(transform)), line: line)
-        case .tupleLiteral(let elements):
-            return Expr(.tupleLiteral(elements.map {
-                CallArgument(label: $0.label, value: transform($0.value))
-            }), line: line)
-        case .member(let base, let name):
-            return Expr(
-                .member(base: transform(base), name: name), line: line
-            )
-        case .call(let base, let method, let arguments):
-            return Expr(.call(
-                base: transform(base), method: method,
-                arguments: arguments.map(transform)
-            ), line: line)
-        case .allSatisfy(let base, let predicate):
-            return Expr(.allSatisfy(
-                base: transform(base),
-                predicate: transform(predicate)
-            ), line: line)
-        case .append(let base, let element):
-            return Expr(
-                .append(base: transform(base), element: transform(element)),
-                line: line
-            )
-        case .tail(let base):
-            return Expr(.tail(base: transform(base)), line: line)
-        case .arrayUpdate(let base, let index, let value):
-            return Expr(.arrayUpdate(
-                base: transform(base), index: transform(index),
-                value: transform(value)
-            ), line: line)
-        case .setInsert(let base, let element):
-            return Expr(.setInsert(
-                base: transform(base), element: transform(element)
-            ), line: line)
-        case .setRemove(let base, let element):
-            return Expr(.setRemove(
-                base: transform(base), element: transform(element)
-            ), line: line)
-        case .conditional(let condition, let thenExpr, let elseExpr):
-            return Expr(.conditional(
-                condition: transform(condition), then: transform(thenExpr),
-                else: transform(elseExpr)
-            ), line: line)
-        case .functionCall(let name, let arguments):
-            return Expr(.functionCall(
-                name: name,
-                arguments: arguments.map {
-                    CallArgument(label: $0.label, value: transform($0.value))
-                }
-            ), line: line)
-        case .functionSet(let domain, let codomain):
-            return Expr(.functionSet(
-                domain: transform(domain), codomain: transform(codomain)
-            ), line: line)
-        case .recordSet(let fields):
-            return Expr(.recordSet(fields: fields.map {
-                TLARecordField(name: $0.name, domain: transform($0.domain))
-            }), line: line)
-        case .except(let base, let updates):
-            return Expr(.except(
-                base: transform(base),
-                updates: updates.map { update in
-                    TLAExceptUpdate(
-                        path: update.path.map { component in
-                            switch component {
-                            case .key(let key): return .key(transform(key))
-                            case .field: return component
-                            }
-                        },
-                        value: transform(update.value)
-                    )
-                }
-            ), line: line)
-        case .tlaIndex(let base, let key):
-            return Expr(
-                .tlaIndex(base: transform(base), key: transform(key)),
-                line: line
-            )
-        case .prime(let inner):
-            return Expr(.prime(transform(inner)), line: line)
-        case .unchanged(let inner):
-            return Expr(.unchanged(transform(inner)), line: line)
-        case .always(let inner):
-            return Expr(.always(transform(inner)), line: line)
-        case .eventually(let inner):
-            return Expr(.eventually(transform(inner)), line: line)
-        case .leadsTo(let left, let right):
-            return Expr(
-                .leadsTo(transform(left), transform(right)), line: line
-            )
-        case .enabled(let inner):
-            return Expr(.enabled(transform(inner)), line: line)
-        case .enumCase(let typeName, let caseName, let arguments):
-            return Expr(.enumCase(
-                typeName: typeName, caseName: caseName,
-                arguments: arguments.map {
-                    CallArgument(
-                        label: $0.label, value: transform($0.value))
-                }), line: line)
-        case .enumPayload(let base, let caseName, let index):
-            return Expr(.enumPayload(
-                base: transform(base), caseName: caseName,
-                index: index), line: line)
-        case .enumCaseMatch(let subject, let typeName, let caseName):
-            return Expr(.enumCaseMatch(
-                subject: transform(subject), typeName: typeName,
-                caseName: caseName), line: line)
-        case .quantified, .setBuilder, .functionConstructor, .choose,
-             .letIn, .lambda, .actionBox, .actionDiamond, .fairness,
-             .label, .subexpression:
-            // Handled by the caller, which knows the shadowing.
-            return expression
-        }
+        rebuildingExpression(expression, transform)
     }
 
     private func children(of expression: Expr) -> [Expr] {

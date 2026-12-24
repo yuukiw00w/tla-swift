@@ -7,6 +7,28 @@
 /// `Value` equality (equal values hash equal) and spread well
 /// enough for the bucket table — collisions are resolved by
 /// equality, so correctness never depends on hash quality.
+
+/// The elements of a dictionary that is a sequence (keys
+/// exactly 1...n), in index order, or nil. A tuple and the
+/// equal function value are the same TLA+ value
+/// (`valuesEqual` says so), so they must hash the same: the
+/// alternating-bit Lose action rebuilds a queue as
+/// `[j \in 1..Len(q)-1 |-> ...]` where Append built an
+/// array, and hashing them apart explored each state twice.
+func sequenceDictionaryElements(
+    _ entries: [DictionaryEntry]
+) -> [Value]? {
+    if entries.isEmpty { return [] }
+    var elements: [Value?] = Array(repeating: nil, count: entries.count)
+    for entry in entries {
+        guard case .int(let position) = entry.key,
+              position >= 1, position <= entries.count,
+              elements[position - 1] == nil else { return nil }
+        elements[position - 1] = entry.value
+    }
+    return elements.map { $0! }
+}
+
 func fastValueHash(_ value: borrowing Value) -> UInt64 {
     var hash: UInt64 = 0xcbf2_9ce4_8422_2325
     mixValue(value, into: &hash)
@@ -62,11 +84,26 @@ private func mixValue(
             mixValue(payload.value, into: &hash)
         }
     case .dictionary(let entries):
-        mix(6, into: &hash)
-        mix(UInt64(entries.count), into: &hash)
-        for entry in entries {
-            mixValue(entry.key, into: &hash)
-            mixValue(entry.value, into: &hash)
+        if let elements = sequenceDictionaryElements(entries) {
+            mix(8, into: &hash)
+            mix(UInt64(elements.count), into: &hash)
+            for element in elements {
+                mixValue(element, into: &hash)
+            }
+        } else {
+            // Entry order is not part of the value: combine
+            // per-entry hashes order-independently.
+            mix(6, into: &hash)
+            mix(UInt64(entries.count), into: &hash)
+            var combined: UInt64 = 0
+            for entry in entries {
+                var entryHash: UInt64 = 0xcbf2_9ce4_8422_2325
+                mixValue(entry.key, into: &entryHash)
+                mixValue(entry.value, into: &entryHash)
+                combined ^= entryHash
+                combined &+= entryHash &* 0x9e37_79b9_7f4a_7c15
+            }
+            mix(combined, into: &hash)
         }
     case .optional(let wrapped):
         mix(7, into: &hash)
@@ -230,11 +267,28 @@ private struct FingerprintMixer {
                 mixValue(payload.value)
             }
         case .dictionary(let entries):
-            mix(6)
-            mix(UInt64(entries.count))
-            for entry in entries {
-                mixValue(entry.key)
-                mixValue(entry.value)
+            if let elements = sequenceDictionaryElements(entries) {
+                mix(8)
+                mix(UInt64(elements.count))
+                for element in elements {
+                    mixValue(element)
+                }
+            } else {
+                mix(6)
+                mix(UInt64(entries.count))
+                var combinedHi: UInt64 = 0
+                var combinedLo: UInt64 = 0
+                for entry in entries {
+                    var entryMixer = FingerprintMixer()
+                    entryMixer.mixValue(entry.key)
+                    entryMixer.mixValue(entry.value)
+                    combinedHi ^= entryMixer.hi
+                    combinedHi &+= entryMixer.hi &* 0x9e37_79b9_7f4a_7c15
+                    combinedLo ^= entryMixer.lo
+                    combinedLo &+= entryMixer.lo &* 0x9e37_79b9_7f4a_7c15
+                }
+                mix(combinedHi)
+                mix(combinedLo)
             }
         case .optional(let wrapped):
             mix(7)

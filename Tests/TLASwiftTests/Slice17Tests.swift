@@ -249,8 +249,10 @@ struct Slice17Tests {
     }
 
     @Test func twoSymmetrySetsUnion() throws {
-        // Permutations({A, B}) \\cup Permutations({C, D}) keeps the
-        // two orbits apart: TLC applies each permutation as given.
+        // Permutations({A, B}) \\cup Permutations({C, D}): the
+        // orbits {A, B} and {C, D} stay apart either way; the
+        // set is closed under composition (slice 103, the
+        // German protocol count).
         let result = try tlaCheck("""
             ---- MODULE M ----
             EXTENDS Naturals, TLC

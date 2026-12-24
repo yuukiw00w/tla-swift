@@ -21,6 +21,76 @@ struct GraphEdge: Equatable, Sendable {
     var fairInstances: Set<ActionInstance> = []
 }
 
+/// Whether a formula-fairness instance is enabled in a state:
+/// `A /\ e' /= e` satisfiable, decided by the predicate
+/// solver over the primed variables. A formula whose
+/// subscript variables it does not constrain enough to decide
+/// is a crash, never a guessed enabled (overstating enabled
+/// would strengthen fairness and could hide a violation).
+func formulaFairnessEnabled(
+    _ instance: FormulaFairness.Instance,
+    model: AnalyzedModel, state: [Value], operators: OperatorTable
+) -> (enabled: Bool, crash: String?) {
+    let line = instance.action.line
+    let changed = Expr(.unary(.not, Expr(.binary(
+        .equal,
+        Expr(.prime(instance.subscriptExpression), line: line),
+        instance.subscriptExpression), line: line)), line: line)
+    let predicate = Expr(
+        .binary(.and, instance.action, changed), line: line)
+    var solver = PredicateSolver(
+        variables: model.variables.map(\.name),
+        operators: operators, primed: true)
+    do throws(TLAError) {
+        let solutions = try solver.solve(
+            predicate,
+            environment: environment(for: state, model: model),
+            bound: [], assignment: [:], domains: [:], depth: 0)
+        return (!solutions.isEmpty, nil)
+    } catch {
+        return (false, "fairness enabled check crashed: "
+            + crashMessage(error))
+    }
+}
+
+/// Whether a step takes a formula: the step form holds and
+/// the subscript value changes. Also the `<<A>>_e` step test
+/// for action-diamond temporal properties.
+func formulaStepTaken(
+    step: Expr, subscriptExpression: Expr,
+    model: AnalyzedModel, before: [Value], after: [Value],
+    operators: OperatorTable
+) -> (taken: Bool, crash: String?) {
+    var operators = operators
+    let variableNames = model.variables.map(\.name)
+    do throws(TLAError) {
+        var beforeEnvironment = environment(for: before, model: model)
+        let beforeValue = try evaluate(
+            subscriptExpression, environment: &beforeEnvironment,
+            operators: &operators, variables: variableNames)
+        var afterEnvironment = environment(for: after, model: model)
+        let afterValue = try evaluate(
+            subscriptExpression, environment: &afterEnvironment,
+            operators: &operators, variables: variableNames)
+        guard beforeValue != afterValue else { return (false, nil) }
+        var stepEnvironment = environment(for: after, model: model)
+        for (variable, value) in zip(model.variables, before) {
+            stepEnvironment["before.\(variable.name)"] = value
+        }
+        let value = try evaluate(
+            step, environment: &stepEnvironment,
+            operators: &operators, variables: variableNames)
+        guard case .bool(let holds) = value else {
+            return (false, "fairness action formula did not "
+                + "evaluate to Bool")
+        }
+        return (holds, nil)
+    } catch {
+        return (false, "fairness action formula crashed: "
+            + crashMessage(error))
+    }
+}
+
 /// Reconstructed state bodies, cached across trace builds so a
 /// liveness prefix walk does not replay shared ancestors per
 /// node. Only the serial commit/report/liveness phases touch
@@ -1800,6 +1870,7 @@ private func runCheckSearch(
     // asks for; see `threadingAvailable`.
     let parallelWorkers = threadingAvailable
         && options.workers > 1 && refinements.isEmpty
+        && model.formulaFairness.isEmpty
         && modelIsPureForParallelSearch(model)
         ? min(options.workers, 64) : 1
     if parallelWorkers > 1 {
@@ -1843,6 +1914,39 @@ private func runCheckSearch(
                         graph.enabledFairInstances[frontier]?.insert(instance)
                     }
                     graph.fairnessByInstance[instance] = fairness
+                }
+            }
+            // Formula fairness enabled instances, decided by
+            // the solver in this state. Only when a temporal
+            // property reads them: a safety-only search does
+            // not pay for, or crash on, fairness evaluation.
+            if hasTemporal {
+                for (fairnessIndex, entry)
+                in model.formulaFairness.enumerated() {
+                    for instance in entry.instances {
+                        let result = formulaFairnessEnabled(
+                            instance, model: model, state: state,
+                            operators: operators)
+                        if let crash = result.crash,
+                           let outcome = report(.crashed(Crash(
+                               message: crash,
+                               trace: graph.traceSteps(
+                                   to: frontier, model: model),
+                               exploredStates: graph.count
+                           ))) { return outcome }
+                        guard result.enabled else { continue }
+                        let identity = ActionInstance(
+                            actionIndex: model.actions.count
+                                + fairnessIndex,
+                            arguments: instance.arguments)
+                        if graph.enabledFairInstances[frontier] == nil {
+                            graph.enabledFairInstances[frontier] = [identity]
+                        } else {
+                            graph.enabledFairInstances[frontier]?
+                                .insert(identity)
+                        }
+                        graph.fairnessByInstance[identity] = entry.fairness
+                    }
                 }
             }
             var expansionEnvironment = environment(
@@ -2189,6 +2293,33 @@ private func runCheckSearch(
                                         before: before, after: after))
                             }
                         }
+                        for (fairnessIndex, entry)
+                        in model.formulaFairness.enumerated() {
+                            for instance in entry.instances {
+                                let result = formulaStepTaken(
+                                    step: instance.step,
+                                    subscriptExpression:
+                                        instance.subscriptExpression,
+                                    model: model, before: state,
+                                    after: successor,
+                                    operators: operators)
+                                if let crash = result.crash,
+                                   let outcome = report(.crashed(Crash(
+                                       message: crash,
+                                       trace: traceToSuccessor(),
+                                       exploredStates: graph.count
+                                   ))) { return outcome }
+                                if result.taken {
+                                    let identity = ActionInstance(
+                                        actionIndex: model.actions.count
+                                            + fairnessIndex,
+                                        arguments: instance.arguments)
+                                    fairInstances.insert(identity)
+                                    graph.fairnessByInstance[identity] =
+                                        entry.fairness
+                                }
+                            }
+                        }
                         let edge = GraphEdge(
                             to: successorIndex, instance: makeInstance(),
                             call: action.callDescription(
@@ -2279,6 +2410,14 @@ private func simulationTemporalViolation(
             return nil
         }
     }
+    for entry in model.formulaFairness {
+        for instance in entry.instances
+        where formulaFairnessEnabled(
+            instance, model: model, state: finalState,
+            operators: operators).enabled {
+            return nil
+        }
+    }
     func values(named name: String) -> [Bool]? {
         guard let predicate = operators[name] else { return nil }
         var result: [Bool] = []
@@ -2296,20 +2435,41 @@ private func simulationTemporalViolation(
     for property in model.temporalProperties {
         guard let predicate = values(named: property.name),
               let final = predicate.last else { continue }
+        if let initialName = property.initialPredicateName,
+           values(named: initialName)?.first != true {
+            continue
+        }
         let violated: Bool
-        switch property.kind {
-        case .eventually:
-            violated = !predicate.contains(true)
-        case .alwaysEventually, .eventuallyAlways:
-            violated = !final
-        case .leadsTo:
-            guard let targetName = property.targetName,
-                  let target = values(named: targetName) else {
-                continue
-            }
-            violated = predicate.indices.contains { index in
-                predicate[index]
-                    && !target[index...].contains(true)
+        if let step = property.stepExpression,
+           let subscriptExpression = property.stepSubscriptExpression {
+            // The stuttering suffix takes no A-step, so
+            // recurrence always fails here (fairness that
+            // could force a step returned above); occurrence
+            // fails when the trace itself took none.
+            let tookStep = zip(traceStates, traceStates.dropFirst())
+                .contains { before, after in
+                    formulaStepTaken(
+                        step: step,
+                        subscriptExpression: subscriptExpression,
+                        model: model, before: before, after: after,
+                        operators: operators).taken
+                }
+            violated = property.kind == .eventually ? !tookStep : true
+        } else {
+            switch property.kind {
+            case .eventually:
+                violated = !predicate.contains(true)
+            case .alwaysEventually, .eventuallyAlways:
+                violated = !final
+            case .leadsTo:
+                guard let targetName = property.targetName,
+                      let target = values(named: targetName) else {
+                    continue
+                }
+                violated = predicate.indices.contains { index in
+                    predicate[index]
+                        && !target[index...].contains(true)
+                }
             }
         }
         if violated {

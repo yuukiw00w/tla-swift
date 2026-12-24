@@ -158,6 +158,7 @@ func lintModel(
 
     if !model.temporalProperties.isEmpty
         && model.actions.allSatisfy({ $0.fairness == nil })
+        && model.formulaFairness.isEmpty
         && model.refinements.isEmpty {
         warn(
             "liveness-without-fairness",

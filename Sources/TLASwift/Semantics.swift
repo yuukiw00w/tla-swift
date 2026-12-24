@@ -299,6 +299,18 @@ struct AnalyzedTemporalProperty: Equatable, Sendable {
     /// the prover tries ahead of its automatic candidates.
     /// Proof-only, as the variant is.
     var viaPredicates: [ViaPredicate] = []
+    /// `P => <>Q`: the property only binds when P holds in
+    /// the initial state. Names a synthetic operator holding
+    /// P; nil for the unconditional forms.
+    var initialPredicateName: String? = nil
+    /// `[]<><<A>>_e` / `<><<A>>_e`: the step formula A in
+    /// step form (plain names read the after state,
+    /// `before.<variable>` the before state) and the
+    /// subscript expression e, evaluated in each state. The
+    /// predicate operator holds TRUE everywhere; the property
+    /// is that A-steps (A true, e changed) recur / occur.
+    var stepExpression: Expr? = nil
+    var stepSubscriptExpression: Expr? = nil
 
     /// The TLA+ definition name for the property itself, distinct from
     /// the predicate operator of the same base name.
@@ -367,6 +379,32 @@ struct ResolvedRefinement: Sendable {
     var viewEdges: [(before: [Value], after: [Value])]?
 }
 
+/// Fairness over a general action formula, `WF_e(A)` where e
+/// is a subset of the variables (the cat's `WF_cat_box`) or A
+/// is not a disjunct of Next (a conjunction, an existential
+/// over one): the TLA+ frontend's formula fairness. Enabled
+/// means `A /\ e' /= e` is satisfiable in the state (the
+/// predicate solver decides); taken means a step satisfies A
+/// and changes e. Fairness that names Next disjuncts over
+/// every variable stays on the actions themselves.
+struct FormulaFairness: Equatable, Sendable {
+    struct Instance: Equatable, Sendable {
+        /// The quantified binder values, for identity.
+        let arguments: [Value]
+        /// The action formula with binders substituted, in
+        /// primed form for the solver.
+        let action: Expr
+        /// The same formula in step form for taken checks.
+        let step: Expr
+        /// The subscript expression with binders substituted.
+        let subscriptExpression: Expr
+    }
+
+    let name: String
+    let fairness: Fairness
+    let instances: [Instance]
+}
+
 /// A validated model, ready for code generation and checking.
 struct AnalyzedModel: Sendable {
     let enums: [EnumDecl]
@@ -426,6 +464,9 @@ struct AnalyzedModel: Sendable {
     /// `@refines` mappings, in declaration order. Resolved against
     /// the supplied files before checking or code generation.
     var refinements: [AnalyzedRefinement] = []
+    /// Fairness over general action formulas (see
+    /// `FormulaFairness`); only the TLA+ frontend produces it.
+    var formulaFairness: [FormulaFairness] = []
     /// An ASSUME-only module: the assumptions were evaluated in
     /// lowering and there is no state graph to explore (TLC runs
     /// it as a complete, successful check with no states).
@@ -6462,6 +6503,347 @@ func substituting(
             line: expression.line, column: expression.column
         )
     }
+}
+
+/// Substitutes parameterless LET bindings into a body. A
+/// binding's value may itself read another binding
+/// (`LET upMsgs == ...  noSndrs == {m : m \in upMsgs}`), and
+/// one substitution pass does not re-substitute inside the
+/// subtrees it inserts, so the passes repeat until nothing
+/// changes. An acyclic chain of n bindings resolves within
+/// n passes; a cyclic value (`LET x == x + 1`) still mentions
+/// its name after the cap and fails evaluation as an unknown
+/// name, as before.
+func substitutingLetBindings(
+    _ body: Expr, bindings: [TLALetBinding]
+) -> Expr {
+    let assignments = bindings.map {
+        (name: $0.name, value: $0.value)
+    }
+    var result = body
+    for _ in 0...bindings.count {
+        let next = substituting(result, assignments: assignments)
+        if next == result { break }
+        result = next
+    }
+    return result
+}
+
+/// Rebuilds an expression with every child replaced, for the
+/// shapes without shadowing or special operands.
+func rebuildingExpression(
+    _ expression: Expr, _ transform: (Expr) -> Expr
+) -> Expr {
+    let line = expression.line
+    switch expression.kind {
+    case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
+        return expression
+    case .unary(let unaryOperator, let inner):
+        return Expr(.unary(unaryOperator, transform(inner)), line: line)
+    case .binary(let binaryOperator, let left, let right):
+        return Expr(
+            .binary(binaryOperator, transform(left), transform(right)),
+            line: line
+        )
+    case .dictionaryLiteral(let entries):
+        return Expr(.dictionaryLiteral(entries.map {
+            DictionaryLiteralEntry(
+                key: transform($0.key), value: transform($0.value)
+            )
+        }), line: line)
+    case .index(let base, let key):
+        return Expr(
+            .index(base: transform(base), key: transform(key)), line: line
+        )
+    case .dictionaryUpdate(let base, let key, let value):
+        return Expr(.dictionaryUpdate(
+            base: transform(base), key: transform(key),
+            value: transform(value)
+        ), line: line)
+    case .coalesce(let left, let right):
+        return Expr(
+            .coalesce(transform(left), transform(right)), line: line
+        )
+    case .unwrap(let inner):
+        return Expr(.unwrap(transform(inner)), line: line)
+    case .arrayLiteral(let elements):
+        return Expr(.arrayLiteral(elements.map(transform)), line: line)
+    case .setLiteral(let elements):
+        return Expr(.setLiteral(elements.map(transform)), line: line)
+    case .tupleLiteral(let elements):
+        return Expr(.tupleLiteral(elements.map {
+            CallArgument(label: $0.label, value: transform($0.value))
+        }), line: line)
+    case .member(let base, let name):
+        return Expr(
+            .member(base: transform(base), name: name), line: line
+        )
+    case .call(let base, let method, let arguments):
+        return Expr(.call(
+            base: transform(base), method: method,
+            arguments: arguments.map(transform)
+        ), line: line)
+    case .allSatisfy(let base, let predicate):
+        return Expr(.allSatisfy(
+            base: transform(base),
+            predicate: transform(predicate)
+        ), line: line)
+    case .append(let base, let element):
+        return Expr(
+            .append(base: transform(base), element: transform(element)),
+            line: line
+        )
+    case .tail(let base):
+        return Expr(.tail(base: transform(base)), line: line)
+    case .arrayUpdate(let base, let index, let value):
+        return Expr(.arrayUpdate(
+            base: transform(base), index: transform(index),
+            value: transform(value)
+        ), line: line)
+    case .setInsert(let base, let element):
+        return Expr(.setInsert(
+            base: transform(base), element: transform(element)
+        ), line: line)
+    case .setRemove(let base, let element):
+        return Expr(.setRemove(
+            base: transform(base), element: transform(element)
+        ), line: line)
+    case .conditional(let condition, let thenExpr, let elseExpr):
+        return Expr(.conditional(
+            condition: transform(condition), then: transform(thenExpr),
+            else: transform(elseExpr)
+        ), line: line)
+    case .functionCall(let name, let arguments):
+        return Expr(.functionCall(
+            name: name,
+            arguments: arguments.map {
+                CallArgument(label: $0.label, value: transform($0.value))
+            }
+        ), line: line)
+    case .functionSet(let domain, let codomain):
+        return Expr(.functionSet(
+            domain: transform(domain), codomain: transform(codomain)
+        ), line: line)
+    case .recordSet(let fields):
+        return Expr(.recordSet(fields: fields.map {
+            TLARecordField(name: $0.name, domain: transform($0.domain))
+        }), line: line)
+    case .except(let base, let updates):
+        return Expr(.except(
+            base: transform(base),
+            updates: updates.map { update in
+                TLAExceptUpdate(
+                    path: update.path.map { component in
+                        switch component {
+                        case .key(let key): return .key(transform(key))
+                        case .field: return component
+                        }
+                    },
+                    value: transform(update.value)
+                )
+            }
+        ), line: line)
+    case .tlaIndex(let base, let key):
+        return Expr(
+            .tlaIndex(base: transform(base), key: transform(key)),
+            line: line
+        )
+    case .prime(let inner):
+        return Expr(.prime(transform(inner)), line: line)
+    case .unchanged(let inner):
+        return Expr(.unchanged(transform(inner)), line: line)
+    case .always(let inner):
+        return Expr(.always(transform(inner)), line: line)
+    case .eventually(let inner):
+        return Expr(.eventually(transform(inner)), line: line)
+    case .leadsTo(let left, let right):
+        return Expr(
+            .leadsTo(transform(left), transform(right)), line: line
+        )
+    case .enabled(let inner):
+        return Expr(.enabled(transform(inner)), line: line)
+    case .enumCase(let typeName, let caseName, let arguments):
+        return Expr(.enumCase(
+            typeName: typeName, caseName: caseName,
+            arguments: arguments.map {
+                CallArgument(
+                    label: $0.label, value: transform($0.value))
+            }), line: line)
+    case .enumPayload(let base, let caseName, let index):
+        return Expr(.enumPayload(
+            base: transform(base), caseName: caseName,
+            index: index), line: line)
+    case .enumCaseMatch(let subject, let typeName, let caseName):
+        return Expr(.enumCaseMatch(
+            subject: transform(subject), typeName: typeName,
+            caseName: caseName), line: line)
+    case .quantified, .setBuilder, .functionConstructor, .choose,
+         .letIn, .lambda, .actionBox, .actionDiamond, .fairness,
+         .label, .subexpression:
+        // Handled by the caller, which knows the shadowing.
+        return expression
+    }
+}
+
+/// Every name an expression mentions or binds: identifiers,
+/// call names, binder names, LET names, lambda parameters.
+func namesAppearing(in expression: Expr) -> Set<String> {
+    var names: Set<String> = []
+    switch expression.kind {
+    case .identifier(let name), .functionCall(let name, _):
+        names.insert(name)
+    case .quantified(_, let binders, _),
+         .functionConstructor(let binders, _),
+         .setBuilder(_, let binders, _):
+        names.formUnion(binders.flatMap(\.boundNames))
+    case .choose(let binder, _):
+        names.formUnion(binder.boundNames)
+    case .letIn(let bindings, _):
+        names.formUnion(bindings.map(\.name))
+        names.formUnion(bindings.flatMap(\.parameters))
+    case .lambda(let parameters, _):
+        names.formUnion(parameters)
+    default:
+        break
+    }
+    for child in expressionChildren(of: expression) {
+        names.formUnion(namesAppearing(in: child))
+    }
+    return names
+}
+
+/// Alpha-renames binders whose name is in `avoiding`, so a
+/// substitution whose values mention those names can be
+/// inserted without capture or a rebinding clash. Occurrence
+/// renaming goes through `substituting`, which respects inner
+/// shadowing. Binder lists are sequential: a later domain may
+/// read an earlier binder.
+func alphaRenamingBinders(
+    _ expression: Expr, avoiding: Set<String>,
+    freshName: (String) -> String
+) -> Expr {
+    func renames(for names: [String]) -> [(String, String)] {
+        names.filter { avoiding.contains($0) }
+            .map { ($0, freshName($0)) }
+    }
+    func occurrences(
+        _ expr: Expr, _ renames: [(String, String)]
+    ) -> Expr {
+        guard !renames.isEmpty else { return expr }
+        return substituting(
+            expr,
+            assignments: renames.map {
+                (name: $0.0,
+                 value: Expr(.identifier($0.1), line: expr.line))
+            })
+    }
+    func renamedBinders(
+        _ binders: [TLABinder]
+    ) -> (binders: [TLABinder], renames: [(String, String)]) {
+        var earlier: [(String, String)] = []
+        var result: [TLABinder] = []
+        for binder in binders {
+            let domain = rename(occurrences(binder.domain, earlier))
+            let own = renames(for: binder.boundNames)
+            earlier += own
+            let lookup = Dictionary(uniqueKeysWithValues: own)
+            var copy = TLABinder(
+                name: lookup[binder.name] ?? binder.name,
+                domain: domain)
+            copy.tupleNames = binder.tupleNames?.map {
+                lookup[$0] ?? $0
+            }
+            result.append(copy)
+        }
+        return (result, earlier)
+    }
+    func rename(_ expr: Expr) -> Expr {
+        let line = expr.line
+        let column = expr.column
+        switch expr.kind {
+        case .quantified(let isUniversal, let binders, let body):
+            let (newBinders, all) = renamedBinders(binders)
+            return Expr(.quantified(
+                isUniversal: isUniversal, binders: newBinders,
+                body: rename(occurrences(body, all))),
+                line: line, column: column)
+        case .functionConstructor(let binders, let body):
+            let (newBinders, all) = renamedBinders(binders)
+            return Expr(.functionConstructor(
+                binders: newBinders,
+                body: rename(occurrences(body, all))),
+                line: line, column: column)
+        case .setBuilder(let element, let binders, let predicate):
+            let (newBinders, all) = renamedBinders(binders)
+            return Expr(.setBuilder(
+                element: rename(occurrences(element, all)),
+                binders: newBinders,
+                predicate: predicate.map {
+                    rename(occurrences($0, all))
+                }),
+                line: line, column: column)
+        case .choose(let binder, let body):
+            let (newBinders, all) = renamedBinders([binder])
+            return Expr(.choose(
+                binder: newBinders[0],
+                body: rename(occurrences(body, all))),
+                line: line, column: column)
+        case .letIn(let bindings, let body):
+            let all = renames(for: bindings.map(\.name))
+            let lookup = Dictionary(uniqueKeysWithValues: all)
+            let newBindings = bindings.map { binding -> TLALetBinding in
+                let parameterRenames = renames(for: binding.parameters)
+                let parameterLookup = Dictionary(
+                    uniqueKeysWithValues: parameterRenames)
+                var value = occurrences(binding.value, all)
+                value = occurrences(value, parameterRenames)
+                var copy = TLALetBinding(
+                    name: lookup[binding.name] ?? binding.name,
+                    parameters: binding.parameters.map {
+                        parameterLookup[$0] ?? $0
+                    },
+                    value: rename(value))
+                copy.operatorParameters = binding.operatorParameters
+                return copy
+            }
+            return Expr(.letIn(
+                bindings: newBindings,
+                body: rename(occurrences(body, all))),
+                line: line, column: column)
+        case .lambda(let parameters, let body):
+            let all = renames(for: parameters)
+            let lookup = Dictionary(uniqueKeysWithValues: all)
+            return Expr(.lambda(
+                parameters: parameters.map { lookup[$0] ?? $0 },
+                body: rename(occurrences(body, all))),
+                line: line, column: column)
+        case .actionBox(let body, let subscriptExpression, let isAlways):
+            return Expr(.actionBox(
+                body: rename(body),
+                subscript: rename(subscriptExpression),
+                isAlways: isAlways), line: line, column: column)
+        case .actionDiamond(let body, let subscriptExpression):
+            return Expr(.actionDiamond(
+                body: rename(body),
+                subscript: rename(subscriptExpression)),
+                line: line, column: column)
+        case .fairness(let isStrong, let subscriptExpression, let action):
+            return Expr(.fairness(
+                isStrong: isStrong,
+                subscript: rename(subscriptExpression),
+                action: rename(action)), line: line, column: column)
+        case .label(let name, let body):
+            return Expr(.label(name: name, body: rename(body)),
+                        line: line, column: column)
+        case .subexpression(let base, let selector):
+            return Expr(.subexpression(
+                base: rename(base), selector: selector),
+                line: line, column: column)
+        default:
+            return rebuildingExpression(expr) { rename($0) }
+        }
+    }
+    return rename(expression)
 }
 
 func negated(_ expression: Expr) -> Expr {
