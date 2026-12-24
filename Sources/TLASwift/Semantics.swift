@@ -6385,16 +6385,24 @@ func substituting(
     case .actionBox(let body, let subscriptExpression, let isAlways):
         return Expr(.actionBox(
             body: substituting(body, assignments: assignments, renaming: renaming),
-            subscript: subscriptExpression, isAlways: isAlways
+            subscript: substituting(
+                subscriptExpression, assignments: assignments,
+                renaming: renaming),
+            isAlways: isAlways
         ), line: expression.line, column: expression.column)
     case .actionDiamond(let body, let subscriptExpression):
         return Expr(.actionDiamond(
             body: substituting(body, assignments: assignments, renaming: renaming),
-            subscript: subscriptExpression
+            subscript: substituting(
+                subscriptExpression, assignments: assignments,
+                renaming: renaming)
         ), line: expression.line, column: expression.column)
     case .fairness(let isStrong, let subscriptExpression, let action):
         return Expr(.fairness(
-            isStrong: isStrong, subscript: subscriptExpression,
+            isStrong: isStrong,
+            subscript: substituting(
+                subscriptExpression, assignments: assignments,
+                renaming: renaming),
             action: substituting(action, assignments: assignments, renaming: renaming)
         ), line: expression.line, column: expression.column)
     case .trap:

@@ -22,6 +22,9 @@ struct TLAModule {
     var variables: [String] = []
     var definitions: [Definition] = []
     var assumptions: [Expr] = []
+    /// Named assumptions (`ASSUME NAssump == ...`), usable
+    /// as BY/USE facts in proofs.
+    var namedAssumptions: [(name: String, body: Expr)] = []
     /// THEOREM/LEMMA/PROPOSITION/COROLLARY declarations with
     /// their proofs, in declaration order. The checker ignores
     /// them (as TLC does); `proveTheoremsTLA` discharges them.
@@ -434,10 +437,71 @@ struct TLAParser {
     var instanceNames: Set<String> = []
 
     init(source: String) throws(TLAError) {
-        var lexer = TLALexer(source: source)
+        var lexer = TLALexer(source: Self.stripModuleProse(source))
         tokens = try lexer.tokenize()
         hints = lexer.hints
         proofHints = lexer.proofHints
+    }
+
+    /// Text before the `---- MODULE ----` header and after the
+    /// closing `====` is comment in TLA+, whatever characters
+    /// it contains (real-world specs carry prose, URLs, and
+    /// notes there). Blank those lines, preserving line
+    /// numbers and `\*` comment lines (codegen hints), and
+    /// track inner-module nesting so an inner `====` does not
+    /// end the outer module.
+    static func stripModuleProse(_ source: String) -> String {
+        let lines = source.split(
+            separator: "\n", omittingEmptySubsequences: false)
+        func trimmed(_ line: Substring) -> Substring {
+            var result = line
+            while result.first == " " || result.first == "\t"
+                || result.first == "\r" {
+                result = result.dropFirst()
+            }
+            while result.last == " " || result.last == "\t"
+                || result.last == "\r" {
+                result = result.dropLast()
+            }
+            return result
+        }
+        func isHeader(_ line: Substring) -> Bool {
+            let text = trimmed(line)
+            return text.hasPrefix("----") && text.contains(" MODULE ")
+        }
+        func isEnd(_ line: Substring) -> Bool {
+            let text = trimmed(line)
+            return text.count >= 4 && text.allSatisfy { $0 == "=" }
+        }
+        guard lines.contains(where: isHeader) else { return source }
+        var depth = 0
+        var started = false
+        var output: [Substring] = []
+        for line in lines {
+            if !started {
+                if isHeader(line) {
+                    started = true
+                    depth = 1
+                    output.append(line)
+                } else {
+                    output.append(
+                        trimmed(line).hasPrefix("\\*") ? line : "")
+                }
+                continue
+            }
+            if depth == 0 {
+                output.append(
+                    trimmed(line).hasPrefix("\\*") ? line : "")
+                continue
+            }
+            if isHeader(line) {
+                depth += 1
+            } else if isEnd(line) {
+                depth -= 1
+            }
+            output.append(line)
+        }
+        return output.joined(separator: "\n")
     }
 
     /// The `@variant` / `@via` annotations in the contiguous
@@ -525,7 +589,17 @@ struct TLAParser {
         module.hints = hints
         try expectSymbol("----")
         try expectKeyword("MODULE")
-        module.name = try expectIdentifier().name
+        // A module name may start with a digit (`2PCwithBTM`
+        // in tlaplus/Examples): the lexer splits it into a
+        // number and an identifier.
+        if case .number(let value) = current.kind,
+           case .identifier(let rest) = peek(1).kind {
+            module.name = "\(value)\(rest)"
+            advance()
+            advance()
+        } else {
+            module.name = try expectIdentifier().name
+        }
         try expectSymbol("----")
         while !isSymbol("====") {
             guard current.kind != .end else {
@@ -558,11 +632,20 @@ struct TLAParser {
             if isKeyword("ASSUME") || isKeyword("AXIOM") {
                 advance()
                 // ASSUME Name == expr, or a bare ASSUME expr.
-                if case .identifier = current.kind, isSymbol("==", at: 1) {
+                var assumptionName: String?
+                if case .identifier(let name) = current.kind,
+                   isSymbol("==", at: 1) {
+                    assumptionName = name
                     advance()
                     advance()
                 }
-                module.assumptions.append(try parseExpr(minPrecedence: 0, bullet: nil))
+                let assumption = try parseExpr(
+                    minPrecedence: 0, bullet: nil)
+                module.assumptions.append(assumption)
+                if let assumptionName {
+                    module.namedAssumptions.append(
+                        (name: assumptionName, body: assumption))
+                }
                 continue
             }
             if isKeyword("RECURSIVE") {
@@ -842,9 +925,12 @@ struct TLAParser {
         "@@": (.functionMerge, 6, true),
         ":>": (.singletonFunction, 7, false),
         "\\cup": (.union, 8, false),
+        "\\union": (.union, 8, false),
         "\\cap": (.intersect, 8, false),
+        "\\intersect": (.intersect, 8, false),
         "\\": (.setMinus, 8, false),
         "\\X": (.product, 9, false),
+        "\\times": (.product, 9, false),
         "..": (.range, 10, false),
         "+": (.add, 11, false),
         "-": (.subtract, 11, false),

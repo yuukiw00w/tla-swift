@@ -190,6 +190,30 @@ private let tlaBundledModules: [String: String] = [
         _TLCTrace == TRUE
         ====
         """,
+    // TLAPS is the proof module: its names are proof backends
+    // and lemmas for TLAPM, which the checker ignores (as TLC
+    // does). Bundled empty so `EXTENDS TLAPS` in a checked
+    // spec loads; a TLAPS operator used in a checked
+    // expression is still an unknown name.
+    "TLAPS": """
+        ---- MODULE TLAPS ----
+        ====
+        """,
+    // The theorem libraries are proof-only in the same way:
+    // their lemmas are BY facts for TLAPM, not operators a
+    // checked expression calls.
+    "FiniteSetTheorems": """
+        ---- MODULE FiniteSetTheorems ----
+        ====
+        """,
+    "NaturalsInduction": """
+        ---- MODULE NaturalsInduction ----
+        ====
+        """,
+    "FunctionTheorems": """
+        ---- MODULE FunctionTheorems ----
+        ====
+        """,
 ]
 
 private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
@@ -348,8 +372,15 @@ struct TLALowering {
     var loadedModules: [String: TLAModule] = [:]
     var mergedExtends: Set<String> = []
     var definitions: [String: TLAModule.Definition] = [:]
+    /// INSTANCE-expanded definitions whose body primes a
+    /// substituted expression (`v <- x + 1`, body `v' = 1`).
+    /// In a PROPERTY (the refinement mapping shape) the
+    /// primed expression reads the after state and checks
+    /// fine; in Next, TLC cannot assign through it and the
+    /// evaluation fails, so action extraction traps there.
+    var primedSubstitutedDefinitions: Set<String> = []
     var constantValues: [String: Value] = [:]
-    var fairness: [(isStrong: Bool, actionName: String, binders: [TLABinder])] = []
+    var fairness: [(isStrong: Bool, actionNames: [String], binders: [TLABinder])] = []
     var specProperties: [(name: String, body: Expr)] = []
     var initName: String?
     var nextName: String?
@@ -422,6 +453,7 @@ struct TLALowering {
                 module.variables.append(variable)
             }
             module.assumptions += extended.assumptions
+            module.namedAssumptions += extended.namedAssumptions
             module.instances += extended.instances
             for (innerName, inner) in extended.innerModules
             where module.innerModules[innerName] == nil {
@@ -477,19 +509,23 @@ struct TLALowering {
                 )
                 body = renamingCalls(
                     body, names: innerNames, prefix: prefix)
-                // Priming a substituted expression (`v <- x + 1`,
-                // body `v' = 1`) is an evaluation failure in TLC.
-                for substitution in instance.substitutions {
-                    if case .identifier = substitution.value.kind {
-                        continue
-                    }
+                // Priming a substituted expression (`pc <-
+                // IF pc = "inc" THEN "start" ELSE pc`, body
+                // `pc' = "done"`) reads the substituted
+                // expression in the after state: substitution
+                // has already put the expression under the
+                // prime, and the step-predicate reading
+                // evaluates it there. This is the refinement
+                // mapping shape. In Next, TLC cannot assign
+                // through a primed substituted expression and
+                // the evaluation fails; action extraction
+                // traps for definitions recorded here.
+                for substitution in instance.substitutions
+                where !isIdentifier(substitution.value) {
                     if containsPrimedName(
                         definition.body, name: substitution.name) {
-                        body = Expr(
-                            .trap(
-                                "primed substituted expression "
-                                    + "'\(substitution.name)'"),
-                            line: definition.line)
+                        primedSubstitutedDefinitions.insert(
+                            prefix + definition.name)
                     }
                 }
                 var generated = TLAModule.Definition(
@@ -502,6 +538,11 @@ struct TLALowering {
                 module.definitions.append(generated)
             }
         }
+    }
+
+    func isIdentifier(_ expression: Expr) -> Bool {
+        if case .identifier = expression.kind { return true }
+        return false
     }
 
     func containsPrimedName(_ expression: Expr, name: String) -> Bool {
@@ -722,6 +763,43 @@ struct TLALowering {
                 }
                 return
             }
+            // A quantified temporal property
+            // (`\A n \in 1..12 : []<>(hr = n)`, the hour-clock
+            // shape) is one property per binder value: expand
+            // the finite domains and classify each instance.
+            // Quantified fairness is classified as fairness
+            // below, not expanded.
+            let expandedBody = try expanded(body)
+            if case .quantified(true, let binders, let inner)
+                = expandedBody.kind,
+               containsTemporal(inner),
+               !isFairnessForm(inner) {
+                var combinations: [[(name: String, value: Expr)]] = [[]]
+                var earlier: [(
+                    name: String, domain: [Value], domainGuard: Expr?
+                )] = []
+                for binder in binders {
+                    let domain = try binderDomain(
+                        binder, earlier: earlier).domain
+                    earlier.append((binder.name, domain, nil))
+                    combinations = combinations.flatMap { partial in
+                        domain.map {
+                            partial + [(
+                                name: binder.name,
+                                value: Expr(
+                                    .literal($0), line: body.line))]
+                        }
+                    }
+                }
+                for (index, assignments) in combinations.enumerated() {
+                    try addProperty(
+                        name: index == 0
+                            ? name : "\(name)!\(index + 1)",
+                        body: substituting(
+                            inner, assignments: assignments))
+                }
+                return
+            }
             switch try classifyProperty(name: name, body: body) {
             case .temporal(let kind, let predicate, let target):
                 replacedOperators[name] = AnalyzedOperator(
@@ -756,8 +834,8 @@ struct TLALowering {
                 invariant.initialOnly = initialOnly
                 invariant.isProperty = true
                 invariants.append(invariant)
-            case .fairness(let isStrong, let actionName, let binders):
-                fairness.append((isStrong, actionName, binders))
+            case .fairness(let isStrong, let actionNames, let binders):
+                fairness.append((isStrong, actionNames, binders))
             }
         }
 
@@ -1192,6 +1270,48 @@ struct TLALowering {
             }
         }
         for (name, value) in config.constants {
+            // `X = expr` where X is a definition overrides the
+            // definition, as TLC does: `Sentinel = Sentinel`
+            // replaces a CHOOSE definition with an uninterpreted
+            // model value (the RHS name is the model value, not
+            // a recursive reference), and `NoVal = NoVal` is the
+            // same idiom. Evaluate the RHS now, with undeclared
+            // names as model values, and pin the definition to
+            // the resulting literal.
+            if !module.constants.contains(name),
+               let index = module.definitions.firstIndex(
+                   where: { $0.name == name }) {
+                let old = module.definitions[index]
+                var environment = Environment(constantValues)
+                var calls: Set<String> = []
+                var identifiers: Set<String> = []
+                collectNames(
+                    in: value, calls: &calls, identifiers: &identifiers)
+                for identifier in identifiers
+                where environment[identifier] == nil
+                    && (definitions[identifier] == nil
+                        || identifier == name)
+                    && !tlaBuiltinIdentifiers.contains(identifier) {
+                    environment[identifier] = .modelValue(identifier)
+                }
+                let body: Expr
+                if old.parameters.isEmpty {
+                    body = Expr(
+                        .literal(try evaluate(
+                            value, environment: environment,
+                            operators: definitionOperators())),
+                        line: old.line)
+                } else {
+                    body = value
+                }
+                let replaced = TLAModule.Definition(
+                    name: old.name, parameters: old.parameters,
+                    body: body, line: old.line,
+                    operatorParameters: old.operatorParameters)
+                module.definitions[index] = replaced
+                definitions[name] = replaced
+                continue
+            }
             // _JsonTrace's file constants are declared by the
             // standard module, not the user's module.
             guard module.constants.contains(name)
@@ -1264,6 +1384,7 @@ struct TLALowering {
 
     func validate(
         _ expression: Expr, bound: Set<String>,
+        rebindable: Set<String> = [],
         boundOperators: [String: Int] = [:]
     ) throws(TLAError) {
         func checkRebinding(
@@ -1274,8 +1395,10 @@ struct TLALowering {
             var seen: Set<String> = []
             for name in names {
                 guard seen.insert(name).inserted,
-                      !bound.contains(name),
-                      boundOperators[name] == nil else {
+                      !bound.contains(name)
+                        || rebindable.contains(name),
+                      boundOperators[name] == nil
+                        || rebindable.contains(name) else {
                     throw semanticError(
                         "'\(name)' is already bound in an enclosing "
                             + "scope; TLA+ does not allow rebinding it",
@@ -1405,12 +1528,12 @@ struct TLALowering {
                     // validated with its parameters bound.
                     try validate(
                         body, bound: bound.union(parameters),
-                        boundOperators: boundOperators
+                        rebindable: rebindable, boundOperators: boundOperators
                     )
                 } else {
                     try validate(
                         argument.value, bound: bound,
-                        boundOperators: boundOperators
+                        rebindable: rebindable, boundOperators: boundOperators
                     )
                 }
             }
@@ -1426,7 +1549,7 @@ struct TLALowering {
             for binder in binders {
                 try validate(
                     binder.domain, bound: bound,
-                    boundOperators: boundOperators
+                    rebindable: rebindable, boundOperators: boundOperators
                 )
             }
             var inner = bound
@@ -1434,7 +1557,10 @@ struct TLALowering {
                 inner.formUnion(binder.boundNames)
             }
             try validate(
-                body, bound: inner, boundOperators: boundOperators
+                body, bound: inner,
+                rebindable: rebindable.subtracting(
+                    binders.flatMap(\.boundNames)),
+                boundOperators: boundOperators
             )
         case .setBuilder(let element, let binders, let predicate):
             try checkRebinding(
@@ -1444,16 +1570,20 @@ struct TLALowering {
             for binder in binders {
                 try validate(
                     binder.domain, bound: inner,
-                    boundOperators: boundOperators
+                    rebindable: rebindable, boundOperators: boundOperators
                 )
                 inner.formUnion(binder.boundNames)
             }
+            let innerRebindable = rebindable.subtracting(
+                binders.flatMap(\.boundNames))
             try validate(
-                element, bound: inner, boundOperators: boundOperators
+                element, bound: inner, rebindable: innerRebindable,
+                boundOperators: boundOperators
             )
             if let predicate {
                 try validate(
                     predicate, bound: inner,
+                    rebindable: innerRebindable,
                     boundOperators: boundOperators
                 )
             }
@@ -1461,18 +1591,19 @@ struct TLALowering {
             try checkRebinding(binder.boundNames, line: expression.line, column: expression.column)
             try validate(
                 binder.domain, bound: bound,
-                boundOperators: boundOperators
+                rebindable: rebindable, boundOperators: boundOperators
             )
             try validate(
                 body, bound: bound.union(binder.boundNames),
+                rebindable: rebindable.subtracting(binder.boundNames),
                 boundOperators: boundOperators
             )
         case .label(_, let body):
             try validate(
-                body, bound: bound, boundOperators: boundOperators)
+                body, bound: bound, rebindable: rebindable, boundOperators: boundOperators)
         case .subexpression(let base, _):
             try validate(
-                base, bound: bound, boundOperators: boundOperators)
+                base, bound: bound, rebindable: rebindable, boundOperators: boundOperators)
         case .lambda:
             // A LAMBDA is only an operator argument; reaching
             // validate means it sits in a value position (the
@@ -1501,13 +1632,17 @@ struct TLALowering {
                         .union(binding.parameters).subtracting(
                             binding.operatorParameters.keys
                         ),
+                    // The LET name is a definition, not a bound
+                    // variable: a binder inside its own value
+                    // may reuse it (`LET x == CHOOSE x \in S`).
+                    rebindable: rebindable.union([binding.name]),
                     boundOperators: letOperators.merging(
                         binding.operatorParameters
                     ) { _, new in new }
                 )
                 names.insert(binding.name)
             }
-            try validate(body, bound: names, boundOperators: letOperators)
+            try validate(body, bound: names, rebindable: rebindable, boundOperators: letOperators)
         case .enabled(let action):
             switch action.kind {
             case .always, .eventually, .leadsTo, .fairness:
@@ -1517,10 +1652,10 @@ struct TLALowering {
                 )
             default:
                 try validate(
-                    action, bound: bound, boundOperators: boundOperators)
+                    action, bound: bound, rebindable: rebindable, boundOperators: boundOperators)
             }
         case .except(let base, let updates):
-            try validate(base, bound: bound, boundOperators: boundOperators)
+            try validate(base, bound: bound, rebindable: rebindable, boundOperators: boundOperators)
             for update in updates {
                 for component in update.path {
                     if case .key(let key) = component {
@@ -1529,7 +1664,7 @@ struct TLALowering {
                 }
                 try validate(
                     update.value, bound: bound.union(["@"]),
-                    boundOperators: boundOperators
+                    rebindable: rebindable, boundOperators: boundOperators
                 )
             }
         case .unary(.negate, let inner):
@@ -1542,11 +1677,11 @@ struct TLALowering {
                     line: expression.line, column: expression.column)
             }
             try validate(
-                inner, bound: bound, boundOperators: boundOperators)
+                inner, bound: bound, rebindable: rebindable, boundOperators: boundOperators)
         default:
             for child in children(of: expression) {
                 try validate(
-                    child, bound: bound, boundOperators: boundOperators
+                    child, bound: bound, rebindable: rebindable, boundOperators: boundOperators
                 )
             }
         }
@@ -1634,6 +1769,11 @@ struct TLALowering {
     func containsEnabled(_ expression: Expr) -> Bool {
         if case .enabled = expression.kind { return true }
         return children(of: expression).contains(where: containsEnabled)
+    }
+
+    func isFairnessForm(_ expression: Expr) -> Bool {
+        if case .fairness = expression.kind { return true }
+        return false
     }
 
     func containsTemporal(_ expression: Expr) -> Bool {
@@ -2088,7 +2228,7 @@ struct TLALowering {
             case .fairness(let isStrong, let subscriptExpression, let action):
                 try validateSubscript(subscriptExpression, line: conjunct.line)
                 fairness.append((
-                    isStrong, try fairnessActionName(action), []
+                    isStrong, try fairnessActionNames(action), []
                 ))
             case .quantified(true, let binders, let body):
                 if case .fairness(let isStrong, let subscriptExpression, let action)
@@ -2097,7 +2237,7 @@ struct TLALowering {
                         subscriptExpression, line: conjunct.line
                     )
                     fairness.append((
-                        isStrong, try fairnessActionName(action), binders
+                        isStrong, try fairnessActionNames(action), binders
                     ))
                 } else {
                     specProperties.append((
@@ -2146,10 +2286,18 @@ struct TLALowering {
             ?? Expr(.trap("no-box-spec"), line: specDefinition.line))
     }
 
-    func fairnessActionName(_ action: Expr) throws(TLAError) -> String {
+    /// The action names a fairness conjunct ranges over: one
+    /// action, or a disjunction of actions
+    /// (`SF_vars(Take(p) \/ Release(p))`, the
+    /// dining-philosophers shape), which is fairness on the
+    /// combined action, weaker than fairness on each.
+    func fairnessActionNames(_ action: Expr) throws(TLAError) -> [String] {
         switch action.kind {
+        case .binary(.or, let left, let right):
+            return try fairnessActionNames(left)
+                + fairnessActionNames(right)
         case .identifier(let name):
-            return name
+            return [name]
         case .functionCall(let name, let arguments):
             // WF_vars(deposit(amount)) under \A amount: the arguments
             // must be the quantified binders, checked in applyFairness
@@ -2166,7 +2314,7 @@ struct TLALowering {
                     )
                 }
             }
-            return name
+            return [name]
         default:
             throw semanticError(
                 "fairness must name an action, as in WF_vars(Next)",
@@ -2422,6 +2570,28 @@ struct TLALowering {
         binders: [(name: String, domain: [Value], domainGuard: Expr?)],
         inlineName: String
     ) throws(TLAError) -> [AnalyzedAction] {
+        // A primed substituted expression in Next does not
+        // assign in TLC; the evaluation fails. (In a PROPERTY
+        // the same definition reads the after state and is
+        // fine -- the refinement mapping shape.)
+        var referencedCalls: Set<String> = []
+        var referencedNames: Set<String> = []
+        collectNames(
+            in: expression, calls: &referencedCalls,
+            identifiers: &referencedNames)
+        if let primed = referencedCalls.union(referencedNames)
+            .intersection(primedSubstitutedDefinitions).first {
+            return [try makeAction(
+                name: inlineName,
+                body: Expr(
+                    .trap(
+                        "primed substituted expression in Next "
+                            + "('\(primed)') does not assign"),
+                    line: expression.line),
+                binders: binders, line: expression.line,
+                alreadyExpanded: true
+            )]
+        }
         // A named action keeps its name for traces and fairness;
         // expanding it first would lose it.
         if case .identifier(let name) = expression.kind,
@@ -2541,8 +2711,18 @@ struct TLALowering {
             // is two actions, each quantified over seat. This also
             // lets a later binder's domain depend on an earlier one
             // (`\E fork \in {Left(seat), Right(seat)} : Pick(...)`).
+            // Split without expanding the leaves: flatten
+            // expands each disjunct, which would lose a named
+            // action call's name (`Inc(p)` under `\E p`), and
+            // fairness names it.
+            func disjuncts(of expr: Expr) -> [Expr] {
+                if case .binary(.or, let left, let right) = expr.kind {
+                    return disjuncts(of: left) + disjuncts(of: right)
+                }
+                return [expr]
+            }
             var actions: [AnalyzedAction] = []
-            for (index, disjunct) in try flatten(expanded, operator: .or)
+            for (index, disjunct) in disjuncts(of: expanded)
                 .enumerated() {
                 actions += try extractAction(
                     disjunct, binders: binders,
@@ -3184,9 +3364,83 @@ struct TLALowering {
         to actions: inout [AnalyzedAction]
     ) throws(TLAError) {
         for entry in fairness {
+            // Fairness over a disjunction of actions is
+            // fairness on the combined action: a synthetic
+            // action whose paths are the disjuncts' paths,
+            // explored alongside them (same successors, so the
+            // state graph is unchanged; the fairness instance
+            // is enabled exactly when a disjunct is, and taken
+            // exactly on a disjunct's step). Attaching fairness
+            // to each disjunct separately would be stronger
+            // than the spec says.
+            let targetName: String
+            if entry.actionNames.count > 1 {
+                targetName = entry.actionNames.joined(separator: "\\/")
+                if !actions.contains(where: { $0.name == targetName }) {
+                    var combined: AnalyzedAction?
+                    for name in entry.actionNames {
+                        guard let action = actions.first(
+                            where: { $0.name == name }) else {
+                            throw semanticError(
+                                "fairness names '\(name)', which is "
+                                    + "not an action in Next")
+                        }
+                        if var existing = combined {
+                            guard action.parameters.count
+                                == existing.parameters.count else {
+                                throw semanticError(
+                                    "fairness over a disjunction "
+                                        + "needs actions of the same "
+                                        + "arity ('\(name)' differs)")
+                            }
+                            // Rename this disjunct's parameters
+                            // to the combined action's, so its
+                            // paths read the combined bindings.
+                            let renames = zip(
+                                action.parameters,
+                                existing.parameters
+                            ).filter { $0.name != $1.name }.map {
+                                (name: $0.name, value: Expr(
+                                    .identifier($1.name),
+                                    line: action.line))
+                            }
+                            for path in action.paths {
+                                var renamed = path
+                                renamed.guards = path.guards.map {
+                                    substituting(
+                                        $0, assignments: renames)
+                                }
+                                renamed.assignments = path.assignments
+                                    .map {
+                                        (name: $0.name, value: substituting(
+                                            $0.value,
+                                            assignments: renames))
+                                    }
+                                renamed.bindings = path.bindings.map {
+                                    (name: $0.name, value: substituting(
+                                        $0.value, assignments: renames))
+                                }
+                                existing.paths.append(renamed)
+                            }
+                            combined = existing
+                        } else {
+                            combined = AnalyzedAction(
+                                name: targetName,
+                                parameters: action.parameters,
+                                paths: action.paths,
+                                line: action.line, fairness: nil)
+                        }
+                    }
+                    if let combined {
+                        actions.append(combined)
+                    }
+                }
+            } else {
+                targetName = entry.actionNames.first ?? ""
+            }
             var matched = false
             for index in actions.indices
-            where actions[index].name == entry.actionName {
+            where actions[index].name == targetName {
                 matched = true
                 if !entry.binders.isEmpty {
                     // \A amount \in D : WF_vars(deposit(amount)) must
@@ -3194,7 +3448,7 @@ struct TLALowering {
                     guard entry.binders.count == actions[index].parameters.count
                     else {
                         throw semanticError(
-                            "fairness for '\(entry.actionName)' quantifies "
+                            "fairness for '\(targetName)' quantifies "
                                 + "over \(entry.binders.count) binder(s) but "
                                 + "the action takes "
                                 + "\(actions[index].parameters.count) argument(s)"
@@ -3212,7 +3466,7 @@ struct TLALowering {
                         earlier.append((binder.name, domain, nil))
                         guard Set(domain) == Set(parameter.domain) else {
                             throw semanticError(
-                                "fairness for '\(entry.actionName)' ranges "
+                                "fairness for '\(targetName)' ranges "
                                     + "over a different domain than the action"
                             )
                         }
@@ -3222,7 +3476,7 @@ struct TLALowering {
             }
             guard matched else {
                 throw semanticError(
-                    "fairness names '\(entry.actionName)', which is not "
+                    "fairness names '\(targetName)', which is not "
                         + "an action in Next"
                 )
             }
@@ -3235,7 +3489,7 @@ struct TLALowering {
         case temporal(kind: TemporalKind, predicate: Expr, target: Expr?)
         case actionProperty(predicate: Expr)
         case invariant(predicate: Expr, initialOnly: Bool)
-        case fairness(isStrong: Bool, actionName: String, binders: [TLABinder])
+        case fairness(isStrong: Bool, actionNames: [String], binders: [TLABinder])
     }
 
     func classifyProperty(
@@ -3281,7 +3535,7 @@ struct TLALowering {
             try validateSubscript(subscriptExpression, line: body.line)
             return .fairness(
                 isStrong: isStrong,
-                actionName: try fairnessActionName(action), binders: []
+                actionNames: try fairnessActionNames(action), binders: []
             )
         case .quantified(true, let binders, let inner):
             if case .fairness(let isStrong, let subscriptExpression, let action)
@@ -3289,7 +3543,7 @@ struct TLALowering {
                 try validateSubscript(subscriptExpression, line: body.line)
                 return .fairness(
                     isStrong: isStrong,
-                    actionName: try fairnessActionName(action),
+                    actionNames: try fairnessActionNames(action),
                     binders: binders
                 )
             }
@@ -3343,6 +3597,21 @@ struct TLALowering {
         case .identifier(let name)
         where variableNames.contains(name) && !bound.contains(name):
             return Expr(.identifier("before.\(name)"), line: expression.line, column: expression.column)
+        case .identifier(let name)
+        where definitions[name] != nil && !bound.contains(name)
+            && !variableNames.contains(name):
+            // A parameterless definition reference in a step
+            // predicate (the abstract Next of a refinement
+            // property, `Mapping!ANext`) must expand so its
+            // primes and plain variables are rewritten; left
+            // as a name, its body would evaluate with primes
+            // intact and crash. The bound set guards recursion.
+            if let definition = definitions[name],
+               definition.parameters.isEmpty {
+                return stepPredicate(
+                    definition.body, bound: bound.union([name]))
+            }
+            return expression
         case .quantified(let isUniversal, let binders, let body):
             return Expr(.quantified(
                 isUniversal: isUniversal,
@@ -3397,6 +3666,15 @@ struct TLALowering {
                 },
                 body: stepPredicate(body, bound: names)
             ), line: expression.line, column: expression.column)
+        case .unchanged(let inner):
+            // UNCHANGED e in a step predicate is e' = e.
+            return Expr(.binary(
+                .equal,
+                stepPredicate(
+                    Expr(.prime(inner), line: expression.line),
+                    bound: bound),
+                stepPredicate(inner, bound: bound)
+            ), line: expression.line, column: expression.column)
         case .enabled(let inner):
             // Inside ENABLED, plain variables read the before
             // state and primes are the existential's own.
@@ -3422,13 +3700,28 @@ struct TLALowering {
                 else: stepPredicate(elseExpr, bound: bound)
             ), line: expression.line, column: expression.column)
         case .functionCall(let name, let arguments):
-            // A parameterless operator that reads state must be
-            // expanded: `total'` is not an operator, and plain
-            // `total` would read the after state in the checker
-            // while TLA+ reads the before state.
-            if arguments.isEmpty, let definition = definitions[name],
-               definition.parameters.isEmpty {
-                return stepPredicate(definition.body, bound: bound)
+            // An operator that reads state must be expanded:
+            // `total'` is not an operator, and plain `total`
+            // would read the after state in the checker while
+            // TLA+ reads the before state. A parameterized
+            // action definition (`Trans("start", "done")` in
+            // a refinement property) likewise: left as a call,
+            // its body's primes would crash evaluation.
+            // Arguments substitute raw, so a plain variable in
+            // an argument reads the before state and a primed
+            // parameter position reads the after state. The
+            // bound set guards recursion.
+            if let definition = definitions[name],
+               definition.parameters.count == arguments.count,
+               definition.operatorParameters.isEmpty,
+               !bound.contains(name) {
+                let assignments = zip(
+                    definition.parameters, arguments.map(\.value)
+                ).map { (name: $0.0, value: $0.1) }
+                return stepPredicate(
+                    substituting(
+                        definition.body, assignments: assignments),
+                    bound: bound.union([name]))
             }
             return Expr(.functionCall(
                 name: name,

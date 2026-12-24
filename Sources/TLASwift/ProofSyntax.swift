@@ -167,6 +167,9 @@ public func proveTheoremsTLA(
         let (module, model) = try lowerTLAModule(
             source: source, config: parsedConfig, modules: modules)
         var engine = TheoremEngine(model: model, smt: smt)
+        engine.namedAssumptions = Dictionary(
+            module.namedAssumptions.map { ($0.name, $0.body) },
+            uniquingKeysWith: { first, _ in first })
         engine.extendedModules = libraryModulesInScope(
             extends: module.extends)
         engine.variantOverride = try variant.map {
@@ -348,7 +351,11 @@ extension TLAParser {
         let statement = try parseProofStatement(
             allowStepForms: false)
         var proof: TLAProof?
-        if isKeyword("PROOF") {
+        if isKeyword("PROOF") || isProofStepStart(at: 0)
+            || isKeyword("OBVIOUS") || isKeyword("OMITTED")
+            || isKeyword("BY") {
+            // TLAPS style omits the PROOF keyword: steps (or
+            // OBVIOUS / BY) follow the theorem directly.
             proof = try parseProof()
         }
         let annotations = proofAnnotations(aboveLine: line)
@@ -697,11 +704,14 @@ extension TLAParser {
         return result
     }
 
-    /// After the PROOF keyword: OBVIOUS, OMITTED, BY ..., or
+    /// A proof body, with or without the PROOF keyword
+    /// (TLAPS style omits it): OBVIOUS, OMITTED, BY ..., or
     /// a sequence of steps.
     mutating func parseProof() throws(TLAError) -> TLAProof {
         let line = current.line
-        try expectKeyword("PROOF")
+        if isKeyword("PROOF") {
+            advance()
+        }
         if isKeyword("OBVIOUS") {
             advance()
             return .obvious(line: line)
@@ -1027,7 +1037,9 @@ extension TLAParser {
                         "duplicate proof step label '\(label)'")
                 }
             }
-            if !isQED, label == nil, isKeyword("QED") {
+            if !isQED, isKeyword("QED") {
+                // `<1> QED`, `<1>. QED`, and the named form
+                // `<1>3. QED` all close the proof.
                 advance()
                 if isSymbol(".") { advance() }
                 isQED = true
@@ -1043,7 +1055,14 @@ extension TLAParser {
                     allowContextSteps: true)
             }
             var proof: TLAProof?
-            if isKeyword("PROOF") {
+            if isKeyword("PROOF") || isKeyword("OBVIOUS")
+                || isKeyword("OMITTED") || isKeyword("BY")
+                || (isProofStepStart(at: 0)
+                    && stepLevel != nil
+                    && (proofStepLevelAtCursor() ?? 0)
+                        > (stepLevel ?? 0)) {
+                // TLAPS style: the step's proof (OBVIOUS, BY,
+                // or deeper steps) follows without PROOF.
                 proof = try parseProof()
             }
             let annotations = proofAnnotations(aboveLine: line)
@@ -1122,6 +1141,8 @@ private struct TheoremEngine {
     /// Statements of theorems proved earlier in the module,
     /// by name, usable as BY facts.
     var provedTheorems: [String: Expr] = [:]
+    /// Named ASSUME statements, usable as BY/USE facts.
+    var namedAssumptions: [String: Expr] = [:]
     /// The temporal proof engine, built on first use: its
     /// invariant hypothesis is proved once per module.
     var temporalEngine: TemporalProver?
@@ -2405,7 +2426,8 @@ private struct TheoremEngine {
                     additions.append(established)
                 case .name(let factName):
                     if let statement =
-                        provedTheorems[factName] {
+                        provedTheorems[factName]
+                        ?? namedAssumptions[factName] {
                         additions.append(statement)
                     } else if isDefinition(
                         factName, context: context) {
@@ -2668,7 +2690,8 @@ private struct TheoremEngine {
                         }
                     }
                 case .name(let factName):
-                    if let statement = provedTheorems[factName] {
+                    if let statement = provedTheorems[factName]
+                        ?? namedAssumptions[factName] {
                         facts.append(statement)
                         effectiveContext.hiddenFacts.removeAll {
                             factsMatch(
