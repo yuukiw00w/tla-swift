@@ -25,11 +25,16 @@
 ///   probe against `1` first. Function/record sets, set builders,
 ///   function constructors, and `\cap` / `\` never fold to a set
 ///   value, for the same membership-semantics reason.
-/// - A small scalar operator inlines only at identifier or
-///   literal arguments, with no capture by a binder in its body,
-///   no recursion cycle, and no impure or control construct in
-///   its body. Argument evaluation is then a plain read, so
-///   TLC's lazy-argument error deferral is preserved.
+/// - A small scalar operator inlines only at literal arguments
+///   or identifiers that are plain environment reads (a binder,
+///   parameter, state variable, or constant), with no capture
+///   by a binder in its body, no recursion cycle, and no impure
+///   or control construct in its body. A LET-bound or
+///   definition-name argument is not a plain read: it evaluates
+///   lazily from its definition, whose free names a binder in
+///   the callee body could capture after substitution. Argument
+///   evaluation is then a plain read, so TLC's lazy-argument
+///   error deferral is preserved.
 /// - Shadowing is tracked: a binder, LET definition, or operator
 ///   parameter that shadows a name blocks folding and inlining
 ///   under it, and lambda bodies are left entirely alone (their
@@ -349,7 +354,7 @@ private final class ModelRewriter {
         // arguments, then rewrite the substituted body.
         if case .functionCall(let name, let arguments) = expression.kind,
            let inlined = inlineCall(
-               name: name, arguments: arguments,
+               name: name, arguments: arguments, bound: bound,
                operatorShadow: operatorShadow,
                inlineStack: inlineStack) {
             return rewriteClosed(
@@ -843,6 +848,7 @@ private final class ModelRewriter {
     /// The substituted body when the call may inline, else nil.
     private func inlineCall(
         name: String, arguments: [CallArgument],
+        bound: Set<String>,
         operatorShadow: Set<String>, inlineStack: Set<String>
     ) -> Expr? {
         guard inlineBudget > 0,
@@ -864,6 +870,21 @@ private final class ModelRewriter {
                 guard !argumentName.contains("'"),
                       !argumentName.contains("."),
                       argumentName != "@"
+                else { return nil }
+                // Only a plain environment read (a binder or
+                // parameter in `bound`, a state variable, a
+                // constant) may move under the callee's
+                // binders. A LET-bound identifier
+                // (`operatorShadow`) or a definition name is
+                // evaluated lazily from its definition, whose
+                // free names a binder in the callee body could
+                // capture after substitution: IsCausalOrder
+                // passes LET-bound clocks, defined from the
+                // enclosing binder `i`, to a helper that
+                // quantifies over `i`.
+                guard bound.contains(argumentName)
+                        || variableNames.contains(argumentName)
+                        || model.constantValues[argumentName] != nil
                 else { return nil }
                 argumentNames.insert(argumentName)
             case .literal:

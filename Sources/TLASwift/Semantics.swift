@@ -221,6 +221,29 @@ struct AnalyzedOperator: Equatable, Sendable {
     /// LAMBDA or an operator name, bound in the operator table for
     /// the duration of the call, not evaluated to a value.
     var operatorParameters: [String: Int] = [:]
+    /// Operator bindings captured where this operator was
+    /// passed as an argument (a LAMBDA, or an operator name):
+    /// the names its body references, resolved in the scope
+    /// where the argument was written, rebound for the
+    /// duration of each invocation. Without this, resolution
+    /// is dynamic: `FoldLeft(op(_,_), ...)` passing
+    /// `LAMBDA x, y : op(y, x)` to a callee whose operator
+    /// parameter is also named `op` rebinds the body's `op`
+    /// to the LAMBDA itself and recurses forever. Empty for
+    /// operators that were never passed as arguments.
+    var capturedOperators: [String: AnalyzedOperator] = [:]
+    /// Environment values captured where a LAMBDA or a lazy
+    /// function-constructor argument was written, for the
+    /// names its body references, rebound for the duration of
+    /// each invocation (parameters override them). The
+    /// constructor case is `FoldLeftDomain(op, base, seq) ==
+    /// FoldLeft(op, base, [i \in DOMAIN seq |-> i])`: the
+    /// constructor stays lazy so `f[1]` need not enumerate
+    /// its domain, but its `seq` is the caller's parameter,
+    /// not the callee's same-named lazy parameter, which
+    /// would otherwise evaluate the constructor in terms of
+    /// itself forever.
+    var capturedEnvironment: [String: Value] = [:]
 
     init(
         name: String, kind: Kind, parameters: [AnalyzedParameter],
@@ -8770,6 +8793,46 @@ func evaluate(
         operators: &operators, depth: depth, variables: variables)
 }
 
+/// Evaluates an operator's expression with its captured
+/// operator and environment bindings installed (see
+/// `AnalyzedOperator.capturedOperators`), restoring the
+/// caller's bindings on exit.
+private func evaluateCaptured(
+    _ analyzedOperator: AnalyzedOperator,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Value {
+    if analyzedOperator.capturedOperators.isEmpty,
+       analyzedOperator.capturedEnvironment.isEmpty {
+        return try evaluate(
+            analyzedOperator.expression, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+    }
+    let savedEnvironment = environment.savedValues(
+        forIDs: analyzedOperator.capturedEnvironment.keys.map {
+            NameInterner.id(for: $0)
+        })
+    let savedOperators = operators.savedOperators(
+        forIDs: analyzedOperator.capturedOperators.keys.map {
+            NameInterner.id(for: $0)
+        })
+    defer {
+        environment.restore(savedEnvironment)
+        operators.restore(savedOperators)
+    }
+    for (name, value) in analyzedOperator.capturedEnvironment {
+        environment[name] = value
+    }
+    for (name, binding) in analyzedOperator.capturedOperators {
+        operators[name] = binding
+    }
+    return try evaluate(
+        analyzedOperator.expression, environment: &environment,
+        operators: &operators, depth: depth, variables: variables)
+}
+
 @inline(never)
 private func evaluatePrimary(
     _ expression: borrowing Expr,
@@ -8796,8 +8859,8 @@ private func evaluatePrimary(
                 }
                 if marker == "\u{1}lazyFunction",
                    let box = operators.box(id: expression.nameID) {
-                    return try evaluate(
-                        box.value.expression, environment: &environment,
+                    return try evaluateCaptured(
+                        box.value, environment: &environment,
                         operators: &operators, depth: depth + 1,
                         variables: variables)
                 }
@@ -8845,6 +8908,17 @@ private func evaluatePrimary(
                     ?? emptyCounterExample()
             case "EmptyBag":
                 return .dictionary([])
+            case "IOEnv":
+                // IOUtils: the process environment as a
+                // record, as TLC's override returns it.
+                return .dictionary(
+                    processEnvironment()
+                        .sorted { $0.key < $1.key }
+                        .map {
+                            DictionaryEntry(
+                                key: .string($0.key),
+                                value: .string($0.value))
+                        })
             case "_Counts":
                 return TLCRuntime.shared.counts()
             case "_PrintCounts":
@@ -8868,10 +8942,10 @@ private func evaluatePrimary(
             guard depth < 10_000 else {
                 throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
             }
-            return try evaluate(
-                box.value.expression, environment: &environment,
-                operators: &operators, depth: depth + 1, variables: variables
-            )
+            return try evaluateCaptured(
+                box.value, environment: &environment,
+                operators: &operators, depth: depth + 1,
+                variables: variables)
         }
         throw TLAError.evaluation(message: "unknown name '\(name)'")
     case .memberAccess(_, let caseName):
@@ -9376,8 +9450,16 @@ private func evaluateCallAndSet(
         // restore on exit — no environment/operator-table
         // copy per call (a copy retains every entry, and the
         // first write copy-on-writes the backing store).
-        var environmentBindings: [(id: Int, value: Value)] = []
-        var operatorBindings: [(id: Int, value: AnalyzedOperator)] = []
+        // Captured bindings first, so this call's arguments
+        // override them where names coincide.
+        var environmentBindings: [(id: Int, value: Value)] =
+            box.value.capturedEnvironment.map {
+                (NameInterner.id(for: $0.key), $0.value)
+            }
+        var operatorBindings: [(id: Int, value: AnalyzedOperator)] =
+            box.value.capturedOperators.map {
+                (NameInterner.id(for: $0.key), $0.value)
+            }
         for (parameter, argument) in zip(box.value.parameters, arguments) {
             if let arity = box.value.operatorParameters[parameter.name] {
                 // An operator argument is bound, not evaluated: a
@@ -9388,18 +9470,33 @@ private func evaluateCallAndSet(
                 // the callee with the captured name would win; SANY
                 // forbids most such rebinding).
                 operatorBindings.append((parameter.nameID, try operatorArgument(
-                    argument.value, arity: arity, operators: &operators,
+                    argument.value, arity: arity,
+                    environment: environment, operators: &operators,
                     line: expression.line, column: expression.column
                 )))
                 continue
             }
-            if case .functionConstructor = argument.value.kind {
+            if case .functionConstructor(let binders, _)
+                = argument.value.kind {
                 // A constructor argument stays lazy: f[1] applies
                 // it at a point without enumerating its domain.
-                operatorBindings.append((parameter.nameID, AnalyzedOperator(
+                // Its free names capture the caller's
+                // environment, so a callee parameter of the
+                // same name does not make the constructor
+                // evaluate in terms of itself.
+                var lazy = AnalyzedOperator(
                     name: parameter.name, kind: .helper, parameters: [],
                     returnType: .int, expression: argument.value,
-                    line: expression.line)))
+                    line: expression.line)
+                lazy.capturedEnvironment = capturedEnvironment(
+                    forBody: argument.value,
+                    excluding: Set(binders.flatMap(\.boundNames)),
+                    environment: environment)
+                lazy.capturedOperators = capturedOperators(
+                    forBody: argument.value,
+                    excluding: Set(binders.flatMap(\.boundNames)),
+                    operators: operators)
+                operatorBindings.append((parameter.nameID, lazy))
                 environmentBindings.append((
                     parameter.nameID,
                     .modelValue("\u{1}lazyFunction")))
@@ -10146,6 +10243,19 @@ private func evaluateExceptAndControl(
         let savedOperators = operators.savedOperators(
             forIDs: bindings.map { NameInterner.id(for: $0.name) })
         defer { operators.restore(savedOperators) }
+        // A LET binding shadows an environment entry of the
+        // same name (a state variable, a parameter, a binder):
+        // identifier reads consult the environment first, so
+        // without this the variable wins over the LET operator
+        // and `LET x == 5 IN x` reads the state variable. The
+        // lazy-function marker makes the read evaluate the
+        // binding's expression instead, on use, as TLC does.
+        let savedValues = environment.savedValues(
+            forIDs: bindings.map { NameInterner.id(for: $0.name) })
+        defer { environment.restore(savedValues) }
+        for binding in bindings {
+            environment[binding.name] = .modelValue("\u{1}lazyFunction")
+        }
         for binding in bindings {
             operators[binding.name] = AnalyzedOperator(
                 name: binding.name,
@@ -10946,10 +11056,23 @@ func setMembershipChecker(
     depth: Int,
     variables: borrowing [String] = []
 ) throws(TLAError) -> (Value) throws(TLAError) -> Bool {
+    func containsSubset(_ expression: Expr) -> Bool {
+        if case .unary(.subset, _) = expression.kind { return true }
+        return expressionChildren(of: expression).contains {
+            containsSubset($0)
+        }
+    }
     func evaluatesOnce(_ expression: Expr, hops: Int) -> Bool {
+        // A SUBSET anywhere inside makes evaluating the set
+        // expression enumerate the powerset (`[Nodes ->
+        // SUBSET Messages]` with 35 messages), where
+        // membership itself is symbolic: a value is in
+        // SUBSET S exactly when it is a subset of S. Those
+        // shapes take the per-element isMember path below.
+        if containsSubset(expression) { return false }
         switch expression.kind {
         case .literal, .binary(.range, _, _), .binary(.union, _, _),
-             .unary(.subset, _), .functionSet, .recordSet,
+             .functionSet, .recordSet,
              .index, .tlaIndex, .member:
             return true
         case .identifier:
@@ -11421,17 +11544,28 @@ func applyOperatorArgument(
     variables: borrowing [String]
 ) throws(TLAError) -> Value {
     let savedEnvironment = environment.savedValues(
-        forIDs: analyzedOperator.parameters.map(\.nameID))
+        forIDs: analyzedOperator.capturedEnvironment.keys.map {
+            NameInterner.id(for: $0)
+        } + analyzedOperator.parameters.map(\.nameID))
+    let capturedIDs = analyzedOperator.capturedOperators.keys.map {
+        NameInterner.id(for: $0)
+    }
     let savedOperators = operators.savedOperators(
-        forIDs: [analyzedOperator.nameID])
+        forIDs: capturedIDs + [analyzedOperator.nameID])
     defer {
         environment.restore(savedEnvironment)
         operators.restore(savedOperators)
+    }
+    for (name, value) in analyzedOperator.capturedEnvironment {
+        environment[name] = value
     }
     for (parameter, value) in zip(
         analyzedOperator.parameters, arguments
     ) {
         environment.set(value, forID: parameter.nameID)
+    }
+    for (name, binding) in analyzedOperator.capturedOperators {
+        operators[name] = binding
     }
     operators[analyzedOperator.nameID] = analyzedOperator
     return try evaluate(
@@ -11439,9 +11573,51 @@ func applyOperatorArgument(
         operators: &operators, depth: depth, variables: variables)
 }
 
+/// The operator bindings in scope at an operator argument,
+/// for the names its body references (see
+/// `AnalyzedOperator.capturedOperators`). Names the operator
+/// binds itself (its parameters, and its own name for a
+/// recursive definition) are not captured.
+private func capturedOperators(
+    forBody body: Expr, excluding excluded: Set<String>,
+    operators: borrowing OperatorTable
+) -> [String: AnalyzedOperator] {
+    var calls: Set<String> = []
+    var identifiers: Set<String> = []
+    collectNames(in: body, calls: &calls, identifiers: &identifiers)
+    var captured: [String: AnalyzedOperator] = [:]
+    for name in calls.union(identifiers) where !excluded.contains(name) {
+        if let binding = operators[name] {
+            captured[name] = binding
+        }
+    }
+    return captured
+}
+
+/// The environment values in scope where a LAMBDA or a lazy
+/// function-constructor argument was written, for the names
+/// its body references (see
+/// `AnalyzedOperator.capturedEnvironment`).
+private func capturedEnvironment(
+    forBody body: Expr, excluding excluded: Set<String>,
+    environment: borrowing Environment
+) -> [String: Value] {
+    var calls: Set<String> = []
+    var identifiers: Set<String> = []
+    collectNames(in: body, calls: &calls, identifiers: &identifiers)
+    var captured: [String: Value] = [:]
+    for name in identifiers where !excluded.contains(name) {
+        if let value = environment[name] {
+            captured[name] = value
+        }
+    }
+    return captured
+}
+
 func operatorArgument(
     _ argument: Expr,
     arity: Int,
+    environment: borrowing Environment,
     operators: inout OperatorTable,
     line: Int, column: Int = 0
 ) throws(TLAError) -> AnalyzedOperator {
@@ -11453,15 +11629,22 @@ func operatorArgument(
                     + "the operator parameter takes \(arity)"
             )
         }
-        return AnalyzedOperator(
+        var lambda = AnalyzedOperator(
             name: "LAMBDA", kind: .helper,
             parameters: parameters.map {
                 AnalyzedParameter(label: nil, name: $0, type: .int, line: line)
             },
             returnType: .int, expression: body, line: line
         )
+        lambda.capturedOperators = capturedOperators(
+            forBody: body, excluding: Set(parameters),
+            operators: operators)
+        lambda.capturedEnvironment = capturedEnvironment(
+            forBody: body, excluding: Set(parameters),
+            environment: environment)
+        return lambda
     case .identifier(let name):
-        guard let referenced = operators[name] else {
+        guard var referenced = operators[name] else {
             throw TLAError.evaluation(
                 message: "'\(name)' is not an operator that can be passed"
             )
@@ -11471,6 +11654,18 @@ func operatorArgument(
                 message: "'\(name)' takes \(referenced.parameters.count) "
                     + "argument(s), the operator parameter takes \(arity)"
             )
+        }
+        // Merge over any captures the operator already carries
+        // (it was itself passed as an argument earlier): the
+        // bindings in scope here are the ones its body was
+        // written against when it is a LET definition.
+        for (capturedName, binding) in capturedOperators(
+            forBody: referenced.expression,
+            excluding: Set(referenced.parameters.map(\.name))
+                .union([name]),
+            operators: operators
+        ) {
+            referenced.capturedOperators[capturedName] = binding
         }
         return referenced
     default:
@@ -11561,6 +11756,50 @@ func infiniteSubset(_ left: Expr, _ right: Expr) -> Bool {
     }
     if leftName == rightName { return true }
     return leftName == "Nat" && rightName == "Int"
+}
+
+/// Whether substituting `arguments` into `body` could let a
+/// binder in the body capture a free name of an argument.
+/// Conservative: every identifier mentioned in an argument
+/// counts as free, and every binder name in the body counts
+/// as capturing.
+private func substitutionCaptures(
+    body: Expr, arguments: [Expr]
+) -> Bool {
+    var argumentNames: Set<String> = []
+    for argument in arguments {
+        var calls: Set<String> = []
+        var identifiers: Set<String> = []
+        collectNames(
+            in: argument, calls: &calls, identifiers: &identifiers)
+        argumentNames.formUnion(identifiers)
+    }
+    if argumentNames.isEmpty { return false }
+    func binderNames(of expression: Expr) -> Set<String> {
+        var names: Set<String> = []
+        switch expression.kind {
+        case .quantified(_, let binders, _),
+             .setBuilder(_, let binders, _),
+             .functionConstructor(let binders, _):
+            names.formUnion(binders.flatMap(\.boundNames))
+        case .choose(let binder, _):
+            names.formUnion(binder.boundNames)
+        case .letIn(let bindings, _):
+            for binding in bindings {
+                names.insert(binding.name)
+                names.formUnion(binding.parameters)
+            }
+        case .lambda(let parameters, _):
+            names.formUnion(parameters)
+        default:
+            break
+        }
+        for child in expressionChildren(of: expression) {
+            names.formUnion(binderNames(of: child))
+        }
+        return names
+    }
+    return !argumentNames.isDisjoint(with: binderNames(of: body))
 }
 
 /// Membership of a value in a set expression, deciding infinite and
@@ -11753,7 +11992,17 @@ func isMember(
     } else if case .functionCall(_, let arguments)
         = setExpression.kind,
        let analyzedOperator = operators[setExpression.nameID],
-       analyzedOperator.parameters.count == arguments.count {
+       analyzedOperator.parameters.count == arguments.count,
+       !substitutionCaptures(
+           body: analyzedOperator.expression,
+           arguments: arguments.map(\.value)) {
+        // Substituting the arguments into the body is only
+        // sound when no binder in the body captures a free
+        // name of an argument: `<<2,3>> \in
+        // SubSeqs(SubSeq(t, 1, i))` under a binder `i` would
+        // otherwise read the set builder's `i`, not the
+        // enclosing one. When it would capture, fall through
+        // and evaluate the set expression normally.
         resolvedSet = substituting(
             analyzedOperator.expression,
             assignments: zip(analyzedOperator.parameters, arguments)
@@ -12702,7 +12951,8 @@ private func evaluateBuiltin(
             )
         }
         let predicate = try operatorArgument(
-            arguments[1], arity: 1, operators: &operators, line: 0
+            arguments[1], arity: 1, environment: environment,
+            operators: &operators, line: 0
         )
         var selected: [Value] = []
         for element in sequence {
@@ -12726,7 +12976,8 @@ private func evaluateBuiltin(
             )
         }
         let comparison = try operatorArgument(
-            arguments[1], arity: 2, operators: &operators, line: 0
+            arguments[1], arity: 2, environment: environment,
+            operators: &operators, line: 0
         )
         func precedes(
             _ left: Value, _ right: Value,
@@ -12847,7 +13098,8 @@ private func evaluateBuiltin(
         }
         let key = try argument(0)
         let update = try operatorArgument(
-            arguments[1], arity: 2, operators: &operators, line: 0)
+            arguments[1], arity: 2, environment: environment,
+            operators: &operators, line: 0)
         let old: Value
         if let existing = plainRegisterValue(for: key) {
             old = existing
@@ -13171,7 +13423,8 @@ private func evaluateBuiltin(
             throw TLAError.evaluation(message: "'BagOfAll' takes 2 arguments")
         }
         let mapping = try operatorArgument(
-            arguments[0], arity: 1, operators: &operators, line: 0
+            arguments[0], arity: 1, environment: environment,
+            operators: &operators, line: 0
         )
         let entries = try bagEntries(of: argument(1), operatorName: name)
         var totals: [(key: Value, count: Value)] = []

@@ -214,6 +214,408 @@ private let tlaBundledModules: [String: String] = [
         ---- MODULE FunctionTheorems ----
         ====
         """,
+    "FiniteSetsExtTheorems": """
+        ---- MODULE FiniteSetsExtTheorems ----
+        ====
+        """,
+    "SequencesExtTheorems": """
+        ---- MODULE SequencesExtTheorems ----
+        ====
+        """,
+    "FoldsTheorems": """
+        ---- MODULE FoldsTheorems ----
+        ====
+        """,
+    "GraphTheorems": """
+        ---- MODULE GraphTheorems ----
+        ====
+        """,
+    // CommunityModules (tlaplus/CommunityModules, MIT): the
+    // modules real-world specs EXTEND most, bundled as plain
+    // TLA+ definitions with equivalent formulations, merged
+    // like a sibling module. Folds and FiniteSetsExt come
+    // along because Functions and SequencesExt build on them.
+    // Three formulations differ from upstream so they stay
+    // evaluable without TLC's Java overrides, with the same
+    // values on finite inputs: AllSubSeqs builds each
+    // subsequence in index order (upstream folds over a
+    // CHOOSE order, so the element order is unspecified
+    // there), ReplaceAllSubSeqs scans left to right replacing
+    // non-overlapping occurrences (upstream searches a
+    // BoundedSeq space), and UndirectedGraphs'
+    // AreConnectedIn / ConnectedComponents bound path length
+    // by the node count (a simple path witnesses
+    // connectivity; upstream quantifies over Seq(node),
+    // which TLC cannot enumerate).
+    "Folds": #"""
+        ---- MODULE Folds ----
+        MapThenFoldSet(op(_,_), base, f(_), choose(_), S) ==
+            LET iter[s \in SUBSET S] ==
+                    IF s = {} THEN base
+                    ELSE LET x == choose(s)
+                         IN  op(f(x), iter[s \ {x}])
+            IN  iter[S]
+        ====
+        """#,
+    "Functions": #"""
+        ---- MODULE Functions ----
+        EXTENDS Integers, Folds
+        Restrict(f, S) == [x \in S |-> f[x]]
+        RestrictDomain(f, Test(_)) ==
+            Restrict(f, {x \in DOMAIN f : Test(x)})
+        RestrictValues(f, Test(_)) ==
+            Restrict(f, {x \in DOMAIN f : Test(f[x])})
+        IsRestriction(narrow, wide) ==
+            /\ DOMAIN narrow \subseteq DOMAIN wide
+            /\ \A x \in DOMAIN narrow \intersect DOMAIN wide :
+                   narrow[x] = wide[x]
+        Range(f) == {f[x] : x \in DOMAIN f}
+        Pointwise(f, g, T(_,_)) ==
+            [e \in DOMAIN f |-> T(f[e], g[e])]
+        Inverse(f, S, T) ==
+            [t \in T |-> CHOOSE s \in S :
+                             t \in Range(f) => f[s] = t]
+        AntiFunction(f) == Inverse(f, DOMAIN f, Range(f))
+        IsInjective(f) ==
+            \A a, b \in DOMAIN f : f[a] = f[b] => a = b
+        Injection(S, T) == {M \in [S -> T] : IsInjective(M)}
+        Surjection(S, T) ==
+            {M \in [S -> T] : \A t \in T : \E s \in S : M[s] = t}
+        Bijection(S, T) == Injection(S, T) \cap Surjection(S, T)
+        ExistsInjection(S, T) == Injection(S, T) # {}
+        ExistsSurjection(S, T) == Surjection(S, T) # {}
+        ExistsBijection(S, T) == Bijection(S, T) # {}
+        FoldFunctionOnSet(op(_,_), base, fun, indices) ==
+            MapThenFoldSet(op, base, LAMBDA i : fun[i],
+                           LAMBDA s : CHOOSE x \in s : TRUE,
+                           indices)
+        FoldFunction(op(_,_), base, fun) ==
+            FoldFunctionOnSet(op, base, fun, DOMAIN fun)
+        SumFunctionOnSet(fun, indices) ==
+            FoldFunctionOnSet(+, 0, fun, indices)
+        SumFunction(fun) == SumFunctionOnSet(fun, DOMAIN fun)
+        ====
+        """#,
+    "FiniteSetsExt": #"""
+        ---- MODULE FiniteSetsExt ----
+        EXTENDS Integers, FiniteSets, Folds, Functions
+        FoldSet(op(_,_), base, set) ==
+            MapThenFoldSet(op, base, LAMBDA x : x,
+                           LAMBDA s : CHOOSE x \in s : TRUE, set)
+        SumSet(set) == FoldSet(+, 0, set)
+        ProductSet(set) == FoldSet(LAMBDA x, y : x * y, 1, set)
+        ReduceSet(op(_,_), set, acc) == FoldSet(op, acc, set)
+        MapThenSumSet(op(_), set) ==
+            MapThenFoldSet(+, 0, op,
+                           LAMBDA s : CHOOSE x \in s : TRUE, set)
+        FlattenSet(S) == UNION S
+        SymDiff(A, B) == (A \ B) \cup (B \ A)
+        Quantify(S, P(_)) == Cardinality({s \in S : P(s)})
+        kSubset(k, S) == {s \in SUBSET S : Cardinality(s) = k}
+        Max(S) == CHOOSE x \in S : \A y \in S : x >= y
+        Min(S) == CHOOSE x \in S : \A y \in S : x =< y
+        Choices(Sets) ==
+            LET ChoiceFunction(Ts) ==
+                    {f \in [Ts -> UNION Ts] :
+                        \A T \in Ts : f[T] \in T}
+            IN  {Range(f) : f \in ChoiceFunction(Sets)}
+        ChooseUnique(S, P(_)) ==
+            CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x
+        ====
+        """#,
+    "SequencesExt": #"""
+        ---- MODULE SequencesExt ----
+        EXTENDS Sequences, Naturals, FiniteSets, FiniteSetsExt,
+                Folds, Functions, Bags, TLC
+        ToSet(s) == {s[i] : i \in DOMAIN s}
+        ToBag(s) ==
+            [x \in Range(s) |->
+                Cardinality({i \in DOMAIN s : s[i] = x})]
+        SetToSeq(S) ==
+            CHOOSE f \in [1..Cardinality(S) -> S] : IsInjective(f)
+        SetToSeqs(S) ==
+            LET D == 1..Cardinality(S)
+            IN  {f \in [D -> S] :
+                    \A i, j \in D : i # j => f[i] # f[j]}
+        SetToSortSeq(S, op(_,_)) == SortSeq(SetToSeq(S), op)
+        SetToAllKPermutations(S) ==
+            UNION {SetToSeqs(s) : s \in SUBSET S}
+        TupleOf(set, n) == [1..n -> set]
+        SeqOf(set, n) == UNION {[1..m -> set] : m \in 0..n}
+        BoundedSeq(S, n) == SeqOf(S, n)
+        Contains(s, e) == \E i \in 1..Len(s) : s[i] = e
+        IsSorted(s, op(_,_)) ==
+            \A i, j \in 1..Len(s) : i < j => op(s[i], s[j])
+        Reverse(s) == [i \in 1..Len(s) |-> s[Len(s) - i + 1]]
+        Remove(s, e) == SelectSeq(s, LAMBDA t : t # e)
+        ReplaceAll(s, old, new) ==
+            [i \in 1..Len(s) |-> IF s[i] = old THEN new ELSE s[i]]
+        SelectInSeq(seq, Test(_)) ==
+            LET I == {i \in 1..Len(seq) : Test(seq[i])}
+            IN  IF I # {} THEN Min(I) ELSE 0
+        SelectInSubSeq(seq, from, to, Test(_)) ==
+            LET I == {i \in from..to : Test(seq[i])}
+            IN  IF I # {} THEN Min(I) ELSE 0
+        SelectLastInSeq(seq, Test(_)) ==
+            LET I == {i \in 1..Len(seq) : Test(seq[i])}
+            IN  IF I # {} THEN Max(I) ELSE 0
+        SelectLastInSubSeq(seq, from, to, Test(_)) ==
+            LET I == {i \in from..to : Test(seq[i])}
+            IN  IF I # {} THEN Max(I) ELSE 0
+        InsertAt(s, i, e) ==
+            SubSeq(s, 1, i - 1) \o <<e>> \o SubSeq(s, i, Len(s))
+        ReplaceAt(s, i, e) == [s EXCEPT ![i] = e]
+        RemoveAt(s, i) ==
+            SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
+        RemoveFirst(s, e) ==
+            IF \E i \in 1..Len(s) : s[i] = e
+            THEN RemoveAt(s, SelectInSeq(s, LAMBDA v : v = e))
+            ELSE s
+        RemoveFirstMatch(s, Test(_)) ==
+            IF \E i \in 1..Len(s) : Test(s[i])
+            THEN RemoveAt(s, SelectInSeq(s, Test))
+            ELSE s
+        Cons(elt, seq) == <<elt>> \o seq
+        Snoc(elt, seq) == Append(seq, elt)
+        Front(s) == SubSeq(s, 1, Len(s) - 1)
+        Last(s) == s[Len(s)]
+        IsPrefix(s, t) ==
+            Len(s) <= Len(t)
+                /\ SubSeq(s, 1, Len(s)) = SubSeq(t, 1, Len(s))
+        IsStrictPrefix(s, t) == IsPrefix(s, t) /\ s # t
+        IsSuffix(s, t) == IsPrefix(Reverse(s), Reverse(t))
+        IsStrictSuffix(s, t) == IsSuffix(s, t) /\ s # t
+        Prefixes(s) == {SubSeq(s, 1, l) : l \in 0..Len(s)}
+        CommonPrefixes(S) ==
+            LET P == UNION {Prefixes(seq) : seq \in S}
+            IN  {prefix \in P : \A t \in S : IsPrefix(prefix, t)}
+        LongestCommonPrefix(S) ==
+            CHOOSE longest \in CommonPrefixes(S) :
+                \A other \in CommonPrefixes(S) :
+                    Len(other) <= Len(longest)
+        Suffixes(s) ==
+            {SubSeq(s, l, Len(s)) : l \in 1..Len(s)} \cup {<<>>}
+        SeqMod(a, b) == IF a % b = 0 THEN b ELSE a % b
+        FoldSeq(op(_,_), base, seq) == FoldFunction(op, base, seq)
+        FoldLeft(op(_,_), base, seq) ==
+            MapThenFoldSet(LAMBDA x, y : op(y, x), base,
+                           LAMBDA i : seq[i],
+                           LAMBDA S : Max(S),
+                           DOMAIN seq)
+        FoldRight(op(_,_), seq, base) ==
+            MapThenFoldSet(op, base,
+                           LAMBDA i : seq[i],
+                           LAMBDA S : Min(S),
+                           DOMAIN seq)
+        FoldLeftDomain(op(_,_), base, seq) ==
+            FoldLeft(op, base, [i \in DOMAIN seq |-> i])
+        FoldRightDomain(op(_,_), seq, base) ==
+            FoldRight(op, [i \in DOMAIN seq |-> i], base)
+        FlattenSeq(seqs) ==
+            IF Len(seqs) = 0 THEN seqs
+            ELSE LET flatten[i \in 1..Len(seqs)] ==
+                        IF i = 1 THEN seqs[i]
+                        ELSE flatten[i - 1] \o seqs[i]
+                 IN  flatten[Len(seqs)]
+        Zip(s, t) ==
+            LET l == IF Len(s) <= Len(t) THEN Len(s) ELSE Len(t)
+            IN  [i \in 1..l |-> <<s[i], t[i]>>]
+        Interleave(s, t) ==
+            CASE Len(s) = Len(t) /\ Len(s) > 0 ->
+                    LET u[i \in 1..Len(s)] ==
+                            IF i = 1
+                            THEN << <<s[i]>> >> \o << <<t[i]>> >>
+                            ELSE u[i - 1] \o << <<s[i]>> >>
+                                             \o << <<t[i]>> >>
+                    IN  Last(u)
+              [] Len(s) = Len(t) /\ Len(s) = 0 -> <<>>
+        SubSeqs(s) ==
+            {SubSeq(s, i + 1, j) : i, j \in 0..Len(s)}
+        AllSubSeqs(s) ==
+            {[i \in 1..Cardinality(D) |->
+                 s[SetToSortSeq(D, <)[i]]] : D \in SUBSET DOMAIN s}
+        IndexFirstSubSeq(s, t) ==
+            LET last == CHOOSE i \in 0..Len(t) :
+                            /\ s \in SubSeqs(SubSeq(t, 1, i))
+                            /\ \A j \in 0..i - 1 :
+                                   s \notin SubSeqs(SubSeq(t, 1, j))
+            IN  last - (Len(s) - 1)
+        ReplaceSubSeqAt(i, r, s, t) ==
+            SubSeq(t, 1, i - 1) \o r
+                \o SubSeq(t, i + Len(s), Len(t))
+        ReplaceFirstSubSeq(r, s, t) ==
+            IF s \in SubSeqs(t)
+            THEN ReplaceSubSeqAt(IndexFirstSubSeq(s, t), r, s, t)
+            ELSE t
+        ReplaceAllSubSeqs(r, s, t) ==
+            IF Len(s) = 0 /\ Len(t) = 0 THEN r
+            ELSE IF Len(s) = 0
+                 THEN FlattenSeq(Interleave(
+                          [i \in 1..Len(t) |-> r],
+                          [i \in 1..Len(t) |-> <<t[i]>>]))
+                 ELSE LET scan[k \in 0..Len(t)] ==
+                             IF k = Len(t) THEN <<>>
+                             ELSE IF Len(s) <= Len(t) - k
+                                     /\ SubSeq(t, k + 1,
+                                                k + Len(s)) = s
+                                  THEN r \o scan[k + Len(s)]
+                                  ELSE <<t[k + 1]>>
+                                           \o scan[k + 1]
+                      IN  scan[0]
+        ====
+        """#,
+    "UndirectedGraphs": #"""
+        ---- MODULE UndirectedGraphs ----
+        EXTENDS Naturals, Sequences, FiniteSets
+        IsUndirectedGraph(G) ==
+            /\ G = [node |-> G.node, edge |-> G.edge]
+            /\ \A e \in G.edge :
+                   \E a, b \in G.node : e = {a, b}
+        IsLoopFreeUndirectedGraph(G) ==
+            /\ G = [node |-> G.node, edge |-> G.edge]
+            /\ \A e \in G.edge :
+                   \E a, b \in G.node : a # b /\ e = {a, b}
+        UndirectedSubgraph(G) ==
+            {H \in [node : SUBSET G.node, edge : SUBSET G.edge] :
+                IsUndirectedGraph(H)}
+        Path(G) ==
+            {p \in Seq(G.node) :
+                /\ p # <<>>
+                /\ \A i \in 1..(Len(p) - 1) :
+                       {p[i], p[i + 1]} \in G.edge}
+        SimplePath(G) ==
+            {p \in Path(G) :
+                \A i, j \in 1..Len(p) : p[i] = p[j] => i = j}
+        AreConnectedIn(m, n, G) ==
+            \E p \in UNION {[1..k -> G.node] :
+                                 k \in 1..Cardinality(G.node)} :
+                /\ p[1] = m /\ p[Len(p)] = n
+                /\ \A i \in 1..(Len(p) - 1) :
+                       {p[i], p[i + 1]} \in G.edge
+        ConnectedComponents(G) ==
+            LET IsCC(S) ==
+                    /\ S # {}
+                    /\ \A m, n \in S :
+                           \E p \in UNION {[1..k -> S] :
+                                                k \in 1..Cardinality(S)} :
+                               /\ p[1] = m /\ p[Len(p)] = n
+                               /\ \A i \in 1..Len(p) - 1 :
+                                      {p[i], p[i + 1]} \in G.edge
+            IN  {S \in SUBSET G.node :
+                    /\ IsCC(S)
+                    /\ \A T \in SUBSET G.node :
+                           S \subseteq T /\ S # T => ~IsCC(T)}
+        IsStronglyConnected(G) == ConnectedComponents(G) = {G.node}
+        UndirectedGraphs(S) ==
+            [node : {S},
+             edge : SUBSET {{s, t} : <<s, t>> \in S \X S}]
+        ====
+        """#,
+    // The upstream LOCAL helpers are prefixed here: LOCAL is
+    // not enforced by the merge, so an unprefixed `concurrent`
+    // would collide with a user definition of the same name.
+    "VectorClocks": #"""
+        ---- MODULE VectorClocks ----
+        EXTENDS Naturals, Sequences, Functions
+        VectorClocksConcurrent(v1, v2) ==
+            \E i, j \in DOMAIN v1 :
+                i # j /\ v1[i] < v2[i] /\ v1[j] > v2[j]
+        VectorClocksHappenedBefore(v1, v2) ==
+            /\ \A i \in DOMAIN v1 : v1[i] <= v2[i]
+            /\ \E i \in DOMAIN v1 : v1[i] < v2[i]
+        IsCausalOrder(log, clock(_)) ==
+            \A i \in 1..Len(log) :
+                \A j \in 1..(i - 1) :
+                    LET Fill(c, D) ==
+                            [d \in D |->
+                                IF d \in DOMAIN c THEN c[d] ELSE 0]
+                        D == DOMAIN clock(log[i])
+                                 \cup DOMAIN clock(log[j])
+                        vci == Fill(clock(log[i]), D)
+                        vcj == Fill(clock(log[j]), D)
+                    IN  VectorClocksHappenedBefore(vcj, vci)
+                            \/ VectorClocksConcurrent(vcj, vci)
+        CausalOrder(log, clock(_), node(_), domain(_)) ==
+            CHOOSE newlog \in
+                {f \in [1..Len(log) -> Range(log)] :
+                    Range(f) = Range(log)} :
+                IsCausalOrder(newlog, clock)
+        ====
+        """#,
+    // SVG element constructors build records, as upstream.
+    // SVGElemToString is TRUE upstream too (TLC overrides it);
+    // SVGSerialize is overridden by TLC to write a file and
+    // return TRUE, and here returns TRUE writing nothing, so
+    // animation specs check with the same verdicts and state
+    // counts but produce no frames.
+    "SVG": #"""
+        ---- MODULE SVG ----
+        EXTENDS Integers, Sequences, TLC
+        SVGMerge(r1, r2) ==
+            LET D1 == DOMAIN r1
+                D2 == DOMAIN r2
+            IN  [k \in D1 \cup D2 |->
+                    IF k \in D1 THEN r1[k] ELSE r2[k]]
+        SVGElem(_name, _attrs, _children, _innerText) ==
+            [name |-> _name, attrs |-> _attrs,
+             children |-> _children, innerText |-> _innerText]
+        Line(x1, y1, x2, y2, attrs) ==
+            SVGElem("line",
+                    SVGMerge([x1 |-> ToString(x1),
+                              y1 |-> ToString(y1),
+                              x2 |-> ToString(x2),
+                              y2 |-> ToString(y2)], attrs),
+                    <<>>, "")
+        Circle(cx, cy, r, attrs) ==
+            SVGElem("circle",
+                    SVGMerge([cx |-> ToString(cx),
+                              cy |-> ToString(cy),
+                              r |-> ToString(r)], attrs),
+                    <<>>, "")
+        Rect(x, y, w, h, attrs) ==
+            SVGElem("rect",
+                    SVGMerge([x |-> ToString(x),
+                              y |-> ToString(y),
+                              width |-> ToString(w),
+                              height |-> ToString(h)], attrs),
+                    <<>>, "")
+        Text(x, y, text, attrs) ==
+            SVGElem("text",
+                    SVGMerge([x |-> ToString(x),
+                              y |-> ToString(y)], attrs),
+                    <<>>, text)
+        Image(x, y, width, height, href, attrs) ==
+            SVGElem("image",
+                    SVGMerge("xlink:href" :> href
+                                 @@ "x" :> ToString(x)
+                                 @@ "y" :> ToString(y)
+                                 @@ "width" :> ToString(width)
+                                 @@ "height" :> ToString(height),
+                             attrs),
+                    <<>>, "")
+        Group(children, attrs) ==
+            SVGElem("g", attrs, children, "")
+        Svg(children, attrs) ==
+            SVGElem("svg", attrs, children, "")
+        SVGDoc(children, vbX, vbY, vbW, vbH, attrs) ==
+            LET svgAttrs ==
+                    "xmlns:xlink" :> "http://www.w3.org/1999/xlink"
+                        @@ "xmlns" :> "http://www.w3.org/2000/svg"
+                        @@ "viewBox" :> ToString(vbX) \o " "
+                                            \o ToString(vbY) \o " "
+                                            \o ToString(vbW) \o " "
+                                            \o ToString(vbH)
+            IN  Svg(<<children>>, SVGMerge(svgAttrs, attrs))
+        SVGElemToString(elem) == TRUE
+        NodeOfRingNetwork(cx, cy, r, n, m) == [x |-> 0, y |-> 0]
+        NodesOfDirectedMultiGraph(nodes, edges, options) ==
+            CHOOSE f \in [nodes -> [x : Int, y : Int]] : TRUE
+        PointOnLine(from, to, segment) ==
+            [x |-> from.x + (to.x - from.x) \div segment,
+             y |-> from.y + (to.y - from.y) \div segment]
+        SVGSerialize(svg, frameNamePrefix, frameNumber) == TRUE
+        ====
+        """#,
 ]
 
 private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
@@ -252,6 +654,8 @@ private let tlaBuiltinIdentifiers: Set<String> = [
     "Nat", "Int", "STRING", "Any", "ANY",
     // TLCExt / Bags / _Possible state-level identifiers.
     "Trace", "CounterExample", "EmptyBag", "_Counts", "_PrintCounts",
+    // IOUtils: the process environment as a record.
+    "IOEnv",
 ]
 
 /// Model checks a TLA+ module. `config` is the text of the `.cfg`
@@ -380,7 +784,7 @@ struct TLALowering {
     /// evaluation fails, so action extraction traps there.
     var primedSubstitutedDefinitions: Set<String> = []
     var constantValues: [String: Value] = [:]
-    var fairness: [(isStrong: Bool, actionNames: [String], binders: [TLABinder])] = []
+    var fairness: [(isStrong: Bool, action: Expr, binders: [TLABinder])] = []
     var specProperties: [(name: String, body: Expr)] = []
     var initName: String?
     var nextName: String?
@@ -834,8 +1238,8 @@ struct TLALowering {
                 invariant.initialOnly = initialOnly
                 invariant.isProperty = true
                 invariants.append(invariant)
-            case .fairness(let isStrong, let actionNames, let binders):
-                fairness.append((isStrong, actionNames, binders))
+            case .fairness(let isStrong, let action, let binders):
+                fairness.append((isStrong, action, binders))
             }
         }
 
@@ -1247,7 +1651,22 @@ struct TLALowering {
             }
             return
         }
-        for (name, value) in config.overrides {
+        // Assignments and substitutions can depend on each
+        // other (`Peers <- peers` where `peers == {A, B}` and
+        // A, B are assigned in the same .cfg; a constant whose
+        // value reads a substituted definition), and the .cfg
+        // parser does not preserve entry order, so resolve in
+        // rounds: defer an entry whose evaluation fails and
+        // retry it after the others, until a round makes no
+        // progress.
+        var pendingOverrides = config.overrides
+        var pendingConstants = config.constants
+        var lastError: TLAError?
+        while !pendingOverrides.isEmpty || !pendingConstants.isEmpty {
+            var progress = false
+            var remainingOverrides: [(name: String, value: Expr)] = []
+            for (name, value) in pendingOverrides {
+                do {
             // A substitution replaces the definition's body (the
             // _TETrace pattern); a declared constant is assigned.
             if let index = module.definitions.firstIndex(
@@ -1268,8 +1687,17 @@ struct TLALowering {
                     ".cfg overrides '\(name)', which the module "
                         + "does not define")
             }
-        }
-        for (name, value) in config.constants {
+                    progress = true
+                } catch {
+                    remainingOverrides.append(
+                        (name: name, value: value))
+                    lastError = error as? TLAError
+                }
+            }
+            pendingOverrides = remainingOverrides
+            var remainingConstants: [(name: String, value: Expr)] = []
+            for (name, value) in pendingConstants {
+                do {
             // `X = expr` where X is a definition overrides the
             // definition, as TLC does: `Sentinel = Sentinel`
             // replaces a CHOOSE definition with an uninterpreted
@@ -1310,6 +1738,7 @@ struct TLALowering {
                     operatorParameters: old.operatorParameters)
                 module.definitions[index] = replaced
                 definitions[name] = replaced
+                progress = true
                 continue
             }
             // _JsonTrace's file constants are declared by the
@@ -1340,6 +1769,18 @@ struct TLALowering {
                 value, environment: environment,
                 operators: definitionOperators()
             )
+                    progress = true
+                } catch {
+                    remainingConstants.append(
+                        (name: name, value: value))
+                    lastError = error as? TLAError
+                }
+            }
+            pendingConstants = remainingConstants
+            guard progress else {
+                throw lastError ?? semanticError(
+                    "the .cfg constants could not be resolved")
+            }
         }
         let missing = module.constants.filter { constantValues[$0] == nil }
         guard missing.isEmpty else {
@@ -2228,7 +2669,7 @@ struct TLALowering {
             case .fairness(let isStrong, let subscriptExpression, let action):
                 try validateSubscript(subscriptExpression, line: conjunct.line)
                 fairness.append((
-                    isStrong, try fairnessActionNames(action), []
+                    isStrong, action, []
                 ))
             case .quantified(true, let binders, let body):
                 if case .fairness(let isStrong, let subscriptExpression, let action)
@@ -2237,7 +2678,7 @@ struct TLALowering {
                         subscriptExpression, line: conjunct.line
                     )
                     fairness.append((
-                        isStrong, try fairnessActionNames(action), binders
+                        isStrong, action, binders
                     ))
                 } else {
                     specProperties.append((
@@ -2284,43 +2725,6 @@ struct TLALowering {
         if nextExpr == nil { hasNextRelation = false }
         return (initExpr, nextExpr
             ?? Expr(.trap("no-box-spec"), line: specDefinition.line))
-    }
-
-    /// The action names a fairness conjunct ranges over: one
-    /// action, or a disjunction of actions
-    /// (`SF_vars(Take(p) \/ Release(p))`, the
-    /// dining-philosophers shape), which is fairness on the
-    /// combined action, weaker than fairness on each.
-    func fairnessActionNames(_ action: Expr) throws(TLAError) -> [String] {
-        switch action.kind {
-        case .binary(.or, let left, let right):
-            return try fairnessActionNames(left)
-                + fairnessActionNames(right)
-        case .identifier(let name):
-            return [name]
-        case .functionCall(let name, let arguments):
-            // WF_vars(deposit(amount)) under \A amount: the arguments
-            // must be the quantified binders, checked in applyFairness
-            // through the binder domains. A constant argument is
-            // fairness for one instance, which the checker does not
-            // model separately.
-            for argument in arguments {
-                guard case .identifier = argument.value.kind else {
-                    throw semanticError(
-                        "fairness for a single argument instance "
-                            + "('\(name)(...)') is not supported yet; "
-                            + "quantify over the argument instead",
-                        line: action.line
-                    )
-                }
-            }
-            return [name]
-        default:
-            throw semanticError(
-                "fairness must name an action, as in WF_vars(Next)",
-                line: action.line
-            )
-        }
     }
 
     func validateSubscript(_ expression: Expr, line: Int) throws(TLAError) {
@@ -3360,125 +3764,307 @@ struct TLALowering {
         }
     }
 
+    /// One disjunct of a fairness target: an action from Next
+    /// with substitutions for some or all of its parameters
+    /// (literals from an existential expansion, or identifiers
+    /// naming the combined action's parameters under a
+    /// `\A`-quantified fairness).
+    struct FairnessDisjunct {
+        var action: AnalyzedAction
+        var substitutions: [(name: String, value: Expr)] = []
+    }
+
+    /// Expands a fairness target expression into its action
+    /// disjuncts: a single action, a disjunction of actions
+    /// (`SF_vars(Take(p) \/ Release(p))`), an existential over
+    /// instances (`WF_vars(\E p \in Peers : Close(p))`, expanded
+    /// over the binder domains), a definition naming such a
+    /// disjunction (`WF_vars(System)`), or Next itself
+    /// (`WF_vars(Next)`, every action in Next). Fairness on
+    /// the expansion is fairness on the combined action,
+    /// weaker than fairness on each disjunct or instance
+    /// separately, which is what the spec says.
+    func fairnessDisjuncts(
+        _ expression: Expr, actions: [AnalyzedAction],
+        visited: Set<String> = []
+    ) throws(TLAError) -> [FairnessDisjunct] {
+        switch expression.kind {
+        case .binary(.or, let left, let right):
+            return try fairnessDisjuncts(
+                left, actions: actions, visited: visited)
+                + fairnessDisjuncts(
+                    right, actions: actions, visited: visited)
+        case .quantified(false, let binders, let body):
+            let inner = try fairnessDisjuncts(
+                body, actions: actions, visited: visited)
+            var earlier: [(
+                name: String, domain: [Value], domainGuard: Expr?
+            )] = []
+            var combinations: [[(name: String, value: Expr)]] = [[]]
+            for binder in binders {
+                let domain = try binderDomain(
+                    binder, earlier: earlier).domain
+                earlier.append((binder.name, domain, nil))
+                combinations = combinations.flatMap { combination in
+                    domain.map {
+                        combination + [(
+                            name: binder.name,
+                            value: Expr(
+                                .literal($0), line: expression.line))]
+                    }
+                }
+            }
+            return combinations.flatMap { combination in
+                inner.map { disjunct in
+                    var expanded = disjunct
+                    expanded.substitutions = disjunct.substitutions.map {
+                        (name: $0.name, value: substituting(
+                            $0.value, assignments: combination))
+                    }
+                    return expanded
+                }
+            }
+        case .identifier(let name):
+            if let action = actions.first(where: { $0.name == name }) {
+                return [FairnessDisjunct(action: action)]
+            }
+            if name == nextName {
+                return actions.map { FairnessDisjunct(action: $0) }
+            }
+            if let definition = definitions[name],
+               definition.parameters.isEmpty,
+               !visited.contains(name) {
+                return try fairnessDisjuncts(
+                    definition.body, actions: actions,
+                    visited: visited.union([name]))
+            }
+            throw semanticError(
+                "fairness names '\(name)', which is not "
+                    + "an action in Next",
+                line: expression.line)
+        case .functionCall(let name, let arguments):
+            guard let action = actions.first(
+                where: { $0.name == name }) else {
+                throw semanticError(
+                    "fairness names '\(name)', which is not "
+                        + "an action in Next",
+                    line: expression.line)
+            }
+            guard arguments.count == action.parameters.count else {
+                throw semanticError(
+                    "fairness for '\(name)' takes "
+                        + "\(arguments.count) argument(s) but the "
+                        + "action takes \(action.parameters.count)",
+                    line: expression.line)
+            }
+            for argument in arguments {
+                switch argument.value.kind {
+                case .identifier, .literal:
+                    break
+                default:
+                    throw semanticError(
+                        "fairness for a single argument instance "
+                            + "('\(name)(...)') is not supported yet; "
+                            + "quantify over the argument instead",
+                        line: expression.line)
+                }
+            }
+            return [FairnessDisjunct(
+                action: action,
+                substitutions: zip(action.parameters, arguments).map {
+                    (name: $0.name, value: $1.value)
+                })]
+        default:
+            throw semanticError(
+                "fairness must name an action, as in WF_vars(Next)",
+                line: expression.line)
+        }
+    }
+
+    /// An action's paths with parameter substitutions applied.
+    func substitutedPaths(
+        _ disjunct: FairnessDisjunct
+    ) -> [ActionPath] {
+        disjunct.action.paths.map { path in
+            var substituted = path
+            substituted.guards = path.guards.map {
+                substituting($0, assignments: disjunct.substitutions)
+            }
+            substituted.assignments = path.assignments.map {
+                (name: $0.name, value: substituting(
+                    $0.value, assignments: disjunct.substitutions))
+            }
+            substituted.bindings = path.bindings.map {
+                (name: $0.name, value: substituting(
+                    $0.value, assignments: disjunct.substitutions))
+            }
+            return substituted
+        }
+    }
+
     mutating func applyFairness(
         to actions: inout [AnalyzedAction]
     ) throws(TLAError) {
         for entry in fairness {
-            // Fairness over a disjunction of actions is
-            // fairness on the combined action: a synthetic
-            // action whose paths are the disjuncts' paths,
-            // explored alongside them (same successors, so the
-            // state graph is unchanged; the fairness instance
-            // is enabled exactly when a disjunct is, and taken
-            // exactly on a disjunct's step). Attaching fairness
-            // to each disjunct separately would be stronger
-            // than the spec says.
-            let targetName: String
-            if entry.actionNames.count > 1 {
-                targetName = entry.actionNames.joined(separator: "\\/")
-                if !actions.contains(where: { $0.name == targetName }) {
-                    var combined: AnalyzedAction?
-                    for name in entry.actionNames {
-                        guard let action = actions.first(
-                            where: { $0.name == name }) else {
-                            throw semanticError(
-                                "fairness names '\(name)', which is "
-                                    + "not an action in Next")
-                        }
-                        if var existing = combined {
-                            guard action.parameters.count
-                                == existing.parameters.count else {
-                                throw semanticError(
-                                    "fairness over a disjunction "
-                                        + "needs actions of the same "
-                                        + "arity ('\(name)' differs)")
+            let disjuncts = try fairnessDisjuncts(
+                entry.action, actions: actions)
+            guard let first = disjuncts.first else {
+                throw semanticError(
+                    "fairness ranges over no action",
+                    line: entry.action.line)
+            }
+            // A single parameterless action takes the fairness
+            // directly, as before.
+            if disjuncts.count == 1, entry.binders.isEmpty,
+               first.action.parameters.isEmpty,
+               first.substitutions.isEmpty {
+                for index in actions.indices
+                where actions[index].name == first.action.name {
+                    actions[index].fairness =
+                        entry.isStrong ? .strong : .weak
+                }
+                continue
+            }
+            // The combined action: a synthetic action whose
+            // paths are the disjuncts' paths, explored alongside
+            // them (same successors, so the state graph is
+            // unchanged; the fairness instance is enabled
+            // exactly when a disjunct is, and taken exactly on
+            // a disjunct's step).
+            let combinedName: String
+            let combinedParameters: [AnalyzedParameter]
+            var combinedPaths: [ActionPath] = []
+            if entry.binders.isEmpty {
+                // Unquantified fairness is one instance over
+                // every disjunct instance: expand parameters
+                // the target did not substitute over their
+                // domains, so the combined action is
+                // parameterless. (Attaching fairness to a
+                // parameterised action instead would be
+                // per-instance fairness, stronger than
+                // WF_vars(Next) or WF_vars(\E p : A(p)) says.)
+                combinedName = disjuncts
+                    .map(\.action.name)
+                    .reduce(into: [String]()) {
+                        if !$0.contains($1) { $0.append($1) }
+                    }
+                    .joined(separator: "\\/")
+                combinedParameters = []
+                for disjunct in disjuncts {
+                    let substituted = Set(
+                        disjunct.substitutions.map(\.name))
+                    let remaining = disjunct.action.parameters
+                        .filter { !substituted.contains($0.name) }
+                    var combinations: [[(name: String, value: Expr)]]
+                        = [[]]
+                    for parameter in remaining {
+                        combinations = combinations.flatMap {
+                            combination in
+                            parameter.domain.map {
+                                combination + [(
+                                    name: parameter.name,
+                                    value: Expr(
+                                        .literal($0),
+                                        line: disjunct.action.line))]
                             }
-                            // Rename this disjunct's parameters
-                            // to the combined action's, so its
-                            // paths read the combined bindings.
-                            let renames = zip(
-                                action.parameters,
-                                existing.parameters
-                            ).filter { $0.name != $1.name }.map {
-                                (name: $0.name, value: Expr(
-                                    .identifier($1.name),
-                                    line: action.line))
-                            }
-                            for path in action.paths {
-                                var renamed = path
-                                renamed.guards = path.guards.map {
-                                    substituting(
-                                        $0, assignments: renames)
-                                }
-                                renamed.assignments = path.assignments
-                                    .map {
-                                        (name: $0.name, value: substituting(
-                                            $0.value,
-                                            assignments: renames))
-                                    }
-                                renamed.bindings = path.bindings.map {
-                                    (name: $0.name, value: substituting(
-                                        $0.value, assignments: renames))
-                                }
-                                existing.paths.append(renamed)
-                            }
-                            combined = existing
-                        } else {
-                            combined = AnalyzedAction(
-                                name: targetName,
-                                parameters: action.parameters,
-                                paths: action.paths,
-                                line: action.line, fairness: nil)
                         }
                     }
-                    if let combined {
-                        actions.append(combined)
+                    for combination in combinations {
+                        var expanded = disjunct
+                        expanded.substitutions += combination
+                        combinedPaths += substitutedPaths(expanded)
                     }
                 }
             } else {
-                targetName = entry.actionNames.first ?? ""
-            }
-            var matched = false
-            for index in actions.indices
-            where actions[index].name == targetName {
-                matched = true
-                if !entry.binders.isEmpty {
-                    // \A amount \in D : WF_vars(deposit(amount)) must
-                    // quantify over exactly the action's domains.
-                    guard entry.binders.count == actions[index].parameters.count
-                    else {
-                        throw semanticError(
-                            "fairness for '\(targetName)' quantifies "
-                                + "over \(entry.binders.count) binder(s) but "
-                                + "the action takes "
-                                + "\(actions[index].parameters.count) argument(s)"
-                        )
+                // \A amount \in D : WF_vars(deposit(amount)):
+                // per-instance fairness, so the combined action
+                // keeps the first disjunct's parameters and the
+                // binders must quantify over exactly their
+                // domains.
+                combinedName = disjuncts
+                    .map(\.action.name)
+                    .reduce(into: [String]()) {
+                        if !$0.contains($1) { $0.append($1) }
                     }
-                    var earlier: [(
-                        name: String, domain: [Value], domainGuard: Expr?
-                    )] = []
-                    for (binder, parameter) in zip(
-                        entry.binders, actions[index].parameters
-                    ) {
-                        let domain = try binderDomain(
-                            binder, earlier: earlier
-                        ).domain
-                        earlier.append((binder.name, domain, nil))
-                        guard Set(domain) == Set(parameter.domain) else {
-                            throw semanticError(
-                                "fairness for '\(targetName)' ranges "
-                                    + "over a different domain than the action"
-                            )
-                        }
+                    .joined(separator: "\\/")
+                combinedParameters = first.action.parameters
+                guard entry.binders.count == combinedParameters.count
+                else {
+                    throw semanticError(
+                        "fairness for '\(combinedName)' quantifies "
+                            + "over \(entry.binders.count) binder(s) "
+                            + "but the action takes "
+                            + "\(combinedParameters.count) argument(s)")
+                }
+                var earlier: [(
+                    name: String, domain: [Value], domainGuard: Expr?
+                )] = []
+                for (binder, parameter) in zip(
+                    entry.binders, combinedParameters
+                ) {
+                    let domain = try binderDomain(
+                        binder, earlier: earlier).domain
+                    earlier.append((binder.name, domain, nil))
+                    guard Set(domain) == Set(parameter.domain) else {
+                        throw semanticError(
+                            "fairness for '\(combinedName)' ranges "
+                                + "over a different domain than "
+                                + "the action")
                     }
                 }
-                actions[index].fairness = entry.isStrong ? .strong : .weak
+                for disjunct in disjuncts {
+                    guard disjunct.action.parameters.count
+                            == combinedParameters.count else {
+                        throw semanticError(
+                            "fairness over a disjunction needs "
+                                + "actions of the same arity "
+                                + "('\(disjunct.action.name)' differs)")
+                    }
+                    // Rename this disjunct's parameters to the
+                    // combined action's, so its paths read the
+                    // combined bindings. A disjunct that already
+                    // substitutes its parameters (the call
+                    // arguments) keeps those substitutions,
+                    // which name the binders.
+                    var expanded = disjunct
+                    if expanded.substitutions.isEmpty {
+                        expanded.substitutions = zip(
+                            disjunct.action.parameters,
+                            combinedParameters
+                        ).map {
+                            (name: $0.name, value: Expr(
+                                .identifier($1.name),
+                                line: disjunct.action.line))
+                        }
+                    }
+                    combinedPaths += substitutedPaths(expanded)
+                }
             }
-            guard matched else {
-                throw semanticError(
-                    "fairness names '\(targetName)', which is not "
-                        + "an action in Next"
-                )
+            // A synthetic combined action that differs from
+            // the existing action of the same name (the
+            // parameterless expansion of a parameterised
+            // action) needs its own name, or attaching the
+            // fairness would land on the per-instance action.
+            let syntheticName: String =
+                if let existing = actions.first(
+                    where: { $0.name == combinedName }),
+                   existing.parameters.count
+                       != combinedParameters.count {
+                    combinedName + " (all instances)"
+                } else {
+                    combinedName
+                }
+            if let index = actions.firstIndex(
+                where: { $0.name == syntheticName }) {
+                actions[index].fairness =
+                    entry.isStrong ? .strong : .weak
+            } else {
+                actions.append(AnalyzedAction(
+                    name: syntheticName,
+                    parameters: combinedParameters,
+                    paths: combinedPaths,
+                    line: first.action.line,
+                    fairness: entry.isStrong ? .strong : .weak))
             }
         }
     }
@@ -3489,7 +4075,7 @@ struct TLALowering {
         case temporal(kind: TemporalKind, predicate: Expr, target: Expr?)
         case actionProperty(predicate: Expr)
         case invariant(predicate: Expr, initialOnly: Bool)
-        case fairness(isStrong: Bool, actionNames: [String], binders: [TLABinder])
+        case fairness(isStrong: Bool, action: Expr, binders: [TLABinder])
     }
 
     func classifyProperty(
@@ -3535,7 +4121,7 @@ struct TLALowering {
             try validateSubscript(subscriptExpression, line: body.line)
             return .fairness(
                 isStrong: isStrong,
-                actionNames: try fairnessActionNames(action), binders: []
+                action: action, binders: []
             )
         case .quantified(true, let binders, let inner):
             if case .fairness(let isStrong, let subscriptExpression, let action)
@@ -3543,7 +4129,7 @@ struct TLALowering {
                 try validateSubscript(subscriptExpression, line: body.line)
                 return .fairness(
                     isStrong: isStrong,
-                    actionNames: try fairnessActionNames(action),
+                    action: action,
                     binders: binders
                 )
             }
