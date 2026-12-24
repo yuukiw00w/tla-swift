@@ -802,7 +802,11 @@ domain, and `Param<Int>("amount", in: 1...2)` narrows a parameter to
 an explicit domain (the source frontend's `@bounded` tag). Names are still
 strings, so duplicate or unknown names are semantic errors. Step
 predicates (`Always` / `ActionConstraint` with a `before` reader),
-pure helpers (`Helper`, any parameter count), actions of any
+pure helpers (`Helper`, any parameter count), statement-bodied
+predicates, helpers, and derived operators (`Return(value)`, a
+`Guard` whose else returns, branches and bounded loops
+accumulating into a `Local` -- the source and macro spellings
+write the same bodies with `return`), actions of any
 parameter count, `Switch`, bounded `ForEach`, collection literal
 terms (`Term([a, b])`, `Term(setElements:)`,
 `Term(dictionaryEntries:)`), term-form constants and initial

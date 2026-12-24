@@ -21,7 +21,11 @@ model value `Null`), guards and early returns as enabling
 conditions (several in one `if` / `guard`, applied left to
 right, a later one reading an earlier optional binding),
 `switch`, local bindings, pure helper functions,
-computed properties, and bounded `for`-in. Anything outside the
+computed properties, and bounded `for`-in -- including inside
+predicate, helper, and computed-property bodies, where
+branches return early, a `guard` else returns the failing
+path's value, and a loop accumulates into a local. Anything
+outside the
 subset is an explicit error with a line number.
 
 ## Result-builder DSL
@@ -39,8 +43,9 @@ code generator as the source frontend. Because a model is a value,
 model families parameterise over constants and fragments compose.
 Collection literal terms, term-form constants and initial values,
 record views, predicate components over a `Derived<Bool>` handle,
-step predicates, helpers, and `lint(model, moduleName:)` are DSL
-spellings of the same subset.
+step predicates, helpers, statement-bodied predicates and
+helpers (`Return(value)`, a `Guard` whose else returns), and
+`lint(model, moduleName:)` are DSL spellings of the same subset.
 
 ## Swift Macros
 

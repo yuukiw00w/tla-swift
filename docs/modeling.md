@@ -193,7 +193,7 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | A record view has no readable handle in the DSL/macros | Its fields are heterogeneous; the source frontend reads it as a computed operator. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
-| `if` / `switch` / `for` statements inside a predicate or helper body are unsupported everywhere | A predicate body is local bindings plus one expression in all three. |
+| Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
 | Dictionary parameters, dynamic-array iteration, `while`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
 
 A `struct` that holds state and actions as stored properties and methods
@@ -4029,7 +4029,7 @@ suite 888 tests pass (885 + 3); corpus 900 batch 895/900
 (99.4%) unchanged, failures still the 5 verdict-differences;
 site generation succeeds (9 pages + llms.txt). macOS
 verification stays pending (Mac permission not obtained),
-with slices 45-78.
+with slices 41-78.
 
 
 ## Eightieth slice: nested enums
@@ -4097,7 +4097,7 @@ diagnostics, and `Examples/nested-enum.swift` exhausting
 unchanged, failures still the 5 verdict-differences; site
 generation succeeds (9 pages + llms.txt). macOS verification
 stays pending (Mac permission not obtained), with slices
-45-79, as does real TLC/SANY re-verification including the
+41-79, as does real TLC/SANY re-verification including the
 new example (no Java in the VM; its generated TLA+ is
 byte-identical to the top-level spelling's, which slice 77
 verified).
@@ -4144,7 +4144,7 @@ Existing assertions unchanged. VM full suite 907 tests pass
 (899 + 8); corpus 900 batch 895/900 (99.4%) unchanged,
 failures still the 5 verdict-differences; site generation
 succeeds (9 pages + llms.txt). macOS verification stays
-pending (Mac permission not obtained), with slices 45-80, as
+pending (Mac permission not obtained), with slices 41-80, as
 does real TLC/SANY re-verification including the new example
 (no Java in the VM; its generated `Next` quantifies over
 `{1, 2}`, the shape slice 77 verified for the DSL and macro
@@ -4196,6 +4196,83 @@ tests pass (907 + 7); corpus 900 batch 895/900 (99.4%)
 unchanged, failures still the 5 verdict-differences; site
 generation succeeds (9 pages + llms.txt). macOS verification
 stays pending (Mac permission not obtained), with slices
-45-81, as does real TLC/SANY re-verification including the
+41-81, as does real TLC/SANY re-verification including the
 new example (no Java in the VM; its generated paths are the
 nested spelling's, which slice 77 verified).
+
+## Eighty-third slice: statements in predicate bodies
+
+A predicate, helper, computed-property, or step-predicate
+body may now be statements, in all three frontends, closing
+the slice-78 parity table's last statement-shape row.
+Branches return early, a `guard` else returns the failing
+path's value, a switch case may assign a local and fall
+through to the statements after the switch, and a `for`
+loop unrolls over its finite sequence accumulating into a
+local `var` -- collection mutation (`seen.append(n)`)
+included -- or returning early:
+
+```swift
+func score(_ value: Int) -> Int {
+    switch value {
+    case 0: return 0
+    case 1: return 10
+    default:
+        if value < 0 { return -1 }
+        return 20
+    }
+}
+var total: Int {
+    var sum = 0
+    for step in 1...3 { sum += step }
+    if let value = pending { sum += value }
+    return sum
+}
+```
+
+Analysis compiles the body by continuation -- each block
+compiles to the expression it returns, with whatever runs
+after it as the fallthrough path -- so the body desugars to
+the conditional expression it means (`score` above is
+`IF value = 0 THEN 0 ELSE ...`) and no new IR concept was
+needed; the prover and liveness see the same operator a
+one-expression body produces. The DSL spells the same
+bodies with its statement builder (`Return(value)`,
+`Guard(cond) { Return(...) }`, statement-bodied predicate
+components, `Derived`, and `Helper`, `Always` /
+`ActionConstraint` with a `statements:` label telling the
+builder form from the term form, `AppendLocal` and
+friends), and the macros translate a statement body to
+that builder form while a single-expression body keeps
+the term form it always generated. The same model in the
+three spellings generates byte-identical TLA+ and
+identical check results.
+
+Every path must return. A path that finishes without
+returning, a `guard` else that falls through, a bare
+`return`, assigning or mutating anything but a local
+`var`, a non-exhaustive switch, a branch returning the
+wrong type, and statements after a `return` are semantic
+errors. Iterating a dynamic set is one too: its order is
+unspecified, and one returned value cannot branch over
+the orders as an action's paths do, so the error names
+the spellings that work (`allCases`, a literal, a range).
+Branch and loop expansion is capped, with an error asking
+for simpler branches rather than an unbounded conditional.
+
+Slice83Tests (5 tests) pins source against DSL and macros
+on a switch helper, a for-accumulating computed property,
+a guard invariant, and an `@always` step predicate (48
+states exhausted), branch fallthrough and early return
+against the conjunction spelling, local collection
+mutation in all three frontends, the clear errors, and
+`Examples/predicate-statements.swift` exhausting 48
+states (CLI exit 0, lint clean). Existing assertions
+unchanged. VM full suite 919 tests pass (914 + 5); corpus
+900 batch 895/900 (99.4%) unchanged, failures still the 5
+verdict-differences; site generation succeeds (9 pages +
+llms.txt). macOS verification stays pending (Mac
+permission not obtained), with slices 41-82, as does real
+TLC/SANY re-verification including the new example (no
+Java in the VM; its generated operators are the nested
+conditionals slice 77 verified).

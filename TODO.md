@@ -603,7 +603,7 @@ domain-inference scope and caps).
       succeeds (9 pages + llms.txt)
 - [ ] macOS verification of this slice (Mac permission
       not obtained; bundle-sync and run the full suite
-      there when permitted, with slices 45-77)
+      there when permitted, with slices 41-77)
 
 ## Seventy-ninth slice: parameter-pack arity
 
@@ -634,7 +634,7 @@ domain-inference scope and caps).
       table, and website frontends page updated
 - [ ] macOS verification of this slice (Mac permission not
       obtained; bundle-sync and run the full suite there
-      when permitted, with slices 45-78)
+      when permitted, with slices 41-78)
 
 ## Eightieth slice: nested enums
 
@@ -688,7 +688,7 @@ domain-inference scope and caps).
       website frontends page updated
 - [ ] macOS verification of this slice (Mac permission not
       obtained; bundle-sync and run the full suite there
-      when permitted, with slices 45-79)
+      when permitted, with slices 41-79)
 - [ ] Real TLC/SANY re-verification including
       `Examples/nested-enum.swift` (no Java in the VM;
       generated TLA+ is byte-identical to the top-level
@@ -728,7 +728,7 @@ domain-inference scope and caps).
       row removed), and website frontends/tags pages updated
 - [ ] macOS verification of this slice (Mac permission not
       obtained; bundle-sync and run the full suite there
-      when permitted, with slices 45-80)
+      when permitted, with slices 41-80)
 - [ ] Real TLC/SANY re-verification including
       `Examples/bounded-deposit.swift` (no Java in the VM;
       its generated `Next` quantifies over `{1, 2}`, the shape
@@ -777,11 +777,67 @@ domain-inference scope and caps).
       row updated), and website frontends page updated
 - [ ] macOS verification of this slice (Mac permission not
       obtained; bundle-sync and run the full suite there
-      when permitted, with slices 45-81)
+      when permitted, with slices 41-81)
 - [ ] Real TLC/SANY re-verification including
       `Examples/multi-condition.swift` (no Java in the VM; its
       generated paths are the nested spelling's, which slice 77
       verified)
+
+## Eighty-third slice: statements in predicate bodies
+
+- [x] `if` / `switch` / `for` statements inside a predicate,
+      helper, computed-property, or step-predicate body, in
+      all three frontends, closing the slice-78 parity
+      table's last statement-shape row: branches `return`
+      early, a `guard` else returns the failing path's
+      value, a switch case may assign a local and fall
+      through to the statements after the switch, and a
+      `for` loop unrolls over its finite sequence
+      accumulating into a local `var` (collection mutation
+      included) or returning early. Analysis compiles the
+      body by continuation to the conditional expression it
+      means -- no new IR concept -- so the generated TLA+ is
+      the nested conditional the same predicate written as
+      one expression produces
+- [x] The DSL spells the same bodies with its statement
+      builder (`Return(value)`, `Guard(cond) { Return(...) }`,
+      statement-bodied `Invariant` / `Constraint` /
+      temporal predicates / `Computed` / `View` / `Derived`
+      / `Helper`, `Always` / `ActionConstraint` with a
+      `statements:` label, `AppendLocal` and friends); the
+      macros translate a statement body to that builder
+      form, a single-expression body keeping the term form
+      it always generated
+- [x] Diagnostics, never silent misreadings: a path that
+      finishes without returning, a `guard` else that falls
+      through, a bare `return`, assigning or mutating
+      anything but a local `var`, a non-exhaustive switch,
+      a branch returning the wrong type, statements after a
+      `return`, and iterating a dynamic set (its order is
+      unspecified, so one returned value cannot branch over
+      the orders as an action's paths do; `allCases`, a
+      literal, or a range instead)
+- [x] Equivalence pinned (`Slice83Tests`, 5 tests): source
+      against DSL and macros on a switch helper, a
+      for-accumulating computed property, a guard invariant,
+      and an `@always` step predicate (48 states exhausted);
+      branch fallthrough and early return against the
+      conjunction spelling; local collection mutation in
+      all three frontends; the clear errors; and
+      `Examples/predicate-statements.swift` exhausting
+      48 states (CLI exit 0, lint clean)
+- [x] VM full suite 919 tests pass (914 + 5); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md (parity
+      row updated), and website frontends page updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 41-82)
+- [ ] Real TLC/SANY re-verification including
+      `Examples/predicate-statements.swift` (no Java in the
+      VM; its generated operators are the nested
+      conditionals slice 77 verified)
 
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
