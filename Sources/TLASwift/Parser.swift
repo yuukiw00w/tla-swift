@@ -252,6 +252,27 @@ struct Parser {
             try checkTagAdjacency(
                 tags: tags, lastDocLine: lastDocLine, declarationLine: current.line
             )
+            let attributes = try parseAttributes()
+            if isKeyword("import") {
+                if let tag = tags.first {
+                    throw TLAError.semantic(
+                        line: tag.line,
+                        message: "tag '@\(tag.name)' cannot annotate "
+                            + "an import"
+                    )
+                }
+                try parseImport(attributes: attributes)
+                continue
+            }
+            for attribute in attributes
+            where Self.importAttributes.contains(attribute)
+                && !Self.inertAttributes.contains(attribute) {
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "attribute '@\(attribute)' only "
+                        + "annotates an import"
+                )
+            }
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
@@ -331,7 +352,7 @@ struct Parser {
             } else {
                 throw TLAError.parse(
                     line: current.line,
-                    message: "expected 'enum', 'var', 'let', 'func', or 'struct' at top level, "
+                    message: "expected 'import', 'enum', 'var', 'let', 'func', or 'struct' at top level, "
                         + "found \(current.description). Only top-level enums, state, constants, "
                         + "computed properties, actions, invariants, helpers, and one struct "
                         + "model are supported yet."
@@ -342,19 +363,212 @@ struct Parser {
     }
 
     /// Access control and `final` are accepted and ignored (they do not
-    /// change the model); `mutating` and `static` are recorded because
-    /// they do.
+    /// change the model -- a model is one module, so `private` does
+    /// not hide a declaration from another file of the same model);
+    /// `mutating` and `static` are recorded because they do.
+    /// `private(set)` and friends are access control with a setter
+    /// restriction, likewise inert here. Modifiers that would
+    /// change meaning (`lazy` defers initialization, `weak` /
+    /// `unowned` are reference semantics, `indirect` makes a
+    /// recursive -- infinite -- domain) are diagnosed, never
+    /// silently dropped.
     private mutating func parseModifiers() throws(TLAError) -> (isMutating: Bool, isStatic: Bool) {
         var isMutating = false
         var isStatic = false
-        while case .identifier(let word) = current.kind,
-              ["public", "private", "internal", "fileprivate", "open", "final",
-               "mutating", "static", "class", "nonisolated"].contains(word) {
-            if word == "mutating" { isMutating = true }
-            if word == "static" || word == "class" { isStatic = true }
-            index += 1
+        while case .identifier(let word) = current.kind {
+            switch word {
+            case "public", "private", "internal", "fileprivate",
+                 "open", "package", "final":
+                index += 1
+                // `private(set)`: the setter restriction.
+                if isSymbol("("), isKeyword("set", at: 1),
+                   isSymbol(")", at: 2) {
+                    index += 3
+                }
+            case "nonisolated":
+                index += 1
+                // `nonisolated(unsafe)`.
+                if isSymbol("(") {
+                    try skipBalancedParentheses()
+                }
+            case "mutating":
+                isMutating = true
+                index += 1
+            case "static", "class":
+                isStatic = true
+                index += 1
+            case "lazy", "weak", "unowned", "indirect",
+                 "override", "required", "convenience":
+                throw TLAError.parse(
+                    line: current.line,
+                    message: "'\(word)' is not supported: it would "
+                        + "change the model's meaning, so spell the "
+                        + "declaration without it"
+                )
+            default:
+                return (isMutating, isStatic)
+            }
         }
         return (isMutating, isStatic)
+    }
+
+    /// Attributes that do not change the model, accepted and
+    /// ignored so a model file can carry the annotations real
+    /// app code carries. Anything else -- a property wrapper
+    /// (`@State`), a macro attribute (`@Model`), an unknown
+    /// attribute -- is diagnosed: dropping it silently could
+    /// change what the declaration means.
+    private static let inertAttributes: Set<String> = [
+        "available", "MainActor", "discardableResult", "objc",
+        "nonobjc", "frozen", "inlinable", "usableFromInline",
+        "Sendable", "preconcurrency",
+    ]
+
+    /// Attributes that only annotate an `import`.
+    private static let importAttributes: Set<String> = [
+        "_exported", "_implementationOnly", "testable",
+        "preconcurrency",
+    ]
+
+    /// Parses a run of `@name` / `@name(...)` attributes.
+    /// Returns their names; the caller decides whether an
+    /// import-only attribute is in place.
+    private mutating func parseAttributes() throws(TLAError) -> [String] {
+        var names: [String] = []
+        while isSymbol("@") {
+            let line = advance().line
+            let (name, _) = try expectIdentifier(
+                what: "an attribute name after '@'")
+            var argumentWords: [String] = []
+            if isSymbol("(") {
+                var depth = 0
+                while current.kind != .endOfFile {
+                    if isSymbol("(") { depth += 1 }
+                    if isSymbol(")") {
+                        depth -= 1
+                        index += 1
+                        if depth == 0 { break }
+                        continue
+                    }
+                    if case .identifier(let word) = current.kind {
+                        argumentWords.append(word)
+                    }
+                    index += 1
+                }
+                guard depth == 0 else {
+                    throw TLAError.parse(
+                        line: line,
+                        message: "unterminated '@\(name)(...)' attribute")
+                }
+            }
+            if name == "available",
+               argumentWords.contains("unavailable") {
+                throw TLAError.parse(
+                    line: line,
+                    message: "'@available(..., unavailable)' is not "
+                        + "supported: the declaration would not exist "
+                        + "for the model, so remove it or the attribute"
+                )
+            }
+            guard Self.inertAttributes.contains(name)
+                || Self.importAttributes.contains(name) else {
+                throw TLAError.parse(
+                    line: line,
+                    message: "attribute '@\(name)' is not supported: "
+                        + "only attributes that do not change the "
+                        + "model are accepted (@available, @MainActor, "
+                        + "@discardableResult, @frozen, ...); a "
+                        + "property wrapper or macro attribute changes "
+                        + "meaning, so spell the model without it"
+                )
+            }
+            names.append(name)
+        }
+        return names
+    }
+
+    /// System modules a model file may import. The model
+    /// subset needs nothing from any of them, so the import
+    /// is accepted and ignored; a name the model uses from
+    /// such a module still fails as an unknown name, which
+    /// is the honest error. Any other module is an error:
+    /// tla-swift does not load modules, and silently
+    /// dropping the import would turn every name from it
+    /// into a misleading unknown-name error. Pass the
+    /// model's own files together instead.
+    private static let knownModules: Set<String> = [
+        "Foundation", "FoundationNetworking", "FoundationXML",
+        "SwiftUI", "UIKit", "AppKit", "WatchKit", "Observation",
+        "Combine", "Dispatch", "XCTest", "Testing", "SwiftData",
+        "CoreData", "OSLog", "os", "Glibc", "Darwin", "Swift",
+        "_Concurrency", "TLASwift", "TLASwiftMacros", "CryptoKit",
+        "Security", "Network", "AVFoundation", "CoreLocation",
+        "MapKit", "WidgetKit", "AppIntents", "Charts",
+        "RealityKit", "SceneKit", "SpriteKit", "Metal",
+        "MetalKit", "CoreGraphics", "QuartzCore",
+        "UserNotifications", "BackgroundTasks", "StoreKit",
+        "GameKit", "HealthKit", "CoreMotion", "Photos",
+        "PhotosUI", "UniformTypeIdentifiers", "RegexBuilder",
+        "Distributed", "Synchronization", "CoreImage",
+        "CoreText", "CoreAnimation", "Accessibility",
+        "AuthenticationServices", "CloudKit", "Contacts",
+        "EventKit", "FileProvider", "Intents", "LinkPresentation",
+        "LocalAuthentication", "MessageUI", "MultipeerConnectivity",
+        "NaturalLanguage", "PassKit", "PDFKit", "PencilKit",
+        "QuickLook", "SafariServices", "SensorKit", "ShazamKit",
+        "SoundAnalysis", "Speech", "Symbols", "Vision",
+        "VisionKit", "WeatherKit", "WebKit", "simd",
+        "Accelerate", "ARKit", "AudioToolbox", "CoreBluetooth",
+        "CoreHaptics", "CoreML", "CoreNFC", "CoreSpotlight",
+        "CreateML", "DeviceCheck", "GameController", "IOKit",
+        "IOSurface", "Kernel", "ManagedSettings", "MediaPlayer",
+        "MetricKit", "ModelIO", "PushKit", "ReplayKit",
+        "ScreenCaptureKit", "Social", "Spatial", "StoreKit",
+        "SystemConfiguration", "ThreadNetwork", "TVUIKit",
+        "VideoToolbox", "Virtualization", "WatchConnectivity",
+    ]
+
+    /// `import Foundation`, `import struct Foundation.Date`,
+    /// `@_exported import Dispatch`: accepted and ignored for
+    /// a known module, diagnosed for any other.
+    private mutating func parseImport(
+        attributes: [String]
+    ) throws(TLAError) {
+        let line = advance().line // import
+        for attribute in attributes
+        where !Self.importAttributes.contains(attribute) {
+            throw TLAError.parse(
+                line: line,
+                message: "attribute '@\(attribute)' cannot annotate "
+                    + "an import"
+            )
+        }
+        // A declaration-kind import: `import struct Foundation.Date`.
+        if case .identifier(let kind) = current.kind,
+           ["struct", "class", "enum", "protocol", "typealias",
+            "func", "var", "let"].contains(kind),
+           case .identifier = peek(1).kind {
+            index += 1
+        }
+        var parts: [String] = []
+        while true {
+            let (part, _) = try expectIdentifier(
+                what: "a module name after 'import'")
+            parts.append(part)
+            if isSymbol(".") { index += 1 } else { break }
+        }
+        let module = parts[0]
+        guard Self.knownModules.contains(module) else {
+            throw TLAError.semantic(
+                line: line,
+                message: "unknown module '\(module)' in import: "
+                    + "tla-swift does not load modules, so pass the "
+                    + "model's files together (tla Model.swift "
+                    + "Types.swift) or remove the import. Imports "
+                    + "of known system modules (Foundation, SwiftUI, "
+                    + "...) are accepted and ignored"
+            )
+        }
     }
 
     /// One struct model desugars to the same declarations as the
@@ -363,7 +577,7 @@ struct Parser {
     /// `-> Bool` methods are invariants, other returning methods are
     /// pure helpers.
     private mutating func parseStruct(into model: inout Model) throws(TLAError) {
-        index += 1 // struct
+        model.structLine = advance().line // struct
         let (name, _) = try expectIdentifier(what: "a struct name")
         model.structName = name
         if isSymbol(":") {
@@ -384,6 +598,7 @@ struct Parser {
             try checkTagAdjacency(
                 tags: tags, lastDocLine: lastDocLine, declarationLine: current.line
             )
+            _ = try parseAttributes()
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
@@ -494,6 +709,7 @@ struct Parser {
             try checkTagAdjacency(
                 tags: tags, lastDocLine: lastDocLine,
                 declarationLine: current.line)
+            _ = try parseAttributes()
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
@@ -762,6 +978,7 @@ struct Parser {
                         + "tags go above an action or a Bool predicate"
                 )
             }
+            _ = try parseAttributes()
             guard isKeyword("case") else {
                 throw TLAError.parse(
                     line: current.line,
@@ -844,7 +1061,7 @@ struct Parser {
             }
             index += 1
         }
-        throw TLAError.parse(line: current.line, message: "unterminated '(' in enum case")
+        throw TLAError.parse(line: current.line, message: "unterminated '('")
     }
 
     private mutating func parseConstant() throws(TLAError) -> ConstantDecl {

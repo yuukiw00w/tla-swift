@@ -8,14 +8,20 @@ import Darwin
 #endif
 
 let usage = """
-usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift|file.tla>
-       tla lint [-config FILE] <file.swift|file.tla>
+usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.tla>
+       tla lint [-config FILE] <file.swift...|file.tla>
        tla prove [-config FILE] [--invariant NAME] [--lemma NAME] [--variant EXPR]
                  [--via EXPR] [--smt[=PATH]] [--smt-timeout SECONDS]
-                 <file.swift|file.tla>
+                 <file.swift...|file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
 temporal properties (doc-comment tags such as /// @eventually).
+Several .swift files merge into one model, as swiftc merges them:
+types, helpers, and constants resolve across files in any order,
+and the module name comes from the first file. An import of a
+known system module (Foundation, SwiftUI, ...) is accepted and
+ignored; any other import is an error, since tla-swift does not
+load modules -- pass the model's files together instead.
 A .tla file is checked directly, reading the .cfg beside it
 (Counter.tla reads Counter.cfg) when one exists, and loading
 sibling .tla modules named by EXTENDS or INSTANCE.
@@ -136,12 +142,63 @@ func siblingFiles(beside path: String) -> [String: String] {
     return files
 }
 
+/// The Swift files of a multi-file model as `SourceFile`s,
+/// named by the path as given so errors name that path.
+func swiftSources(_ paths: [String]) -> [SourceFile] {
+    paths.map { path in
+        do {
+            return SourceFile(
+                name: path,
+                source: try String(
+                    contentsOfFile: path, encoding: .utf8))
+        } catch {
+            fail("cannot read \(path): "
+                + "\(error.localizedDescription)")
+        }
+    }
+}
+
+/// Sibling files beside any of the model's files (the
+/// `@refines` contracts), first file winning a name clash.
+func siblingFiles(besideAny paths: [String]) -> [String: String] {
+    var files: [String: String] = [:]
+    for path in paths {
+        for (name, text) in siblingFiles(beside: path)
+        where files[name] == nil {
+            files[name] = text
+        }
+    }
+    return files
+}
+
+/// Validates a file list: several .swift files, or one
+/// .tla file, never a mix.
+func validateFileList(_ paths: [String], command: String) {
+    guard !paths.isEmpty else {
+        FileHandle.standardError.write(Data("\(usage)\n".utf8))
+        exit(2)
+    }
+    let tlaFiles = paths.filter { $0.hasSuffix(".tla") }
+    let swiftFiles = paths.filter { $0.hasSuffix(".swift") }
+    if tlaFiles.count + swiftFiles.count != paths.count {
+        let other = paths.first {
+            !$0.hasSuffix(".tla") && !$0.hasSuffix(".swift")
+        }!
+        fail("expected a .swift model or a .tla module, "
+            + "got \((other as NSString).lastPathComponent)")
+    }
+    if !tlaFiles.isEmpty, paths.count > 1 {
+        fail("\(command) takes several .swift files as one "
+            + "model, or one .tla file; do not mix them")
+    }
+}
+
 // `tla lint [-config FILE] <file>`: static model smells,
 // exit 1 when any warning is printed, 0 when clean, 2 on error.
 if CommandLine.arguments.dropFirst().first == "lint" {
     var lintArguments = Array(CommandLine.arguments.dropFirst(2))
     var lintConfigPath: String?
-    var lintFilePath: String?
+    var lintFilePaths: [String] = []
     while !lintArguments.isEmpty {
         let argument = lintArguments.removeFirst()
         switch argument {
@@ -158,25 +215,14 @@ if CommandLine.arguments.dropFirst().first == "lint" {
             if argument.hasPrefix("-") {
                 FileHandle.standardError.write(Data("\(usage)\n".utf8))
                 fail("unknown lint option '\(argument)'")
-            } else if lintFilePath == nil {
-                lintFilePath = argument
             } else {
-                FileHandle.standardError.write(Data("\(usage)\n".utf8))
-                fail("lint expects exactly one file")
+                lintFilePaths.append(argument)
             }
         }
     }
-    guard let lintFilePath else {
-        FileHandle.standardError.write(Data("\(usage)\n".utf8))
-        exit(2)
-    }
-    let lintSource: String
-    do {
-        lintSource = try String(
-            contentsOfFile: lintFilePath, encoding: .utf8)
-    } catch {
-        fail("cannot read \(lintFilePath): \(error.localizedDescription)")
-    }
+    validateFileList(lintFilePaths, command: "lint")
+    let lintFilePath = lintFilePaths[0]
+    let lintSource = swiftSources([lintFilePath])[0].source
     let diagnostics: [LintDiagnostic]
     do {
         if lintFilePath.hasSuffix(".tla") {
@@ -193,28 +239,33 @@ if CommandLine.arguments.dropFirst().first == "lint" {
             diagnostics = try lintTLA(
                 source: lintSource, config: config,
                 modules: siblingFiles(beside: lintFilePath))
-        } else if lintFilePath.hasSuffix(".swift") {
+        } else {
             diagnostics = try lint(
-                source: lintSource,
+                sources: swiftSources(lintFilePaths),
                 moduleName: moduleName(
                     fromFileName:
                         (lintFilePath as NSString).lastPathComponent),
-                files: siblingFiles(beside: lintFilePath))
-        } else {
-            fail("expected a .swift model or a .tla module, "
-                + "got \((lintFilePath as NSString).lastPathComponent)")
+                files: siblingFiles(besideAny: lintFilePaths))
         }
+    } catch let error as TLAError {
+        // A multi-file error already names its file.
+        if case .inFile = error {
+            fail("\(error)")
+        }
+        fail("\(lintFilePath): \(error)")
     } catch {
         fail("\(lintFilePath): \(error)")
     }
     if diagnostics.isEmpty {
-        print("\(lintFilePath): no lint warnings")
+        print("\(lintFilePaths.joined(separator: " ")): "
+            + "no lint warnings")
         exit(0)
     }
     for diagnostic in diagnostics {
+        let file = diagnostic.file ?? lintFilePath
         let location = diagnostic.line.map {
-            "\(lintFilePath):\($0)"
-        } ?? lintFilePath
+            "\(file):\($0)"
+        } ?? file
         print("\(location): warning: [\(diagnostic.rule)] "
             + diagnostic.message)
     }
@@ -228,7 +279,7 @@ if CommandLine.arguments.dropFirst().first == "lint" {
 if CommandLine.arguments.dropFirst().first == "prove" {
     var proveArguments = Array(CommandLine.arguments.dropFirst(2))
     var proveConfigPath: String?
-    var proveFilePath: String?
+    var proveFilePaths: [String] = []
     var proveInvariants: [String] = []
     var proveLemmas: [String] = []
     var proveVariant: String?
@@ -290,25 +341,14 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             } else if argument.hasPrefix("-") {
                 FileHandle.standardError.write(Data("\(usage)\n".utf8))
                 fail("unknown prove option '\(argument)'")
-            } else if proveFilePath == nil {
-                proveFilePath = argument
             } else {
-                FileHandle.standardError.write(Data("\(usage)\n".utf8))
-                fail("prove expects exactly one file")
+                proveFilePaths.append(argument)
             }
         }
     }
-    guard let proveFilePath else {
-        FileHandle.standardError.write(Data("\(usage)\n".utf8))
-        exit(2)
-    }
-    let proveSource: String
-    do {
-        proveSource = try String(
-            contentsOfFile: proveFilePath, encoding: .utf8)
-    } catch {
-        fail("cannot read \(proveFilePath): \(error.localizedDescription)")
-    }
+    validateFileList(proveFilePaths, command: "prove")
+    let proveFilePath = proveFilePaths[0]
+    let proveSource = swiftSources([proveFilePath])[0].source
     let attempt: ProofAttempt
     var temporalResults: [TemporalProofResult] = []
     do {
@@ -387,32 +427,34 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                     modules: siblingFiles(beside: proveFilePath),
                     smt: proveSMT)
             }
-        } else if proveFilePath.hasSuffix(".swift") {
+        } else {
             attempt = try proveWithSuggestions(
-                source: proveSource,
+                sources: swiftSources(proveFilePaths),
                 moduleName: moduleName(
                     fromFileName:
                         (proveFilePath as NSString).lastPathComponent),
                 invariants: proveInvariants.isEmpty
                     ? nil : proveInvariants,
                 lemmas: proveLemmas,
-                files: siblingFiles(beside: proveFilePath),
+                files: siblingFiles(besideAny: proveFilePaths),
                 smt: proveSMT)
             if proveInvariants.isEmpty {
                 temporalResults = try proveTemporal(
-                    source: proveSource,
+                    sources: swiftSources(proveFilePaths),
                     moduleName: moduleName(
                         fromFileName: (proveFilePath as NSString)
                             .lastPathComponent),
                     variant: proveVariant,
                     via: proveVia,
-                    files: siblingFiles(beside: proveFilePath),
+                    files: siblingFiles(besideAny: proveFilePaths),
                     smt: proveSMT)
             }
-        } else {
-            fail("expected a .swift model or a .tla module, "
-                + "got \((proveFilePath as NSString).lastPathComponent)")
         }
+    } catch let error as TLAError {
+        if case .inFile = error {
+            fail("\(error)")
+        }
+        fail("\(proveFilePath): \(error)")
     } catch {
         fail("\(proveFilePath): \(error)")
     }
@@ -505,7 +547,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
     exit(proveExitCode)
 }
 
-var filePath: String?
+var filePaths: [String] = []
 var maxStates = 10_000
 var checkDeadlock = false
 var configPath: String?
@@ -643,26 +685,15 @@ while !arguments.isEmpty {
         } else if argument.hasPrefix("-") {
             FileHandle.standardError.write(Data("\(usage)\n".utf8))
             fail("unknown option '\(argument)'")
-        } else if filePath == nil {
-            filePath = argument
         } else {
-            FileHandle.standardError.write(Data("\(usage)\n".utf8))
-            fail("expected exactly one file")
+            filePaths.append(argument)
         }
     }
 }
 
-guard let filePath else {
-    FileHandle.standardError.write(Data("\(usage)\n".utf8))
-    exit(2)
-}
-
-let source: String
-do {
-    source = try String(contentsOfFile: filePath, encoding: .utf8)
-} catch {
-    fail("cannot read \(filePath): \(error.localizedDescription)")
-}
+validateFileList(filePaths, command: "tla")
+let filePath = filePaths[0]
+let source = swiftSources([filePath])[0].source
 
 let fileName = (filePath as NSString).lastPathComponent
 let module = moduleName(fromFileName: fileName)
@@ -692,21 +723,25 @@ do {
             maxStates: maxStates, checkDeadlock: checkDeadlock,
             options: options, modules: modules
         )
-    } else if filePath.hasSuffix(".swift") {
+    } else {
         // Sibling files, for `@refines` abstract contracts (and
         // their .cfg / .tla siblings), keyed by file name.
-        let files = siblingFiles(beside: filePath)
+        let files = siblingFiles(besideAny: filePaths)
+        let sources = swiftSources(filePaths)
         let tla = try compile(
-            source: source, moduleName: module, files: files)
+            sources: sources, moduleName: module, files: files)
         print(tla, terminator: "")
         result = try check(
-            source: source, moduleName: module,
+            sources: sources, moduleName: module,
             maxStates: maxStates, checkDeadlock: checkDeadlock,
             options: options, files: files
         )
-    } else {
-        fail("expected a .swift model or a .tla module, got \(fileName)")
     }
+} catch let error as TLAError {
+    if case .inFile = error {
+        fail("\(error)")
+    }
+    fail("\(filePath): \(error)")
 } catch {
     fail("\(filePath): \(error)")
 }

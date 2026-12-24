@@ -152,6 +152,39 @@ public func proveTemporal(
     }
 }
 
+/// Proves the temporal properties of a model split over
+/// several Swift files, merged as
+/// `compile(sources:moduleName:files:)` merges them.
+public func proveTemporal(
+    sources: [SourceFile],
+    moduleName: String,
+    properties: [String]? = nil,
+    variant: String? = nil,
+    via: [String] = [],
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
+) throws(TLAError) -> [TemporalProofResult] {
+    try runWithLargeStack {
+        () throws(TLAError) -> [TemporalProofResult] in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        let (model, _) = try parseAndAnalyze(
+            sources: sources, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        let override = try variant.map { text throws(TLAError) in
+            try resolveAPIVariant(text, model: model, tla: false)
+        }
+        let viaOverride = try via.map { text throws(TLAError) in
+            try resolveAPIVia(text, model: model, tla: false)
+        }
+        return try proveTemporalModel(
+            model, properties: properties, smt: smt,
+            variantOverride: override,
+            viaOverride: via.isEmpty ? nil : viaOverride)
+    }
+}
+
 /// Proves the temporal properties of a TLA+ module (its
 /// `.cfg` PROPERTYs) by the same obligations, under the
 /// fairness conjuncts of its Spec. `variant` is a ranking

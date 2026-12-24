@@ -7,11 +7,17 @@ public struct LintDiagnostic: Equatable, Sendable {
     public let message: String
     /// 1-based source line, when the declaration carries one.
     public let line: Int?
+    /// The file the line is in, for a multi-file model.
+    public let file: String?
 
-    public init(rule: String, message: String, line: Int?) {
+    public init(
+        rule: String, message: String, line: Int?,
+        file: String? = nil
+    ) {
         self.rule = rule
         self.message = message
         self.line = line
+        self.file = file
     }
 }
 
@@ -38,6 +44,30 @@ public func lint(
             source: source, moduleName: moduleName, files: files,
             checkAbstract: false, maxStates: 100_000)
         return lintModel(model, frontend: .swift)
+    }
+}
+
+/// Statically lints a model split over several Swift
+/// files, merged as `compile(sources:moduleName:files:)`
+/// merges them; each diagnostic names its file.
+public func lint(
+    sources: [SourceFile],
+    moduleName: String,
+    files: [String: String] = [:]
+) throws(TLAError) -> [LintDiagnostic] {
+    try runWithLargeStack { () throws(TLAError) -> [LintDiagnostic] in
+        let (model, layout) = try parseAndAnalyze(
+            sources: sources, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        return lintModel(model, frontend: .swift).map { diagnostic in
+            guard let line = diagnostic.line,
+                  let place = layout.locate(line) else {
+                return diagnostic
+            }
+            return LintDiagnostic(
+                rule: diagnostic.rule, message: diagnostic.message,
+                line: place.line, file: place.name)
+        }
     }
 }
 

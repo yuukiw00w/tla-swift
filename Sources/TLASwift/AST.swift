@@ -1000,6 +1000,9 @@ struct Model: Equatable, Sendable {
     /// from, if any. Enums may accompany it; top-level state, constants,
     /// and functions may not (the parser enforces this).
     var structName: String?
+    /// The line the model struct was declared on (for
+    /// duplicate-declaration errors across files).
+    var structLine: Int = 1
 }
 
 /// A set's elements deduplicated and in canonical order, so two states

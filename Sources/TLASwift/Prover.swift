@@ -208,6 +208,53 @@ public func proveWithSuggestions(
     }
 }
 
+/// Proves the invariants of a model split over several
+/// Swift files, merged as
+/// `compile(sources:moduleName:files:)` merges them.
+public func prove(
+    sources: [SourceFile],
+    moduleName: String,
+    invariants: [String]? = nil,
+    lemmas: [String] = [],
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
+) throws(TLAError) -> ProofResult {
+    try runWithLargeStack { () throws(TLAError) -> ProofResult in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        let (model, _) = try parseAndAnalyze(
+            sources: sources, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        return try proveModel(
+            model, invariants: invariants, lemmas: lemmas,
+            smt: smt)
+    }
+}
+
+/// `prove(sources:...)`, plus the strengthening search of
+/// `proveWithSuggestions`.
+public func proveWithSuggestions(
+    sources: [SourceFile],
+    moduleName: String,
+    invariants: [String]? = nil,
+    lemmas: [String] = [],
+    files: [String: String] = [:],
+    smt: SMTBackendOptions? = nil
+) throws(TLAError) -> ProofAttempt {
+    try runWithLargeStack { () throws(TLAError) -> ProofAttempt in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        let (model, _) = try parseAndAnalyze(
+            sources: sources, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        return try proveModelWithSuggestions(
+            model, invariants: invariants, lemmas: lemmas,
+            smt: smt)
+    }
+}
+
 /// Proves the invariants of a TLA+ module (its `.cfg`
 /// INVARIANTs, or the inferred ones without a `.cfg`) by
 /// induction, with the same result shape as `prove`.

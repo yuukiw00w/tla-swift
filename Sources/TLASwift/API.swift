@@ -497,6 +497,10 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
     case evaluation(message: String)
     case invalidModuleName(String)
     case invalidBound(Int)
+    /// An error in one file of a multi-file model, naming
+    /// the file it came from; the inner error's line is
+    /// that file's line.
+    indirect case inFile(name: String, error: TLAError)
 
     public var description: String {
         switch self {
@@ -511,6 +515,8 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
             return "invalid module name: \(name)"
         case .invalidBound(let bound):
             return "maxStates must be positive, got \(bound)"
+        case .inFile(let name, let error):
+            return "\(name): \(error)"
         }
     }
 }
@@ -635,6 +641,69 @@ public func compile(
     }
 }
 
+/// One Swift file of a multi-file model: a name for error
+/// messages (usually the path) and its source text.
+public struct SourceFile: Equatable, Sendable {
+    public let name: String
+    public let source: String
+
+    public init(name: String, source: String) {
+        self.name = name
+        self.source = source
+    }
+}
+
+/// Transpiles a model split over several Swift files to a
+/// TLA+ module. The files merge into one module the way
+/// swiftc merges them: types, helpers, and constants
+/// resolve across files in any order, and declaration
+/// order (hence operator order in the module) follows the
+/// file order given. A duplicate declaration names both
+/// files, a circular constant definition names the cycle,
+/// and any other error names the file and line it came
+/// from. `files` is the `@refines` contract map, as in
+/// `compile(source:moduleName:files:)`.
+public func compile(
+    sources: [SourceFile], moduleName: String,
+    files: [String: String] = [:]
+) throws(TLAError) -> String {
+    try runWithLargeStack { () throws(TLAError) -> String in
+        let (model, _) = try parseAndAnalyze(
+            sources: sources, moduleName: moduleName, files: files,
+            checkAbstract: false, maxStates: 100_000)
+        return generateTLA(model: model, moduleName: moduleName)
+    }
+}
+
+/// Model checks a model split over several Swift files,
+/// as `compile(sources:moduleName:files:)` merges them.
+public func check(
+    sources: [SourceFile],
+    moduleName: String,
+    maxStates: Int = 10_000,
+    checkDeadlock: Bool = false,
+    options: CheckOptions = CheckOptions(),
+    files: [String: String] = [:]
+) throws(TLAError) -> CheckResult {
+    guard maxStates > 0 else {
+        throw TLAError.invalidBound(maxStates)
+    }
+    return try runWithLargeStack { () throws(TLAError) -> CheckResult in
+        TLCRuntime.shared.runLock.lock()
+        defer { TLCRuntime.shared.runLock.unlock() }
+        TLCRuntime.shared.reset()
+        TLCRuntime.shared.seedInternOrder(internOrderNames(
+            in: sources.map(\.source).joined(separator: "\n")))
+        let (model, _) = try parseAndAnalyze(
+            sources: sources, moduleName: moduleName, files: files,
+            checkAbstract: true, maxStates: maxStates)
+        return try runCheck(
+            model: model, maxStates: maxStates,
+            checkDeadlock: checkDeadlock, options: options
+        )
+    }
+}
+
 func parseAndAnalyze(
     source: String, moduleName: String,
     files: [String: String] = [:],
@@ -653,6 +722,174 @@ func parseAndAnalyze(
         in: &analyzed, files: files, checkAbstract: checkAbstract,
         maxStates: maxStates)
     return analyzed
+}
+
+/// Where each file of a multi-file model starts in the
+/// concatenated source the parser sees (1-based line), so
+/// an error's line maps back to its file and line.
+struct SourceLayout: Sendable {
+    var starts: [(name: String, firstLine: Int)] = []
+
+    func locate(_ line: Int) -> (name: String, line: Int)? {
+        var found: (name: String, firstLine: Int)?
+        for start in starts where start.firstLine <= line {
+            found = start
+        }
+        guard let found else { return nil }
+        return (found.name, line - found.firstLine + 1)
+    }
+
+    /// Rewrites an error from concatenated coordinates to
+    /// its file's coordinates, naming the file.
+    func remap(_ error: TLAError) -> TLAError {
+        switch error {
+        case .parse(let line, let message):
+            guard let place = locate(line) else { return error }
+            return .inFile(
+                name: place.name,
+                error: .parse(line: place.line, message: message))
+        case .semantic(let line, let message):
+            guard let line, let place = locate(line) else {
+                return error
+            }
+            return .inFile(
+                name: place.name,
+                error: .semantic(line: place.line, message: message))
+        case .evaluation, .invalidModuleName, .invalidBound,
+             .inFile:
+            return error
+        }
+    }
+}
+
+/// Parses and analyses a multi-file model. The files are
+/// concatenated with their line offsets recorded (a doc
+/// tag at the end of one file therefore cannot annotate a
+/// declaration in the next), duplicate declarations and
+/// circular constants are diagnosed naming the files, and
+/// constants are ordered by dependency so a constant may
+/// be used by a file listed before the one defining it.
+func parseAndAnalyze(
+    sources: [SourceFile], moduleName: String,
+    files: [String: String] = [:],
+    checkAbstract: Bool = false,
+    maxStates: Int = 100_000
+) throws(TLAError) -> (model: AnalyzedModel, layout: SourceLayout) {
+    guard isValidModuleName(moduleName) else {
+        throw TLAError.invalidModuleName(moduleName)
+    }
+    guard !sources.isEmpty else {
+        throw TLAError.semantic(
+            line: nil,
+            message: "no source files given; pass at least one "
+                + ".swift file")
+    }
+    var layout = SourceLayout()
+    var concatenated = ""
+    for file in sources {
+        layout.starts.append((
+            name: file.name,
+            firstLine: concatenated.filter { $0 == "\n" }.count + 1))
+        concatenated += file.source
+        if !concatenated.hasSuffix("\n") { concatenated += "\n" }
+    }
+    do {
+        var lexer = Lexer(source: concatenated)
+        let tokens = try lexer.tokenize()
+        var parser = Parser(tokens: tokens)
+        var model = try parser.parseModel()
+        try rejectDuplicateDeclarations(in: model, layout: layout)
+        model.constants = try constantsInDependencyOrder(
+            model.constants)
+        var analyzed = try analyze(model)
+        try resolveRefinements(
+            in: &analyzed, files: files,
+            checkAbstract: checkAbstract, maxStates: maxStates)
+        return (analyzed, layout)
+    } catch {
+        throw layout.remap(error)
+    }
+}
+
+/// A name declared in two files (or twice in one) is an
+/// error naming both declarations, as swiftc reports a
+/// redeclaration. Single-file models keep the analyser's
+/// own duplicate error; this runs first for several files
+/// so both files are named.
+private func rejectDuplicateDeclarations(
+    in model: Model, layout: SourceLayout
+) throws(TLAError) {
+    var declared: [String: Int] = [:]
+    var declarations: [(name: String, line: Int)] = []
+    if let structName = model.structName {
+        declarations.append((structName, model.structLine))
+    }
+    declarations += model.enums.map { ($0.name, $0.line) }
+    declarations += model.variables.map { ($0.name, $0.line) }
+    declarations += model.constants.map { ($0.name, $0.line) }
+    declarations += model.functions.map { ($0.name, $0.line) }
+    declarations += model.computed.map { ($0.name, $0.line) }
+    for declaration in declarations {
+        if let firstLine = declared[declaration.name] {
+            let firstPlace = layout.locate(firstLine).map {
+                "\($0.name) line \($0.line)"
+            } ?? "line \(firstLine)"
+            throw TLAError.semantic(
+                line: declaration.line,
+                message: "'\(declaration.name)' is already "
+                    + "declared in \(firstPlace)"
+                    + "; a model is one module, so each name is "
+                    + "declared once across its files")
+        }
+        declared[declaration.name] = declaration.line
+    }
+}
+
+/// Constants ordered so each follows the constants it
+/// refers to, whatever file each is in. A cycle is an
+/// error naming it. (In one file, constants may refer to
+/// earlier constants only, as before; the ordering only
+/// relaxes which file may come first.)
+private func constantsInDependencyOrder(
+    _ constants: [ConstantDecl]
+) throws(TLAError) -> [ConstantDecl] {
+    var ordered: [ConstantDecl] = []
+    var state: [String: Int] = [:] // 1 visiting, 2 done
+    var stack: [String] = []
+    func visit(_ constant: ConstantDecl) throws(TLAError) {
+        if state[constant.name] == 2 { return }
+        if state[constant.name] == 1 {
+            let cycle = Array(
+                stack.drop(while: { $0 != constant.name }))
+                + [constant.name]
+            throw TLAError.semantic(
+                line: constant.line,
+                message: "circular constant definitions: "
+                    + cycle.joined(separator: " -> ")
+                    + "; constants must not refer to each other "
+                    + "in a cycle")
+        }
+        state[constant.name] = 1
+        stack.append(constant.name)
+        var calls: Set<String> = []
+        var identifiers: Set<String> = []
+        collectNames(
+            in: constant.value, calls: &calls,
+            identifiers: &identifiers)
+        for dependency in constants
+        where identifiers.contains(dependency.name)
+            && dependency.name != constant.name {
+            try visit(dependency)
+        }
+        if identifiers.contains(constant.name) {
+            try visit(constant)
+        }
+        stack.removeLast()
+        state[constant.name] = 2
+        ordered.append(constant)
+    }
+    for constant in constants { try visit(constant) }
+    return ordered
 }
 
 func isValidModuleName(_ name: String) -> Bool {

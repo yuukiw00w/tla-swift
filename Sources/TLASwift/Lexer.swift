@@ -224,7 +224,7 @@ struct Lexer {
             index += 2
             return Token(kind: .symbol(twoCharacters), line: tokenLine)
         }
-        if "(){}[]?=<>!+-*/%:;,.".contains(character) {
+        if "(){}[]?=<>!+-*/%:;,.@".contains(character) {
             index += 1
             return Token(kind: .symbol(String(character)), line: tokenLine)
         }

@@ -439,7 +439,7 @@ func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
         declared[name] = line
     }
     if let structName = model.structName {
-        try declare(name: structName, line: 1)
+        try declare(name: structName, line: model.structLine)
     }
     for enumDecl in model.enums { try declare(name: enumDecl.name, line: enumDecl.line) }
     for variable in model.variables { try declare(name: variable.name, line: variable.line) }
