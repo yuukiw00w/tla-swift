@@ -839,6 +839,55 @@ domain-inference scope and caps).
       VM; its generated operators are the nested
       conditionals slice 77 verified)
 
+## Eighty-fourth slice: a readable record-view handle
+
+- [x] A record view's fields read in every frontend,
+      closing the slice-78 parity table's record-view row:
+      the view operator is typed by its fields
+      (`ValueType.record`, each field at its own type),
+      extracted before the other operators, and
+      `view.count` / `view["count"]` are the same field
+      read generating `view.count` (a field named `count`
+      is the field, not a collection's count; `view.open`
+      resolves from the qualified-enum-case shape analysis
+      receives). Before, the operator was `[String: Int]`
+      with an empty key domain and no field could be read
+      at all
+- [x] DSL `RecordView` handle (`Declare(view)` pins it;
+      dynamic member `view.count` or
+      `view.field("open", as: Bool.self)`; no whole-record
+      term, the fields are heterogeneous); macros generate
+      the handle for a record `@View` in computed-property
+      and function form (a non-record `@View` function
+      generates the `Derived(..., view: true)` handle),
+      fields read with the cast subscript real Swift
+      requires (`(view["count"] as? Int ?? 0)`, cast and
+      default dropped); whole-record and `view.count`
+      reads are diagnostics naming the spelling
+- [x] Unknown field / wrong-type field read is a semantic
+      error naming the fields in every frontend; the
+      prover projects a field read of the expanded record
+      literal, so `view.count <= 2` proves by induction
+- [x] Equivalence pinned (`Slice84Tests`, 6 tests): DSL
+      handle and both macro forms against the source
+      spelling (byte-identical TLA+, 5 states exhausted),
+      the errors, the proof, and
+      `Examples/record-view.swift` exhausting 5 states
+      (CLI exit 0, lint clean)
+- [x] VM full suite 925 tests pass (919 + 6); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md
+      (parity row removed), and website frontends/tags
+      pages updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 41-83)
+- [ ] Real TLC/SANY re-verification including
+      `Examples/record-view.swift` (no Java in the VM; its
+      generated record and field selections are the shapes
+      slice 77 verified)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct

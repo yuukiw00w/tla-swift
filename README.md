@@ -574,7 +574,12 @@ func finishes() -> Bool { status == .done }
   generated TLA+ the view definition carries a `\* VIEW name`
   comment, which the TLA+ frontend reads back when no `.cfg` is
   present. See `Examples/view-nonce.swift` (3 explored states
-  instead of 5).
+  instead of 5). A record view (`[String: Any]`) is typed by
+  its fields, each at its own type, and other predicates
+  read the fields by name -- `view.count` and
+  `view["open"]` are the same field read, generating
+  `view.count` / `view.open`; see
+  `Examples/record-view.swift`.
 - `@symmetric` on an enum declaration (the Swift analogue of
   tla-ts tagging a literal-union type alias) declares its cases
   interchangeable (TLC's `SYMMETRY`): states equal up to a
@@ -810,7 +815,8 @@ write the same bodies with `return`), actions of any
 parameter count, `Switch`, bounded `ForEach`, collection literal
 terms (`Term([a, b])`, `Term(setElements:)`,
 `Term(dictionaryEntries:)`), term-form constants and initial
-values, record views (`View("view", fields:)`), predicate
+values, record views (a `RecordView` handle whose fields
+read as `view.count`, pinned with `Declare(view)`), predicate
 components over a `Derived<Bool>` handle (`Invariant(small)`),
 and `lint(model, moduleName:)` are in the DSL too, each pinned
 equivalent to the source spelling. See
@@ -830,7 +836,10 @@ type-safe tag attributes (`@Fair`, `@Eventually`, `@View`,
 `@Bounded("amount", [1, 3])`, `@Model(symmetric: User.self)`)
 replacing the source frontend's comment tags; helper methods,
 `switch`, and bounded `for` loops in actions are part of the
-subset, as are collection literals, record views, predicate
+subset, as are collection literals, record views (in
+computed-property or function form; a field is read with
+the cast subscript real Swift requires,
+`(view["count"] as? Int ?? 0)`), predicate
 tags on computed `Bool` properties, and constant/initial
 expressions (`let limit = 1 + 1` is the model's). An enum may be
 nested in the struct with `@ModelEnum` on it (and `@Symmetric`

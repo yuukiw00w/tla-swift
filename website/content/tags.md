@@ -68,7 +68,9 @@ strong fairness of `Examples/flap-strong-fair.swift`, and
   the state for deduplication (TLC's `VIEW`): states with the same
   view value count as one distinct state, and only the first
   representative is explored. `Examples/view-nonce.swift` explores 3
-  states instead of 5.
+  states instead of 5. A record view (`[String: Any]`) is typed by
+  its fields and other predicates read them by name (`view.count`,
+  `view["open"]`); `Examples/record-view.swift` explores 5 states.
 - `@symmetric` on an enum declares its cases interchangeable (TLC's
   `SYMMETRY`): states equal up to a permutation of the cases merge,
   so `Examples/symmetric-users.swift` explores 4 states instead of 8

@@ -191,7 +191,6 @@ spelled). What still differs, and why:
 |---|---|
 | A macro stored property's initial value cannot read another member (`var count = limit`) | Real Swift forbids it; source and DSL spell it. |
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
-| A record view has no readable handle in the DSL/macros | Its fields are heterogeneous; the source frontend reads it as a computed operator. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
 | Dictionary parameters, dynamic-array iteration, `while`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
@@ -4276,3 +4275,66 @@ permission not obtained), with slices 41-82, as does real
 TLC/SANY re-verification including the new example (no
 Java in the VM; its generated operators are the nested
 conditionals slice 77 verified).
+
+## Eighty-fourth slice: a readable record-view handle
+
+A record view's fields can now be read in every frontend,
+closing the slice-78 parity table's record-view row. Before,
+the source frontend typed the view operator
+`[String: Int]` with an empty key domain, so `view["count"]`
+named a key outside the domain and `view.count` was read
+as a collection member; the DSL `View(fields:)` component
+and the macro `@View` record produced no handle another
+component could read. A record view is now typed by its
+fields (`ValueType.record`, each field at its own type, a
+field whose type cannot be inferred left untyped rather
+than guessed), extracted and typed before the other
+operators so a predicate -- or a later view -- can read it:
+
+```swift
+/// @view
+var view: [String: Any] { ["count": count, "open": !nonce] }
+func bounded() -> Bool { view.count <= 2 }
+func openMatches() -> Bool { view["open"] == !nonce }
+```
+
+`view.count` and `view["count"]` are the same field read
+(the parser cannot tell `view.open` from a qualified enum
+case, so analysis resolves a record-typed base to the field
+read), a field named `count` is the field and not a
+collection's count, and both spellings generate
+`view.count` in TLA+. The DSL gains a `RecordView` handle
+-- `let view = RecordView("view", fields: [...])`, pinned
+with `Declare(view)`, read through its dynamic member
+(`view.count`) or `view.field("open", as: Bool.self)`; the
+heterogeneous record has no single-typed whole term, so
+the handle is fields only. The macros generate that handle
+for a record `@View` in computed-property and function
+form alike (a non-record `@View` function now generates
+the `Derived(..., view: true)` handle too), and a field is
+read with the cast subscript real Swift requires for a
+`[String: Any]` read -- `(view["count"] as? Int ?? 0)`,
+the cast and default dropped because the field is always
+present at its type; reading the whole record or
+`view.count` (which real Swift reads as the dictionary's
+element count) is a diagnostic naming the spelling. An
+unknown field or a field read at the wrong type is a
+semantic error naming the fields in every frontend, never
+a silent misreading. The prover projects a field read of
+the expanded record literal to the field's expression, so
+`view.count <= 2` proves by induction like `count <= 2`.
+
+Slice84Tests (6 tests) pins the DSL handle and both macro
+forms against the source spelling (byte-identical TLA+,
+5 states exhausted -- the projection keeps both fields),
+the unknown-field and wrong-type errors, the induction
+proof, and `Examples/record-view.swift` exhausting 5
+states (CLI exit 0, lint clean). Existing assertions
+unchanged. VM full suite 925 tests pass (919 + 6); corpus
+900 batch 895/900 (99.4%) unchanged, failures still the 5
+verdict-differences; site generation succeeds (9 pages +
+llms.txt). macOS verification stays pending (Mac
+permission not obtained), with slices 41-83, as does real
+TLC/SANY re-verification including the new example (no
+Java in the VM; its generated record and field selections
+are the shapes slice 77 verified).

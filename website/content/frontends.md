@@ -42,7 +42,8 @@ which the source frontend spells with its `@bounded` tag. This is
 code generator as the source frontend. Because a model is a value,
 model families parameterise over constants and fragments compose.
 Collection literal terms, term-form constants and initial values,
-record views, predicate components over a `Derived<Bool>` handle,
+record views (a `RecordView` handle read as `view.count`),
+predicate components over a `Derived<Bool>` handle,
 step predicates, helpers, statement-bodied predicates and
 helpers (`Return(value)`, a `Guard` whose else returns), and
 `lint(model, moduleName:)` are DSL spellings of the same subset.
@@ -62,7 +63,9 @@ state, `let` a constant, computed properties derived operators,
 attributes (`@Fair`, `@Eventually`, `@LeadsTo`, `@Bounded` in range
 or list form, `@Refines`, ...) replace the doc-comment tags, and
 predicate tags go on computed `Bool` properties too. Collection
-literals, record views, and constant/initial expressions are part
+literals, record views (a field is read with the cast
+subscript real Swift requires, `(view["count"] as? Int ?? 0)`),
+and constant/initial expressions are part
 of the subset; a misplaced tag is a macro diagnostic. An enum may
 be nested in the struct with `@ModelEnum` on it (`@Symmetric`
 beside it for interchangeable cases); the DSL takes the nested
