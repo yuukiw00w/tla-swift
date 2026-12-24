@@ -488,27 +488,33 @@ public func renderCheckResult(
 
 /// Errors thrown by `compile` and `check`.
 public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
-    /// The source is not in the supported Swift subset. Line is 1-based.
-    case parse(line: Int, message: String)
+    /// The source is not in the supported Swift subset.
+    /// Line and column are 1-based; the column is present
+    /// when the frontend knows where the offending token
+    /// starts.
+    case parse(line: Int, column: Int? = nil, message: String)
     /// The source parses but is not a valid model (unknown name, assignment
-    /// to a constant, type mismatch, ...). Line is 1-based when known.
-    case semantic(line: Int?, message: String)
+    /// to a constant, type mismatch, ...). Line and column
+    /// are 1-based when known.
+    case semantic(line: Int?, column: Int? = nil, message: String)
     /// Evaluating an expression failed during checking (overflow, ...).
     case evaluation(message: String)
     case invalidModuleName(String)
     case invalidBound(Int)
     /// An error in one file of a multi-file model, naming
-    /// the file it came from; the inner error's line is
-    /// that file's line.
+    /// the file it came from; the inner error's line and
+    /// column are that file's.
     indirect case inFile(name: String, error: TLAError)
 
     public var description: String {
         switch self {
-        case .parse(let line, let message):
-            return "line \(line): \(message)"
-        case .semantic(let line, let message):
-            if let line { return "line \(line): \(message)" }
-            return message
+        case .parse(let line, let column, let message):
+            return Self.located(
+                line: line, column: column, message: message)
+        case .semantic(let line, let column, let message):
+            guard let line else { return message }
+            return Self.located(
+                line: line, column: column, message: message)
         case .evaluation(let message):
             return message
         case .invalidModuleName(let name):
@@ -518,6 +524,100 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
         case .inFile(let name, let error):
             return "\(name): \(error)"
         }
+    }
+
+    private static func located(
+        line: Int, column: Int?, message: String
+    ) -> String {
+        if let column {
+            return "line \(line), column \(column): \(message)"
+        }
+        return "line \(line): \(message)"
+    }
+
+    /// The error with its source line and a caret under
+    /// the column, in the usual compiler shape:
+    ///
+    ///     4:5: unknown name 'cuont'; did you mean 'count'?
+    ///         cuont < 3
+    ///         ^^^^^
+    ///
+    /// The caret spans the identifier-like token at the
+    /// column (one caret when there is none, or when the
+    /// column is unknown the line is shown without one).
+    /// An error with no line, or a line the source does
+    /// not have, renders as its plain `description`.
+    public func rendered(source: String) -> String {
+        rendered(file: nil, source: source)
+    }
+
+    /// `rendered(source:)` for a multi-file model: the
+    /// snippet comes from the file the error names, and
+    /// the header is `file:line:column: message`. An
+    /// error naming no file (or a file not in `sources`)
+    /// renders as its plain `description`, except that a
+    /// single source is used for an unnamed error.
+    public func rendered(sources: [SourceFile]) -> String {
+        if case .inFile(let name, let inner) = self {
+            guard let file = sources.first(where: {
+                $0.name == name
+            }) else { return description }
+            return inner.rendered(file: name, source: file.source)
+        }
+        if sources.count == 1 {
+            return rendered(file: sources[0].name,
+                            source: sources[0].source)
+        }
+        return description
+    }
+
+    private func rendered(file: String?, source: String) -> String {
+        let place: (line: Int, column: Int?, message: String)?
+        switch self {
+        case .parse(let line, let column, let message):
+            place = (line, column, message)
+        case .semantic(let line, let column, let message):
+            place = line.map { ($0, column, message) }
+        case .inFile:
+            return rendered(sources: [
+                SourceFile(name: file ?? "", source: source)])
+        case .evaluation, .invalidModuleName, .invalidBound:
+            place = nil
+        }
+        guard let place else { return description }
+        let lines = source.split(
+            separator: "\n", omittingEmptySubsequences: false)
+        guard place.line >= 1, place.line <= lines.count
+        else { return description }
+        let text = String(lines[place.line - 1])
+        let header = [file, String(place.line),
+                      place.column.map(String.init)]
+            .compactMap { $0 }.joined(separator: ":")
+        var out = "\(header): \(place.message)\n\(text)"
+        if let column = place.column, column >= 1 {
+            // Expand tabs so the caret lines up under the
+            // printed line; the column counts characters.
+            let characters = Array(text)
+            var offset = 0
+            for character in characters.prefix(column - 1) {
+                offset += character == "\t" ? 4 : 1
+            }
+            var span = 0
+            var at = column - 1
+            while at < characters.count,
+                  characters[at].isLetter
+                    || characters[at].isNumber
+                    || characters[at] == "_" {
+                span += 1
+                at += 1
+            }
+            out = "\(header): \(place.message)\n"
+                + text.replacingOccurrences(
+                    of: "\t", with: "    ")
+                + "\n" + String(repeating: " ", count: offset)
+                + String(repeating: "^", count: max(span, 1))
+        }
+        return out
     }
 }
 
@@ -743,18 +843,22 @@ struct SourceLayout: Sendable {
     /// its file's coordinates, naming the file.
     func remap(_ error: TLAError) -> TLAError {
         switch error {
-        case .parse(let line, let message):
+        case .parse(let line, let column, let message):
             guard let place = locate(line) else { return error }
             return .inFile(
                 name: place.name,
-                error: .parse(line: place.line, message: message))
-        case .semantic(let line, let message):
+                error: .parse(
+                    line: place.line, column: column,
+                    message: message))
+        case .semantic(let line, let column, let message):
             guard let line, let place = locate(line) else {
                 return error
             }
             return .inFile(
                 name: place.name,
-                error: .semantic(line: place.line, message: message))
+                error: .semantic(
+                    line: place.line, column: column,
+                    message: message))
         case .evaluation, .invalidModuleName, .invalidBound,
              .inFile:
             return error

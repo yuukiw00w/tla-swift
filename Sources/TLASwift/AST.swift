@@ -619,6 +619,10 @@ struct Expr: Equatable, Hashable, Sendable {
 
     let kind: Kind
     let line: Int
+    /// 1-based source column, 0 when the frontend does not
+    /// know one (DSL-built expressions, desugared forms).
+    /// Diagnostics only, as `line` is.
+    let column: Int
     /// The interned id of the name this expression reads, for
     /// `.identifier` and `.functionCall`; -1 otherwise.
     /// Computed once at construction so evaluation looks the
@@ -627,9 +631,10 @@ struct Expr: Equatable, Hashable, Sendable {
     /// equality is unaffected: equal names intern to equal ids.
     let nameID: Int
 
-    init(_ kind: Kind, line: Int) {
+    init(_ kind: Kind, line: Int, column: Int = 0) {
         self.kind = kind
         self.line = line
+        self.column = column
         switch kind {
         case .identifier(let name), .functionCall(let name, _):
             nameID = NameInterner.id(for: name)
@@ -731,10 +736,13 @@ struct Stmt: Equatable, Sendable {
 
     let kind: Kind
     let line: Int
+    /// 1-based source column, 0 when unknown (see `Expr`).
+    let column: Int
 
-    init(_ kind: Kind, line: Int) {
+    init(_ kind: Kind, line: Int, column: Int = 0) {
         self.kind = kind
         self.line = line
+        self.column = column
     }
 }
 

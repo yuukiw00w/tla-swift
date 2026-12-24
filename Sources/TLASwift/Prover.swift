@@ -2480,7 +2480,7 @@ extension Prover {
                 return goalImplied(then, facts: facts, budget: budget)
             }
             let negated = Expr(
-                .unary(.not, condition), line: condition.line)
+                .unary(.not, condition), line: condition.line, column: condition.column)
             if goalImplied(negated, facts: facts, budget: budget) {
                 return goalImplied(
                     otherwise, facts: facts, budget: budget)
@@ -3823,67 +3823,67 @@ func substituting(
                 .enumCase(
                     typeName: typeName, caseName: caseName,
                     arguments: newArguments),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .enumPayload(let base, let caseName, let index):
             return rebuild(base, bound).map {
                 Expr(
                     .enumPayload(base: $0, caseName: caseName, index: index),
-                    line: expr.line)
+                    line: expr.line, column: expr.column)
             }
         case .enumCaseMatch(let subject, let typeName, let caseName):
             return rebuild(subject, bound).map {
                 Expr(
                     .enumCaseMatch(
                         subject: $0, typeName: typeName, caseName: caseName),
-                    line: expr.line)
+                    line: expr.line, column: expr.column)
             }
         case .unary(let op, let inner):
             return rebuild(inner, bound).map {
-                Expr(.unary(op, $0), line: expr.line)
+                Expr(.unary(op, $0), line: expr.line, column: expr.column)
             }
         case .unwrap(let inner):
             return rebuild(inner, bound).map {
-                Expr(.unwrap($0), line: expr.line)
+                Expr(.unwrap($0), line: expr.line, column: expr.column)
             }
         case .tail(let inner):
             return rebuild(inner, bound).map {
-                Expr(.tail(base: $0), line: expr.line)
+                Expr(.tail(base: $0), line: expr.line, column: expr.column)
             }
         case .prime(let inner):
             return rebuild(inner, bound).map {
-                Expr(.prime($0), line: expr.line)
+                Expr(.prime($0), line: expr.line, column: expr.column)
             }
         case .unchanged(let inner):
             return rebuild(inner, bound).map {
-                Expr(.unchanged($0), line: expr.line)
+                Expr(.unchanged($0), line: expr.line, column: expr.column)
             }
         case .always(let inner):
             return rebuild(inner, bound).map {
-                Expr(.always($0), line: expr.line)
+                Expr(.always($0), line: expr.line, column: expr.column)
             }
         case .eventually(let inner):
             return rebuild(inner, bound).map {
-                Expr(.eventually($0), line: expr.line)
+                Expr(.eventually($0), line: expr.line, column: expr.column)
             }
         case .enabled(let inner):
             return rebuild(inner, bound).map {
-                Expr(.enabled($0), line: expr.line)
+                Expr(.enabled($0), line: expr.line, column: expr.column)
             }
         case .binary(let op, let left, let right):
             guard let newLeft = rebuild(left, bound),
                   let newRight = rebuild(right, bound)
             else { return nil }
-            return Expr(.binary(op, newLeft, newRight), line: expr.line)
+            return Expr(.binary(op, newLeft, newRight), line: expr.line, column: expr.column)
         case .coalesce(let left, let right):
             guard let newLeft = rebuild(left, bound),
                   let newRight = rebuild(right, bound)
             else { return nil }
-            return Expr(.coalesce(newLeft, newRight), line: expr.line)
+            return Expr(.coalesce(newLeft, newRight), line: expr.line, column: expr.column)
         case .leadsTo(let left, let right):
             guard let newLeft = rebuild(left, bound),
                   let newRight = rebuild(right, bound)
             else { return nil }
-            return Expr(.leadsTo(newLeft, newRight), line: expr.line)
+            return Expr(.leadsTo(newLeft, newRight), line: expr.line, column: expr.column)
         case .conditional(let condition, let thenExpr, let elseExpr):
             guard let newCondition = rebuild(condition, bound),
                   let newThen = rebuild(thenExpr, bound),
@@ -3893,7 +3893,7 @@ func substituting(
                 .conditional(
                     condition: newCondition, then: newThen,
                     else: newElse),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .dictionaryLiteral(let entries):
             var newEntries: [DictionaryLiteralEntry] = []
             for entry in entries {
@@ -3903,17 +3903,17 @@ func substituting(
                 newEntries.append(DictionaryLiteralEntry(
                     key: key, value: value))
             }
-            return Expr(.dictionaryLiteral(newEntries), line: expr.line)
+            return Expr(.dictionaryLiteral(newEntries), line: expr.line, column: expr.column)
         case .arrayLiteral(let elements):
             guard let new = rebuildAll(elements, bound) else {
                 return nil
             }
-            return Expr(.arrayLiteral(new), line: expr.line)
+            return Expr(.arrayLiteral(new), line: expr.line, column: expr.column)
         case .setLiteral(let elements):
             guard let new = rebuildAll(elements, bound) else {
                 return nil
             }
-            return Expr(.setLiteral(new), line: expr.line)
+            return Expr(.setLiteral(new), line: expr.line, column: expr.column)
         case .tupleLiteral(let elements):
             var newElements: [CallArgument] = []
             for element in elements {
@@ -3922,19 +3922,19 @@ func substituting(
                 newElements.append(
                     CallArgument(label: element.label, value: value))
             }
-            return Expr(.tupleLiteral(newElements), line: expr.line)
+            return Expr(.tupleLiteral(newElements), line: expr.line, column: expr.column)
         case .index(let base, let key):
             guard let newBase = rebuild(base, bound),
                   let newKey = rebuild(key, bound)
             else { return nil }
             return Expr(
-                .index(base: newBase, key: newKey), line: expr.line)
+                .index(base: newBase, key: newKey), line: expr.line, column: expr.column)
         case .tlaIndex(let base, let key):
             guard let newBase = rebuild(base, bound),
                   let newKey = rebuild(key, bound)
             else { return nil }
             return Expr(
-                .tlaIndex(base: newBase, key: newKey), line: expr.line)
+                .tlaIndex(base: newBase, key: newKey), line: expr.line, column: expr.column)
         case .dictionaryUpdate(let base, let key, let value):
             guard let newBase = rebuild(base, bound),
                   let newKey = rebuild(key, bound),
@@ -3943,7 +3943,7 @@ func substituting(
             return Expr(
                 .dictionaryUpdate(
                     base: newBase, key: newKey, value: newValue),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .arrayUpdate(let base, let key, let value):
             guard let newBase = rebuild(base, bound),
                   let newKey = rebuild(key, bound),
@@ -3952,31 +3952,31 @@ func substituting(
             return Expr(
                 .arrayUpdate(
                     base: newBase, index: newKey, value: newValue),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .append(let base, let element):
             guard let newBase = rebuild(base, bound),
                   let newElement = rebuild(element, bound)
             else { return nil }
             return Expr(
                 .append(base: newBase, element: newElement),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .setInsert(let base, let element):
             guard let newBase = rebuild(base, bound),
                   let newElement = rebuild(element, bound)
             else { return nil }
             return Expr(
                 .setInsert(base: newBase, element: newElement),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .setRemove(let base, let element):
             guard let newBase = rebuild(base, bound),
                   let newElement = rebuild(element, bound)
             else { return nil }
             return Expr(
                 .setRemove(base: newBase, element: newElement),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .member(let base, let name):
             return rebuild(base, bound).map {
-                Expr(.member(base: $0, name: name), line: expr.line)
+                Expr(.member(base: $0, name: name), line: expr.line, column: expr.column)
             }
         case .call(let base, let method, let arguments):
             guard let newBase = rebuild(base, bound),
@@ -3985,7 +3985,7 @@ func substituting(
             return Expr(
                 .call(base: newBase, method: method,
                       arguments: newArguments),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .allSatisfy(let base, let predicate):
             guard let newBase = rebuild(base, bound),
                   let newPredicate = rebuildBound(
@@ -3994,7 +3994,7 @@ func substituting(
             return Expr(
                 .allSatisfy(
                     base: newBase, predicate: newPredicate),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .functionCall(let name, let arguments):
             var newArguments: [CallArgument] = []
             for argument in arguments {
@@ -4005,7 +4005,7 @@ func substituting(
             }
             return Expr(
                 .functionCall(name: name, arguments: newArguments),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .quantified(let isUniversal, let binders, let body):
             guard let newBinders = rebuildBinders(binders, bound),
                   let newBody = rebuildBound(
@@ -4016,7 +4016,7 @@ func substituting(
                 .quantified(
                     isUniversal: isUniversal, binders: newBinders,
                     body: newBody),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .functionConstructor(let binders, let body):
             guard let newBinders = rebuildBinders(binders, bound),
                   let newBody = rebuildBound(
@@ -4025,7 +4025,7 @@ func substituting(
             else { return nil }
             return Expr(
                 .functionConstructor(binders: newBinders, body: newBody),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .setBuilder(let element, let binders, let predicate):
             guard let newBinders = rebuildBinders(binders, bound),
                   let newElement = rebuildBound(
@@ -4044,14 +4044,14 @@ func substituting(
                 .setBuilder(
                     element: newElement, binders: newBinders,
                     predicate: newPredicate),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .functionSet(let domain, let codomain):
             guard let newDomain = rebuild(domain, bound),
                   let newCodomain = rebuild(codomain, bound)
             else { return nil }
             return Expr(
                 .functionSet(domain: newDomain, codomain: newCodomain),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .recordSet(let fields):
             var newFields: [TLARecordField] = []
             for field in fields {
@@ -4060,7 +4060,7 @@ func substituting(
                 newFields.append(TLARecordField(
                     name: field.name, domain: domain))
             }
-            return Expr(.recordSet(fields: newFields), line: expr.line)
+            return Expr(.recordSet(fields: newFields), line: expr.line, column: expr.column)
         case .except(let base, let updates):
             guard let newBase = rebuild(base, bound) else { return nil }
             var newUpdates: [TLAExceptUpdate] = []
@@ -4083,7 +4083,7 @@ func substituting(
             }
             return Expr(
                 .except(base: newBase, updates: newUpdates),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .choose(let binder, let body):
             guard let newBinders = rebuildBinders([binder], bound),
                   let newBody = rebuildBound(
@@ -4091,7 +4091,7 @@ func substituting(
             else { return nil }
             return Expr(
                 .choose(binder: newBinders[0], body: newBody),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .letIn(let bindings, let body):
             var newBindings: [TLALetBinding] = []
             for binding in bindings {
@@ -4109,7 +4109,7 @@ func substituting(
             else { return nil }
             return Expr(
                 .letIn(bindings: newBindings, body: newBody),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .actionBox(let body, let subscriptExpression, let isAlways):
             guard let newBody = rebuild(body, bound),
                   let newSubscript = rebuild(subscriptExpression, bound)
@@ -4118,14 +4118,14 @@ func substituting(
                 .actionBox(
                     body: newBody, subscript: newSubscript,
                     isAlways: isAlways),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .actionDiamond(let body, let subscriptExpression):
             guard let newBody = rebuild(body, bound),
                   let newSubscript = rebuild(subscriptExpression, bound)
             else { return nil }
             return Expr(
                 .actionDiamond(body: newBody, subscript: newSubscript),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .fairness(let isStrong, let subscriptExpression, let action):
             guard let newSubscript = rebuild(subscriptExpression, bound),
                   let newAction = rebuild(action, bound)
@@ -4134,23 +4134,23 @@ func substituting(
                 .fairness(
                     isStrong: isStrong, subscript: newSubscript,
                     action: newAction),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .lambda(let parameters, let body):
             guard let newBody = rebuildBound(
                 body, bound, adding: parameters)
             else { return nil }
             return Expr(
                 .lambda(parameters: parameters, body: newBody),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .label(let name, let body):
             return rebuild(body, bound).map {
-                Expr(.label(name: name, body: $0), line: expr.line)
+                Expr(.label(name: name, body: $0), line: expr.line, column: expr.column)
             }
         case .subexpression(let base, let selector):
             return rebuild(base, bound).map {
                 Expr(
                     .subexpression(base: $0, selector: selector),
-                    line: expr.line)
+                    line: expr.line, column: expr.column)
             }
         }
     }
@@ -4218,7 +4218,7 @@ func expandOperators(
         else {
             return Expr(
                 .functionCall(name: name, arguments: expandedArguments),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         let replacements = Dictionary(
             uniqueKeysWithValues: zip(
@@ -4233,7 +4233,7 @@ func expandOperators(
         else {
             return Expr(
                 .functionCall(name: name, arguments: expandedArguments),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         return expandOperators(
             body, operators: operators, depth: depth + 1)
@@ -4268,17 +4268,17 @@ private func expandChildren(
     }
     switch expression.kind {
     case .unary(let op, let inner):
-        return Expr(.unary(op, expand(inner)), line: expression.line)
+        return Expr(.unary(op, expand(inner)), line: expression.line, column: expression.column)
     case .binary(let op, let left, let right):
         return Expr(
             .binary(op, expand(left), expand(right)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .conditional(let condition, let thenExpr, let elseExpr):
         return Expr(
             .conditional(
                 condition: expand(condition), then: expand(thenExpr),
                 else: expand(elseExpr)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .index(let base, let key):
         let expandedBase = expand(base)
         // A field read of a record literal -- a record
@@ -4296,17 +4296,17 @@ private func expandChildren(
         }
         return Expr(
             .index(base: expandedBase, key: expand(key)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .tlaIndex(let base, let key):
         return Expr(
             .tlaIndex(base: expand(base), key: expand(key)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .dictionaryUpdate(let base, let key, let value):
         return Expr(
             .dictionaryUpdate(
                 base: expand(base), key: expand(key),
                 value: expand(value)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .member(let base, let name):
         let expandedBase = expand(base)
         // `view.count` / `view.open` after the view
@@ -4321,31 +4321,31 @@ private func expandChildren(
         }
         return Expr(
             .member(base: expandedBase, name: name),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .call(let base, let method, let arguments):
         return Expr(
             .call(
                 base: expand(base), method: method,
                 arguments: arguments.map(expand)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .coalesce(let left, let right):
         return Expr(
             .coalesce(expand(left), expand(right)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .unwrap(let inner):
-        return Expr(.unwrap(expand(inner)), line: expression.line)
+        return Expr(.unwrap(expand(inner)), line: expression.line, column: expression.column)
     case .prime(let inner):
-        return Expr(.prime(expand(inner)), line: expression.line)
+        return Expr(.prime(expand(inner)), line: expression.line, column: expression.column)
     case .label(let name, let body):
         return Expr(
             .label(name: name, body: expand(body)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .quantified(let isUniversal, let binders, let body):
         return Expr(
             .quantified(
                 isUniversal: isUniversal, binders: binders,
                 body: expand(body)),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     default:
         return expression
     }
@@ -4426,7 +4426,7 @@ private func dnf(_ expression: Expr, negated: Bool) -> [[Expr]]? {
         return first + second
     default:
         let leaf = negated
-            ? Expr(.unary(.not, expression), line: expression.line)
+            ? Expr(.unary(.not, expression), line: expression.line, column: expression.column)
             : expression
         return [[leaf]]
     }
@@ -5325,7 +5325,7 @@ extension Prover {
             return seqElementForm(
                 base: arguments[0].value,
                 index: Expr(
-                    .literal(.int(1)), line: expression.line),
+                    .literal(.int(1)), line: expression.line, column: expression.column),
                 after: after)
         case .member(let base, "count"):
             // A record field named `count` (a record view's,
@@ -5339,7 +5339,7 @@ extension Prover {
                    base: base,
                    key: Expr(
                        .literal(.string("count")),
-                       line: expression.line),
+                       line: expression.line, column: expression.column),
                    after: after) {
                 return projected
             }
@@ -5350,7 +5350,7 @@ extension Prover {
                    base: base,
                    key: Expr(
                        .literal(.string("first")),
-                       line: expression.line),
+                       line: expression.line, column: expression.column),
                    after: after) {
                 return projected
             }
@@ -5361,7 +5361,7 @@ extension Prover {
             // hypothetical element only enlarges the system.
             return elementForm(
                 base: base,
-                index: Expr(.literal(.int(0)), line: expression.line),
+                index: Expr(.literal(.int(0)), line: expression.line, column: expression.column),
                 after: after)
         case .unwrap(let inner):
             // The unwrapped head a `guard let` binds.
@@ -5369,7 +5369,7 @@ extension Prover {
                 return elementForm(
                     base: base,
                     index: Expr(
-                        .literal(.int(0)), line: expression.line),
+                        .literal(.int(0)), line: expression.line, column: expression.column),
                     after: after)
             }
             return nil
@@ -5389,7 +5389,7 @@ extension Prover {
             return dictionaryEntryForm(
                 base: base,
                 key: Expr(
-                    .literal(.string(field)), line: expression.line),
+                    .literal(.string(field)), line: expression.line, column: expression.column),
                 after: after)
         case .functionCall(let name, let arguments)
             where (name == "Len" || name == "Cardinality")
@@ -5464,7 +5464,7 @@ extension Prover {
         else { return nil }
         let conditionAlternatives = extractConstraints(condition)
         let negatedAlternatives = extractConstraints(Expr(
-            .unary(.not, condition), line: condition.line))
+            .unary(.not, condition), line: condition.line, column: condition.column))
         guard conditionAlternatives.count
                 * thenForm.side.count
                 + negatedAlternatives.count
@@ -6478,7 +6478,7 @@ extension Prover {
             case .prime(let inner):
                 return lengthForm(
                     Expr(.index(base: inner, key: key),
-                         line: expression.line),
+                         line: expression.line, column: expression.column),
                     after: true)
             case .dictionaryUpdate(let innerBase, let updateKey, let value):
                 guard case .literal(let updateKeyValue) = updateKey.kind
@@ -6488,7 +6488,7 @@ extension Prover {
                 }
                 return lengthForm(
                     Expr(.index(base: innerBase, key: key),
-                         line: expression.line),
+                         line: expression.line, column: expression.column),
                     after: after)
             default:
                 return nil
@@ -6567,7 +6567,7 @@ extension Prover {
         else {
             let (key, variables) = freshVariable(
                 "element",
-                Expr(.index(base: base, key: index), line: base.line),
+                Expr(.index(base: base, key: index), line: base.line, column: base.column),
                 after: after)
             return (
                 LinearForm(coefficients: [key: 1]), variables, [[]])
@@ -6619,7 +6619,7 @@ extension Prover {
             }
             let (key, variables) = freshVariable(
                 "element",
-                Expr(.index(base: base, key: index), line: base.line),
+                Expr(.index(base: base, key: index), line: base.line, column: base.column),
                 after: after)
             return (
                 LinearForm(coefficients: [key: 1]), variables, [[]])
@@ -6654,7 +6654,7 @@ extension Prover {
         default:
             let (key, variables) = freshVariable(
                 "element",
-                Expr(.index(base: base, key: index), line: base.line),
+                Expr(.index(base: base, key: index), line: base.line, column: base.column),
                 after: after)
             return (
                 LinearForm(coefficients: [key: 1]), variables, [[]])
@@ -6799,7 +6799,7 @@ extension Prover {
                   let head = elementForm(
                     base: base,
                     index: Expr(
-                        .literal(.int(0)), line: expression.line),
+                        .literal(.int(0)), line: expression.line, column: expression.column),
                     after: after)
             else { return nil }
             return combined(baseSum, head, sign: -1)
@@ -6891,7 +6891,7 @@ extension Prover {
             case .prime(let inner):
                 return elementSumForm(
                     Expr(.index(base: inner, key: key),
-                         line: expression.line),
+                         line: expression.line, column: expression.column),
                     after: true)
             case .dictionaryUpdate(
                 let innerBase, let updateKey, let value):
@@ -6903,7 +6903,7 @@ extension Prover {
                 }
                 return elementSumForm(
                     Expr(.index(base: innerBase, key: key),
-                         line: expression.line),
+                         line: expression.line, column: expression.column),
                     after: after)
             case .except(let innerBase, let updates):
                 for update in updates.reversed() {
@@ -6930,7 +6930,7 @@ extension Prover {
                 }
                 return elementSumForm(
                     Expr(.index(base: innerBase, key: key),
-                         line: expression.line),
+                         line: expression.line, column: expression.column),
                     after: after)
             case .dictionaryLiteral(let entries):
                 for entry in entries {
@@ -7005,7 +7005,7 @@ extension Prover {
             for key in keys {
                 guard let form = dictionaryEntryForm(
                     base: expression,
-                    key: Expr(.literal(key), line: expression.line),
+                    key: Expr(.literal(key), line: expression.line, column: expression.column),
                     after: after)
                 else { return nil }
                 forms.append(form)
@@ -7114,13 +7114,13 @@ extension Prover {
                     op,
                     substitutingAtSign(in: left, with: replacement),
                     substitutingAtSign(in: right, with: replacement)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .unary(let op, let inner):
             return Expr(
                 .unary(
                     op,
                     substitutingAtSign(in: inner, with: replacement)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .conditional(let condition, let then, let otherwise):
             return Expr(
                 .conditional(
@@ -7130,14 +7130,14 @@ extension Prover {
                         in: then, with: replacement),
                     else: substitutingAtSign(
                         in: otherwise, with: replacement)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .member(let base, let name):
             return Expr(
                 .member(
                     base: substitutingAtSign(
                         in: base, with: replacement),
                     name: name),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .index(let base, let key):
             return Expr(
                 .index(
@@ -7145,7 +7145,7 @@ extension Prover {
                         in: base, with: replacement),
                     key: substitutingAtSign(
                         in: key, with: replacement)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .tlaIndex(let base, let key):
             return Expr(
                 .tlaIndex(
@@ -7153,7 +7153,7 @@ extension Prover {
                         in: base, with: replacement),
                     key: substitutingAtSign(
                         in: key, with: replacement)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         default:
             return expression
         }
@@ -7452,7 +7452,7 @@ extension Prover {
     /// before-state values.
     func primedIfAfter(_ expression: Expr, _ after: Bool) -> Expr {
         after
-            ? Expr(.prime(expression), line: expression.line)
+            ? Expr(.prime(expression), line: expression.line, column: expression.column)
             : expression
     }
 
@@ -8152,9 +8152,9 @@ extension Prover {
         guard let form = lengthForm(base, after: false) else {
             return [([], [:])]
         }
-        let literal = Expr(.literal(.int(value)), line: base.line)
+        let literal = Expr(.literal(.int(value)), line: base.line, column: base.column)
         let count = Expr(
-            .member(base: base, name: "count"), line: base.line)
+            .member(base: base, name: "count"), line: base.line, column: base.column)
         _ = form
         return comparisonConstraints(op: op, left: count, right: literal)
     }
@@ -9534,7 +9534,7 @@ extension Prover {
                 expanded, replacementFreeNames: [],
                 replace: { name in
                     parameterValues[name].map {
-                        Expr(.literal($0), line: expression.line)
+                        Expr(.literal($0), line: expression.line, column: expression.column)
                     }
                 })
         }
@@ -10062,7 +10062,7 @@ extension Prover {
                         let dictionary, _, let value) = inner.kind {
                     var alternatives = recurse(Expr(
                         .member(base: dictionary, name: "values"),
-                        line: base.line))
+                        line: base.line, column: base.column))
                     if let form = linearForm(value) {
                         alternatives += bound(form)
                     } else {
@@ -10126,8 +10126,8 @@ extension Prover {
                 let entry = Expr(
                     .index(
                         base: inner,
-                        key: Expr(.literal(key), line: base.line)),
-                    line: base.line)
+                        key: Expr(.literal(key), line: base.line, column: base.column)),
+                    line: base.line, column: base.column)
                 guard let form = linearForm(entry)
                 else { continue }
                 alternatives = crossAlternatives(
@@ -10581,7 +10581,7 @@ extension Prover {
                 where arguments.count == 1:
                 let base = arguments[0].value
                 let index = Expr(
-                    .literal(.int(1)), line: expr.line)
+                    .literal(.int(1)), line: expr.line, column: expr.column)
                 if freeIdentifiers(base).isDisjoint(with: bound) {
                     addReading(expr, base, index)
                 }

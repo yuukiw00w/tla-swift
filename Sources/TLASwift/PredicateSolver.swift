@@ -510,7 +510,7 @@ struct PredicateSolver {
             .filter { assignment[$0] == nil }
         let candidates = try enumerate(
             Array(unassigned), assignment: assignment, domains: domains,
-            line: inner.line
+            line: inner.line, column: inner.column
         )
         var result: [[String: Value]] = []
         for candidate in candidates {
@@ -613,7 +613,7 @@ struct PredicateSolver {
             .filter { assignment[$0] == nil }
         let candidates = try enumerate(
             Array(unassigned), assignment: assignment, domains: domains,
-            line: condition.line
+            line: condition.line, column: condition.column
         )
         var result: [[String: Value]] = []
         for candidate in candidates {
@@ -800,7 +800,7 @@ struct PredicateSolver {
             if !mentionsTargets(right, bound: bound).isEmpty {
                 let seeds = try enumerate(
                     Array(unassigned), assignment: assignment,
-                    domains: domains, line: expression.line
+                    domains: domains, line: expression.line, column: expression.column
                 )
                 var result: [[String: Value]] = []
                 for seed in seeds {
@@ -853,7 +853,7 @@ struct PredicateSolver {
             }
             return try enumerate(
                 [name], assignment: assignment, domains: merged,
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         default:
             return nil
@@ -887,7 +887,7 @@ struct PredicateSolver {
         }
         let seeds = try enumerate(
             Array(unassigned), assignment: assignment, domains: domains,
-            line: expression.line
+            line: expression.line, column: expression.column
         )
         var result: [[String: Value]] = []
         for seed in seeds {
@@ -922,7 +922,7 @@ struct PredicateSolver {
             .filter { assignment[$0] == nil }
         let seeds = try enumerate(
             Array(unassigned), assignment: assignment, domains: domains,
-            line: expression.line
+            line: expression.line, column: expression.column
         )
         var result: [[String: Value]] = []
         for seed in seeds {
@@ -955,7 +955,7 @@ struct PredicateSolver {
             .filter { assignment[$0] == nil }
         let candidates = try enumerate(
             Array(unassigned), assignment: assignment, domains: domains,
-            line: expression.line
+            line: expression.line, column: expression.column
         )
         var result: [[String: Value]] = []
         for candidate in candidates {
@@ -1029,7 +1029,7 @@ struct PredicateSolver {
         _ names: [String],
         assignment: [String: Value],
         domains: [String: Domain],
-        line: Int
+        line: Int, column: Int = 0
     ) throws(TLAError) -> [[String: Value]] {
         var assignments = [assignment]
         for name in names.sorted(by: {
@@ -1173,7 +1173,7 @@ struct PredicateSolver {
             expression,
             assignments: assignment.map {
                 (name: targetKey($0.key),
-                 value: Expr(.literal($0.value), line: expression.line))
+                 value: Expr(.literal($0.value), line: expression.line, column: expression.column))
             }
         )
     }
@@ -1286,7 +1286,7 @@ struct PredicateSolver {
             // call sites it can see.
             return Expr(
                 .letIn(bindings: parameterized, body: result),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .label(_, let body):
             return rewriteTargets(body, bound: bound)
@@ -1314,7 +1314,7 @@ struct PredicateSolver {
             case .prime(let inner):
                 if primed, case .identifier(let name) = inner.kind,
                    variables.contains(name), !bound.contains(name) {
-                    return Expr(.identifier(targetKey(name)), line: expr.line)
+                    return Expr(.identifier(targetKey(name)), line: expr.line, column: expr.column)
                 }
                 if primed, case .identifier(let name) = inner.kind,
                    !bound.contains(name),
@@ -1326,14 +1326,14 @@ struct PredicateSolver {
                     )
                     if let target = targetVariable(expanded) {
                         return Expr(
-                            .identifier(targetKey(target)), line: expr.line
+                            .identifier(targetKey(target)), line: expr.line, column: expr.column
                         )
                     }
                     // C' where C == 3 is 3; V' where V == x + 1
                     // reads the next x. Prime distributes over
                     // the definition body.
                     if containsEnabled(expanded) {
-                        return Expr(.prime(expanded), line: expr.line)
+                        return Expr(.prime(expanded), line: expr.line, column: expr.column)
                     }
                     return substituting(
                         expanded,
@@ -1342,7 +1342,7 @@ struct PredicateSolver {
                             .map {
                                 (name: $0, value: Expr(
                                     .identifier(targetKey($0)),
-                                    line: expr.line
+                                    line: expr.line, column: expr.column
                                 ))
                             }
                     )
@@ -1355,7 +1355,7 @@ struct PredicateSolver {
                     // prime is not this distribution; keep it.
                     if containsEnabled(inner) {
                         return Expr(
-                            .prime(rewrite(inner, bound)), line: expr.line
+                            .prime(rewrite(inner, bound)), line: expr.line, column: expr.column
                         )
                     }
                     return substituting(
@@ -1365,22 +1365,22 @@ struct PredicateSolver {
                             .map {
                                 (name: $0, value: Expr(
                                     .identifier(targetKey($0)),
-                                    line: expr.line
+                                    line: expr.line, column: expr.column
                                 ))
                             }
                     )
                 }
-                return Expr(.prime(rewrite(inner, bound)), line: expr.line)
+                return Expr(.prime(rewrite(inner, bound)), line: expr.line, column: expr.column)
             case .identifier(let name):
                 if !primed, variables.contains(name),
                    !bound.contains(name) {
-                    return Expr(.identifier(targetKey(name)), line: expr.line)
+                    return Expr(.identifier(targetKey(name)), line: expr.line, column: expr.column)
                 }
                 return expr
             case .enabled(let inner):
                 if primed { return expr }
                 return Expr(
-                    .enabled(rewrite(inner, bound)), line: expr.line
+                    .enabled(rewrite(inner, bound)), line: expr.line, column: expr.column
                 )
             case .quantified(let isUniversal, let binders, let body):
                 return Expr(.quantified(
@@ -1396,7 +1396,7 @@ struct PredicateSolver {
                     body: rewrite(
                         body, bound.union(binders.flatMap(\.boundNames))
                     )
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .setBuilder(let element, let binders, let predicate):
                 let inner = bound.union(binders.flatMap(\.boundNames))
                 return Expr(.setBuilder(
@@ -1410,7 +1410,7 @@ struct PredicateSolver {
                         return copy
                     },
                     predicate: predicate.map { rewrite($0, inner) }
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .functionConstructor(let binders, let body):
                 return Expr(.functionConstructor(
                     binders: binders.map { binder in
@@ -1424,7 +1424,7 @@ struct PredicateSolver {
                     body: rewrite(
                         body, bound.union(binders.flatMap(\.boundNames))
                     )
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .choose(let binder, let body):
                 var copy = TLABinder(
                     name: binder.name, domain: rewrite(binder.domain, bound)
@@ -1433,7 +1433,7 @@ struct PredicateSolver {
                 return Expr(.choose(
                     binder: copy,
                     body: rewrite(body, bound.union(binder.boundNames))
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .letIn(let bindings, let body):
                 let names = bound.union(bindings.map(\.name))
                 return Expr(.letIn(
@@ -1450,12 +1450,12 @@ struct PredicateSolver {
                         return copy
                     },
                     body: rewrite(body, names)
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .lambda(let parameters, let body):
                 return Expr(.lambda(
                     parameters: parameters,
                     body: rewrite(body, bound.union(parameters))
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .allSatisfy(let base, let predicate):
                 // The element `$0` is bound by the closure;
                 // the bound expression beside it is read in
@@ -1464,22 +1464,22 @@ struct PredicateSolver {
                     base: rewrite(base, bound),
                     predicate: rewrite(
                         predicate, bound.union(["$0"]))
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .actionBox(let body, let subscriptExpression, let isAlways):
                 return Expr(.actionBox(
                     body: rewrite(body, bound),
                     subscript: subscriptExpression, isAlways: isAlways
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .actionDiamond(let body, let subscriptExpression):
                 return Expr(.actionDiamond(
                     body: rewrite(body, bound),
                     subscript: subscriptExpression
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .fairness(let isStrong, let subscriptExpression, let action):
                 return Expr(.fairness(
                     isStrong: isStrong, subscript: subscriptExpression,
                     action: rewrite(action, bound)
-                ), line: expr.line)
+                ), line: expr.line, column: expr.column)
             case .unchanged:
                 // The operand lists variables; it is not a value
                 // occurrence of them.

@@ -436,12 +436,12 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
         case node(type: String, flatPrefix: String)
     }
     func resolvePath(
-        _ path: [String], line: Int
+        _ path: [String], line: Int, column: Int = 0
     ) throws(TLAError) -> ResolvedPath {
         let root = path[0]
         guard let state = structStates[root] else {
             throw TLAError.semantic(
-                line: line,
+                line: line, column: column > 0 ? column : nil,
                 message: "'\(path.joined(separator: "."))' is "
                     + "not a nested-struct state property; a "
                     + "dotted assignment target must be a "
@@ -481,12 +481,12 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
     }
 
     func wholeReadError(
-        _ name: String, type: String, line: Int
+        _ name: String, type: String, line: Int, column: Int = 0
     ) -> TLAError {
         let fields = types[type]?.fields.map(\.name)
             .joined(separator: ", ") ?? ""
         return TLAError.semantic(
-            line: line,
+            line: line, column: column > 0 ? column : nil,
             message: "'\(name)' is a '\(type)' value and is "
                 + "read field by field, as "
                 + "'\(name).\(types[type]?.fields.first?.name ?? "field")'; "
@@ -535,7 +535,7 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
             return (state.type, suffixes.map {
                 (suffix: $0,
                  expr: Expr(
-                    .identifier(name + $0), line: expr.line))
+                    .identifier(name + $0), line: expr.line, column: expr.column))
             })
         }
         if let constructed = constructor(expr) {
@@ -565,28 +565,28 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
     func rewrite(_ expr: Expr) throws(TLAError) -> Expr {
         // A field read, in either parser shape.
         if let path = structPath(of: expr), path.count > 1 {
-            switch try resolvePath(path, line: expr.line) {
+            switch try resolvePath(path, line: expr.line, column: expr.column) {
             case .leaf(let flatName, _, let remaining):
                 return remaining.reduce(
-                    Expr(.identifier(flatName), line: expr.line)
+                    Expr(.identifier(flatName), line: expr.line, column: expr.column)
                 ) {
-                    Expr(.member(base: $0, name: $1), line: expr.line)
+                    Expr(.member(base: $0, name: $1), line: expr.line, column: expr.column)
                 }
             case .node(let type, _):
                 throw wholeReadError(
                     path.joined(separator: "."), type: type,
-                    line: expr.line)
+                    line: expr.line, column: expr.column)
             }
         }
         switch expr.kind {
         case .identifier(let name):
             if let state = structStates[name] {
                 throw wholeReadError(
-                    name, type: state.type, line: expr.line)
+                    name, type: state.type, line: expr.line, column: expr.column)
             }
             if types[name] != nil {
                 throw TLAError.semantic(
-                    line: expr.line,
+                    line: expr.line, column: expr.column > 0 ? expr.column : nil,
                     message: "'\(name)' is a nested struct "
                         + "type, not a value; construct one as "
                         + "'\(name)()' where a value is held")
@@ -600,7 +600,7 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                let rightWhole = try wholeLeaves(right) {
                 guard leftWhole.type == rightWhole.type else {
                     throw TLAError.semantic(
-                        line: expr.line,
+                        line: expr.line, column: expr.column > 0 ? expr.column : nil,
                         message: "cannot compare a "
                             + "'\(leftWhole.type)' value with a "
                             + "'\(rightWhole.type)' value")
@@ -610,35 +610,35 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                     leftWhole.leaves, rightWhole.leaves) {
                     let equality = Expr(
                         .binary(.equal, leftLeaf.expr, rightLeaf.expr),
-                        line: expr.line)
+                        line: expr.line, column: expr.column)
                     conjunction = conjunction.map {
-                        Expr(.binary(.and, $0, equality), line: expr.line)
+                        Expr(.binary(.and, $0, equality), line: expr.line, column: expr.column)
                     } ?? equality
                 }
                 let equal = conjunction
-                    ?? Expr(.literal(.bool(true)), line: expr.line)
+                    ?? Expr(.literal(.bool(true)), line: expr.line, column: expr.column)
                 return op == .equal
                     ? equal
-                    : Expr(.unary(.not, equal), line: expr.line)
+                    : Expr(.unary(.not, equal), line: expr.line, column: expr.column)
             }
             let leftIsWhole = try wholeLeaves(left) != nil
             let rightIsWhole = try wholeLeaves(right) != nil
             if leftIsWhole || rightIsWhole {
                 throw TLAError.semantic(
-                    line: expr.line,
+                    line: expr.line, column: expr.column > 0 ? expr.column : nil,
                     message: "a nested struct value compares "
                         + "only with another value of the same "
                         + "type, field by field")
             }
             return Expr(
                 .binary(op, try rewrite(left), try rewrite(right)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .binary(let op, let left, let right):
             return Expr(
                 .binary(op, try rewrite(left), try rewrite(right)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .unary(let op, let inner):
-            return Expr(.unary(op, try rewrite(inner)), line: expr.line)
+            return Expr(.unary(op, try rewrite(inner)), line: expr.line, column: expr.column)
         case .dictionaryLiteral(let entries):
             var rewritten: [DictionaryLiteralEntry] = []
             for entry in entries {
@@ -647,29 +647,29 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                     value: try rewrite(entry.value)))
             }
             return Expr(
-                .dictionaryLiteral(rewritten), line: expr.line)
+                .dictionaryLiteral(rewritten), line: expr.line, column: expr.column)
         case .index(let base, let key):
             return Expr(
                 .index(base: try rewrite(base), key: try rewrite(key)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .dictionaryUpdate(let base, let key, let value):
             return Expr(.dictionaryUpdate(
                 base: try rewrite(base), key: try rewrite(key),
-                value: try rewrite(value)), line: expr.line)
+                value: try rewrite(value)), line: expr.line, column: expr.column)
         case .coalesce(let left, let right):
             return Expr(
                 .coalesce(try rewrite(left), try rewrite(right)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .unwrap(let inner):
-            return Expr(.unwrap(try rewrite(inner)), line: expr.line)
+            return Expr(.unwrap(try rewrite(inner)), line: expr.line, column: expr.column)
         case .arrayLiteral(let elements):
             return Expr(
                 .arrayLiteral(try rewriteAll(elements)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .setLiteral(let elements):
             return Expr(
                 .setLiteral(try rewriteAll(elements)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .tupleLiteral(let elements):
             return Expr(
                 .tupleLiteral(try elements.map {
@@ -678,47 +678,47 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                         label: element.label,
                         value: try rewrite(element.value))
                 }),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .member(let base, let name):
             return Expr(
                 .member(base: try rewrite(base), name: name),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .call(let base, let method, let arguments):
             return Expr(.call(
                 base: try rewrite(base), method: method,
                 arguments: try rewriteAll(arguments)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .allSatisfy(let base, let predicate):
             return Expr(.allSatisfy(
                 base: try rewrite(base),
-                predicate: try rewrite(predicate)), line: expr.line)
+                predicate: try rewrite(predicate)), line: expr.line, column: expr.column)
         case .append(let base, let element):
             return Expr(.append(
                 base: try rewrite(base), element: try rewrite(element)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .tail(let base):
-            return Expr(.tail(base: try rewrite(base)), line: expr.line)
+            return Expr(.tail(base: try rewrite(base)), line: expr.line, column: expr.column)
         case .arrayUpdate(let base, let index, let value):
             return Expr(.arrayUpdate(
                 base: try rewrite(base), index: try rewrite(index),
-                value: try rewrite(value)), line: expr.line)
+                value: try rewrite(value)), line: expr.line, column: expr.column)
         case .setInsert(let base, let element):
             return Expr(.setInsert(
                 base: try rewrite(base), element: try rewrite(element)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .setRemove(let base, let element):
             return Expr(.setRemove(
                 base: try rewrite(base), element: try rewrite(element)),
-                line: expr.line)
+                line: expr.line, column: expr.column)
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(.conditional(
                 condition: try rewrite(condition),
                 then: try rewrite(thenExpr),
-                else: try rewrite(elseExpr)), line: expr.line)
+                else: try rewrite(elseExpr)), line: expr.line, column: expr.column)
         case .functionCall(let name, let arguments):
             if let type = spellings[name] {
                 throw TLAError.semantic(
-                    line: expr.line,
+                    line: expr.line, column: expr.column > 0 ? expr.column : nil,
                     message: "a '\(type)' value is held as "
                         + "state and read field by field; it "
                         + "cannot be passed, returned, or "
@@ -731,7 +731,7 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
                     value: try rewrite(argument.value)))
             }
             return Expr(.functionCall(
-                name: name, arguments: rewritten), line: expr.line)
+                name: name, arguments: rewritten), line: expr.line, column: expr.column)
         case .enumCase(let typeName, let caseName, let arguments):
             var rewritten: [CallArgument] = []
             for argument in arguments {
@@ -741,15 +741,15 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
             }
             return Expr(.enumCase(
                 typeName: typeName, caseName: caseName,
-                arguments: rewritten), line: expr.line)
+                arguments: rewritten), line: expr.line, column: expr.column)
         case .enumPayload(let base, let caseName, let index):
             return Expr(.enumPayload(
                 base: try rewrite(base), caseName: caseName,
-                index: index), line: expr.line)
+                index: index), line: expr.line, column: expr.column)
         case .enumCaseMatch(let subject, let typeName, let caseName):
             return Expr(.enumCaseMatch(
                 subject: try rewrite(subject), typeName: typeName,
-                caseName: caseName), line: expr.line)
+                caseName: caseName), line: expr.line, column: expr.column)
         case .quantified, .setBuilder, .functionConstructor,
              .functionSet, .recordSet, .except, .tlaIndex,
              .choose, .letIn, .prime, .unchanged, .always,

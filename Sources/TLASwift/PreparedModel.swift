@@ -369,11 +369,11 @@ private final class ModelRewriter {
         case .identifier(let name):
             if bound.contains(name) { return (expression, false) }
             if let value = model.constantValues[name] {
-                return (Expr(.literal(value), line: expression.line), true)
+                return (Expr(.literal(value), line: expression.line, column: expression.column), true)
             }
             if !operatorShadow.contains(name),
                let value = constantOperatorValues[name] {
-                return (Expr(.literal(value), line: expression.line), true)
+                return (Expr(.literal(value), line: expression.line, column: expression.column), true)
             }
             return (
                 expression,
@@ -403,7 +403,7 @@ private final class ModelRewriter {
                     condition: rewrittenCondition.expr,
                     then: rewrittenThen.expr,
                     else: rewrittenElse.expr),
-                line: expression.line)
+                line: expression.line, column: expression.column)
             closed = rewrittenCondition.closed
                 && rewrittenThen.closed && rewrittenElse.closed
         case .binary(let binaryOperator, let left, let right):
@@ -419,7 +419,7 @@ private final class ModelRewriter {
                     return (
                         Expr(
                             .literal(.bool(binaryOperator != .and)),
-                            line: expression.line),
+                            line: expression.line, column: expression.column),
                         true)
                 case (.and, true), (.or, false), (.implies, true):
                     return rewriteClosed(
@@ -438,7 +438,7 @@ private final class ModelRewriter {
                 .binary(
                     binaryOperator, rewrittenLeft.expr,
                     rewrittenRight.expr),
-                line: expression.line)
+                line: expression.line, column: expression.column)
             closed = rewrittenLeft.closed && rewrittenRight.closed
         case .quantified(let isUniversal, let binders, let body):
             let rewrittenBinders = rewriteBindersClosed(
@@ -455,7 +455,7 @@ private final class ModelRewriter {
                     isUniversal: isUniversal,
                     binders: rewrittenBinders.binders,
                     body: rewrittenBody.expr),
-                line: expression.line)
+                line: expression.line, column: expression.column)
             closed = rewrittenBinders.closed && rewrittenBody.closed
         case .setBuilder(let element, let binders, let predicate):
             let inner = bound.union(binders.flatMap(\.boundNames))
@@ -479,7 +479,7 @@ private final class ModelRewriter {
                         element: rewrittenElement.expr,
                         binders: rewrittenBinders.binders,
                         predicate: rewrittenPredicate?.expr),
-                    line: expression.line),
+                    line: expression.line, column: expression.column),
                 rewrittenBinders.closed && rewrittenElement.closed
                     && (rewrittenPredicate?.closed ?? true))
         case .functionConstructor(let binders, let body):
@@ -497,7 +497,7 @@ private final class ModelRewriter {
                     .functionConstructor(
                         binders: rewrittenBinders.binders,
                         body: rewrittenBody.expr),
-                    line: expression.line),
+                    line: expression.line, column: expression.column),
                 rewrittenBinders.closed && rewrittenBody.closed)
         case .choose(let binder, let body):
             let rewrittenBinders = rewriteBindersClosed(
@@ -512,7 +512,7 @@ private final class ModelRewriter {
                 .choose(
                     binder: rewrittenBinders.binders[0],
                     body: rewrittenBody.expr),
-                line: expression.line)
+                line: expression.line, column: expression.column)
             closed = rewrittenBinders.closed && rewrittenBody.closed
         case .letIn(let bindings, let body):
             let shadow = operatorShadow.union(bindings.map(\.name))
@@ -538,7 +538,7 @@ private final class ModelRewriter {
                     .letIn(
                         bindings: rewrittenBindings,
                         body: rewrittenBody.expr),
-                    line: expression.line),
+                    line: expression.line, column: expression.column),
                 bindingsClosed && rewrittenBody.closed)
         case .except(let base, let updates):
             let rewrittenBase = rewriteClosed(
@@ -574,7 +574,7 @@ private final class ModelRewriter {
                 .except(
                     base: rewrittenBase.expr,
                     updates: rewrittenUpdates),
-                line: expression.line)
+                line: expression.line, column: expression.column)
             closed = rewrittenBase.closed && updatesClosed
         case .functionSet(let domain, let codomain):
             let rewrittenDomain = rewriteClosed(
@@ -590,7 +590,7 @@ private final class ModelRewriter {
                     .functionSet(
                         domain: rewrittenDomain.expr,
                         codomain: rewrittenCodomain.expr),
-                    line: expression.line),
+                    line: expression.line, column: expression.column),
                 rewrittenDomain.closed && rewrittenCodomain.closed)
         case .recordSet(let fields):
             var fieldsClosed = true
@@ -606,7 +606,7 @@ private final class ModelRewriter {
             return (
                 Expr(
                     .recordSet(fields: rewrittenFields),
-                    line: expression.line),
+                    line: expression.line, column: expression.column),
                 fieldsClosed)
         case .label(let name, let body):
             let rewrittenBody = rewriteClosed(
@@ -615,7 +615,7 @@ private final class ModelRewriter {
                 inlineStack: inlineStack)
             rewritten = Expr(
                 .label(name: name, body: rewrittenBody.expr),
-                line: expression.line)
+                line: expression.line, column: expression.column)
             closed = rewrittenBody.closed
         default:
             let rewrittenChildren = rewriteChildrenClosed(
@@ -668,52 +668,52 @@ private final class ModelRewriter {
         case .unary(let unaryOperator, let inner):
             return (Expr(
                 .unary(unaryOperator, child(inner)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .dictionaryLiteral(let entries):
             return (Expr(
                 .dictionaryLiteral(entries.map {
                     DictionaryLiteralEntry(
                         key: child($0.key), value: child($0.value))
                 }),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .index(let base, let key):
             return (Expr(
                 .index(base: child(base), key: child(key)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .dictionaryUpdate(let base, let key, let value):
             return (Expr(
                 .dictionaryUpdate(
                     base: child(base), key: child(key),
                     value: child(value)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .coalesce(let left, let right):
             return (Expr(
                 .coalesce(child(left), child(right)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .unwrap(let inner):
-            return (Expr(.unwrap(child(inner)), line: expression.line), closed)
+            return (Expr(.unwrap(child(inner)), line: expression.line, column: expression.column), closed)
         case .arrayLiteral(let elements):
             return (Expr(
                 .arrayLiteral(elements.map(child)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .setLiteral(let elements):
             return (Expr(
-                .setLiteral(elements.map(child)), line: expression.line), closed)
+                .setLiteral(elements.map(child)), line: expression.line, column: expression.column), closed)
         case .tupleLiteral(let elements):
             return (Expr(
                 .tupleLiteral(elements.map {
                     CallArgument(label: $0.label, value: child($0.value))
-                }), line: expression.line), closed)
+                }), line: expression.line, column: expression.column), closed)
         case .member(let base, let name):
             return (Expr(
                 .member(base: child(base), name: name),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .call(let base, let method, let arguments):
             return (Expr(
                 .call(
                     base: child(base), method: method,
                     arguments: arguments.map(child)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .allSatisfy(let base, let predicate):
             return (Expr(
                 .allSatisfy(
@@ -726,27 +726,27 @@ private final class ModelRewriter {
                         closed = closed && rewritten.closed
                         return rewritten.expr
                     }()),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .append(let base, let element):
             return (Expr(
                 .append(base: child(base), element: child(element)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .tail(let base):
-            return (Expr(.tail(base: child(base)), line: expression.line), closed)
+            return (Expr(.tail(base: child(base)), line: expression.line, column: expression.column), closed)
         case .arrayUpdate(let base, let index, let value):
             return (Expr(
                 .arrayUpdate(
                     base: child(base), index: child(index),
                     value: child(value)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .setInsert(let base, let element):
             return (Expr(
                 .setInsert(base: child(base), element: child(element)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .setRemove(let base, let element):
             return (Expr(
                 .setRemove(base: child(base), element: child(element)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .functionCall(let name, let arguments):
             // Some builtins inspect the argument's shape, not
             // just its value: AssertError requires a literal
@@ -786,11 +786,11 @@ private final class ModelRewriter {
                                 value: child(argument.value))
                         }
                     }),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         case .tlaIndex(let base, let key):
             return (Expr(
                 .tlaIndex(base: child(base), key: child(key)),
-                line: expression.line), closed)
+                line: expression.line, column: expression.column), closed)
         default:
             return (
                 expression,
@@ -826,7 +826,7 @@ private final class ModelRewriter {
             valueNodeCount(value, cap: 100_000) <= 100_000,
             foldPreservesMembership(value)
         else { return expression }
-        return Expr(.literal(value), line: expression.line)
+        return Expr(.literal(value), line: expression.line, column: expression.column)
     }
 
     // MARK: Inlining

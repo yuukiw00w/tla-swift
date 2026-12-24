@@ -21,13 +21,16 @@ struct Token: Equatable, Sendable {
 
     let kind: Kind
     let line: Int
+    /// 1-based column of the token's first character.
+    let column: Int
     /// The last line the token spans; differs from `line` only for a
     /// block doc comment. Tag adjacency is checked against it.
     var endLine: Int = 0
 
-    init(kind: Kind, line: Int, endLine: Int = 0) {
+    init(kind: Kind, line: Int, column: Int = 1, endLine: Int = 0) {
         self.kind = kind
         self.line = line
+        self.column = column
         self.endLine = endLine == 0 ? line : endLine
     }
 
@@ -46,11 +49,29 @@ struct Token: Equatable, Sendable {
 
 struct Lexer {
     private let characters: [Character]
+    /// Index of each line's first character, so a token's
+    /// column is its offset from its line's start. The
+    /// lexer advances `index` directly in many places;
+    /// deriving the column from the offset keeps every
+    /// advance correct without threading a counter.
+    private let lineStarts: [Int]
     private var index = 0
     private var line = 1
 
     init(source: String) {
         characters = Array(source)
+        var starts = [0]
+        for (offset, character) in characters.enumerated()
+        where character == "\n" {
+            starts.append(offset + 1)
+        }
+        lineStarts = starts
+    }
+
+    /// 1-based column of the character at `offset`, which
+    /// must be on the current line.
+    private func column(at offset: Int) -> Int {
+        offset - lineStarts[line - 1] + 1
     }
 
     mutating func tokenize() throws(TLAError) -> [Token] {
@@ -62,7 +83,9 @@ struct Lexer {
                 continue
             }
             guard index < characters.count else {
-                tokens.append(Token(kind: .endOfFile, line: line))
+                tokens.append(Token(
+                    kind: .endOfFile, line: line,
+                    column: column(at: index)))
                 return tokens
             }
             tokens.append(try nextToken())
@@ -110,6 +133,7 @@ struct Lexer {
     private mutating func lexDocComment() throws(TLAError) -> Token? {
         guard isDocCommentStart else { return nil }
         let startLine = line
+        let startColumn = column(at: index)
         if peek(1) == "/" {
             index += 3
             var text = ""
@@ -117,24 +141,31 @@ struct Lexer {
                 text.append(inner)
                 index += 1
             }
-            return Token(kind: .docComment(text), line: startLine)
+            return Token(
+                kind: .docComment(text), line: startLine,
+                column: startColumn)
         }
         index += 3
         var text = ""
         while let character = current {
             if character == "*", peek(1) == "/" {
                 index += 2
-                return Token(kind: .docComment(text), line: startLine, endLine: line)
+                return Token(
+                    kind: .docComment(text), line: startLine,
+                    column: startColumn, endLine: line)
             }
             if character == "\n" { line += 1 }
             text.append(character)
             index += 1
         }
-        throw TLAError.parse(line: startLine, message: "unterminated block comment")
+        throw TLAError.parse(
+            line: startLine, column: startColumn,
+            message: "unterminated block comment")
     }
 
     private mutating func skipBlockComment() throws(TLAError) {
         let startLine = line
+        let startColumn = column(at: index)
         var depth = 0
         while let character = current {
             if character == "/", peek(1) == "*" {
@@ -149,21 +180,25 @@ struct Lexer {
                 index += 1
             }
         }
-        throw TLAError.parse(line: startLine, message: "unterminated block comment")
+        throw TLAError.parse(
+            line: startLine, column: startColumn,
+            message: "unterminated block comment")
     }
 
     private mutating func nextToken() throws(TLAError) -> Token {
         guard let character = current else {
-            return Token(kind: .endOfFile, line: line)
+            return Token(
+                kind: .endOfFile, line: line, column: column(at: index))
         }
         let tokenLine = line
+        let tokenColumn = column(at: index)
         if character.isLetter || character == "_" {
             var name = ""
             while let inner = current, inner.isLetter || inner.isNumber || inner == "_" {
                 name.append(inner)
                 index += 1
             }
-            return Token(kind: .identifier(name), line: tokenLine)
+            return Token(kind: .identifier(name), line: tokenLine, column: tokenColumn)
         }
         if character == "$", peek(1)?.isNumber == true {
             // A closure's implicit argument (`$0` in
@@ -175,7 +210,7 @@ struct Lexer {
                 name.append(inner)
                 index += 1
             }
-            return Token(kind: .identifier(name), line: tokenLine)
+            return Token(kind: .identifier(name), line: tokenLine, column: tokenColumn)
         }
         if character.isNumber {
             var digits = ""
@@ -189,7 +224,7 @@ struct Lexer {
             // misleading parse error.
             if current == ".", peek(1)?.isNumber == true {
                 throw TLAError.parse(
-                    line: tokenLine,
+                    line: tokenLine, column: tokenColumn,
                     message: "floating-point literals are not supported yet; "
                         + "model numbers are Int"
                 )
@@ -198,23 +233,24 @@ struct Lexer {
                peek(1)?.isNumber == true
                 || ((peek(1) == "+" || peek(1) == "-") && peek(2)?.isNumber == true) {
                 throw TLAError.parse(
-                    line: tokenLine,
+                    line: tokenLine, column: tokenColumn,
                     message: "floating-point literals are not supported yet; "
                         + "model numbers are Int"
                 )
             }
             guard let value = Int(digits) else {
-                throw TLAError.parse(line: tokenLine, message: "integer literal is too large: \(digits)")
+                throw TLAError.parse(
+                    line: tokenLine, column: tokenColumn, message: "integer literal is too large: \(digits)")
             }
-            return Token(kind: .intLiteral(value), line: tokenLine)
+            return Token(kind: .intLiteral(value), line: tokenLine, column: tokenColumn)
         }
         if character == "\"" {
-            return Token(kind: try lexString(startLine: tokenLine), line: tokenLine)
+            return Token(kind: try lexString(startLine: tokenLine, startColumn: tokenColumn), line: tokenLine, column: tokenColumn)
         }
         let threeCharacters = String([character, peek(1) ?? " ", peek(2) ?? " "])
         if threeCharacters == "..." || threeCharacters == "..<" {
             index += 3
-            return Token(kind: .symbol(threeCharacters), line: tokenLine)
+            return Token(kind: .symbol(threeCharacters), line: tokenLine, column: tokenColumn)
         }
         let twoCharacters = String([character, peek(1) ?? " "])
         let twoCharacterSymbols = [
@@ -222,13 +258,14 @@ struct Lexer {
         ]
         if twoCharacterSymbols.contains(twoCharacters) {
             index += 2
-            return Token(kind: .symbol(twoCharacters), line: tokenLine)
+            return Token(kind: .symbol(twoCharacters), line: tokenLine, column: tokenColumn)
         }
         if "(){}[]?=<>!+-*/%:;,.@".contains(character) {
             index += 1
-            return Token(kind: .symbol(String(character)), line: tokenLine)
+            return Token(kind: .symbol(String(character)), line: tokenLine, column: tokenColumn)
         }
-        throw TLAError.parse(line: tokenLine, message: "unexpected character '\(character)'")
+        throw TLAError.parse(
+                    line: tokenLine, column: tokenColumn, message: "unexpected character '\(character)'")
     }
 
     /// A string literal, plain or interpolated. An
@@ -236,7 +273,7 @@ struct Lexer {
     /// parenthesis balancing (nested strings included) and
     /// parsed by the parser.
     private mutating func lexString(
-        startLine: Int
+        startLine: Int, startColumn: Int
     ) throws(TLAError) -> Token.Kind {
         index += 1 // opening quote
         var segments: [StringLiteralSegment] = []
@@ -255,13 +292,13 @@ struct Lexer {
                 return .interpolatedString(segments)
             case "\n":
                 throw TLAError.parse(
-                    line: startLine,
+                    line: startLine, column: startColumn,
                     message: "unterminated string literal")
             case "\\":
                 index += 1
                 guard let escaped = current else {
                     throw TLAError.parse(
-                        line: startLine,
+                        line: startLine, column: startColumn,
                         message: "unterminated string literal")
                 }
                 switch escaped {
@@ -280,13 +317,15 @@ struct Lexer {
                     index += 1 // the '('
                     segments.append(
                         .expression(
-                            try lexInterpolation(startLine: startLine)))
+                            try lexInterpolation(
+                                startLine: startLine,
+                                startColumn: startColumn)))
                     continue
                 case "u":
                     // `\u{41}`: a unicode scalar escape.
                     guard peek(1) == "{" else {
                         throw TLAError.parse(
-                            line: startLine,
+                            line: startLine, column: startColumn,
                             message: "unsupported escape '\\u'; "
                                 + "write '\\u{41}'")
                     }
@@ -301,7 +340,7 @@ struct Lexer {
                           let scalar = Unicode.Scalar(code)
                     else {
                         throw TLAError.parse(
-                            line: startLine,
+                            line: startLine, column: startColumn,
                             message: "invalid unicode escape "
                                 + "'\\u{\(digits)}'")
                     }
@@ -310,7 +349,7 @@ struct Lexer {
                     continue
                 default:
                     throw TLAError.parse(
-                        line: startLine,
+                        line: startLine, column: startColumn,
                         message: "unsupported escape '\\\(escaped)'")
                 }
                 index += 1
@@ -320,7 +359,8 @@ struct Lexer {
             }
         }
         throw TLAError.parse(
-            line: startLine, message: "unterminated string literal")
+            line: startLine, column: startColumn,
+            message: "unterminated string literal")
     }
 
     /// The source inside a `\( ... )` interpolation, up to
@@ -328,7 +368,7 @@ struct Lexer {
     /// their own interpolations) and comments do not count
     /// toward the balance.
     private mutating func lexInterpolation(
-        startLine: Int
+        startLine: Int, startColumn: Int
     ) throws(TLAError) -> String {
         var depth = 1
         var source = ""
@@ -364,13 +404,13 @@ struct Lexer {
                         break
                     } else if inner == "\n" {
                         throw TLAError.parse(
-                            line: startLine,
+                            line: startLine, column: startColumn,
                             message: "unterminated string literal")
                     }
                 }
             case "\n":
                 throw TLAError.parse(
-                    line: startLine,
+                    line: startLine, column: startColumn,
                     message: "unterminated string interpolation")
             default:
                 source.append(character)
@@ -378,7 +418,7 @@ struct Lexer {
             }
         }
         throw TLAError.parse(
-            line: startLine,
+            line: startLine, column: startColumn,
             message: "unterminated string interpolation")
     }
 }

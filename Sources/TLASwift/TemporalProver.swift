@@ -461,7 +461,7 @@ func normalizingRecordSelections(
         && rootedAtVariable(base):
         kind = .tlaIndex(
             base: child(base),
-            key: Expr(.literal(.string(name)), line: expression.line))
+            key: Expr(.literal(.string(name)), line: expression.line, column: expression.column))
     case .unary(let op, let inner):
         kind = .unary(op, child(inner))
     case .binary(let op, let left, let right):
@@ -503,7 +503,7 @@ func normalizingRecordSelections(
         if case .member(let inner, "values") = base.kind {
             rewrittenBase = Expr(
                 .member(base: child(inner), name: "values"),
-                line: base.line)
+                line: base.line, column: base.column)
         } else {
             rewrittenBase = child(base)
         }
@@ -612,7 +612,7 @@ func normalizingRecordSelections(
     case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
         return expression
     }
-    return Expr(kind, line: expression.line)
+    return Expr(kind, line: expression.line, column: expression.column)
 }
 
 // MARK: - Obligation normalisation
@@ -663,12 +663,12 @@ private func negated54(_ expr: Expr) -> Expr {
         }
         if let flipped {
             return Expr(
-                .binary(flipped, left, right), line: expr.line)
+                .binary(flipped, left, right), line: expr.line, column: expr.column)
         }
     default:
         break
     }
-    return Expr(.unary(.not, expr), line: expr.line)
+    return Expr(.unary(.not, expr), line: expr.line, column: expr.column)
 }
 
 /// A boolean leaf with a negated comparison flipped to
@@ -728,10 +728,10 @@ private func deduplicated54(_ exprs: [Expr]) -> [Expr] {
 /// A left-nested conjunction/disjunction of `parts`
 /// (at least two), the outer node carrying `line`.
 private func joined54(
-    _ op: BinaryOperator, _ parts: [Expr], line: Int
+    _ op: BinaryOperator, _ parts: [Expr], line: Int, column: Int = 0
 ) -> Expr {
     parts.dropFirst().reduce(parts[0]) { partial, part in
-        Expr(.binary(op, partial, part), line: line)
+        Expr(.binary(op, partial, part), line: line, column: column)
     }
 }
 
@@ -830,7 +830,7 @@ func canonicalAssumptions(
                     next.append(negated54(parts[0]))
                 default:
                     next.append(negated54(joined54(
-                        .and, parts, line: inner.line)))
+                        .and, parts, line: inner.line, column: inner.column)))
                 }
             } else {
                 next.append(conjunct)
@@ -2181,7 +2181,7 @@ struct TemporalProver {
                 expanded, replacementFreeNames: [],
                 replace: { name in
                     parameterValues[name].map {
-                        Expr(.literal($0), line: expression.line)
+                        Expr(.literal($0), line: expression.line, column: expression.column)
                     }
                 })
         }
@@ -2531,7 +2531,7 @@ struct TemporalProver {
             candidates.append((name, expr))
             candidates.append((
                 "-\(name)",
-                Expr(.unary(.negate, expr), line: expr.line)))
+                Expr(.unary(.negate, expr), line: expr.line, column: expr.column)))
         }
         for variable in model.variables {
             let identifier = Expr(

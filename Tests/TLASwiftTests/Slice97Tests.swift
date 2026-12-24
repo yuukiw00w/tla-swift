@@ -131,7 +131,9 @@ private let modelSource = """
         _ = try compile(sources: sources, moduleName: "M")
         Issue.record("unknown name was accepted")
     } catch {
-        #expect(error.description.hasPrefix("B.swift: line 2:"))
+        // Ninety-eighth slice: the column is named too.
+        #expect(error.description.hasPrefix(
+            "B.swift: line 2, column 13:"))
     }
 }
 

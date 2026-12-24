@@ -640,8 +640,8 @@ private func print(
                     base: inner,
                     key: Expr(
                         .identifier(binder),
-                        line: expression.line)),
-                line: expression.line)
+                        line: expression.line, column: expression.column)),
+                line: expression.line, column: expression.column)
         } else if case .set = inferredType(
             of: base, types: types) {
             let binder = freshBinder("element")
@@ -650,7 +650,7 @@ private func print(
                 isRightChild: false, symmetric: symmetric)
             domain = "\(binder) \\in \(baseText)"
             element = Expr(
-                .identifier(binder), line: expression.line)
+                .identifier(binder), line: expression.line, column: expression.column)
         } else {
             let binder = freshBinder("index")
             let baseText = print(
@@ -662,8 +662,8 @@ private func print(
                     base: base,
                     key: Expr(
                         .identifier(binder),
-                        line: expression.line)),
-                line: expression.line)
+                        line: expression.line, column: expression.column)),
+                line: expression.line, column: expression.column)
         }
         let body = substituting(
             predicate, assignments: [("$0", element)])
@@ -1490,11 +1490,11 @@ private func primed(
                name.hasPrefix(parameter + ".") {
                 return Expr(
                     .identifier(String(name.dropFirst(parameter.count + 1))),
-                    line: inner.line
+                    line: inner.line, column: inner.column
                 )
             }
             if variableNames.contains(name) {
-                return Expr(.identifier(name + "'"), line: inner.line)
+                return Expr(.identifier(name + "'"), line: inner.line, column: inner.column)
             }
             if let referenced = model.operatorsByName[name],
                referenced.parameters.isEmpty,
@@ -1506,82 +1506,82 @@ private func primed(
         case .literal, .memberAccess, .nilLiteral:
             return inner
         case .unary(let unaryOperator, let operand):
-            return Expr(.unary(unaryOperator, rewrite(operand)), line: inner.line)
+            return Expr(.unary(unaryOperator, rewrite(operand)), line: inner.line, column: inner.column)
         case .binary(let binaryOperator, let left, let right):
             return Expr(
-                .binary(binaryOperator, rewrite(left), rewrite(right)), line: inner.line
+                .binary(binaryOperator, rewrite(left), rewrite(right)), line: inner.line, column: inner.column
             )
         case .dictionaryLiteral(let entries):
             return Expr(.dictionaryLiteral(entries.map {
                 DictionaryLiteralEntry(key: rewrite($0.key), value: rewrite($0.value))
-            }), line: inner.line)
+            }), line: inner.line, column: inner.column)
         case .index(let base, let key):
-            return Expr(.index(base: rewrite(base), key: rewrite(key)), line: inner.line)
+            return Expr(.index(base: rewrite(base), key: rewrite(key)), line: inner.line, column: inner.column)
         case .dictionaryUpdate(let base, let key, let value):
             return Expr(.dictionaryUpdate(
                 base: rewrite(base), key: rewrite(key), value: rewrite(value)
-            ), line: inner.line)
+            ), line: inner.line, column: inner.column)
         case .coalesce(let left, let right):
-            return Expr(.coalesce(rewrite(left), rewrite(right)), line: inner.line)
+            return Expr(.coalesce(rewrite(left), rewrite(right)), line: inner.line, column: inner.column)
         case .unwrap(let operand):
-            return Expr(.unwrap(rewrite(operand)), line: inner.line)
+            return Expr(.unwrap(rewrite(operand)), line: inner.line, column: inner.column)
         case .arrayLiteral(let elements):
-            return Expr(.arrayLiteral(elements.map(rewrite)), line: inner.line)
+            return Expr(.arrayLiteral(elements.map(rewrite)), line: inner.line, column: inner.column)
         case .setLiteral(let elements):
-            return Expr(.setLiteral(elements.map(rewrite)), line: inner.line)
+            return Expr(.setLiteral(elements.map(rewrite)), line: inner.line, column: inner.column)
         case .tupleLiteral(let elements):
             return Expr(.tupleLiteral(elements.map {
                 CallArgument(label: $0.label, value: rewrite($0.value))
-            }), line: inner.line)
+            }), line: inner.line, column: inner.column)
         case .member(let base, let name):
-            return Expr(.member(base: rewrite(base), name: name), line: inner.line)
+            return Expr(.member(base: rewrite(base), name: name), line: inner.line, column: inner.column)
         case .call(let base, let method, let arguments):
             return Expr(.call(
                 base: rewrite(base), method: method, arguments: arguments.map(rewrite)
-            ), line: inner.line)
+            ), line: inner.line, column: inner.column)
         case .allSatisfy(let base, let predicate):
             return Expr(.allSatisfy(
                 base: rewrite(base), predicate: rewrite(predicate)
-            ), line: inner.line)
+            ), line: inner.line, column: inner.column)
         case .append(let base, let element):
-            return Expr(.append(base: rewrite(base), element: rewrite(element)), line: inner.line)
+            return Expr(.append(base: rewrite(base), element: rewrite(element)), line: inner.line, column: inner.column)
         case .tail(let base):
-            return Expr(.tail(base: rewrite(base)), line: inner.line)
+            return Expr(.tail(base: rewrite(base)), line: inner.line, column: inner.column)
         case .arrayUpdate(let base, let index, let value):
             return Expr(.arrayUpdate(
                 base: rewrite(base), index: rewrite(index), value: rewrite(value)
-            ), line: inner.line)
+            ), line: inner.line, column: inner.column)
         case .setInsert(let base, let element):
             return Expr(
-                .setInsert(base: rewrite(base), element: rewrite(element)), line: inner.line
+                .setInsert(base: rewrite(base), element: rewrite(element)), line: inner.line, column: inner.column
             )
         case .setRemove(let base, let element):
             return Expr(
-                .setRemove(base: rewrite(base), element: rewrite(element)), line: inner.line
+                .setRemove(base: rewrite(base), element: rewrite(element)), line: inner.line, column: inner.column
             )
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(.conditional(
                 condition: rewrite(condition),
                 then: rewrite(thenExpr), else: rewrite(elseExpr)
-            ), line: inner.line)
+            ), line: inner.line, column: inner.column)
         case .functionCall(let name, let arguments):
             return Expr(.functionCall(name: name, arguments: arguments.map {
                 CallArgument(label: $0.label, value: rewrite($0.value))
-            }), line: inner.line)
+            }), line: inner.line, column: inner.column)
         case .enumCase(let typeName, let caseName, let arguments):
             return Expr(.enumCase(
                 typeName: typeName, caseName: caseName,
                 arguments: arguments.map {
                     CallArgument(label: $0.label, value: rewrite($0.value))
-                }), line: inner.line)
+                }), line: inner.line, column: inner.column)
         case .enumPayload(let base, let caseName, let index):
             return Expr(.enumPayload(
                 base: rewrite(base), caseName: caseName, index: index),
-                line: inner.line)
+                line: inner.line, column: inner.column)
         case .enumCaseMatch(let subject, let typeName, let caseName):
             return Expr(.enumCaseMatch(
                 subject: rewrite(subject), typeName: typeName,
-                caseName: caseName), line: inner.line)
+                caseName: caseName), line: inner.line, column: inner.column)
         case .quantified, .setBuilder, .functionConstructor, .functionSet,
              .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
              .unchanged, .always, .eventually, .leadsTo, .actionBox,

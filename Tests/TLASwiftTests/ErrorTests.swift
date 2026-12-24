@@ -18,7 +18,10 @@ import Testing
         """, moduleName: "Counter")
         Issue.record("expected semantic error")
     } catch {
-        #expect(error == .semantic(line: 2, message: "unknown name 'total'"))
+        // Ninety-eighth slice: the error also carries the
+        // column of the unknown name (diagnostics quality).
+        #expect(error == .semantic(
+            line: 2, column: 24, message: "unknown name 'total'"))
     }
 }
 

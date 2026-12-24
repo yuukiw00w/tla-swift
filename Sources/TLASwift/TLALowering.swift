@@ -361,8 +361,12 @@ struct TLALowering {
 
     var variableNames: Set<String> { Set(module.variables) }
 
-    func semanticError(_ message: String, line: Int? = nil) -> TLAError {
-        .semantic(line: line, message: message)
+    func semanticError(
+        _ message: String, line: Int? = nil, column: Int = 0
+    ) -> TLAError {
+        .semantic(
+            line: line, column: column > 0 ? column : nil,
+            message: message)
     }
 
     /// Parse a sibling module by name, on demand.
@@ -1263,7 +1267,7 @@ struct TLALowering {
         boundOperators: [String: Int] = [:]
     ) throws(TLAError) {
         func checkRebinding(
-            _ names: [String], line: Int
+            _ names: [String], line: Int, column: Int = 0
         ) throws(TLAError) {
             // SANY rejects rebinding an enclosing name; silently
             // shadowing it would miscompile the inner body.
@@ -1275,7 +1279,7 @@ struct TLALowering {
                     throw semanticError(
                         "'\(name)' is already bound in an enclosing "
                             + "scope; TLA+ does not allow rebinding it",
-                        line: line
+                        line: line, column: column
                     )
                 }
             }
@@ -1291,7 +1295,7 @@ struct TLALowering {
                     String(name.split(separator: "!").last ?? ""))
                 || name == "@" else {
                 throw semanticError(
-                    "unknown name '\(name)'", line: expression.line
+                    "unknown name '\(name)'", line: expression.line, column: expression.column
                 )
             }
         case .functionCall(let name, let arguments):
@@ -1300,7 +1304,7 @@ struct TLALowering {
                     throw semanticError(
                         "'\(name)' takes \(arity) argument(s), "
                             + "found \(arguments.count)",
-                        line: expression.line
+                        line: expression.line, column: expression.column
                     )
                 }
             } else if let definition = definitions[name] {
@@ -1308,7 +1312,7 @@ struct TLALowering {
                     throw semanticError(
                         "'\(name)' takes \(definition.parameters.count) "
                             + "argument(s), found \(arguments.count)",
-                        line: expression.line
+                        line: expression.line, column: expression.column
                     )
                 }
             } else if let arity = tlaBuiltinOperators[name]
@@ -1322,18 +1326,18 @@ struct TLALowering {
                     throw semanticError(
                         "'\(name)' takes \(arity.lowerBound) argument(s), "
                             + "found \(arguments.count)",
-                        line: expression.line
+                        line: expression.line, column: expression.column
                     )
                 }
             } else if bound.contains(name) {
                 throw semanticError(
                     "calling the bound name '\(name)' as an operator is "
                         + "not supported yet",
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )
             } else {
                 throw semanticError(
-                    "unknown operator '\(name)'", line: expression.line
+                    "unknown operator '\(name)'", line: expression.line, column: expression.column
                 )
             }
             if name == "RandomSubsetSet",
@@ -1343,7 +1347,7 @@ struct TLALowering {
                     "unknown operator 'RandomSubsetSet' (the "
                         + "shipped Randomization.tla does not "
                         + "declare it)",
-                    line: expression.line)
+                    line: expression.line, column: expression.column)
             }
             if let definition = definitions[name] {
                 // SANY rejects an expression where an operator is
@@ -1413,7 +1417,7 @@ struct TLALowering {
         case .quantified(_, let binders, let body),
              .functionConstructor(let binders, let body):
             try checkRebinding(
-                binders.flatMap(\.boundNames), line: expression.line
+                binders.flatMap(\.boundNames), line: expression.line, column: expression.column
             )
             // A binder domain in the same quantifier cannot use
             // an earlier binder of that quantifier (separate
@@ -1434,7 +1438,7 @@ struct TLALowering {
             )
         case .setBuilder(let element, let binders, let predicate):
             try checkRebinding(
-                binders.flatMap(\.boundNames), line: expression.line
+                binders.flatMap(\.boundNames), line: expression.line, column: expression.column
             )
             var inner = bound
             for binder in binders {
@@ -1454,7 +1458,7 @@ struct TLALowering {
                 )
             }
         case .choose(let binder, let body):
-            try checkRebinding(binder.boundNames, line: expression.line)
+            try checkRebinding(binder.boundNames, line: expression.line, column: expression.column)
             try validate(
                 binder.domain, bound: bound,
                 boundOperators: boundOperators
@@ -1477,10 +1481,10 @@ struct TLALowering {
             throw semanticError(
                 "LAMBDA used as a value; it is only an operator "
                     + "argument",
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .letIn(let bindings, let body):
-            try checkRebinding(bindings.map(\.name), line: expression.line)
+            try checkRebinding(bindings.map(\.name), line: expression.line, column: expression.column)
             // LET scope is sequential: a definition may refer to
             // earlier definitions (and itself, when recursive),
             // never to a later one.
@@ -1509,7 +1513,7 @@ struct TLALowering {
             case .always, .eventually, .leadsTo, .fairness:
                 throw semanticError(
                     "ENABLED takes an action, not a temporal formula",
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )
             default:
                 try validate(
@@ -1535,7 +1539,7 @@ struct TLALowering {
                 throw semanticError(
                     "unary minus is not defined (EXTENDS Integers "
                         + "for it)",
-                    line: expression.line)
+                    line: expression.line, column: expression.column)
             }
             try validate(
                 inner, bound: bound, boundOperators: boundOperators)
@@ -1717,7 +1721,7 @@ struct TLALowering {
         guard depth < 100 else {
             throw semanticError(
                 "definition expansion is too deep (recursive definition?)",
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         }
         switch expression.kind {
@@ -1819,7 +1823,7 @@ struct TLALowering {
             }
             return Expr(
                 .functionCall(name: name, arguments: expandedArguments),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .tlaIndex(let base, let key):
             if case .identifier(let name) = base.kind,
                !bound.contains(name),
@@ -1841,25 +1845,25 @@ struct TLALowering {
                 .tlaIndex(
                     base: expand(base, bound: bound),
                     key: expand(key, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .binary(let binaryOperator, let left, let right):
             return Expr(
                 .binary(
                     binaryOperator,
                     expand(left, bound: bound),
                     expand(right, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .unary(let unaryOperator, let inner):
             return Expr(
                 .unary(unaryOperator, expand(inner, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(
                 .conditional(
                     condition: expand(condition, bound: bound),
                     then: expand(thenExpr, bound: bound),
                     else: expand(elseExpr, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .quantified(let isUniversal, let binders, let body):
             let inner = bound.union(binders.flatMap(\.boundNames))
             return Expr(
@@ -1872,7 +1876,7 @@ struct TLALowering {
                             tupleNames: $0.tupleNames)
                     },
                     body: expand(body, bound: inner)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .functionConstructor(let binders, let body):
             let inner = bound.union(binders.flatMap(\.boundNames))
             return Expr(
@@ -1884,7 +1888,7 @@ struct TLALowering {
                             tupleNames: $0.tupleNames)
                     },
                     body: expand(body, bound: inner)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .setBuilder(let element, let binders, let predicate):
             let inner = bound.union(binders.flatMap(\.boundNames))
             return Expr(
@@ -1899,7 +1903,7 @@ struct TLALowering {
                     predicate: predicate.map {
                         expand($0, bound: inner)
                     }),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .choose(let binder, let body):
             return Expr(
                 .choose(
@@ -1910,7 +1914,7 @@ struct TLALowering {
                     body: expand(
                         body,
                         bound: bound.union(binder.boundNames))),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .letIn(let bindings, let body):
             let shadow = bound.union(bindings.map(\.name))
             return Expr(
@@ -1925,7 +1929,7 @@ struct TLALowering {
                             operatorParameters: $0.operatorParameters)
                     },
                     body: expand(body, bound: shadow)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .except(let base, let updates):
             return Expr(
                 .except(
@@ -1945,11 +1949,11 @@ struct TLALowering {
                                 update.value,
                                 bound: bound.union(["@"])))
                     }),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .label(let name, let body):
             return Expr(
                 .label(name: name, body: expand(body, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         default:
             return expression
         }
@@ -1972,18 +1976,18 @@ struct TLALowering {
                 binaryOperator,
                 substitutingCalls(left, bindings: bindings),
                 substitutingCalls(right, bindings: bindings)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .unary(let unaryOperator, let inner):
             return Expr(
                 .unary(unaryOperator, substitutingCalls(inner, bindings: bindings)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(.conditional(
                 condition: substitutingCalls(condition, bindings: bindings),
                 then: substitutingCalls(thenExpr, bindings: bindings),
                 else: substitutingCalls(elseExpr, bindings: bindings)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         default:
             return expression
         }
@@ -3001,7 +3005,7 @@ struct TLALowering {
                     }
                 }
             case .unchanged(let inner):
-                if let names = try? unchangedNames(inner, line: expr.line) {
+                if let names = try? unchangedNames(inner, line: expr.line, column: expr.column) {
                     determined.formUnion(names)
                 } else {
                     var calls: Set<String> = []
@@ -3055,7 +3059,7 @@ struct TLALowering {
                         "cannot determine a finite domain for "
                             + "'\(name)': \(setName) is infinite; "
                             + "bound it with a finite set",
-                        line: expr.line
+                        line: expr.line, column: expr.column
                     )
                 }
                 if case .functionCall(let setName, _) = right.kind,
@@ -3064,7 +3068,7 @@ struct TLALowering {
                         "cannot determine a finite domain for "
                             + "'\(name)': Seq(S) is infinite; "
                             + "bound it with a finite set",
-                        line: expr.line
+                        line: expr.line, column: expr.column
                     )
                 }
             }
@@ -3160,7 +3164,7 @@ struct TLALowering {
     /// definitions recursively (`UNCHANGED c` where
     /// `c == <<a, y>>` and `a == x`). Throws for a general
     /// expression, which the caller treats as `e' = e`.
-    func unchangedNames(_ expression: Expr, line: Int) throws(TLAError) -> [String] {
+    func unchangedNames(_ expression: Expr, line: Int, column: Int = 0) throws(TLAError) -> [String] {
         let expanded = try expanded(expression)
         switch expanded.kind {
         case .identifier(let name) where variableNames.contains(name):
@@ -3325,7 +3329,7 @@ struct TLALowering {
         case .prime(let inner):
             if case .identifier(let name) = inner.kind,
                variableNames.contains(name), !bound.contains(name) {
-                return Expr(.identifier(name), line: expression.line)
+                return Expr(.identifier(name), line: expression.line, column: expression.column)
             }
             // A primed expression reads the after state: plain
             // variables stay plain there (the checker's plain
@@ -3338,7 +3342,7 @@ struct TLALowering {
             return afterPredicate(inner, bound: bound)
         case .identifier(let name)
         where variableNames.contains(name) && !bound.contains(name):
-            return Expr(.identifier("before.\(name)"), line: expression.line)
+            return Expr(.identifier("before.\(name)"), line: expression.line, column: expression.column)
         case .quantified(let isUniversal, let binders, let body):
             return Expr(.quantified(
                 isUniversal: isUniversal,
@@ -3349,7 +3353,7 @@ struct TLALowering {
                     )
                 },
                 body: stepPredicate(body, bound: bound.union(binders.map(\.name)))
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .setBuilder(let element, let binders, let predicate):
             let inner = bound.union(binders.map(\.name))
             return Expr(.setBuilder(
@@ -3361,7 +3365,7 @@ struct TLALowering {
                     )
                 },
                 predicate: predicate.map { stepPredicate($0, bound: inner) }
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .functionConstructor(let binders, let body):
             return Expr(.functionConstructor(
                 binders: binders.map {
@@ -3371,7 +3375,7 @@ struct TLALowering {
                     )
                 },
                 body: stepPredicate(body, bound: bound.union(binders.map(\.name)))
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .choose(let binder, let body):
             return Expr(.choose(
                 binder: TLABinder(
@@ -3379,7 +3383,7 @@ struct TLALowering {
                     domain: stepPredicate(binder.domain, bound: bound)
                 ),
                 body: stepPredicate(body, bound: bound.union([binder.name]))
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .letIn(let bindings, let body):
             let names = bound.union(bindings.map(\.name))
             return Expr(.letIn(
@@ -3392,31 +3396,31 @@ struct TLALowering {
                     )
                 },
                 body: stepPredicate(body, bound: names)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .enabled(let inner):
             // Inside ENABLED, plain variables read the before
             // state and primes are the existential's own.
             return Expr(
                 .enabled(plainToBefore(inner, bound: bound)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .binary(let binaryOperator, let left, let right):
             return Expr(.binary(
                 binaryOperator,
                 stepPredicate(left, bound: bound),
                 stepPredicate(right, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .unary(let unaryOperator, let inner):
             return Expr(
                 .unary(unaryOperator, stepPredicate(inner, bound: bound)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(.conditional(
                 condition: stepPredicate(condition, bound: bound),
                 then: stepPredicate(thenExpr, bound: bound),
                 else: stepPredicate(elseExpr, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .functionCall(let name, let arguments):
             // A parameterless operator that reads state must be
             // expanded: `total'` is not an operator, and plain
@@ -3434,12 +3438,12 @@ struct TLALowering {
                         value: stepPredicate($0.value, bound: bound)
                     )
                 }
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .tlaIndex(let base, let key):
             return Expr(.tlaIndex(
                 base: stepPredicate(base, bound: bound),
                 key: stepPredicate(key, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .except(let base, let updates):
             return Expr(.except(
                 base: stepPredicate(base, bound: bound),
@@ -3456,58 +3460,58 @@ struct TLALowering {
                         value: stepPredicate(update.value, bound: bound)
                     )
                 }
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .arrayLiteral(let elements):
             return Expr(
                 .arrayLiteral(elements.map {
                     stepPredicate($0, bound: bound)
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .setLiteral(let elements):
             return Expr(
                 .setLiteral(elements.map {
                     stepPredicate($0, bound: bound)
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .dictionaryLiteral(let entries):
             return Expr(
                 .dictionaryLiteral(entries.map {
                     DictionaryLiteralEntry(
                         key: stepPredicate($0.key, bound: bound),
                         value: stepPredicate($0.value, bound: bound))
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .member(let base, let name):
             return Expr(
                 .member(
                     base: stepPredicate(base, bound: bound), name: name),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .index(let base, let key):
             return Expr(
                 .index(
                     base: stepPredicate(base, bound: bound),
                     key: stepPredicate(key, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .coalesce(let left, let right):
             return Expr(
                 .coalesce(
                     stepPredicate(left, bound: bound),
                     stepPredicate(right, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .unwrap(let inner):
             return Expr(
                 .unwrap(stepPredicate(inner, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .functionSet(let domain, let codomain):
             return Expr(
                 .functionSet(
                     domain: stepPredicate(domain, bound: bound),
                     codomain: stepPredicate(codomain, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .recordSet(let fields):
             return Expr(
                 .recordSet(fields: fields.map {
                     TLARecordField(
                         name: $0.name,
                         domain: stepPredicate($0.domain, bound: bound))
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .call(let base, let method, let arguments):
             return Expr(
                 .call(
@@ -3515,42 +3519,42 @@ struct TLALowering {
                     method: method,
                     arguments: arguments.map {
                         stepPredicate($0, bound: bound)
-                    }), line: expression.line)
+                    }), line: expression.line, column: expression.column)
         case .append(let base, let element):
             return Expr(
                 .append(
                     base: stepPredicate(base, bound: bound),
                     element: stepPredicate(element, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .tail(let base):
             return Expr(
                 .tail(base: stepPredicate(base, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .setInsert(let base, let element):
             return Expr(
                 .setInsert(
                     base: stepPredicate(base, bound: bound),
                     element: stepPredicate(element, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .setRemove(let base, let element):
             return Expr(
                 .setRemove(
                     base: stepPredicate(base, bound: bound),
                     element: stepPredicate(element, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .label(let name, let body):
             return Expr(
                 .label(
                     name: name,
                     body: stepPredicate(body, bound: bound)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .lambda(let parameters, let body):
             return Expr(
                 .lambda(
                     parameters: parameters,
                     body: stepPredicate(
                         body, bound: bound.union(parameters))),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         default:
             return expression
         }
@@ -3579,21 +3583,21 @@ struct TLALowering {
                 binaryOperator,
                 afterPredicate(left, bound: bound),
                 afterPredicate(right, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .unary(let unaryOperator, let inner):
             return Expr(.unary(
                 unaryOperator, afterPredicate(inner, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .arrayLiteral(let elements):
             return Expr(
                 .arrayLiteral(elements.map {
                     afterPredicate($0, bound: bound)
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .setLiteral(let elements):
             return Expr(
                 .setLiteral(elements.map {
                     afterPredicate($0, bound: bound)
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .functionCall(let name, let arguments):
             return Expr(.functionCall(
                 name: name,
@@ -3602,23 +3606,23 @@ struct TLALowering {
                         label: $0.label,
                         value: afterPredicate($0.value, bound: bound))
                 }
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .tlaIndex(let base, let key):
             return Expr(.tlaIndex(
                 base: afterPredicate(base, bound: bound),
                 key: afterPredicate(key, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .member(let base, let name):
             return Expr(
                 .member(
                     base: afterPredicate(base, bound: bound), name: name),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(.conditional(
                 condition: afterPredicate(condition, bound: bound),
                 then: afterPredicate(thenExpr, bound: bound),
                 else: afterPredicate(elseExpr, bound: bound)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         default:
             return expression
         }
@@ -3630,7 +3634,7 @@ struct TLALowering {
         switch expression.kind {
         case .identifier(let name)
         where variableNames.contains(name) && !bound.contains(name):
-            return Expr(.identifier("before.\(name)"), line: expression.line)
+            return Expr(.identifier("before.\(name)"), line: expression.line, column: expression.column)
         case .quantified(let isUniversal, let binders, let body):
             return Expr(.quantified(
                 isUniversal: isUniversal,
@@ -3643,7 +3647,7 @@ struct TLALowering {
                 body: plainToBefore(
                     body, bound: bound.union(binders.flatMap(\.boundNames))
                 )
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .prime, .unchanged:
             return expression
         default:
@@ -3657,18 +3661,18 @@ struct TLALowering {
                     binaryOperator,
                     plainToBefore(left, bound: bound),
                     plainToBefore(right, bound: bound)
-                ), line: expression.line)
+                ), line: expression.line, column: expression.column)
             case .unary(let unaryOperator, let inner):
                 return Expr(
                     .unary(unaryOperator, plainToBefore(inner, bound: bound)),
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )
             case .conditional(let condition, let thenExpr, let elseExpr):
                 return Expr(.conditional(
                     condition: plainToBefore(condition, bound: bound),
                     then: plainToBefore(thenExpr, bound: bound),
                     else: plainToBefore(elseExpr, bound: bound)
-                ), line: expression.line)
+                ), line: expression.line, column: expression.column)
             case .functionCall(let name, let arguments):
                 return Expr(.functionCall(
                     name: name,
@@ -3678,30 +3682,30 @@ struct TLALowering {
                             value: plainToBefore($0.value, bound: bound)
                         )
                     }
-                ), line: expression.line)
+                ), line: expression.line, column: expression.column)
             case .enabled(let inner):
                 return Expr(
                     .enabled(plainToBefore(inner, bound: bound)),
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )
             case .tlaIndex(let base, let key):
                 return Expr(.tlaIndex(
                     base: plainToBefore(base, bound: bound),
                     key: plainToBefore(key, bound: bound)
-                ), line: expression.line)
+                ), line: expression.line, column: expression.column)
             case .arrayLiteral(let elements):
                 return Expr(
                     .arrayLiteral(elements.map {
                         plainToBefore($0, bound: bound)
                     }),
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )
             case .setLiteral(let elements):
                 return Expr(
                     .setLiteral(elements.map {
                         plainToBefore($0, bound: bound)
                     }),
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )
             default:
                 return expression

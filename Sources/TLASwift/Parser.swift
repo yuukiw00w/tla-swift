@@ -30,7 +30,7 @@ struct Parser {
     private mutating func expectSymbol(_ symbol: String) throws(TLAError) {
         guard isSymbol(symbol) else {
             throw TLAError.parse(
-                line: current.line,
+                line: current.line, column: current.column,
                 message: "expected '\(symbol)', found \(current.description)"
             )
         }
@@ -40,7 +40,7 @@ struct Parser {
     private mutating func expectIdentifier(what: String) throws(TLAError) -> (name: String, line: Int) {
         guard case .identifier(let name) = current.kind else {
             throw TLAError.parse(
-                line: current.line,
+                line: current.line, column: current.column,
                 message: "expected \(what), found \(current.description)"
             )
         }
@@ -268,7 +268,7 @@ struct Parser {
             where Self.importAttributes.contains(attribute)
                 && !Self.inertAttributes.contains(attribute) {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "attribute '@\(attribute)' only "
                         + "annotates an import"
                 )
@@ -276,7 +276,7 @@ struct Parser {
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'static' declarations are not supported; "
                         + "declare state and actions at top level or in one struct"
                 )
@@ -290,11 +290,13 @@ struct Parser {
                     )
                 }
                 if modifiers.isMutating {
-                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a struct")
+                    throw TLAError.parse(
+                    line: current.line, column: current.column,
+                    message: "'mutating' does not apply to a struct")
                 }
                 guard model.structName == nil else {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "only one top-level struct is supported; "
                             + "several structs (several model objects) are not supported yet"
                     )
@@ -302,7 +304,7 @@ struct Parser {
                 guard model.variables.isEmpty, model.constants.isEmpty,
                       model.functions.isEmpty, model.computed.isEmpty else {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "a struct model cannot be mixed with top-level state, "
                             + "constants, or functions; put them in the struct "
                             + "(enum declarations may stay at top level)"
@@ -311,7 +313,9 @@ struct Parser {
                 try parseStruct(into: &model)
             } else if isKeyword("enum") {
                 if modifiers.isMutating {
-                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to an enum")
+                    throw TLAError.parse(
+                    line: current.line, column: current.column,
+                    message: "'mutating' does not apply to an enum")
                 }
                 var enumDecl = try parseEnum()
                 enumDecl.tags = tags
@@ -319,13 +323,13 @@ struct Parser {
             } else if isKeyword("var") || isKeyword("let") || isKeyword("func") {
                 if modifiers.isMutating {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "'mutating' is only for methods in a struct model"
                     )
                 }
                 guard model.structName == nil else {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "a struct model cannot be mixed with top-level state, "
                             + "constants, or functions; put them in the struct "
                             + "(enum declarations may stay at top level)"
@@ -351,7 +355,7 @@ struct Parser {
                 }
             } else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "expected 'import', 'enum', 'var', 'let', 'func', or 'struct' at top level, "
                         + "found \(current.description). Only top-level enums, state, constants, "
                         + "computed properties, actions, invariants, helpers, and one struct "
@@ -400,7 +404,7 @@ struct Parser {
             case "lazy", "weak", "unowned", "indirect",
                  "override", "required", "convenience":
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'\(word)' is not supported: it would "
                         + "change the model's meaning, so spell the "
                         + "declaration without it"
@@ -602,14 +606,14 @@ struct Parser {
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'static' members are not supported in a struct model"
                 )
             }
             if isKeyword("struct") {
                 if modifiers.isMutating {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "'mutating' does not apply to a struct")
                 }
                 var structDecl = try parseNestedStruct(parentChain: [name])
@@ -619,7 +623,9 @@ struct Parser {
             }
             if isKeyword("enum") {
                 if modifiers.isMutating {
-                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to an enum")
+                    throw TLAError.parse(
+                    line: current.line, column: current.column,
+                    message: "'mutating' does not apply to an enum")
                 }
                 var enumDecl = try parseEnum()
                 enumDecl.tags = tags
@@ -629,14 +635,16 @@ struct Parser {
             }
             if isKeyword("init") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'init' is not supported in a struct model; "
                         + "stored property initial values are the model's Init"
                 )
             }
             if isKeyword("var") {
                 if modifiers.isMutating {
-                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a property")
+                    throw TLAError.parse(
+                    line: current.line, column: current.column,
+                    message: "'mutating' does not apply to a property")
                 }
                 switch try parseVarDecl() {
                 case .stored(var variable):
@@ -648,7 +656,9 @@ struct Parser {
                 }
             } else if isKeyword("let") {
                 if modifiers.isMutating {
-                    throw TLAError.parse(line: current.line, message: "'mutating' does not apply to a property")
+                    throw TLAError.parse(
+                    line: current.line, column: current.column,
+                    message: "'mutating' does not apply to a property")
                 }
                 var constant = try parseConstant()
                 constant.tags = tags
@@ -661,7 +671,7 @@ struct Parser {
                 model.functions.append(function)
             } else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "expected a stored or computed property, a constant, "
                         + "or a method in struct '\(name)', found \(current.description)"
                 )
@@ -684,7 +694,7 @@ struct Parser {
         let (name, _) = try expectIdentifier(what: "a struct name")
         if isSymbol("<") {
             throw TLAError.parse(
-                line: current.line,
+                line: current.line, column: current.column,
                 message: "a generic nested struct is not supported; "
                     + "'\(name)' must name concrete field types")
         }
@@ -713,14 +723,14 @@ struct Parser {
             let modifiers = try parseModifiers()
             if modifiers.isStatic {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'static' members are not supported "
                         + "in a nested struct")
             }
             if isKeyword("struct") {
                 if modifiers.isMutating {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "'mutating' does not apply to a struct")
                 }
                 var nested = try parseNestedStruct(
@@ -731,7 +741,7 @@ struct Parser {
             }
             if isKeyword("enum") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "an enum inside nested struct "
                         + "'\(name)' is not supported; declare it "
                         + "in the model struct, where its qualified "
@@ -739,7 +749,7 @@ struct Parser {
             }
             if isKeyword("func") || isKeyword("init") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "a nested struct holds stored fields "
                         + "only; methods and initializers on "
                         + "'\(name)' are not part of the model, so "
@@ -748,14 +758,14 @@ struct Parser {
             }
             guard isKeyword("var") || isKeyword("let") else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "expected a stored field or a nested "
                         + "struct in '\(name)', found "
                         + "\(current.description)")
             }
             if modifiers.isMutating {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'mutating' does not apply to a property")
             }
             let isMutable = isKeyword("var")
@@ -765,7 +775,7 @@ struct Parser {
             let annotation = try parseAnnotation()
             if isSymbol("{") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "computed property '\(fieldName)' "
                         + "inside nested struct '\(name)' is not "
                         + "supported; declare it in the model "
@@ -824,7 +834,7 @@ struct Parser {
         }
         guard isSymbol("=") else {
             throw TLAError.parse(
-                line: current.line,
+                line: current.line, column: current.column,
                 message: "state variable '\(name)' needs an initial value "
                     + "(it is the model's Init), found \(current.description)"
             )
@@ -877,7 +887,7 @@ struct Parser {
             try expectSymbol(")")
             guard !fields.isEmpty else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "an empty tuple type '()' is Void; "
                         + "a model value needs a type, e.g. "
                         + "'(count: Int, ready: Bool)'"
@@ -981,7 +991,7 @@ struct Parser {
             _ = try parseAttributes()
             guard isKeyword("case") else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "only 'case' declarations are supported in an enum, "
                         + "found \(current.description)"
                 )
@@ -1061,7 +1071,9 @@ struct Parser {
             }
             index += 1
         }
-        throw TLAError.parse(line: current.line, message: "unterminated '('")
+        throw TLAError.parse(
+                    line: current.line, column: current.column,
+                    message: "unterminated '('")
     }
 
     private mutating func parseConstant() throws(TLAError) -> ConstantDecl {
@@ -1122,7 +1134,7 @@ struct Parser {
             }
             guard isSymbol(":") else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "parameter '\(name)' needs a type annotation "
                         + "(Int, Bool, String, or an enum); its domain comes from the type"
                 )
@@ -1131,7 +1143,7 @@ struct Parser {
             let annotation = try parseType()
             if isSymbol("=") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "default parameter values are not supported; "
                         + "the type already says which values a caller may pass"
                 )
@@ -1190,7 +1202,7 @@ struct Parser {
                     what: "a binding name after '\(keyword) let'")
                 guard isSymbol("=") else {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "'\(keyword) let \(name)' shorthand is "
                             + "not supported; write "
                             + "'\(keyword) let value = \(name)'"
@@ -1237,7 +1249,7 @@ struct Parser {
         let clauses = try parseConditionClauses(keyword: "guard")
         guard isKeyword("else") else {
             throw TLAError.parse(
-                line: current.line,
+                line: current.line, column: current.column,
                 message: "expected 'else' after 'guard' condition, "
                     + "found \(current.description)"
             )
@@ -1269,7 +1281,7 @@ struct Parser {
             let annotation = try parseAnnotation()
             guard isSymbol("=") else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "local binding '\(name)' needs a value, found \(current.description)"
                 )
             }
@@ -1285,7 +1297,7 @@ struct Parser {
             let (name, _) = try expectIdentifier(what: "a loop variable name")
             guard isKeyword("in") else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "expected 'in' after the loop variable, found \(current.description)"
                 )
             }
@@ -1302,7 +1314,7 @@ struct Parser {
             }
             if isKeyword("where") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "'where' clauses in for loops are not supported yet; "
                         + "use a 'guard' or 'if' inside the loop instead"
                 )
@@ -1329,7 +1341,7 @@ struct Parser {
             try expectSymbol("}")
             guard isKeyword("while") else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "expected 'while' after the 'repeat' "
                         + "body, found \(current.description); "
                         + "'repeat' only starts a repeat-while loop"
@@ -1654,7 +1666,7 @@ struct Parser {
                 }
                 if isKeyword("where") {
                     throw TLAError.parse(
-                        line: current.line,
+                        line: current.line, column: current.column,
                         message: "'where' clauses in switch cases are not supported yet; "
                             + "use a 'guard' inside the case instead"
                     )
@@ -1669,7 +1681,7 @@ struct Parser {
                 cases.append(SwitchCase(patterns: nil, body: body, line: caseLine))
             } else {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "expected 'case' or 'default' in switch, found \(current.description)"
                 )
             }
@@ -1907,9 +1919,9 @@ struct Parser {
         let token = advance()
         switch token.kind {
         case .intLiteral(let value):
-            return Expr(.literal(.int(value)), line: token.line)
+            return Expr(.literal(.int(value)), line: token.line, column: token.column)
         case .stringLiteral(let value):
-            return Expr(.literal(.string(value)), line: token.line)
+            return Expr(.literal(.string(value)), line: token.line, column: token.column)
         case .interpolatedString(let segments):
             // `"n=\(n)"` is concatenation with each
             // interpolated expression converted by the
@@ -1921,7 +1933,7 @@ struct Parser {
                 switch segment {
                 case .literal(let text):
                     parts.append(Expr(
-                        .literal(.string(text)), line: token.line))
+                        .literal(.string(text)), line: token.line, column: token.column))
                 case .expression(let source):
                     var subLexer = Lexer(source: source)
                     var subParser = Parser(
@@ -1938,23 +1950,23 @@ struct Parser {
                         .call(
                             base: inner, method: "stringify",
                             arguments: []),
-                        line: token.line))
+                        line: token.line, column: token.column))
                 }
             }
             guard var combined = parts.first else {
-                return Expr(.literal(.string("")), line: token.line)
+                return Expr(.literal(.string("")), line: token.line, column: token.column)
             }
             for part in parts.dropFirst() {
                 combined = Expr(
-                    .binary(.add, combined, part), line: token.line)
+                    .binary(.add, combined, part), line: token.line, column: token.column)
             }
             return combined
         case .identifier("nil"):
-            return Expr(.nilLiteral, line: token.line)
+            return Expr(.nilLiteral, line: token.line, column: token.column)
         case .identifier("true"):
-            return Expr(.literal(.bool(true)), line: token.line)
+            return Expr(.literal(.bool(true)), line: token.line, column: token.column)
         case .identifier("false"):
-            return Expr(.literal(.bool(false)), line: token.line)
+            return Expr(.literal(.bool(false)), line: token.line, column: token.column)
         case .identifier(let name):
             if name == "self", isSymbol(".") {
                 index += 1
@@ -1963,10 +1975,11 @@ struct Parser {
                     let arguments = try parseCallArguments()
                     return try parsePostfix(Expr(
                         .functionCall(name: member, arguments: arguments),
-                        line: token.line
+                        line: token.line, column: token.column
                     ))
                 }
-                return try parsePostfix(Expr(.identifier(member), line: token.line))
+                return try parsePostfix(Expr(.identifier(member), line: token.line,
+                        column: token.column))
             }
             if isSymbol("(") {
                 let arguments = try parseCallArguments()
@@ -1985,12 +1998,12 @@ struct Parser {
                             .call(
                                 base: only.value,
                                 method: "stringify", arguments: []),
-                            line: token.line))
+                            line: token.line, column: token.column))
                     }
                 }
                 return try parsePostfix(Expr(
                     .functionCall(name: name, arguments: arguments),
-                    line: token.line
+                    line: token.line, column: token.column
                 ))
             }
             if isSymbol(".") {
@@ -2046,7 +2059,7 @@ struct Parser {
                                 .joined(separator: "."),
                             caseName: components[components.count - 1],
                             arguments: arguments),
-                        line: token.line
+                        line: token.line, column: token.column
                     ))
                 }
                 if components.count == 2, isSymbol("(", at: offset) {
@@ -2066,7 +2079,7 @@ struct Parser {
                             .functionCall(
                                 name: components.joined(separator: "."),
                                 arguments: arguments),
-                            line: token.line
+                            line: token.line, column: token.column
                         ))
                     }
                 }
@@ -2086,11 +2099,12 @@ struct Parser {
                             typeName: components.dropLast()
                                 .joined(separator: "."),
                             caseName: components[components.count - 1]),
-                        line: token.line
+                        line: token.line, column: token.column
                     ))
                 }
             }
-            return try parsePostfix(Expr(.identifier(name), line: token.line))
+            return try parsePostfix(Expr(.identifier(name), line: token.line,
+                        column: token.column))
         case .symbol("."):
             let (caseName, _) = try expectIdentifier(what: "a case name after '.'")
             if isSymbol("(") {
@@ -2099,11 +2113,11 @@ struct Parser {
                     .enumCase(
                         typeName: nil, caseName: caseName,
                         arguments: arguments),
-                    line: token.line))
+                    line: token.line, column: token.column))
             }
             return try parsePostfix(Expr(
                 .memberAccess(typeName: nil, caseName: caseName),
-                line: token.line))
+                line: token.line, column: token.column))
         case .symbol("("):
             // `(count: 1, ready: true)` / `(1, true)` is a
             // tuple literal; one unlabelled element is
@@ -2131,9 +2145,9 @@ struct Parser {
                 return try parsePostfix(elements[0].value)
             }
             return try parsePostfix(Expr(
-                .tupleLiteral(elements), line: token.line))
+                .tupleLiteral(elements), line: token.line, column: token.column))
         case .symbol("["):
-            return try parseBracketLiteral(line: token.line)
+            return try parseBracketLiteral(line: token.line, column: token.column)
         default:
             throw TLAError.parse(
                 line: token.line,
@@ -2212,7 +2226,7 @@ struct Parser {
                             line: line)
                     } else {
                         throw TLAError.parse(
-                            line: current.line,
+                            line: current.line, column: current.column,
                             message: "'allSatisfy' takes a closure, "
                                 + "as in 'queue.allSatisfy "
                                 + "{ $0 >= 0 }'")
@@ -2232,7 +2246,7 @@ struct Parser {
                         try expectSymbol(",")
                         guard isSymbol("+") else {
                             throw TLAError.parse(
-                                line: current.line,
+                                line: current.line, column: current.column,
                                 message: "only 'reduce(0, +)' is "
                                     + "supported (the element sum); "
                                     + "found '\(current.description)' "
@@ -2257,7 +2271,7 @@ struct Parser {
                 }
             } else if isSymbol("!") {
                 throw TLAError.parse(
-                    line: current.line,
+                    line: current.line, column: current.column,
                     message: "force unwrap '!' is not supported; a model must not crash. "
                         + "Use 'if let' / 'guard let' or '??' instead"
                 )
@@ -2296,15 +2310,15 @@ struct Parser {
 
     /// `[.alice: 2, .bob: 2]` / `[:]` (dictionary) or `[1, 2]` / `[]`
     /// (array; also a set literal where a set is expected).
-    private mutating func parseBracketLiteral(line: Int) throws(TLAError) -> Expr {
+    private mutating func parseBracketLiteral(line: Int, column: Int) throws(TLAError) -> Expr {
         if isSymbol(":") {
             index += 1
             try expectSymbol("]")
-            return Expr(.dictionaryLiteral([]), line: line)
+            return Expr(.dictionaryLiteral([]), line: line, column: column)
         }
         if isSymbol("]") {
             index += 1
-            return try parsePostfix(Expr(.arrayLiteral([]), line: line))
+            return try parsePostfix(Expr(.arrayLiteral([]), line: line, column: column))
         }
         let first = try parseExpression()
         if isSymbol(":") {
@@ -2323,7 +2337,7 @@ struct Parser {
                 }
             }
             try expectSymbol("]")
-            return try parsePostfix(Expr(.dictionaryLiteral(entries), line: line))
+            return try parsePostfix(Expr(.dictionaryLiteral(entries), line: line, column: column))
         }
         var elements = [first]
         while isSymbol(",") {
@@ -2332,7 +2346,7 @@ struct Parser {
             elements.append(try parseExpression())
         }
         try expectSymbol("]")
-        return try parsePostfix(Expr(.arrayLiteral(elements), line: line))
+        return try parsePostfix(Expr(.arrayLiteral(elements), line: line, column: column))
     }
 }
 

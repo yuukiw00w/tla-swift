@@ -142,6 +142,20 @@ func siblingFiles(beside path: String) -> [String: String] {
     return files
 }
 
+/// Prints an error with its source snippet and caret
+/// (see `TLAError.rendered(sources:)`), then exits.
+/// The files are re-read for the snippet; an error that
+/// names no file and cannot be placed in one keeps the
+/// first path as its prefix, as before.
+func failDiagnostic(_ error: TLAError, paths: [String]) -> Never {
+    let rendered = error.rendered(sources: swiftSources(paths))
+    if rendered == error.description,
+       !rendered.hasPrefix(paths[0]) {
+        fail("\(paths[0]): \(rendered)")
+    }
+    fail(rendered)
+}
+
 /// The Swift files of a multi-file model as `SourceFile`s,
 /// named by the path as given so errors name that path.
 func swiftSources(_ paths: [String]) -> [SourceFile] {
@@ -248,11 +262,7 @@ if CommandLine.arguments.dropFirst().first == "lint" {
                 files: siblingFiles(besideAny: lintFilePaths))
         }
     } catch let error as TLAError {
-        // A multi-file error already names its file.
-        if case .inFile = error {
-            fail("\(error)")
-        }
-        fail("\(lintFilePath): \(error)")
+        failDiagnostic(error, paths: lintFilePaths)
     } catch {
         fail("\(lintFilePath): \(error)")
     }
@@ -451,10 +461,7 @@ if CommandLine.arguments.dropFirst().first == "prove" {
             }
         }
     } catch let error as TLAError {
-        if case .inFile = error {
-            fail("\(error)")
-        }
-        fail("\(proveFilePath): \(error)")
+        failDiagnostic(error, paths: proveFilePaths)
     } catch {
         fail("\(proveFilePath): \(error)")
     }
@@ -738,10 +745,7 @@ do {
         )
     }
 } catch let error as TLAError {
-    if case .inFile = error {
-        fail("\(error)")
-    }
-    fail("\(filePath): \(error)")
+    failDiagnostic(error, paths: filePaths)
 } catch {
     fail("\(filePath): \(error)")
 }

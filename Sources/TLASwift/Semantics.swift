@@ -1766,9 +1766,11 @@ private func rewritingBeforeAccesses(
     variableNames: Set<String>,
     functionName: String
 ) throws(TLAError) -> [Stmt] {
-    func fieldIdentifier(_ field: String, line: Int) throws(TLAError) -> Expr {
+    func fieldIdentifier(_ field: String, line: Int, column: Int = 0) throws(TLAError) -> Expr {
         if fields.contains(field) {
-            return Expr(.identifier("\(parameter).\(field)"), line: line)
+            return Expr(
+                .identifier("\(parameter).\(field)"),
+                line: line, column: column)
         }
         if variableNames.contains(field) {
             throw TLAError.semantic(
@@ -1788,66 +1790,66 @@ private func rewritingBeforeAccesses(
     func rewrite(_ expression: Expr) throws(TLAError) -> Expr {
         switch expression.kind {
         case .memberAccess(let typeName, let caseName) where typeName == parameter:
-            return try fieldIdentifier(caseName, line: expression.line)
+            return try fieldIdentifier(caseName, line: expression.line, column: expression.column)
         case .member(let base, let name):
             if case .identifier(let baseName) = base.kind, baseName == parameter {
-                return try fieldIdentifier(name, line: expression.line)
+                return try fieldIdentifier(name, line: expression.line, column: expression.column)
             }
             return Expr(
-                .member(base: try rewrite(base), name: name), line: expression.line
+                .member(base: try rewrite(base), name: name), line: expression.line, column: expression.column
             )
         case .identifier(let name) where name == parameter:
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "the before state '\(parameter)' can only be "
                     + "read field by field, e.g. '\(parameter).\(fields.sorted().first ?? "count")'"
             )
         case .literal, .memberAccess, .nilLiteral:
             return expression
         case .unary(let unaryOperator, let inner):
-            return Expr(.unary(unaryOperator, try rewrite(inner)), line: expression.line)
+            return Expr(.unary(unaryOperator, try rewrite(inner)), line: expression.line, column: expression.column)
         case .binary(let binaryOperator, let left, let right):
             return Expr(
                 .binary(binaryOperator, try rewrite(left), try rewrite(right)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .dictionaryLiteral(let entries):
             return Expr(.dictionaryLiteral(try entries.map { (entry) throws(TLAError) in
                 DictionaryLiteralEntry(key: try rewrite(entry.key), value: try rewrite(entry.value))
-            }), line: expression.line)
+            }), line: expression.line, column: expression.column)
         case .index(let base, let key):
             return Expr(
                 .index(base: try rewrite(base), key: try rewrite(key)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .dictionaryUpdate(let base, let key, let value):
             return Expr(.dictionaryUpdate(
                 base: try rewrite(base), key: try rewrite(key), value: try rewrite(value)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .coalesce(let left, let right):
             return Expr(
-                .coalesce(try rewrite(left), try rewrite(right)), line: expression.line
+                .coalesce(try rewrite(left), try rewrite(right)), line: expression.line, column: expression.column
             )
         case .unwrap(let inner):
-            return Expr(.unwrap(try rewrite(inner)), line: expression.line)
+            return Expr(.unwrap(try rewrite(inner)), line: expression.line, column: expression.column)
         case .arrayLiteral(let elements):
-            return Expr(.arrayLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
+            return Expr(.arrayLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line, column: expression.column)
         case .setLiteral(let elements):
-            return Expr(.setLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line)
+            return Expr(.setLiteral(try elements.map { (element) throws(TLAError) in try rewrite(element) }), line: expression.line, column: expression.column)
         case .tupleLiteral(let elements):
             return Expr(.tupleLiteral(try elements.map { (element) throws(TLAError) in
                 CallArgument(label: element.label, value: try rewrite(element.value))
-            }), line: expression.line)
+            }), line: expression.line, column: expression.column)
         case .allSatisfy(let base, let predicate):
             return Expr(
                 .allSatisfy(
                     base: try rewrite(base),
                     predicate: try rewrite(predicate)),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         case .call(let base, let method, let arguments):
             if case .identifier(let baseName) = base.kind, baseName == parameter {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "the before state '\(parameter)' can only be "
                         + "read field by field, e.g. "
                         + "'\(parameter).\(fields.sorted().first ?? "count")'"
@@ -1856,38 +1858,38 @@ private func rewritingBeforeAccesses(
             return Expr(.call(
                 base: try rewrite(base), method: method,
                 arguments: try arguments.map { (argument) throws(TLAError) in try rewrite(argument) }
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .append(let base, let element):
             return Expr(
                 .append(base: try rewrite(base), element: try rewrite(element)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .tail(let base):
-            return Expr(.tail(base: try rewrite(base)), line: expression.line)
+            return Expr(.tail(base: try rewrite(base)), line: expression.line, column: expression.column)
         case .arrayUpdate(let base, let index, let value):
             return Expr(.arrayUpdate(
                 base: try rewrite(base), index: try rewrite(index),
                 value: try rewrite(value)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .setInsert(let base, let element):
             return Expr(
                 .setInsert(base: try rewrite(base), element: try rewrite(element)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .setRemove(let base, let element):
             return Expr(
                 .setRemove(base: try rewrite(base), element: try rewrite(element)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .conditional(let condition, let thenExpr, let elseExpr):
             return Expr(.conditional(
                 condition: try rewrite(condition),
                 then: try rewrite(thenExpr), else: try rewrite(elseExpr)
-            ), line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .functionCall(let name, let arguments):
             return Expr(.functionCall(name: name, arguments: try arguments.map { (argument) throws(TLAError) in
                 CallArgument(label: argument.label, value: try rewrite(argument.value))
-            }), line: expression.line)
+            }), line: expression.line, column: expression.column)
         case .identifier:
             return expression
         case .enumCase(let typeName, let caseName, let arguments):
@@ -1898,15 +1900,15 @@ private func rewritingBeforeAccesses(
                     CallArgument(
                         label: argument.label,
                         value: try rewrite(argument.value))
-                }), line: expression.line)
+                }), line: expression.line, column: expression.column)
         case .enumPayload(let base, let caseName, let index):
             return Expr(.enumPayload(
                 base: try rewrite(base), caseName: caseName,
-                index: index), line: expression.line)
+                index: index), line: expression.line, column: expression.column)
         case .enumCaseMatch(let subject, let typeName, let caseName):
             return Expr(.enumCaseMatch(
                 subject: try rewrite(subject), typeName: typeName,
-                caseName: caseName), line: expression.line)
+                caseName: caseName), line: expression.line, column: expression.column)
         case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
             return expression
         }
@@ -3845,7 +3847,7 @@ private func expand(
         let type = try inferType(of: substituted, types: types, enums: enums, operators: context.operators)
         if let type, type != .bool {
             throw TLAError.semantic(
-                line: condition.line,
+                line: condition.line, column: condition.column > 0 ? condition.column : nil,
                 message: "'if' condition must be Bool, found \(type.swiftName)"
             )
         }
@@ -3925,7 +3927,7 @@ private func expand(
             let type = try inferType(of: substituted, types: types, enums: enums, operators: context.operators)
             if let type, type != .bool {
                 throw TLAError.semantic(
-                    line: condition.line,
+                    line: condition.line, column: condition.column > 0 ? condition.column : nil,
                     message: "'guard' condition must be Bool, found \(type.swiftName)"
                 )
             }
@@ -4205,7 +4207,7 @@ private func expandBody(
         paths = next
         if paths.count > 10_000 {
             throw TLAError.semantic(
-                line: inner.line,
+                line: inner.line, column: inner.column > 0 ? inner.column : nil,
                 message: "this branch expands to more than 10,000 execution paths; "
                     + "simplify its branches or loops"
             )
@@ -4277,14 +4279,14 @@ private func forExpansion(
                 let value = try evaluate(resolved, environment: Environment(context.constantValues))
                 guard case .int(let int) = value else {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "for loop \(which) bound must be an Int"
                     )
                 }
                 return int
             } catch {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "for loop \(which) bound must be a literal or constant; "
                         + "a state-dependent range is not supported yet"
                 )
@@ -4314,13 +4316,13 @@ private func forExpansion(
         if case .memberAccess(let typeName, "allCases") = expression.kind {
             guard let typeName, let enumDecl = enums[typeName] else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(typeName ?? "").allCases' requires an enum declared in the model"
                 )
             }
             if enumDecl.hasPayloads {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(enumDecl.name).allCases' is not "
                         + "available: '\(enumDecl.name)' has "
                         + "associated values, so it is not "
@@ -4668,7 +4670,7 @@ private func branchWhileClauses(
                 operators: context.operators)
             if let type, type != .bool {
                 throw TLAError.semantic(
-                    line: condition.line,
+                    line: condition.line, column: condition.column > 0 ? condition.column : nil,
                     message: "'while' condition must be Bool, found \(type.swiftName)"
                 )
             }
@@ -5291,7 +5293,7 @@ func substituting(
            }) {
             return Expr(
                 .member(base: assigned.value, name: caseName),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         return expression
     case .enumCase(let typeName, let caseName, let arguments):
@@ -5305,21 +5307,21 @@ func substituting(
                             $0.value, assignments: assignments,
                             renaming: renaming))
                 }),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .enumPayload(let base, let caseName, let index):
         return Expr(
             .enumPayload(
                 base: substituting(
                     base, assignments: assignments, renaming: renaming),
                 caseName: caseName, index: index),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .enumCaseMatch(let subject, let typeName, let caseName):
         return Expr(
             .enumCaseMatch(
                 subject: substituting(
                     subject, assignments: assignments, renaming: renaming),
                 typeName: typeName, caseName: caseName),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .dictionaryLiteral(let entries):
         return Expr(
             .dictionaryLiteral(entries.map {
@@ -5328,7 +5330,7 @@ func substituting(
                     value: substituting($0.value, assignments: assignments, renaming: renaming)
                 )
             }),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .index(let base, let key):
         return Expr(
@@ -5336,7 +5338,7 @@ func substituting(
                 base: substituting(base, assignments: assignments, renaming: renaming),
                 key: substituting(key, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .dictionaryUpdate(let base, let key, let value):
         return Expr(
@@ -5345,7 +5347,7 @@ func substituting(
                 key: substituting(key, assignments: assignments, renaming: renaming),
                 value: substituting(value, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .coalesce(let left, let right):
         return Expr(
@@ -5353,19 +5355,19 @@ func substituting(
                 substituting(left, assignments: assignments, renaming: renaming),
                 substituting(right, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .unwrap(let inner):
-        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line)
+        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
     case .arrayLiteral(let elements):
         return Expr(
             .arrayLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming) }),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .setLiteral(let elements):
         return Expr(
             .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming) }),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .tupleLiteral(let elements):
         return Expr(
@@ -5376,12 +5378,12 @@ func substituting(
                         $0.value, assignments: assignments,
                         renaming: renaming))
             }),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .member(let base, let name):
         return Expr(
             .member(base: substituting(base, assignments: assignments, renaming: renaming), name: name),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .call(let base, let method, let arguments):
         return Expr(
@@ -5390,7 +5392,7 @@ func substituting(
                 method: method,
                 arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming) }
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .allSatisfy(let base, let predicate):
         return Expr(
@@ -5401,7 +5403,7 @@ func substituting(
                     assignments: assignments.filter { $0.name != "$0" },
                     renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .append(let base, let element):
         return Expr(
@@ -5409,10 +5411,10 @@ func substituting(
                 base: substituting(base, assignments: assignments, renaming: renaming),
                 element: substituting(element, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .tail(let base):
-        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming)), line: expression.line)
+        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
     case .arrayUpdate(let base, let index, let value):
         return Expr(
             .arrayUpdate(
@@ -5420,7 +5422,7 @@ func substituting(
                 index: substituting(index, assignments: assignments, renaming: renaming),
                 value: substituting(value, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .setInsert(let base, let element):
         return Expr(
@@ -5428,7 +5430,7 @@ func substituting(
                 base: substituting(base, assignments: assignments, renaming: renaming),
                 element: substituting(element, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .setRemove(let base, let element):
         return Expr(
@@ -5436,7 +5438,7 @@ func substituting(
                 base: substituting(base, assignments: assignments, renaming: renaming),
                 element: substituting(element, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .conditional(let condition, let thenExpr, let elseExpr):
         return Expr(
@@ -5445,7 +5447,7 @@ func substituting(
                 then: substituting(thenExpr, assignments: assignments, renaming: renaming),
                 else: substituting(elseExpr, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .functionCall(let name, let arguments):
         return Expr(
@@ -5460,7 +5462,7 @@ func substituting(
                     )
                 }
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .identifier(let name):
         if let assignment = assignments.first(where: { $0.name == name }) {
@@ -5468,7 +5470,7 @@ func substituting(
         }
         return expression
     case .unary(let unaryOperator, let inner):
-        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line)
+        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
     case .binary(let binaryOperator, let left, let right):
         return Expr(
             .binary(
@@ -5476,7 +5478,7 @@ func substituting(
                 substituting(left, assignments: assignments, renaming: renaming),
                 substituting(right, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .quantified(let isUniversal, let binders, let body):
         let shadowed = Set(binders.flatMap(\.boundNames))
@@ -5493,7 +5495,7 @@ func substituting(
                 body,
                 assignments: assignments.filter { !shadowed.contains($0.name) }, renaming: renaming
             )
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .setBuilder(let element, let binders, let predicate):
         let shadowed = Set(binders.flatMap(\.boundNames))
         let inner = assignments.filter { !shadowed.contains($0.name) }
@@ -5507,7 +5509,7 @@ func substituting(
                 )
             },
             predicate: predicate.map { substituting($0, assignments: inner, renaming: renaming) }
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .functionConstructor(let binders, let body):
         let shadowed = Set(binders.flatMap(\.boundNames))
         return Expr(.functionConstructor(
@@ -5522,19 +5524,19 @@ func substituting(
                 body,
                 assignments: assignments.filter { !shadowed.contains($0.name) }, renaming: renaming
             )
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .functionSet(let domain, let codomain):
         return Expr(.functionSet(
             domain: substituting(domain, assignments: assignments, renaming: renaming),
             codomain: substituting(codomain, assignments: assignments, renaming: renaming)
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .recordSet(let fields):
         return Expr(.recordSet(fields: fields.map {
             TLARecordField(
                 name: $0.name,
                 domain: substituting($0.domain, assignments: assignments, renaming: renaming)
             )
-        }), line: expression.line)
+        }), line: expression.line, column: expression.column)
     case .except(let base, let updates):
         return Expr(.except(
             base: substituting(base, assignments: assignments, renaming: renaming),
@@ -5553,12 +5555,12 @@ func substituting(
                     value: substituting(update.value, assignments: assignments, renaming: renaming)
                 )
             }
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .tlaIndex(let base, let key):
         return Expr(.tlaIndex(
             base: substituting(base, assignments: assignments, renaming: renaming),
             key: substituting(key, assignments: assignments, renaming: renaming)
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .choose(let binder, let body):
         return Expr(.choose(
             binder: TLABinder(
@@ -5570,7 +5572,7 @@ func substituting(
                 body,
                 assignments: assignments.filter { $0.name != binder.name }, renaming: renaming
             )
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .letIn(let bindings, let body):
         let shadowed = Set(bindings.map(\.name))
         return Expr(.letIn(
@@ -5591,39 +5593,39 @@ func substituting(
                 body,
                 assignments: assignments.filter { !shadowed.contains($0.name) }, renaming: renaming
             )
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .prime(let inner):
-        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line)
+        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
     case .unchanged(let inner):
         return Expr(
-            .unchanged(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line
+            .unchanged(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column
         )
     case .always(let inner):
-        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line)
+        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
     case .eventually(let inner):
         return Expr(
-            .eventually(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line
+            .eventually(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column
         )
     case .leadsTo(let left, let right):
         return Expr(.leadsTo(
             substituting(left, assignments: assignments, renaming: renaming),
             substituting(right, assignments: assignments, renaming: renaming)
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .actionBox(let body, let subscriptExpression, let isAlways):
         return Expr(.actionBox(
             body: substituting(body, assignments: assignments, renaming: renaming),
             subscript: subscriptExpression, isAlways: isAlways
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .actionDiamond(let body, let subscriptExpression):
         return Expr(.actionDiamond(
             body: substituting(body, assignments: assignments, renaming: renaming),
             subscript: subscriptExpression
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .fairness(let isStrong, let subscriptExpression, let action):
         return Expr(.fairness(
             isStrong: isStrong, subscript: subscriptExpression,
             action: substituting(action, assignments: assignments, renaming: renaming)
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .trap:
         return expression
     case .lambda(let parameters, let body):
@@ -5635,11 +5637,11 @@ func substituting(
                     !parameters.contains($0.name)
                 }, renaming: renaming
             )
-        ), line: expression.line)
+        ), line: expression.line, column: expression.column)
     case .enabled(let inner):
         return Expr(
             .enabled(substituting(inner, assignments: assignments, renaming: renaming)),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .label(let name, let body):
         return Expr(
@@ -5647,7 +5649,7 @@ func substituting(
                 name: name,
                 body: substituting(body, assignments: assignments, renaming: renaming)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .subexpression(let base, let selector):
         return Expr(
@@ -5655,7 +5657,7 @@ func substituting(
                 base: substituting(base, assignments: assignments, renaming: renaming),
                 selector: selector
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     }
 }
@@ -5665,9 +5667,9 @@ func negated(_ expression: Expr) -> Expr {
         return inner
     }
     if case .literal(.bool(let value)) = expression.kind {
-        return Expr(.literal(.bool(!value)), line: expression.line)
+        return Expr(.literal(.bool(!value)), line: expression.line, column: expression.column)
     }
-    return Expr(.unary(.not, expression), line: expression.line)
+    return Expr(.unary(.not, expression), line: expression.line, column: expression.column)
 }
 
 func valueType(of value: Value, enums: [String: EnumDecl] = [:]) -> ValueType {
@@ -6241,7 +6243,7 @@ func recordAssignTarget(
 /// The DSL builds the same chain, so every frontend
 /// generates the same TLA+.
 func rawValueExpression(
-    base: Expr, type: ValueType, line: Int
+    base: Expr, type: ValueType, line: Int, column: Int = 0
 ) throws(TLAError) -> Expr {
     guard case .enumeration(let name, let cases) = type else {
         throw TLAError.semantic(
@@ -6287,7 +6289,7 @@ func rawValueExpression(
 /// `Priority(rawValue: raw)` as a comparison chain over the
 /// raw values, answering the matching case or nil.
 func rawInitExpression(
-    raw: Expr, type: ValueType, line: Int
+    raw: Expr, type: ValueType, line: Int, column: Int = 0
 ) throws(TLAError) -> Expr {
     guard case .enumeration(let name, let cases) = type,
           cases.allSatisfy({ $0.rawValue != nil })
@@ -6353,7 +6355,7 @@ func resolveEnumLiterals(
                 value: try resolve(entry.value, valueExpected)
             ))
         }
-        return Expr(.dictionaryLiteral(resolvedEntries), line: expression.line)
+        return Expr(.dictionaryLiteral(resolvedEntries), line: expression.line, column: expression.column)
     case .index(let base, let key):
         let resolvedBase = try resolve(base, nil)
         var keyExpected: ValueType?
@@ -6369,7 +6371,7 @@ func resolveEnumLiterals(
         }
         return Expr(
             .index(base: resolvedBase, key: try resolve(key, keyExpected)),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .dictionaryUpdate(let base, let key, let value):
         let resolvedBase = try resolve(base, expected)
@@ -6385,7 +6387,7 @@ func resolveEnumLiterals(
                 key: try resolve(key, keyExpected),
                 value: try resolve(value, valueExpected)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .arrayLiteral(let elements), .setLiteral(let elements):
         // A set literal is written as an array literal; the expected
@@ -6408,12 +6410,12 @@ func resolveEnumLiterals(
         }
         return Expr(
             isSet ? .setLiteral(resolved) : .arrayLiteral(resolved),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .tupleLiteral(let elements):
         guard !elements.isEmpty else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "the empty tuple '()' is Void; a tuple "
                     + "value needs at least one element")
         }
@@ -6429,7 +6431,7 @@ func resolveEnumLiterals(
         if let expectedFields {
             guard elements.count == expectedFields.count else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "tuple has \(elements.count) "
                         + "element(s) but "
                         + "\(expected!.swiftName) has "
@@ -6455,7 +6457,7 @@ func resolveEnumLiterals(
                     expectedFields?[index].type)))
         }
         return Expr(
-            .tupleLiteral(resolvedElements), line: expression.line)
+            .tupleLiteral(resolvedElements), line: expression.line, column: expression.column)
     case .member(let base, let name):
         let resolvedBase = try resolve(base, nil)
         if name == "rawValue",
@@ -6464,7 +6466,7 @@ func resolveEnumLiterals(
                operators: operators) {
             return try rawValueExpression(
                 base: resolvedBase, type: baseType,
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         if let baseType = try? inferType(
                of: resolvedBase, types: types, enums: enums,
@@ -6476,11 +6478,11 @@ func resolveEnumLiterals(
             // one spelling in every frontend.
             return Expr(
                 .member(base: resolvedBase, name: field.name),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         return Expr(
             .member(base: resolvedBase, name: name),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .call(let base, let method, let arguments):
         let resolvedBase = try resolve(base, nil)
@@ -6499,22 +6501,22 @@ func resolveEnumLiterals(
         }
         return Expr(
             .call(base: resolvedBase, method: method, arguments: resolvedArguments),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .allSatisfy(let base, let predicate):
         return Expr(
             .allSatisfy(
                 base: try resolve(base, nil),
                 predicate: try resolve(predicate, .bool)),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .append(let base, let element):
         return Expr(
             .append(base: try resolve(base, expected), element: try resolve(element, nil)),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .tail(let base):
-        return Expr(.tail(base: try resolve(base, expected)), line: expression.line)
+        return Expr(.tail(base: try resolve(base, expected)), line: expression.line, column: expression.column)
     case .arrayUpdate(let base, let index, let value):
         var valueExpected: ValueType?
         if case .array(let element) = expected {
@@ -6526,7 +6528,7 @@ func resolveEnumLiterals(
                 index: try resolve(index, .int),
                 value: try resolve(value, valueExpected)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .setInsert(let base, let element), .setRemove(let base, let element):
         var elementExpected: ValueType?
@@ -6538,20 +6540,20 @@ func resolveEnumLiterals(
         if case .setInsert = expression.kind {
             return Expr(
                 .setInsert(base: resolvedBase, element: resolvedElement),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         }
         return Expr(
             .setRemove(base: resolvedBase, element: resolvedElement),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .coalesce(let left, let right):
         return Expr(
             .coalesce(try resolve(left, nil), try resolve(right, expected)),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .unwrap(let inner):
-        return Expr(.unwrap(try resolve(inner, nil)), line: expression.line)
+        return Expr(.unwrap(try resolve(inner, nil)), line: expression.line, column: expression.column)
     case .conditional(let condition, let thenExpr, let elseExpr):
         return Expr(
             .conditional(
@@ -6559,7 +6561,7 @@ func resolveEnumLiterals(
                 then: try resolve(thenExpr, expected),
                 else: try resolve(elseExpr, expected)
             ),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .functionCall(let name, let arguments):
         if let enumDecl = enums[name] {
@@ -6569,7 +6571,7 @@ func resolveEnumLiterals(
                   arguments[0].label == "rawValue"
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(name)' is an enum; construct a "
                         + "case as '.case' or convert a raw "
                         + "value as '\(name)(rawValue: ...)'")
@@ -6586,7 +6588,7 @@ func resolveEnumLiterals(
                 } else { nil }
             guard let rawType else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(name)' has no raw values, so "
                         + "'\(name)(rawValue:)' does not exist; "
                         + "declare it 'enum \(name): Int' or "
@@ -6606,7 +6608,7 @@ func resolveEnumLiterals(
             }
             return try rawInitExpression(
                 raw: resolvedRaw, type: enumType,
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         let signature = operators[name]
         var resolvedArguments: [CallArgument] = []
@@ -6621,14 +6623,14 @@ func resolveEnumLiterals(
         }
         return Expr(
             .functionCall(name: name, arguments: resolvedArguments),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .enumCase(let typeName, let caseName, let arguments):
         let enumDecl: EnumDecl
         if let typeName {
             guard let found = enums[typeName] else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(typeName)' is not an enum declared in the model"
                 )
             }
@@ -6639,7 +6641,7 @@ func resolveEnumLiterals(
                    actual: try enumValueType(enumDecl, enums: enums)
                ) {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "cannot use '\(typeName).\(caseName)' where "
                         + "\(expected.swiftName) is expected"
                 )
@@ -6647,7 +6649,7 @@ func resolveEnumLiterals(
         } else {
             guard let expected else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "cannot infer the enum type of "
                         + "'.\(caseName)(...)'; write the "
                         + "qualified case or add a type annotation"
@@ -6662,7 +6664,7 @@ func resolveEnumLiterals(
             guard case .enumeration(let name, _) = unwrappedExpected,
                   let found = enums[name] else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'.\(caseName)' is not a \(expected.swiftName)"
                 )
             }
@@ -6670,7 +6672,7 @@ func resolveEnumLiterals(
         }
         guard let caseDecl = enumDecl.caseDecl(named: caseName) else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "enum '\(enumDecl.name)' has no case "
                     + "'\(caseName)' (cases: "
                     + "\(enumDecl.caseNames.joined(separator: ", ")))"
@@ -6678,7 +6680,7 @@ func resolveEnumLiterals(
         }
         guard arguments.count == caseDecl.payloads.count else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "enum case '.\(caseName)' takes "
                     + "\(caseDecl.payloads.count) associated "
                     + "value(s), found \(arguments.count)")
@@ -6708,19 +6710,19 @@ func resolveEnumLiterals(
             .enumCase(
                 typeName: enumDecl.name, caseName: caseName,
                 arguments: resolvedArguments),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .enumPayload(let base, let caseName, let index):
         return Expr(
             .enumPayload(
                 base: try resolve(base, nil), caseName: caseName,
                 index: index),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .enumCaseMatch(let subject, let typeName, let caseName):
         return Expr(
             .enumCaseMatch(
                 subject: try resolve(subject, nil),
                 typeName: typeName, caseName: caseName),
-            line: expression.line)
+            line: expression.line, column: expression.column)
     case .memberAccess(let typeName, let caseName):
         // `view.open`: the parser cannot tell a record view's
         // field from a qualified enum case, so a base naming
@@ -6739,20 +6741,20 @@ func resolveEnumLiterals(
                     .member(
                         base: Expr(
                             .identifier(typeName),
-                            line: expression.line),
+                            line: expression.line, column: expression.column),
                         name: fieldName),
-                    line: expression.line)
+                    line: expression.line, column: expression.column)
             }
             let base = Expr(
-                .identifier(typeName), line: expression.line)
+                .identifier(typeName), line: expression.line, column: expression.column)
             if caseName == "rawValue" {
                 return try rawValueExpression(
                     base: base, type: variableType,
-                    line: expression.line)
+                    line: expression.line, column: expression.column)
             }
             return Expr(
                 .member(base: base, name: caseName),
-                line: expression.line)
+                line: expression.line, column: expression.column)
         }
         // `Account.allCases` as a value: the array of cases
         // in declaration order, as Swift's CaseIterable
@@ -6760,13 +6762,13 @@ func resolveEnumLiterals(
         if caseName == "allCases", let typeName {
             guard let enumDecl = enums[typeName] else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(typeName).allCases' requires an "
                         + "enum declared in the model")
             }
             if enumDecl.hasPayloads {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(enumDecl.name).allCases' is not "
                         + "available: '\(enumDecl.name)' has "
                         + "associated values, so it is not "
@@ -6777,18 +6779,18 @@ func resolveEnumLiterals(
                 Expr(
                     .literal(.enumeration(
                         typeName: enumDecl.name, caseName: $0)),
-                    line: expression.line)
+                    line: expression.line, column: expression.column)
             }
             if case .set = expected {
-                return Expr(.setLiteral(elements), line: expression.line)
+                return Expr(.setLiteral(elements), line: expression.line, column: expression.column)
             }
-            return Expr(.arrayLiteral(elements), line: expression.line)
+            return Expr(.arrayLiteral(elements), line: expression.line, column: expression.column)
         }
         let enumDecl: EnumDecl
         if let typeName {
             guard let found = enums[typeName] else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(typeName)' is not an enum declared in the model"
                 )
             }
@@ -6799,7 +6801,7 @@ func resolveEnumLiterals(
                    actual: try enumValueType(enumDecl, enums: enums)
                ) {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "cannot use '\(typeName).\(caseName)' where "
                         + "\(expected.swiftName) is expected"
                 )
@@ -6807,7 +6809,7 @@ func resolveEnumLiterals(
         } else {
             guard let expected else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "cannot infer the enum type of '.\(caseName)'; "
                         + "write the qualified case or add a type annotation"
                 )
@@ -6820,7 +6822,7 @@ func resolveEnumLiterals(
             }
             guard case .enumeration(let name, _) = unwrappedExpected, let found = enums[name] else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'.\(caseName)' is not a \(expected.swiftName)"
                 )
             }
@@ -6828,7 +6830,7 @@ func resolveEnumLiterals(
         }
         guard let caseDecl = enumDecl.caseDecl(named: caseName) else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "enum '\(enumDecl.name)' has no case '\(caseName)' "
                     + "(cases: \(enumDecl.caseNames.joined(separator: ", ")))"
             )
@@ -6838,7 +6840,7 @@ func resolveEnumLiterals(
                 ($0.label.map { "\($0): " } ?? "") + $0.annotation.swiftName
             }.joined(separator: ", ")
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "enum case '.\(caseName)' requires its "
                     + "associated values: write "
                     + "'.\(caseName)(\(spelling))' with values "
@@ -6846,12 +6848,12 @@ func resolveEnumLiterals(
         }
         return Expr(
             .literal(.enumeration(typeName: enumDecl.name, caseName: caseName)),
-            line: expression.line
+            line: expression.line, column: expression.column
         )
     case .unary(.not, let inner):
-        return Expr(.unary(.not, try resolve(inner, .bool)), line: expression.line)
+        return Expr(.unary(.not, try resolve(inner, .bool)), line: expression.line, column: expression.column)
     case .unary(.negate, let inner):
-        return Expr(.unary(.negate, try resolve(inner, .int)), line: expression.line)
+        return Expr(.unary(.negate, try resolve(inner, .int)), line: expression.line, column: expression.column)
     case .unary(.domain, _), .unary(.subset, _), .unary(.unionSet, _):
         return expression
     case .binary(let binaryOperator, let left, let right):
@@ -6859,7 +6861,7 @@ func resolveEnumLiterals(
         case .and, .or:
             return Expr(
                 .binary(binaryOperator, try resolve(left, .bool), try resolve(right, .bool)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .equal, .notEqual:
             // Each side's type is the other side's expected type, so
@@ -6868,17 +6870,17 @@ func resolveEnumLiterals(
             let resolvedRight = try resolve(
                 right, typeHint(of: resolvedLeft, types: types, enums: enums, operators: operators)
             )
-            return Expr(.binary(binaryOperator, resolvedLeft, resolvedRight), line: expression.line)
+            return Expr(.binary(binaryOperator, resolvedLeft, resolvedRight), line: expression.line, column: expression.column)
         case .add:
             return Expr(
                 .binary(binaryOperator, try resolve(left, expected), try resolve(right, expected)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .subtract, .multiply, .divide, .remainder, .less, .lessOrEqual,
              .greater, .greaterOrEqual:
             return Expr(
                 .binary(binaryOperator, try resolve(left, .int), try resolve(right, .int)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         case .implies, .iff, .membership, .notMembership, .subsetEq,
              .union, .intersect, .setMinus, .range, .product, .concat,
@@ -6886,7 +6888,7 @@ func resolveEnumLiterals(
              .power, .bagCup, .bagDiff, .subBag:
             return Expr(
                 .binary(binaryOperator, try resolve(left, nil), try resolve(right, nil)),
-                line: expression.line
+                line: expression.line, column: expression.column
             )
         }
     case .quantified, .setBuilder, .functionConstructor, .functionSet, .recordSet, .except, .tlaIndex, .choose, .letIn, .prime, .unchanged, .always, .eventually, .leadsTo, .actionBox, .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
@@ -7009,6 +7011,54 @@ func allSatisfyBoundShape(
     return (coefficient, op, left, right)
 }
 
+/// `; did you mean 'count'?` for the closest candidate
+/// within a small edit distance, or nothing when no
+/// candidate is close. A case-only difference always
+/// suggests; otherwise the distance must be at most 2
+/// on a name of at least three characters, so a
+/// transposition (`cuont`) suggests but a short or
+/// unrelated name does not. Ties break by distance,
+/// then alphabetically, so the message is deterministic
+/// however the candidate dictionary was built.
+func suggestion(for name: String, among candidates: [String]) -> String {
+    var best: (name: String, distance: Int)?
+    for candidate in candidates where candidate != name {
+        let distance = candidate.lowercased() == name.lowercased()
+            ? 0 : editDistance(name, candidate)
+        let longest = max(name.count, candidate.count)
+        guard distance == 0
+                || (distance <= 2 && longest >= 3
+                    && distance * 2 <= longest + 2)
+        else { continue }
+        if let current = best,
+           (distance, candidate) >= (current.distance, current.name) {
+            continue
+        }
+        best = (candidate, distance)
+    }
+    guard let best else { return "" }
+    return "; did you mean '\(best.name)'?"
+}
+
+/// Levenshtein distance over characters.
+private func editDistance(_ a: String, _ b: String) -> Int {
+    let a = Array(a), b = Array(b)
+    if a.isEmpty { return b.count }
+    if b.isEmpty { return a.count }
+    var previous = Array(0...b.count)
+    for i in 1...a.count {
+        var current = [i]
+        for j in 1...b.count {
+            current.append(min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)))
+        }
+        previous = current
+    }
+    return previous[b.count]
+}
+
 /// Lightweight type inference over the subset. Returns `nil` only when the
 /// type genuinely cannot be known yet; throws on unknown names and on
 /// operand mismatches that are already decidable.
@@ -7031,7 +7081,7 @@ func inferType(
             guard let found = tupleField(fields, named: caseName)
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "record view has no field '\(caseName)'; "
                         + "the fields are "
                         + fields.map { $0.label ?? $0.name }
@@ -7041,14 +7091,14 @@ func inferType(
         }
         guard let enumDecl = enums[typeName] else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "'\(typeName)' is not an enum declared in the model"
             )
         }
         if caseName == "allCases" {
             if enumDecl.hasPayloads {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(enumDecl.name).allCases' is not "
                         + "available: '\(enumDecl.name)' has "
                         + "associated values, so it is not "
@@ -7075,7 +7125,15 @@ func inferType(
         return .bool
     case .identifier(let name):
         guard let type = types[name] else {
-            throw TLAError.semantic(line: expression.line, message: "unknown name '\(name)'")
+            throw TLAError.semantic(
+                line: expression.line,
+                column: expression.column > 0
+                    ? expression.column : nil,
+                message: "unknown name '\(name)'"
+                    + suggestion(
+                        for: name,
+                        among: Array(types.keys)
+                            + Array(enums.keys)))
         }
         return type
     case .nilLiteral:
@@ -7136,7 +7194,7 @@ func inferType(
             break
         default:
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "dictionary keys must be an enum or String, found \(inferredKeyType.swiftName)"
             )
         }
@@ -7173,7 +7231,7 @@ func inferType(
             guard let found = tupleField(fields, named: field)
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "record view has no field '\(field)'; "
                         + "the fields are "
                         + fields.map { $0.label ?? $0.name }
@@ -7193,7 +7251,7 @@ func inferType(
         }
         guard case .dictionary(let keyType, let valueType, let keys) = baseType else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "subscript requires a dictionary or array, found "
                     + (baseType?.swiftName ?? "an unknown type")
             )
@@ -7294,7 +7352,7 @@ func inferType(
     case .tupleLiteral(let elements):
         guard !elements.isEmpty else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "the empty tuple '()' is Void; a tuple "
                     + "value needs at least one element")
         }
@@ -7344,7 +7402,7 @@ func inferType(
                   cases.allSatisfy({ $0.rawValue != nil })
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(enumName)' has no raw values; "
                         + "declare it 'enum \(enumName): Int' or "
                         + "'enum \(enumName): String' to read "
@@ -7365,7 +7423,7 @@ func inferType(
             guard let found = tupleField(fields, named: name)
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "record view has no field '\(name)'; "
                         + "the fields are "
                         + fields.map { $0.label ?? $0.name }
@@ -7383,20 +7441,20 @@ func inferType(
             return .optional(element)
         case ("count", _), ("isEmpty", _), ("first", _):
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "'.\(name)' requires \(name == "first" ? "an array" : "an array, set, or string"), "
                     + "found \(baseType?.swiftName ?? "an unknown type")"
             )
         case ("values", _):
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "'.values' is only supported as the base of "
                     + "'reduce(0, +)' (the dictionary total) or "
                     + "'allSatisfy { $0 >= 0 }'"
             )
         default:
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "member '.\(name)' is not supported; collections support "
                     + ".count, .isEmpty, and .first (arrays), and a "
                     + "record view's fields are read by name, and a "
@@ -7426,7 +7484,7 @@ func inferType(
             guard case .dictionary(_, .int, _) = innerType
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'values.allSatisfy' requires a "
                         + "dictionary with Int values, found "
                         + "\(innerType?.swiftName ?? "an unknown type")")
@@ -7440,7 +7498,7 @@ func inferType(
                 break
             default:
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'allSatisfy' requires an [Int] or "
                         + "Set<Int>, found "
                         + "\(baseType?.swiftName ?? "an unknown type")")
@@ -7462,7 +7520,7 @@ func inferType(
                   case .literal(.int(0)) = arguments[0].kind
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "only 'reduce(0, +)' is supported "
                         + "(the element sum)"
                 )
@@ -7474,7 +7532,7 @@ func inferType(
                 guard case .dictionary(_, .int, _) = innerType
                 else {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'values.reduce(0, +)' requires a "
                             + "dictionary with Int values, found "
                             + "\(innerType?.swiftName ?? "an unknown type")"
@@ -7490,7 +7548,7 @@ func inferType(
                 return .int
             default:
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'reduce(0, +)' requires an [Int] or "
                         + "Set<Int>, found "
                         + "\(baseType?.swiftName ?? "an unknown type")"
@@ -7510,7 +7568,7 @@ func inferType(
             // parser and the DSL's `Stringify`.
             guard arguments.isEmpty else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "string interpolation converts one value")
             }
             switch baseType {
@@ -7521,7 +7579,7 @@ func inferType(
                 return .string
             default:
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "string interpolation supports Int, "
                         + "Bool, String, and plain enum cases, found "
                         + "\(baseType?.swiftName ?? "an unknown type"); "
@@ -7534,7 +7592,7 @@ func inferType(
             || (method == "contains" && baseType == .string) {
             guard baseType == .string else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(method)' requires a string, found "
                         + "\(baseType?.swiftName ?? "an unknown type")")
             }
@@ -7542,7 +7600,7 @@ func inferType(
             case "hasPrefix", "hasSuffix", "contains":
                 guard arguments.count == 1 else {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'\(method)' takes 1 argument, "
                             + "found \(arguments.count)")
                 }
@@ -7559,7 +7617,7 @@ func inferType(
             case "prefix", "suffix":
                 guard arguments.count == 1 else {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'\(method)' takes 1 argument, "
                             + "found \(arguments.count)")
                 }
@@ -7576,7 +7634,7 @@ func inferType(
             case "dropFirst", "dropLast":
                 guard arguments.count <= 1 else {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'\(method)' takes at most 1 "
                             + "argument, found \(arguments.count)")
                 }
@@ -7595,7 +7653,7 @@ func inferType(
             default: // uppercased / lowercased
                 guard arguments.isEmpty else {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'\(method)' takes no arguments, "
                             + "found \(arguments.count)")
                 }
@@ -7610,14 +7668,14 @@ func inferType(
                 elementType = element
             default:
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'contains' requires an array or set, "
                         + "found \(baseType?.swiftName ?? "an unknown type")"
                 )
             }
             guard arguments.count == 1 else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'contains' takes 1 argument, found \(arguments.count)"
                 )
             }
@@ -7632,14 +7690,14 @@ func inferType(
             return .bool
         case "append", "removeFirst", "insert", "remove":
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "'\(method)' is only supported as a statement on a state "
                     + "variable; its return value is not supported "
                     + "(read .first / .contains first)"
             )
         default:
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "method '\(method)' is not supported; collections support "
                     + "append, removeFirst, insert, remove, contains, "
                     + "reduce(0, +), and allSatisfy { $0 >= 0 }"
@@ -7679,14 +7737,14 @@ func inferType(
         if let leftType {
             guard case .optional(let wrapped) = leftType else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'??' requires an optional on the left, found \(leftType.swiftName)"
                 )
             }
             if let rightType, !assignmentCompatible(expected: wrapped, actual: rightType),
                !assignmentCompatible(expected: .optional(wrapped), actual: rightType) {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'??' default is \(rightType.swiftName) "
                         + "but the optional wraps \(wrapped.swiftName)"
                 )
@@ -7706,7 +7764,7 @@ func inferType(
         )
         if let conditionType, conditionType != .bool {
             throw TLAError.semantic(
-                line: condition.line,
+                line: condition.line, column: condition.column > 0 ? condition.column : nil,
                 message: "ternary condition must be Bool, found \(conditionType.swiftName)"
             )
         }
@@ -7716,7 +7774,7 @@ func inferType(
             if assignmentCompatible(expected: thenType, actual: elseType) { return thenType }
             if assignmentCompatible(expected: elseType, actual: thenType) { return elseType }
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "ternary branches must have the same type; "
                     + "found \(thenType.swiftName) and \(elseType.swiftName)"
             )
@@ -7731,7 +7789,7 @@ func inferType(
                   cases.allSatisfy({ $0.rawValue != nil })
             else {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "'\(name)' has no raw values, so "
                         + "'\(name)(rawValue:)' does not exist")
             }
@@ -7740,14 +7798,19 @@ func inferType(
         guard let signature = operators[name] else {
             throw TLAError.semantic(
                 line: expression.line,
-                message: "unknown function '\(name)'; only pure helpers declared "
+                column: expression.column > 0
+                    ? expression.column : nil,
+                message: "unknown function '\(name)'"
+                    + suggestion(
+                        for: name, among: Array(operators.keys))
+                    + "; only pure helpers declared "
                     + "in the model may be called from an expression "
                     + "(actions cannot be called)"
             )
         }
         guard arguments.count == signature.parameters.count else {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "'\(name)' takes \(signature.parameters.count) argument(s), "
                     + "found \(arguments.count)"
             )
@@ -7786,7 +7849,7 @@ func inferType(
         let innerType = try inferType(of: inner, types: types, enums: enums, operators: operators)
         if let innerType, innerType != .bool {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "'!' requires Bool, found \(innerType.swiftName)"
             )
         }
@@ -7795,7 +7858,7 @@ func inferType(
         let innerType = try inferType(of: inner, types: types, enums: enums, operators: operators)
         if let innerType, innerType != .int {
             throw TLAError.semantic(
-                line: expression.line,
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
                 message: "unary '-' requires Int, found \(innerType.swiftName)"
             )
         }
@@ -7807,7 +7870,7 @@ func inferType(
             for type in [leftType, rightType] {
                 if let type, type != expected {
                     throw TLAError.semantic(
-                        line: expression.line,
+                        line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'\(symbol)' requires \(expected.swiftName), found \(type.swiftName)"
                     )
                 }
@@ -7845,7 +7908,7 @@ func inferType(
         case .equal, .notEqual:
             if let leftType, let rightType, !equalityCompatible(leftType, rightType) {
                 throw TLAError.semantic(
-                    line: expression.line,
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
                     message: "cannot compare \(leftType.swiftName) with \(rightType.swiftName)"
                 )
             }
@@ -8122,8 +8185,8 @@ private func evaluatePrimary(
                     .tlaIndex(
                         base: base,
                         key: Expr(.literal(.string(name)),
-                                  line: expression.line)),
-                    line: expression.line),
+                                  line: expression.line, column: expression.column)),
+                    line: expression.line, column: expression.column),
                 environment: &environment, operators: &operators,
                 depth: depth, variables: variables)
         }
@@ -8547,7 +8610,7 @@ private func evaluateCallAndSet(
                 // forbids most such rebinding).
                 operatorBindings.append((parameter.nameID, try operatorArgument(
                     argument.value, arity: arity, operators: &operators,
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 )))
                 continue
             }
@@ -9022,7 +9085,7 @@ private func evaluateExceptAndControl(
             return try evaluate(
                 Expr(
                     .tlaIndex(base: holds ? thenExpr : elseExpr, key: key),
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 ),
                 environment: &environment, operators: &operators, depth: depth, variables: variables
             )
@@ -9036,7 +9099,7 @@ private func evaluateExceptAndControl(
                 depth: depth, variables: variables
             )
             var result = try evaluate(
-                Expr(.tlaIndex(base: exceptBase, key: key), line: expression.line),
+                Expr(.tlaIndex(base: exceptBase, key: key), line: expression.line, column: expression.column),
                 environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             )
@@ -9077,13 +9140,13 @@ private func evaluateExceptAndControl(
                 let others = bindings.filter { $0.name != boundName }
                 let applied = Expr(
                     .tlaIndex(base: binding.value, key: key),
-                    line: expression.line)
+                    line: expression.line, column: expression.column)
                 return try evaluate(
                     others.isEmpty
                         ? applied
                         : Expr(
                             .letIn(bindings: others, body: applied),
-                            line: expression.line),
+                            line: expression.line, column: expression.column),
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -9093,10 +9156,10 @@ private func evaluateExceptAndControl(
                         bindings: bindings,
                         body: Expr(
                             .tlaIndex(base: body, key: key),
-                            line: expression.line
+                            line: expression.line, column: expression.column
                         )
                     ),
-                    line: expression.line
+                    line: expression.line, column: expression.column
                 ),
                 environment: &environment, operators: &operators, depth: depth, variables: variables
             )
@@ -9125,7 +9188,7 @@ private func evaluateExceptAndControl(
                 return try evaluate(
                     Expr(
                         .tlaIndex(base: substituted, key: key),
-                        line: expression.line),
+                        line: expression.line, column: expression.column),
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -9141,7 +9204,7 @@ private func evaluateExceptAndControl(
                 return try evaluate(
                     Expr(
                         .tlaIndex(base: substituted, key: key),
-                        line: expression.line),
+                        line: expression.line, column: expression.column),
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -9158,7 +9221,7 @@ private func evaluateExceptAndControl(
                 return try evaluate(
                     Expr(
                         .tlaIndex(base: box.value.expression, key: key),
-                        line: expression.line),
+                        line: expression.line, column: expression.column),
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -10601,7 +10664,7 @@ func operatorArgument(
     _ argument: Expr,
     arity: Int,
     operators: inout OperatorTable,
-    line: Int
+    line: Int, column: Int = 0
 ) throws(TLAError) -> AnalyzedOperator {
     switch argument.kind {
     case .lambda(let parameters, let body):
