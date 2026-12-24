@@ -1,5 +1,3 @@
-import Foundation
-
 /// A single execution path through an action: guard conditions that must
 /// hold for the action to be enabled, and the resulting assignments.
 /// Assignment right-hand sides refer to the pre-state (sequential Swift
@@ -3076,7 +3074,7 @@ private func boundedDomain(
                 + "domain is a closed range or a list, as in "
                 + "'1...2' or '[1, 3]'")
     }
-    let bounds = text.components(separatedBy: "...")
+    let bounds = components(of: text, separatedBy: "...")
     guard bounds.count == 2 else {
         throw fail(
             "@bounded domain '\(text)' for parameter "
@@ -3093,7 +3091,7 @@ private func boundedDomain(
     }
     func bound(_ boundText: String) throws(TLAError) -> Int {
         let expression = try parseStandaloneExpression(
-            boundText.trimmingCharacters(in: .whitespaces),
+            trimmingWhitespace(boundText),
             line: tag.line)
         let value: Value
         do {
@@ -10181,7 +10179,7 @@ private func evaluateBuiltin(
         let text = try readJSONFile(path: path)
         var elements: [Value] = []
         for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = trimmingWhitespace(line)
             guard !trimmed.isEmpty else { continue }
             var reader = JSONReader(trimmed)
             elements.append(try reader.read())
@@ -10577,7 +10575,7 @@ private func evaluateBuiltin(
             for element in elements {
                 text += try jsonText(of: element) + "\n"
             }
-            let exists = FileManager.default.fileExists(atPath: path)
+            let exists = fileExists(atPath: path)
             if optionNames.contains("APPEND"), exists {
                 let old = try readJSONFile(path: path)
                 try writeJSONFile(path: path, text: old + text)
@@ -10597,7 +10595,7 @@ private func evaluateBuiltin(
         let text = try readJSONFile(path: path)
         var elements: [Value] = []
         for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = trimmingWhitespace(line)
             guard !trimmed.isEmpty else { continue }
             var reader = JSONReader(trimmed)
             elements.append(try reader.read())

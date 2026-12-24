@@ -472,9 +472,10 @@ private func lemmaAtoms(
         case .enumeration(_, let caseName):
             return tla ? "\"\(caseName)\"" : ".\(caseName)"
         case .string(let string):
-            let escaped = string
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            let escaped = replacingOccurrences(
+                in: replacingOccurrences(
+                    in: string, of: "\\", with: "\\\\"),
+                of: "\"", with: "\\\"")
             return "\"\(escaped)\""
         case .int(let value):
             return String(value)
@@ -9768,9 +9769,8 @@ extension Prover {
         default:
             // TLA+ constructs: the kind description with
             // source positions stripped.
-            return "\(expression.kind)".replacingOccurrences(
-                of: ", line: -?[0-9]+, nameID: -?[0-9]+",
-                with: "", options: .regularExpression)
+            return strippingLineAndNameIDAnnotations(
+                "\(expression.kind)")
         }
     }
 

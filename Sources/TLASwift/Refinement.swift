@@ -1,5 +1,3 @@
-import Foundation
-
 /// `@refines` resolution and checking support.
 ///
 /// The mapping function names an abstract contract file, as in
@@ -25,9 +23,9 @@ private func lookupFile(
     var stripped = target
     while stripped.hasPrefix("./") { stripped = String(stripped.dropFirst(2)) }
     if let text = files[stripped] { return (stripped, text) }
-    let base = (target as NSString).lastPathComponent
+    let base = lastPathComponent(of: target)
     for (key, text) in files.sorted(by: { $0.key < $1.key })
-    where (key as NSString).lastPathComponent == base {
+    where lastPathComponent(of: key) == base {
         return (key, text)
     }
     return nil
@@ -40,7 +38,7 @@ private func siblingModules(
 ) -> [String: String] {
     var modules: [String: String] = [:]
     for (key, text) in files where key.hasSuffix(".tla") {
-        let base = (key as NSString).lastPathComponent
+        let base = lastPathComponent(of: key)
         modules[String(base.dropLast(".tla".count))] = text
     }
     return modules

@@ -1,4 +1,6 @@
+#if !os(WASI)
 import Foundation
+#endif
 
 #if canImport(Glibc)
 import Glibc
@@ -64,12 +66,15 @@ public struct SMTBackendOptions: Equatable, Sendable {
     /// no solver is available (callers report the obligation
     /// unproven rather than failing).
     public static func discoverExecutable(
-        environment: [String: String] =
-            ProcessInfo.processInfo.environment,
-        isExecutable: (String) -> Bool = {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
+        environment providedEnvironment: [String: String]? = nil,
+        isExecutable providedIsExecutable: ((String) -> Bool)? = nil
     ) -> String? {
+        // Nil means the process environment / the real
+        // executable test; the defaults cannot spell the
+        // internal helpers in a public default argument.
+        let environment = providedEnvironment ?? processEnvironment()
+        let isExecutable = providedIsExecutable
+            ?? isExecutableFile(atPath:)
         if let override = environment["TLA_SMT_SOLVER"],
            !override.isEmpty, isExecutable(override) {
             return override
@@ -176,8 +181,7 @@ func smtAttempt(
         let firstLine = output
             .split(separator: "\n", omittingEmptySubsequences: true)
             .first.map(String.init) ?? ""
-        switch firstLine.trimmingCharacters(
-            in: .whitespaces) {
+        switch trimmingWhitespace(firstLine) {
         case "unsat":
             return .proved
         case "sat":
@@ -198,8 +202,8 @@ func smtAttempt(
                 reason: "SMT solver answered unknown "
                     + "(the obligation stays unproven)")
         default:
-            let excerpt = output.prefix(200)
-                .replacingOccurrences(of: "\n", with: " ")
+            let excerpt = replacingOccurrences(
+                in: output.prefix(200), of: "\n", with: " ")
             return .unproven(
                 reason: "SMT solver output was not understood: "
                     + "\(excerpt)")
@@ -260,8 +264,7 @@ struct SolverLaunchPlan: Equatable {
 func solverLaunchPlan(
     executable: String,
     arguments: [String],
-    environment: [String: String] =
-        ProcessInfo.processInfo.environment
+    environment: [String: String] = processEnvironment()
 ) -> SolverLaunchPlan? {
     if let shell = shellInterpreter(forScriptAt: executable) {
         return SolverLaunchPlan(
@@ -269,8 +272,7 @@ func solverLaunchPlan(
             arguments: shell.options + [executable] + arguments,
             environment: environmentWithStandardPath(environment))
     }
-    guard FileManager.default.isExecutableFile(
-        atPath: executable)
+    guard isExecutableFile(atPath: executable)
     else { return nil }
     return SolverLaunchPlan(
         executable: executable, arguments: arguments,
@@ -288,10 +290,8 @@ private func shellInterpreter(
     forScriptAt path: String
 ) -> (path: String, options: [String])? {
     let shells: Set<String> = ["sh", "bash", "dash", "ksh", "zsh"]
-    guard let handle = FileHandle(forReadingAtPath: path)
+    guard let head = readFileHead(atPath: path, count: 256)
     else { return nil }
-    defer { try? handle.close() }
-    let head = handle.readData(ofLength: 256)
     let text = String(decoding: head, as: UTF8.self)
     if text.hasPrefix("#!") {
         let firstLine = text
@@ -304,7 +304,7 @@ private func shellInterpreter(
             .map(String.init)
         guard let interpreter = tokens.first else { return nil }
         let interpreterName =
-            (interpreter as NSString).lastPathComponent
+            lastPathComponent(of: interpreter)
         if shells.contains(interpreterName) {
             // An absolute interpreter path is used as-is;
             // a bare name falls back to /bin/sh, which
@@ -317,17 +317,16 @@ private func shellInterpreter(
         if interpreterName == "env",
            tokens.count > 1,
            shells.contains(
-               (tokens[1] as NSString).lastPathComponent) {
+               lastPathComponent(of: tokens[1])) {
             // `#!/usr/bin/env bash`: resolve the shell
             // against the standard directories rather
             // than trusting the caller's PATH.
             let name =
-                (tokens[1] as NSString).lastPathComponent
+                lastPathComponent(of: tokens[1])
             let options = Array(tokens.dropFirst(2))
             for directory in ["/bin", "/usr/bin"] {
                 let candidate = directory + "/" + name
-                if FileManager.default.isExecutableFile(
-                    atPath: candidate) {
+                if isExecutableFile(atPath: candidate) {
                     return (candidate, options)
                 }
             }
@@ -337,7 +336,7 @@ private func shellInterpreter(
         // directly so the shebang is honored.
         return nil
     }
-    if (path as NSString).pathExtension.lowercased() == "sh" {
+    if pathExtension(of: path).lowercased() == "sh" {
         return ("/bin/sh", [])
     }
     return nil
@@ -377,7 +376,7 @@ private func runSolver(
     // obligation unproven instead of spawning anything.
     return .failed(smtSubprocessUnavailableReason)
     #else
-    let name = (executable as NSString).lastPathComponent
+    let name = lastPathComponent(of: executable)
     let arguments: [String]
     switch name {
     case "z3":
@@ -457,7 +456,7 @@ private func runSolver(
 /// the reader thread.
 private final class LockedBox<Value>: @unchecked Sendable {
     private var value: Value
-    private let lock = NSLock()
+    private let lock = CoreLock()
 
     init(_ value: Value) { self.value = value }
 

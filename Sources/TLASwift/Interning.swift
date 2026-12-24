@@ -1,5 +1,3 @@
-import Foundation
-
 /// Name interning for the evaluator hot path (thirty-second
 /// slice). Profiling the philosophers benchmark showed string
 /// hashing and dictionary finds at roughly a fifth of CPU:
@@ -29,7 +27,7 @@ import Foundation
 /// convert where they enter evaluation.
 enum NameInterner {
     private final class Table: @unchecked Sendable {
-        let lock = NSLock()
+        let lock = CoreLock()
         var ids: [String: Int] = [:]
         var names: [String] = []
     }

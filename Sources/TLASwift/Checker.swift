@@ -1,4 +1,6 @@
+#if !os(WASI)
 import Foundation
+#endif
 
 /// One action instance: an action with specific argument values.
 /// Fairness is per instance, as tla-ts prints it
@@ -234,7 +236,7 @@ func displayState(
         }), case .string(let template) = format.value {
             var text = template
             for entry in entries where entry.key != .string("_format") {
-                if let range = text.range(of: "%s") {
+                if let range = text.firstRange(of: "%s") {
                     text.replaceSubrange(
                         range, with: tlaToString(entry.value))
                 }
@@ -684,7 +686,7 @@ private struct ParallelSuccessor {
 /// evaluation recursion depth is a property of the model, not
 /// the thread.
 private final class ParallelMapBox<Output>: @unchecked Sendable {
-    let lock = NSLock()
+    let lock = CoreLock()
     var nextIndex = 0
     var results: [Output?]
     let chunkSize: Int
@@ -721,6 +723,30 @@ private final class ParallelMapBox<Output>: @unchecked Sendable {
     }
 }
 
+#if os(WASI)
+/// The WASI pool: no worker threads exist there (see
+/// `threadingAvailable`), and the search only reaches the
+/// pool with one worker, so mapping is the serial run.
+/// Keeping the shape lets the search code stay one path.
+private final class ParallelWorkerPool: @unchecked Sendable {
+    let workers: Int
+
+    init(workers: Int) {
+        self.workers = workers
+    }
+
+    func map<Output>(
+        count: Int, work: @escaping (Int) -> Output
+    ) -> [Output] {
+        guard count > 0 else { return [] }
+        let box = ParallelMapBox(count: count, workers: workers, work: work)
+        box.run()
+        return box.results.map { $0! }
+    }
+
+    func shutdown() {}
+}
+#else
 /// A pool of worker threads reused across every level and phase
 /// of one search, so thread creation (and its 512 MiB stack
 /// mapping) is paid once, not per level. The calling thread
@@ -798,6 +824,7 @@ private final class ParallelWorkerPool: @unchecked Sendable {
         condition.unlock()
     }
 }
+#endif
 
 private func runCheckSearch(
     model: AnalyzedModel, maxStates: Int, checkDeadlock: Bool,

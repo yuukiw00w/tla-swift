@@ -1,5 +1,3 @@
-import Foundation
-
 /// Lowering a parsed TLA+ module (plus an optional .cfg) to the
 /// common IR, so the existing checker and liveness engine run it.
 ///

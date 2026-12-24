@@ -1,5 +1,3 @@
-import Foundation
-
 extension Value {
     var isDictionary: Bool {
         if case .dictionary = self { return true }
@@ -23,11 +21,11 @@ extension Value {
 final class TLCRuntime: @unchecked Sendable {
     static let shared = TLCRuntime()
 
-    private let lock = NSLock()
+    private let lock = CoreLock()
     /// One check at a time: registers, Trace, and statistics are
     /// run-global in TLC, so concurrent checks would corrupt each
     /// other's runtime state.
-    let runLock = NSLock()
+    let runLock = CoreLock()
     private var registers: [Int: Value] = [:]
     private var namedRegisters: [String: Value] = [:]
     private var cache: [String: Value] = [:]
@@ -621,7 +619,9 @@ private func jsonString(_ string: String) -> String {
             result += "\\t"
         default:
             if scalar.value < 0x20 {
-                result += String(format: "\\u%04x", scalar.value)
+                result += "\\u"
+                    + String(scalar.value, radix: 16)
+                        .paddedToFourHexDigits
             } else {
                 result.unicodeScalars.append(scalar)
             }
@@ -881,29 +881,24 @@ func jsonPath(of value: Value, operatorName: String) throws(TLAError) -> String 
 }
 
 func writeJSONFile(path: String, text: String) throws(TLAError) {
-    let directory = (path as NSString).deletingLastPathComponent
+    let directory = deletingLastPathComponent(of: path)
     if !directory.isEmpty {
-        try? FileManager.default.createDirectory(
-            atPath: directory, withIntermediateDirectories: true
-        )
+        createDirectoryPath(directory)
     }
-    do {
-        try text.write(toFile: path, atomically: false, encoding: .utf8)
-    } catch {
+    if let error = writeTextFile(atPath: path, text: text) {
         throw TLAError.evaluation(
-            message: "cannot write \(path): \(error.localizedDescription)"
+            message: "cannot write \(path): \(error)"
         )
     }
 }
 
 func readJSONFile(path: String) throws(TLAError) -> String {
-    do {
-        return try String(contentsOfFile: path, encoding: .utf8)
-    } catch {
+    guard let text = readTextFile(atPath: path) else {
         throw TLAError.evaluation(
             message: "\(path) (No such file or directory)"
         )
     }
+    return text
 }
 
 // MARK: - Bags

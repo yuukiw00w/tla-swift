@@ -1,4 +1,6 @@
+#if !os(WASI)
 import Foundation
+#endif
 
 /// Whether this platform can spawn the worker threads the
 /// large-stack pipeline and the parallel search pool use.
