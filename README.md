@@ -734,7 +734,19 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   a dynamic set branches over every iteration order (Swift leaves the
   order unspecified, so checking one order could miss a violation);
   iterating a dynamic array or a dictionary is a clear error for now.
-  `while`, `break`, and `continue` are clear errors.
+- `while` loops: `while` and `repeat`-`while` unroll up to 100
+  iterations (the cap counts body executions), in actions and in
+  pure bodies alike, with the same condition clauses as `if`
+  (`while open, count > 0`, `while let value = pending`, and
+  further clauses after the binding). Each exit depth is a path;
+  depths that assign identically merge into one. A loop that has
+  not exited at the cap crashes the check with a trace naming
+  the limit instead of silently truncating -- in the generated
+  TLA+ that path is `FALSE`, so TLC sees no successor there
+  while the checker reports the crash, the same stricter-than-
+  TLC stance as overflow. `break` and `continue` are clear
+  errors; fold the exit condition into the loop condition.
+  See `Examples/while-loops.swift`.
 - Struct models: one top-level `struct` (plus enum declarations)
   desugars to the same IR as the top-level spelling -- stored
   properties are state, `mutating` methods are actions, computed
@@ -775,7 +787,7 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): `while` loops and dynamic-array iteration, enum raw /
+item): dynamic-array iteration, `break` / `continue`, enum raw /
 associated values, nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point, string interpolation,
@@ -898,8 +910,8 @@ It lowers to the same IR, so the generated TLA+ and check result
 are identical to the source and DSL spellings (the equivalence
 tests pin that for the counter, bank, queue, job, view, and
 symmetric examples). A macro sees syntax only, so the supported
-syntax is the model subset and anything outside it — `while`
-loops, value-binding switch patterns, recursive helpers — is a
+syntax is the model subset and anything outside it —
+value-binding switch patterns, recursive helpers — is a
 macro diagnostic, not a silent misreading. Annotated code must be valid Swift, so a dictionary
 read carries the `default:` Swift requires (the model dictionary
 is total, so the default is dropped). The macro declarations are

@@ -1042,9 +1042,10 @@ generates the `ModelEnum` conformance.
 - [x] Macro gaps closed in the thirty-fourth slice (below):
       helper methods, loops and switch in actions, `@always` /
       `@actionConstraint`, actions with up to eight parameters.
-      Still diagnostics: `while`, value-binding switch
+      Still diagnostics: value-binding switch
       patterns, recursive helpers; dictionary reads need the
-      `default:` spelling real Swift requires
+      `default:` spelling real Swift requires. (`while` /
+      `repeat`-`while` landed in the ninety-second slice)
 - [ ] Constraints that remain by design: macros see syntax only,
       no type information beyond annotation spellings; they need
       a SwiftSyntax dependency (604.0.0, the toolchain's major
@@ -1085,7 +1086,9 @@ then implement smallest-first:
       to the IR (sixth slice; one struct, plus enums)
 - [x] Action parameters and nondeterministic inputs (finite domains) for
       Int / Bool / String; other types arrive with their own slices
-- [ ] `while` loops and dynamic-array iteration (TLA+ quantification /
+- [x] `while` / `repeat`-`while` loops by bounded unrolling
+      (ninety-second slice, below)
+- [ ] Dynamic-array iteration (TLA+ quantification /
       recursive operators); `for` over allCases, literals, static ranges,
       and dynamic sets landed in the sixth slice, `guard` / early
       `return` in the second, `switch` in the third
@@ -3797,3 +3800,35 @@ then implement smallest-first:
       updated (57/57 -> 63/63)
 - [ ] macOS verification of this slice (docs only; no
       code change, so no Mac run needed)
+
+## Ninety-second slice (while loops by bounded unrolling)
+
+- [x] `while` / `repeat`-`while` in actions and pure
+      bodies, unrolled at analysis time with the `if`
+      condition clauses (`while open, count > 0`,
+      `while let value = pending, value > 0`); cap 100
+      body executions, a loop still running at the cap
+      crashes the check with a trace naming the limit
+      (generated TLA+ prints the cap path as `FALSE`, so
+      the checker is stricter than TLC, as with
+      overflow). Identical-assignment exit depths merge;
+      `break` / `continue` stay diagnostics with guidance
+- [x] DSL `While` / `WhileLet` / `RepeatWhile` and macro
+      translation of `while` / `repeat`-`while` (binding
+      after a Bool clause, a second binding, and
+      `while var` diagnosed); source/DSL/macro
+      byte-identical TLA+ and check results pinned
+      (Slice92Tests, 5 tests; `Examples/while-loops.swift`,
+      68 states, lint clean)
+- [x] Two quadratic corners the unrolled trees exposed:
+      lint's duplicate-path structural key is now a
+      recursive hash (was reflection string building),
+      and PreparedModel closedness is combined bottom-up
+      (was a subtree rescan per node)
+- [x] VM full suite 955 tests pass (950 + 5); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only) and real TLC/SANY re-verification
+      including `Examples/while-loops.swift`

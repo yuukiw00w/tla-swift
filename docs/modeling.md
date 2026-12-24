@@ -64,7 +64,8 @@ There are three frontends, because they serve different purposes:
    (`Guard`, `Assign` including dictionary/array subscript
    assignment and optional promotion, `Append` / `RemoveFirst` /
    `Insert` / `Remove`, `If`, `IfLet`, `Local`, `Switch`,
-   bounded `ForEach`, `Return`); `Invariant`, `Constraint`,
+   bounded `ForEach`, `While` / `WhileLet` / `RepeatWhile`,
+   `Return`); `Invariant`, `Constraint`,
    `Eventually` / `AlwaysEventually` / `EventuallyAlways` /
    `LeadsTo` (each also over a `Derived<Bool>` handle, so the
    derived operator itself carries the tag, as a tagged computed
@@ -156,7 +157,7 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
    Its constraints differ in kind from the other two. A macro
    sees syntax only, with no type information beyond annotation
    spellings, so the supported syntax is the model subset and
-   anything outside it — `while` loops, value-binding switch
+   anything outside it — value-binding switch
    patterns, recursive helpers, force unwrap, string
    interpolation — is a macro diagnostic at the
    offending syntax, never a silent misreading. Annotated code
@@ -206,7 +207,7 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
-| Dictionary parameters, dynamic-array iteration, `while`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
+| Dictionary parameters, dynamic-array iteration, `break` / `continue`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a
@@ -4520,3 +4521,68 @@ failure" reports were wrong; nothing had run on the Mac
 then) and covers slice 88's macOS paths and slice 90's
 `tla-wasm` Darwin build. Real z3/cvc5 on macOS remain
 unverified (not installed there).
+
+## Ninety-second slice: while loops by bounded unrolling
+
+`while` and `repeat`-`while` join the model subset in all
+three frontends. A loop unrolls at analysis time, as `for`
+does over its finite sequence: each iteration branches on
+the condition clauses -- Bool expressions and `while let`
+bindings, applied left to right as in `if`, a later clause
+reading an earlier binding and evaluated only where the
+earlier clauses held -- so an action gets one path per
+exit depth and a pure body (invariant, helper, computed
+property) gets the nested conditional it means. The DSL
+spells `While(conditions...)`, `WhileLet(name, optional,
+conditions:body:)`, and `RepeatWhile(condition)`; the
+macros translate `WhileStmtSyntax` / `RepeatStmtSyntax`,
+diagnosing a binding after a Bool clause, a second
+binding, and `while var` with guidance. `break` and
+`continue` stay diagnostics: fold the exit condition into
+the loop condition.
+
+The unrolling is capped at 100 body executions, the
+`for`-range cap. A loop that has not exited at the cap
+traps: the check crashes with a trace naming the limit
+instead of silently truncating the transitions (which
+could hide a violation) or disabling the action. In the
+generated TLA+ the cap path's trap prints as `FALSE`, so
+TLC sees no successor there where the checker crashes --
+the checker is the stricter of the two, as with integer
+overflow. Exit depths that assign identically (a
+`while let` that clears its optional on the first pass, a
+`repeat` that resets state) merge into one path with
+disjoined guards, so the cap does not manufacture a
+hundred duplicate paths; the trapping path never merges.
+A `while let` re-check after the body assigned nil
+substitutes the nil literal, whose type is unknown, so
+the wrapped type falls back to the written expression's
+type.
+
+Unrolled trees are large -- a draining loop's assignment
+expressions grow with the exit depth -- and two quadratic
+corners showed it: lint's duplicate-path key built a
+reflection string per node (now a recursive structural
+hash ignoring source lines), and the checker's
+constant-folding preparation rescanned each subtree for
+closedness at every node (now combined bottom-up during
+the rewrite). The generated module for
+`Examples/while-loops.swift` is still megabytes of
+unrolled paths and conditionals; that is the price of
+spelling a loop as paths, and TLC parses it as written.
+
+Slice92Tests (5 tests, written first) pins the same model
+in the source frontend, the DSL, and the macros to
+byte-identical TLA+ and identical check results (68
+states exhausted), multi-clause conditions in source and
+macros (136 states), the cap crash in an action and in a
+predicate, the clear errors (non-Bool condition,
+`while let` over a non-optional, `break`, `continue`, a
+conditionless `repeat`), and the example. VM full suite
+955 tests pass (950 + 5); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5
+verdict-differences. macOS verification of this slice is
+pending the next build-Mac permission (the 2026-12-24
+permission covered slices 41-90; slice 91 was docs only);
+the new example has not been through the real TLC/SANY
+re-verification yet.
