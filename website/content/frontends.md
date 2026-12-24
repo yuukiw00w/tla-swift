@@ -31,8 +31,11 @@ right, a later one reading an earlier optional binding),
 computed properties, and bounded `for`-in -- including inside
 predicate, helper, and computed-property bodies, where
 branches return early, a `guard` else returns the failing
-path's value, and a loop accumulates into a local. Anything
-outside the
+path's value, and a loop accumulates into a local. Strings
+interpolate (`"n=\(count)"`) and read `count` / `isEmpty`,
+`hasPrefix` / `hasSuffix` / `contains`, `prefix` / `suffix` /
+`dropFirst` / `dropLast`, and ASCII `uppercased()` /
+`lowercased()`. Anything outside the
 subset is an explicit error with a line number.
 
 ## Result-builder DSL

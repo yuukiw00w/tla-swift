@@ -209,7 +209,7 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
-| Dictionary parameters, `break` / `continue`, enum raw values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
+| Dictionary parameters, `break` / `continue`, enum raw values, floating point | Outside the model subset in every frontend, each a clear error. |
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a
@@ -4704,3 +4704,73 @@ this slice is pending the next build-Mac permission (the
 2026-12-24 permission covered slices 41-90; slice 91 was
 docs only); the new example has not been through the
 real TLC/SANY re-verification yet.
+
+
+## Ninety-fifth slice: string operations
+
+Strings were equality and concatenation only; interpolation
+was a parse error. Now `"n=\(count)-\(ready)"` desugars in
+the parser to concatenation with a `stringify` conversion
+call on each interpolated expression, so no new IR kind was
+needed: analysis types the conversion (`Int` prints through
+TLC's `ToString`, `Bool` as `IF x THEN "true" ELSE "false"`
+-- Swift's spelling, not TLA+'s `TRUE` --, `String` and
+plain enum cases as themselves, since a case already prints
+as its name string) and rejects payload enums, optionals,
+and collections with a semantic error rather than inventing
+a spelling. `String(describing:)` is the same conversion;
+`String(x)` is the identity, which is what makes
+`String(label.prefix(2))` and the bare slice the same term:
+the slice methods return `Substring` in Swift and read as
+`String` here, a documented deviation of the model subset.
+
+The operations reuse the `.member` / `.call` IR the
+collections already had. `count` is `Len(s)`, `isEmpty` is
+`s = ""`, `hasPrefix` / `hasSuffix` are length-guarded
+`SubSeq` equalities, `contains` is an existential over start
+positions (the empty substring is contained, as in Swift,
+and the generated form says so too), and `prefix` /
+`suffix` / `dropFirst` / `dropLast` are `SubSeq` forms
+clamped at the ends. A negative length is not clamped: the
+checker crashes on it, as Swift traps, with the trace
+naming the step. `uppercased()` / `lowercased()` generate
+recursive `UppercasedString` / `LowercasedString` operators
+(only the direction used; the names are reserved) mapping
+ASCII letters and passing every other character through;
+the checker evaluates exactly that reading, so the two
+agree even where full Unicode casing would differ -- the
+model subset's strings are ASCII-shaped by construction
+(bounds `{"", "a", "b"}`), and the deviation is documented
+rather than silent.
+
+The DSL spells the operations on `Term<String>` /
+`Var<String>` plus a free `Stringify(_:)` for interpolation;
+the macros translate interpolation segments to concatenation
+with `Stringify` (a format specifier is a macro diagnostic)
+and the methods to their DSL namesakes. Translating the
+example also exposed a macro gap beside strings: an
+assignment whose right-hand side is itself a sequence
+(`label = label + suffix`, equally `count = count + 1`) was
+"this statement is not supported"; the right-hand side now
+re-wraps as a sequence expression and translates.
+
+Slice95Tests (5 tests, written first) pins the same model
+in the source frontend, the DSL, and the macros to
+byte-identical TLA+ and identical check results, the
+clamping and case semantics by value, enum/String
+interpolation, the diagnostics (negative length crash,
+payload/optional interpolation, `utf8` views, methods on
+non-strings), and the example (58 states exhausted, lint
+clean). ErrorTests' old interpolation error expectation
+was updated with the reason recorded. `tla prove` on the
+example is undecided (exit 3): the linear fragment does not
+decide string steps and reports so. VM full suite 972
+tests pass (967 + 5); corpus 900 batch 895/900 (99.4%)
+unchanged, failures still the 5 verdict-differences.
+macOS verification of this slice is pending the next
+build-Mac permission (the 2026-12-24 permission covered
+slices 41-90; slice 91 was docs only; slices 92-95 are
+pending); the new example, its generated
+`UppercasedString` recursion, and the `ToString`
+interpolation form have not been through the real
+TLC/SANY re-verification yet.

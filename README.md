@@ -797,13 +797,27 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   Compound assignment works for all five arithmetic operators.
   `Double` / `Float` and floating-point literals are clear errors:
   model numbers are `Int`, as tla-ts's `number` is bounded integers.
+- Strings: interpolation (`"n=\(count)-\(ready)"`; `Int`, `Bool`,
+  `String`, and plain enum cases convert, anything else is a clear
+  error), `count` / `isEmpty`, `hasPrefix` / `hasSuffix` /
+  `contains`, `prefix` / `suffix` / `dropFirst` / `dropLast`
+  (clamped at the ends as in Swift; a negative length crashes, as
+  Swift traps; the `Substring` result is read as a `String`, so
+  `String(label.prefix(2))` and the bare form are the same term),
+  and `uppercased()` / `lowercased()` over ASCII letters (other
+  characters pass through unchanged, in the checker and in the
+  generated `UppercasedString` / `LowercasedString` operators
+  alike). `String(describing:)` converts as interpolation does.
+  The DSL spells these on `Term<String>` / `Var<String>` plus
+  `Stringify(_:)`; the macros take them as written. See
+  `Examples/string-operations.swift`.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
 item): `break` / `continue`, enum raw values,
 nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
-imports, floating point, string interpolation,
+imports, floating point,
 checking real app code in place. Type
 checking in the source frontend is lightweight inference over the
 subset, not the Swift type checker; the DSL frontend below is checked

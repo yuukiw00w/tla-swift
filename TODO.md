@@ -1102,7 +1102,8 @@ then implement smallest-first:
       Dictionaries (total functions over a finite key domain) landed in
       the fourth slice; dictionary parameters, nested dictionaries, and
       iteration remain
-- [ ] String operations beyond equality and concatenation; interpolation
+- [x] String operations beyond equality and concatenation, and
+      interpolation (ninety-fifth slice, below)
 - [x] `/` and `%` with Swift truncating semantics and a TLA+
       floor correction (eighth slice); floating point is rejected
       clearly for now, mapping to Reals is a later decision
@@ -3925,3 +3926,51 @@ then implement smallest-first:
       91 docs only, slices 92-94 pending) and real
       TLC/SANY re-verification including
       `Examples/payload-enum.swift`
+
+## Ninety-fifth slice (string operations)
+
+- [x] String interpolation in the source frontend
+      (`"n=\(count)-\(ready)"` desugars to concatenation with a
+      `stringify` conversion: `Int` prints through TLC's
+      `ToString`, `Bool` as Swift's `true`/`false`, `String`
+      and plain enum cases as themselves; payload enums,
+      optionals, and collections are a semantic error, as is a
+      format specifier in the macros), `count` / `isEmpty`
+      (`Len(s)`, `s = ""`), `hasPrefix` / `hasSuffix` /
+      `contains` (SubSeq forms; `contains("")` is true, as in
+      Swift), `prefix` / `suffix` / `dropFirst` / `dropLast`
+      (clamped at the ends; a negative length crashes in the
+      checker, as Swift traps; the `Substring` result reads as
+      `String`, so `String(label.prefix(2))` is the identity),
+      `uppercased()` / `lowercased()` over ASCII letters with
+      other characters passing through (generated recursive
+      `UppercasedString` / `LowercasedString` operators, names
+      reserved; the checker evaluates the same reading), and
+      `String(describing:)`. Lexer escapes gained `\r`, `\0`,
+      and `\u{XXXX}`
+- [x] DSL `Term<String>` / `Var<String>` spellings of the same
+      operations plus `Stringify(_:)`; macros translate them
+      as written (interpolation segments become concatenation
+      with `Stringify`), and a macro assignment whose
+      right-hand side is itself a sequence
+      (`label = label + suffix`) now translates instead of
+      erroring. Source/DSL/macro byte-identical TLA+ and check
+      results pinned (Slice95Tests, 5 tests;
+      `Examples/string-operations.swift`, 58 states, lint
+      clean, CLI exit 0; `tla prove` on it is undecided,
+      exit 3 -- the linear fragment does not decide string
+      steps, and reports so rather than guessing).
+      ErrorTests' old interpolation error expectation updated
+      with the reason recorded (semantics change, not a
+      weakening)
+- [x] VM full suite 972 tests pass (967 + 5); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-95 pending) and real
+      TLC/SANY re-verification including
+      `Examples/string-operations.swift` (the generated
+      `UppercasedString` recursion and `ToString` form have
+      not been through real TLC yet)
