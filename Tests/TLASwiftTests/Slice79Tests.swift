@@ -1,5 +1,6 @@
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Seventy-ninth slice: helper/action arity. The DSL spelled
 // arity with overloads (helpers one to four parameters, actions

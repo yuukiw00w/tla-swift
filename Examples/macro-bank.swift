@@ -3,11 +3,12 @@
 // Examples/bank-transfer-dict-guarded.swift, written as real
 // declarations the Swift compiler parses and type-checks.
 // `@Model` generates the DSL construction code as `Bank.tlaModel`;
-// this file is library code (it imports TLASwift), not a `tla` CLI
+// this file is library code (it imports TLASwiftMacros, which
+// re-exports the TLASwift core), not a `tla` CLI
 // input. The equivalence tests in
 // Tests/TLASwiftTests/MacroTests.swift pin that all three
 // spellings generate identical TLA+ and check results.
-import TLASwift
+import TLASwiftMacros
 
 @ModelEnum
 enum Account { case alice, bob }

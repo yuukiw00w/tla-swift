@@ -1,5 +1,6 @@
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Thirty-fourth slice: the DSL/macros gaps -- step predicates
 // (Always/ActionConstraint), helper functions, wider action arity,

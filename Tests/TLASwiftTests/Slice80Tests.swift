@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Eightieth slice: nested enums. A struct may declare its enum
 // inside itself, as real Swift code does, instead of beside it:
@@ -409,7 +410,7 @@ private struct S80MacroUsers {
 
 import SwiftSyntaxMacros
 import SwiftSyntaxMacrosTestSupport
-@testable import TLASwiftMacros
+@testable import TLASwiftMacrosPlugin
 
 private let slice80MacroImplementations: [String: Macro.Type] = [
     "Model": ModelMacro.self,

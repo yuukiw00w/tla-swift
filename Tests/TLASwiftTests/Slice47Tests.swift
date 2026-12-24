@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Forty-seventh slice: strong fairness in temporal proof
 // (SF1) and user-supplied variants. SF1 discharges

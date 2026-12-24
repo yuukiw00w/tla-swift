@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Eighty-third slice: `if` / `switch` / `for` statements
 // inside a predicate or helper body, closing the slice-78

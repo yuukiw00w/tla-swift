@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Eighty-fifth slice: nested structs. A struct model may
 // declare a struct type inside itself and hold state of that

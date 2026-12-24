@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // The tla-ts @refines examples in Swift spelling: the tagged
 // function returns a dictionary literal, the refinement mapping from

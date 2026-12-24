@@ -1,5 +1,6 @@
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Seventy-eighth slice: frontend parity audit. The source
 // frontend could spell collection literals built from terms,
@@ -291,7 +292,7 @@ private struct S78MacroAllCases {
 
 import SwiftSyntaxMacros
 import SwiftSyntaxMacrosTestSupport
-@testable import TLASwiftMacros
+@testable import TLASwiftMacrosPlugin
 
 // Only @Model itself: the tag peer macros expand to nothing
 // and would strip their attributes before @Model reads them,

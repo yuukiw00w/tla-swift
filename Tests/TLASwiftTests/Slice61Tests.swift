@@ -1,5 +1,6 @@
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Sixty-first slice: `allSatisfy` source syntax and
 // all-elements bound synthesis. `queue.allSatisfy

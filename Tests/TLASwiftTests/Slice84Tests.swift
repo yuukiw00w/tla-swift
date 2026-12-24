@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Eighty-fourth slice: a readable handle for a record view.
 // The source frontend reads a record view as a computed

@@ -14,9 +14,18 @@
 // The constraints differ in kind from the other frontends, and
 // are recorded in docs/modeling.md: a macro sees syntax only, with
 // no type information beyond annotation spellings; the target
-// code must import TLASwift and carry the annotations; and the
-// supported syntax is the model subset, with anything outside it
-// a macro diagnostic rather than a silent misreading.
+// code must import TLASwiftMacros and carry the annotations; and
+// the supported syntax is the model subset, with anything
+// outside it a macro diagnostic rather than a silent misreading.
+//
+// The declarations live in their own target, apart from the
+// core library, so depending on the core alone (the source
+// frontend, the DSL, the CLI, a Wasm playground) does not build
+// the SwiftSyntax macro plugin. This module re-exports the
+// core, so macro users keep a single import and the generated
+// `TLASwift.`-qualified construction code resolves.
+
+@_exported import TLASwift
 
 /// Marks a struct as a model and generates its `tlaModel`:
 ///
@@ -40,7 +49,7 @@
 /// source frontend.
 @attached(member, names: named(tlaModel))
 public macro Model(symmetric: Any.Type...) =
-    #externalMacro(module: "TLASwiftMacros", type: "ModelMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "ModelMacro")
 
 /// Marks an enum as a finite model domain: generates the
 /// `ModelEnum` conformance (the cases are the domain), so the
@@ -48,7 +57,7 @@ public macro Model(symmetric: Any.Type...) =
 /// parameters.
 @attached(extension, conformances: ModelEnum)
 public macro ModelEnum() =
-    #externalMacro(module: "TLASwiftMacros", type: "ModelEnumMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "ModelEnumMacro")
 
 // MARK: - Tag attributes
 //
@@ -63,46 +72,46 @@ public macro ModelEnum() =
 /// body is not run by the checker).
 @attached(peer)
 public macro Action() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Forces a `-> Bool` method or computed property to be an
 /// invariant.
 @attached(peer)
 public macro Invariant() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Weak fairness on an action (`@fair`): an action that stays
 /// enabled is eventually taken, per argument instance.
 @attached(peer)
 public macro Fair() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Strong fairness on an action (`@strongFair`): an action that
 /// is enabled infinitely often is eventually taken.
 @attached(peer)
 public macro StrongFair() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// `<>P` on a `-> Bool` method (`@eventually`).
 @attached(peer)
 public macro Eventually() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// `[]<>P` on a `-> Bool` method (`@alwaysEventually`).
 @attached(peer)
 public macro AlwaysEventually() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// `<>[]P` on a `-> Bool` method (`@eventuallyAlways`).
 @attached(peer)
 public macro EventuallyAlways() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// `P ~> Q` on a `-> Bool` method (`@leadsTo`): whenever this
 /// predicate holds, the named predicate eventually holds.
 @attached(peer)
 public macro LeadsTo(_ target: String) =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// A ranking expression for temporal proof (`@variant`),
 /// beside `@Eventually` / `@AlwaysEventually` /
@@ -115,7 +124,7 @@ public macro LeadsTo(_ target: String) =
 /// automatic variant candidates; the checker ignores it.
 @attached(peer)
 public macro Variant(_ expression: String) =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// An intermediate predicate for temporal proof (`@via`),
 /// beside `@Eventually` / `@AlwaysEventually` /
@@ -127,19 +136,19 @@ public macro Variant(_ expression: String) =
 /// automatic candidates; the checker ignores it.
 @attached(peer)
 public macro Via(_ expression: String) =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// A state constraint on a `-> Bool` method (`@constraint`):
 /// states where it is false are cut from the search.
 @attached(peer)
 public macro Constraint() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Marks a computed property as the model's view (`@view`):
 /// state identity for deduplication is its value.
 @attached(peer)
 public macro View() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Marks a nested enum's cases interchangeable (`@symmetric`),
 /// beside `@ModelEnum` inside a `@Model` struct: the checker
@@ -149,7 +158,7 @@ public macro View() =
 /// nested in the struct it annotates.
 @attached(peer)
 public macro Symmetric() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Marks a method or computed property returning the refinement
 /// mapping (`[String: Any]`, one field per abstract variable) as
@@ -158,7 +167,7 @@ public macro Symmetric() =
 /// as `files:`.
 @attached(peer)
 public macro Refines(_ target: String, spec: String? = nil) =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Narrows an action parameter to an explicit finite domain, the
 /// source frontend's `@bounded` tag:
@@ -167,11 +176,11 @@ public macro Refines(_ target: String, spec: String? = nil) =
 /// `Param(..., in: [1, 3])`.
 @attached(peer)
 public macro Bounded(_ parameter: String, _ domain: ClosedRange<Int>) =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 @attached(peer)
 public macro Bounded<T>(_ parameter: String, _ domain: [T]) =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// A rule about steps (`@always`, `[][P]_vars`) on a `-> Bool`
 /// method taking the state before the step:
@@ -179,11 +188,11 @@ public macro Bounded<T>(_ parameter: String, _ domain: [T]) =
 /// count >= before.count }`. Plain names read the after state.
 @attached(peer)
 public macro Always() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")
 
 /// Transition pruning (`@actionConstraint`) on a `-> Bool`
 /// method, with a `before: BeforeState` parameter as `@Always`,
 /// or without one to read only the after state.
 @attached(peer)
 public macro ActionConstraint() =
-    #externalMacro(module: "TLASwiftMacros", type: "TagMacro")
+    #externalMacro(module: "TLASwiftMacrosPlugin", type: "TagMacro")

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Eighty-first slice: an explicit parameter domain in the
 // source frontend, closing the slice-78 parity table's last

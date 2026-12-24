@@ -13,14 +13,23 @@ let package = Package(
     // no availability workarounds for older macOS releases.
     platforms: [.macOS(.v27)],
     products: [
+        // The core library: source frontend, DSL, checker,
+        // prover, codegen. No macro plugin in its dependency
+        // graph, so source/DSL/CLI/Wasm users never build
+        // SwiftSyntax.
         .library(name: "TLASwift", targets: ["TLASwift"]),
+        // The macro declarations (`@Model` and the tag
+        // attributes), re-exporting the core. Importing this
+        // product is what pulls the macro plugin into a build.
+        .library(name: "TLASwiftMacros", targets: ["TLASwiftMacros"]),
         .executable(name: "tla", targets: ["tla"]),
     ],
     dependencies: [
         // The macros frontend's implementation. Pinned to the
         // toolchain's major version (604 is Swift 6.4's
-        // SwiftSyntax); the library and CLI targets do not link
-        // it, only the macro plugin is built from it.
+        // SwiftSyntax); only the macro plugin is built from
+        // it, and only for targets that import the macro
+        // declarations.
         .package(
             url: "https://github.com/swiftlang/swift-syntax.git",
             from: "604.0.0"
@@ -28,7 +37,7 @@ let package = Package(
     ],
     targets: [
         .macro(
-            name: "TLASwiftMacros",
+            name: "TLASwiftMacrosPlugin",
             dependencies: [
                 .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
                 .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
@@ -40,8 +49,10 @@ let package = Package(
             ],
             swiftSettings: swiftSettings
         ),
+        .target(name: "TLASwift", swiftSettings: swiftSettings),
         .target(
-            name: "TLASwift", dependencies: ["TLASwiftMacros"],
+            name: "TLASwiftMacros",
+            dependencies: ["TLASwift", "TLASwiftMacrosPlugin"],
             swiftSettings: swiftSettings
         ),
         .executableTarget(name: "tla", dependencies: ["TLASwift"], swiftSettings: swiftSettings),
@@ -50,6 +61,7 @@ let package = Package(
             dependencies: [
                 "TLASwift",
                 "TLASwiftMacros",
+                "TLASwiftMacrosPlugin",
                 .product(name: "SwiftSyntaxMacrosTestSupport", package: "swift-syntax"),
             ],
             swiftSettings: swiftSettings

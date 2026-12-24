@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Eighty-second slice: multiple conditions in one `if` (and
 // mixed `guard` conditions), closing the slice-78 parity

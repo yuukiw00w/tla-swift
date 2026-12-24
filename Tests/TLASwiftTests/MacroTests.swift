@@ -1,5 +1,6 @@
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // The Swift Macros frontend generates DSL construction code from
 // annotated real declarations, so it lowers to the same IR as the
@@ -350,7 +351,7 @@ private struct MacroQueue {
 
 import SwiftSyntaxMacros
 import SwiftSyntaxMacrosTestSupport
-@testable import TLASwiftMacros
+@testable import TLASwiftMacrosPlugin
 
 private let macroImplementations: [String: Macro.Type] = [
     "Model": ModelMacro.self,

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import TLASwift
+import TLASwiftMacros
 
 // Forty-eighth slice: user-supplied intermediate predicates
 // for leads-to proof chains. The automatic candidates are
