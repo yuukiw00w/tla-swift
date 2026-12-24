@@ -1,5 +1,26 @@
 import Foundation
 
+/// Whether this platform can spawn the worker threads the
+/// large-stack pipeline and the parallel search pool use.
+///
+/// False on WASI: the wasm32-unknown-wasip1 target the
+/// Swift Wasm SDK builds for is single-threaded, and a
+/// browser page cannot assume the SharedArrayBuffer a
+/// threaded build would need (GitHub Pages cannot send
+/// the COOP/COEP headers it requires). The pipeline
+/// therefore runs inline there -- the playground host
+/// controls the stack through the linker's stack size --
+/// and the search stays serial, which is the
+/// deterministic order the parallel search replicates
+/// anyway.
+let threadingAvailable: Bool = {
+    #if os(WASI)
+    false
+    #else
+    true
+    #endif
+}()
+
 /// Runs `work` on a dedicated thread with a large stack.
 ///
 /// Parsing, lowering, and evaluating models is inherently recursive
@@ -21,6 +42,11 @@ import Foundation
 func runWithLargeStack<T: Sendable>(
     _ work: @escaping @Sendable () throws(TLAError) -> T
 ) throws(TLAError) -> T {
+    #if os(WASI)
+    // No worker thread to hop to (and no DispatchSemaphore
+    // to wait on); see `threadingAvailable`.
+    return try work()
+    #else
     // Already on the large-stack thread (a public entry point
     // reached from inside another): run inline rather than nesting
     // threads — and, for checks, rather than deadlocking on the
@@ -50,6 +76,7 @@ func runWithLargeStack<T: Sendable>(
     done.wait()
     // The semaphore orders the worker's write before this read.
     return try box.result!.get()
+    #endif
 }
 
 private let largeStackThreadKey = "tla-swift.largeStack"

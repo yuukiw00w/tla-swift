@@ -365,8 +365,12 @@ func configRecord(options: CheckOptions, deadlock: Bool = true) -> Value {
             "sched",
             .string(simulation.reinforcementLearning ? "rl" : "random")))
     } else {
+        // Int64 arithmetic: the multiplier does not fit a
+        // 32-bit Int (the wasm32 playground build), and the
+        // reported string must not depend on Int's width.
         fields.append(field(
-            "fingerprint", .string("\(options.seed &* 2_654_435_761)")))
+            "fingerprint",
+            .string("\(Int64(options.seed) &* 2_654_435_761)")))
     }
     return .dictionary(fields)
 }
@@ -1758,7 +1762,10 @@ private func runCheckSearch(
         return nil
     }
 
-    let parallelWorkers = options.workers > 1 && refinements.isEmpty
+    // On WASI the search stays serial whatever `workers`
+    // asks for; see `threadingAvailable`.
+    let parallelWorkers = threadingAvailable
+        && options.workers > 1 && refinements.isEmpty
         && modelIsPureForParallelSearch(model)
         ? min(options.workers, 64) : 1
     if parallelWorkers > 1 {

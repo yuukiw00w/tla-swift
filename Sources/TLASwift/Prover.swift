@@ -4563,7 +4563,11 @@ private func solveLinear(
     _ constraints: [LinearConstraint], variables: [String]
 ) -> LinearSolution {
     let constraintCap = 4096
-    let magnitudeCap = 1_000_000_000_000
+    // Clamped to the platform Int: on wasm32 (the Wasm
+    // playground build) Int is 32-bit, so the cap is
+    // Int.max and oversized coefficients give up earlier
+    // -- undecided, never a wrong verdict.
+    let magnitudeCap = Int(clamping: 1_000_000_000_000 as Int64)
     // The name table: listed variables first, in listed
     // order (duplicates once), then any name a constraint
     // mentions that was not listed. Unlisted names are

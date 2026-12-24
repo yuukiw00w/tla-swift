@@ -120,6 +120,9 @@ func smtAttempt(
     extraIntegerNames: Set<String>,
     options: SMTBackendOptions
 ) -> SMTBranchOutcome {
+    #if os(WASI)
+    return .unproven(reason: smtSubprocessUnavailableReason)
+    #else
     guard let executable = options.resolvedExecutable() else {
         return .unproven(
             reason: "SMT backend requested but no solver was "
@@ -202,12 +205,23 @@ func smtAttempt(
                     + "\(excerpt)")
         }
     }
+    #endif
 }
 
 private enum SolverRun {
     case output(String)
     case failed(String)
 }
+
+/// Why an SMT attempt cannot run on WASI: there is no
+/// solver process to spawn in a browser (or any WASI
+/// host), so the obligation stays unproven -- the same
+/// outcome as a missing solver on the host, never a
+/// proof or a refutation.
+let smtSubprocessUnavailableReason =
+    "SMT backend unavailable in the Wasm build: no solver "
+    + "process can be spawned, so the obligation stays "
+    + "unproven"
 
 /// How to launch the solver process: the executable to
 /// spawn, its arguments, and an explicit environment when
@@ -358,6 +372,11 @@ private func environmentWithStandardPath(
 private func runSolver(
     executable: String, script: String, timeoutSeconds: Double
 ) -> SolverRun {
+    #if os(WASI)
+    // `Process` does not exist on WASI; report the
+    // obligation unproven instead of spawning anything.
+    return .failed(smtSubprocessUnavailableReason)
+    #else
     let name = (executable as NSString).lastPathComponent
     let arguments: [String]
     switch name {
@@ -431,6 +450,7 @@ private func runSolver(
     let output = String(
         decoding: outputBox.get(), as: UTF8.self)
     return .output(output)
+    #endif
 }
 
 /// A lock-guarded cell for handing pipe output back from
