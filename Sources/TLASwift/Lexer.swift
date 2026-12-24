@@ -1,8 +1,17 @@
+/// One piece of an interpolated string literal: literal
+/// text, or the source of an interpolated expression
+/// (parsed by the parser, which owns expressions).
+enum StringLiteralSegment: Equatable, Sendable {
+    case literal(String)
+    case expression(String)
+}
+
 struct Token: Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case identifier(String)
         case intLiteral(Int)
         case stringLiteral(String)
+        case interpolatedString([StringLiteralSegment])
         case symbol(String)
         /// A doc comment's text (without the `///` or `/** */`), which
         /// may carry tags. Ordinary comments are discarded.
@@ -27,6 +36,7 @@ struct Token: Equatable, Sendable {
         case .identifier(let name): return "'\(name)'"
         case .intLiteral(let value): return "'\(value)'"
         case .stringLiteral(let value): return "\"\(value)\""
+        case .interpolatedString: return "an interpolated string"
         case .symbol(let symbol): return "'\(symbol)'"
         case .docComment: return "a doc comment"
         case .endOfFile: return "end of file"
@@ -199,7 +209,7 @@ struct Lexer {
             return Token(kind: .intLiteral(value), line: tokenLine)
         }
         if character == "\"" {
-            return Token(kind: .stringLiteral(try lexString(startLine: tokenLine)), line: tokenLine)
+            return Token(kind: try lexString(startLine: tokenLine), line: tokenLine)
         }
         let threeCharacters = String([character, peek(1) ?? " ", peek(2) ?? " "])
         if threeCharacters == "..." || threeCharacters == "..<" {
@@ -221,33 +231,87 @@ struct Lexer {
         throw TLAError.parse(line: tokenLine, message: "unexpected character '\(character)'")
     }
 
-    private mutating func lexString(startLine: Int) throws(TLAError) -> String {
+    /// A string literal, plain or interpolated. An
+    /// interpolation's expression source is captured with
+    /// parenthesis balancing (nested strings included) and
+    /// parsed by the parser.
+    private mutating func lexString(
+        startLine: Int
+    ) throws(TLAError) -> Token.Kind {
         index += 1 // opening quote
+        var segments: [StringLiteralSegment] = []
         var value = ""
+        var interpolated = false
         while let character = current {
             switch character {
             case "\"":
                 index += 1
-                return value
+                if !interpolated {
+                    return .stringLiteral(value)
+                }
+                if !value.isEmpty {
+                    segments.append(.literal(value))
+                }
+                return .interpolatedString(segments)
             case "\n":
-                throw TLAError.parse(line: startLine, message: "unterminated string literal")
+                throw TLAError.parse(
+                    line: startLine,
+                    message: "unterminated string literal")
             case "\\":
                 index += 1
                 guard let escaped = current else {
-                    throw TLAError.parse(line: startLine, message: "unterminated string literal")
+                    throw TLAError.parse(
+                        line: startLine,
+                        message: "unterminated string literal")
                 }
                 switch escaped {
                 case "\"": value.append("\"")
                 case "\\": value.append("\\")
                 case "n": value.append("\n")
                 case "t": value.append("\t")
+                case "r": value.append("\r")
+                case "0": value.append("\0")
                 case "(":
+                    interpolated = true
+                    if !value.isEmpty {
+                        segments.append(.literal(value))
+                        value = ""
+                    }
+                    index += 1 // the '('
+                    segments.append(
+                        .expression(
+                            try lexInterpolation(startLine: startLine)))
+                    continue
+                case "u":
+                    // `\u{41}`: a unicode scalar escape.
+                    guard peek(1) == "{" else {
+                        throw TLAError.parse(
+                            line: startLine,
+                            message: "unsupported escape '\\u'; "
+                                + "write '\\u{41}'")
+                    }
+                    var digits = ""
+                    var offset = 2
+                    while let digit = peek(offset), digit != "}" {
+                        digits.append(digit)
+                        offset += 1
+                    }
+                    guard peek(offset) == "}",
+                          let code = UInt32(digits, radix: 16),
+                          let scalar = Unicode.Scalar(code)
+                    else {
+                        throw TLAError.parse(
+                            line: startLine,
+                            message: "invalid unicode escape "
+                                + "'\\u{\(digits)}'")
+                    }
+                    value.append(Character(scalar))
+                    index += offset + 1
+                    continue
+                default:
                     throw TLAError.parse(
                         line: startLine,
-                        message: "string interpolation is not supported yet"
-                    )
-                default:
-                    throw TLAError.parse(line: startLine, message: "unsupported escape '\\\(escaped)'")
+                        message: "unsupported escape '\\\(escaped)'")
                 }
                 index += 1
             default:
@@ -255,6 +319,66 @@ struct Lexer {
                 index += 1
             }
         }
-        throw TLAError.parse(line: startLine, message: "unterminated string literal")
+        throw TLAError.parse(
+            line: startLine, message: "unterminated string literal")
+    }
+
+    /// The source inside a `\( ... )` interpolation, up to
+    /// its matching close parenthesis. Nested strings (with
+    /// their own interpolations) and comments do not count
+    /// toward the balance.
+    private mutating func lexInterpolation(
+        startLine: Int
+    ) throws(TLAError) -> String {
+        var depth = 1
+        var source = ""
+        while let character = current {
+            switch character {
+            case "(":
+                depth += 1
+                source.append(character)
+                index += 1
+            case ")":
+                depth -= 1
+                index += 1
+                if depth == 0 { return source }
+                source.append(character)
+            case "\"":
+                // A nested string, copied verbatim; its own
+                // interpolation parentheses are inside it.
+                source.append(character)
+                index += 1
+                var nestedDepth = 0
+                while let inner = current {
+                    source.append(inner)
+                    index += 1
+                    if inner == "\\", let next = current {
+                        source.append(next)
+                        index += 1
+                        if next == "(" { nestedDepth += 1 }
+                    } else if inner == "(" {
+                        if nestedDepth > 0 { nestedDepth += 1 }
+                    } else if inner == ")" {
+                        if nestedDepth > 0 { nestedDepth -= 1 }
+                    } else if inner == "\"", nestedDepth == 0 {
+                        break
+                    } else if inner == "\n" {
+                        throw TLAError.parse(
+                            line: startLine,
+                            message: "unterminated string literal")
+                    }
+                }
+            case "\n":
+                throw TLAError.parse(
+                    line: startLine,
+                    message: "unterminated string interpolation")
+            default:
+                source.append(character)
+                index += 1
+            }
+        }
+        throw TLAError.parse(
+            line: startLine,
+            message: "unterminated string interpolation")
     }
 }

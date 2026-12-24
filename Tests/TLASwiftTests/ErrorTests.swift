@@ -67,9 +67,8 @@ import Testing
     #expect(throws: TLAError.self) {
         try compile(source: "print(\"hello\")", moduleName: "Main")
     }
-    #expect(throws: TLAError.self) {
-        try compile(source: "var name = \"count is \\(1)\"", moduleName: "Main")
-    }
+    // String interpolation landed in the ninety-fifth
+    // slice; it compiles (Slice95Tests pins its reading).
 }
 
 @Test func invalidModuleNameIsRejected() {

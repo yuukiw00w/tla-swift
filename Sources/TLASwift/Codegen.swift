@@ -52,6 +52,42 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
                 + "ELSE LET key == CHOOSE key \\in keys : TRUE "
                 + "IN fun[key] + ElementSumValues(fun, keys \\ {key})")
     }
+    // String case-conversion helpers, emitted only for
+    // the directions the model reads (`uppercased()` /
+    // `lowercased()`). ASCII letters only, as the checker
+    // maps them; every other character passes through.
+    // The names are reserved in analysis.
+    let caseShapes = stringCaseShapes(model)
+    if caseShapes.contains(.upper) {
+        lines.append("RECURSIVE UppercasedString(_)")
+        lines.append(
+            "UppercasedString(s) == IF s = \"\" THEN \"\" ELSE "
+                + "(CASE "
+                + (0..<26).map { offset in
+                    let lower = Character(
+                        Unicode.Scalar(UInt8(97 + offset)))
+                    let upper = Character(
+                        Unicode.Scalar(UInt8(65 + offset)))
+                    return "Head(s) = \"\(lower)\" -> \"\(upper)\""
+                }.joined(separator: " [] ")
+                + " [] OTHER -> Head(s)) "
+                + "\\o UppercasedString(Tail(s))")
+    }
+    if caseShapes.contains(.lower) {
+        lines.append("RECURSIVE LowercasedString(_)")
+        lines.append(
+            "LowercasedString(s) == IF s = \"\" THEN \"\" ELSE "
+                + "(CASE "
+                + (0..<26).map { offset in
+                    let lower = Character(
+                        Unicode.Scalar(UInt8(97 + offset)))
+                    let upper = Character(
+                        Unicode.Scalar(UInt8(65 + offset)))
+                    return "Head(s) = \"\(upper)\" -> \"\(lower)\""
+                }.joined(separator: " [] ")
+                + " [] OTHER -> Head(s)) "
+                + "\\o LowercasedString(Tail(s))")
+    }
     for constant in model.constants {
         lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types, symmetric: symmetric))")
     }
@@ -506,10 +542,13 @@ private func print(
         let baseType = inferredType(of: base, types: types)
             ?? literalType
         switch (name, baseType) {
-        case ("count", .array):
+        case ("count", .array), ("count", .string):
             return "Len(\(baseText))"
         case ("count", .set):
             return "Cardinality(\(baseText))"
+        case ("isEmpty", .string):
+            let text = "\(baseText) = \"\""
+            return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
         case ("isEmpty", .array):
             let text = "\(baseText) = <<>>"
             return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
@@ -616,6 +655,82 @@ private func print(
         let argumentText = arguments.first.map {
             print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
         } ?? ""
+        if method == "stringify" {
+            // Interpolation's conversion: Int through
+            // TLC's ToString, Bool through Swift's
+            // spelling, a string or plain enum case as
+            // itself (a case already prints as its name).
+            switch inferredType(of: base, types: types) {
+            case .int:
+                return "ToString(\(baseText))"
+            case .bool:
+                let text = "IF \(baseText) THEN \"true\" "
+                    + "ELSE \"false\""
+                return parentPrecedence > 0 ? "(\(text))" : text
+            default:
+                return baseText
+            }
+        }
+        if inferredType(of: base, types: types) == .string {
+            // String operations over the character
+            // sequence. A negative slice length traps in
+            // the checker; the SubSeq forms here clamp as
+            // Swift does past the ends.
+            switch method {
+            case "hasPrefix":
+                let text = "Len(\(argumentText)) <= Len(\(baseText)) "
+                    + "/\\ SubSeq(\(baseText), 1, "
+                    + "Len(\(argumentText))) = \(argumentText)"
+                return parentPrecedence > 0 ? "(\(text))" : text
+            case "hasSuffix":
+                let text = "Len(\(argumentText)) <= Len(\(baseText)) "
+                    + "/\\ SubSeq(\(baseText), "
+                    + "Len(\(baseText)) - Len(\(argumentText)) + 1, "
+                    + "Len(\(baseText))) = \(argumentText)"
+                return parentPrecedence > 0 ? "(\(text))" : text
+            case "contains":
+                let taken = freeIdentifiers(base)
+                    .union(freeIdentifiers(arguments[0]))
+                    .union(types.keys)
+                var binder = "index"
+                var suffix = 1
+                while taken.contains(binder) {
+                    suffix += 1
+                    binder = "index\(suffix)"
+                }
+                let text = "\\E \(binder) \\in 1..(Len(\(baseText)) "
+                    + "- Len(\(argumentText)) + 1) : "
+                    + "SubSeq(\(baseText), \(binder), \(binder) "
+                    + "+ Len(\(argumentText)) - 1) = \(argumentText)"
+                return parentPrecedence > 0 ? "(\(text))" : text
+            case "prefix":
+                return "SubSeq(\(baseText), 1, "
+                    + "IF \(argumentText) > Len(\(baseText)) "
+                    + "THEN Len(\(baseText)) ELSE \(argumentText))"
+            case "suffix":
+                let text = "IF \(argumentText) >= Len(\(baseText)) "
+                    + "THEN \(baseText) ELSE SubSeq(\(baseText), "
+                    + "Len(\(baseText)) - \(argumentText) + 1, "
+                    + "Len(\(baseText)))"
+                return parentPrecedence > 0 ? "(\(text))" : text
+            case "dropFirst":
+                let length = arguments.isEmpty
+                    ? "1" : argumentText
+                return "SubSeq(\(baseText), \(length) + 1, "
+                    + "Len(\(baseText)))"
+            case "dropLast":
+                let length = arguments.isEmpty
+                    ? "1" : argumentText
+                return "SubSeq(\(baseText), 1, "
+                    + "Len(\(baseText)) - \(length))"
+            case "uppercased":
+                return "UppercasedString(\(baseText))"
+            case "lowercased":
+                return "LowercasedString(\(baseText))"
+            default:
+                break
+            }
+        }
         if case .array = inferredType(of: base, types: types) {
             let text = "\\E index \\in DOMAIN \(baseText) : \(baseText)[index] = \(argumentText)"
             return parentPrecedence > 0 ? "(\(text))" : text
@@ -1115,6 +1230,51 @@ private func elementSumShapes(
     }
     for (expression, types) in contexts {
         scan(expression, types)
+    }
+    return shapes
+}
+
+/// Which string case-conversion helpers the module needs:
+/// `uppercased()` and `lowercased()` over a string base,
+/// wherever they appear (operators, actions, refinements).
+private enum StringCaseShape: Hashable {
+    case upper, lower
+}
+
+private func stringCaseShapes(
+    _ model: AnalyzedModel
+) -> Set<StringCaseShape> {
+    var shapes: Set<StringCaseShape> = []
+    func scan(_ expression: Expr) {
+        if case .call(_, let method, _) = expression.kind {
+            if method == "uppercased" { shapes.insert(.upper) }
+            if method == "lowercased" { shapes.insert(.lower) }
+        }
+        for child in expressionChildren(of: expression) {
+            scan(child)
+        }
+    }
+    for analyzedOperator in model.allOperators {
+        scan(analyzedOperator.expression)
+    }
+    for action in model.actions {
+        for path in action.paths {
+            for expression in path.guards + path.primeConstraints
+                + path.assignments.map(\.value) {
+                scan(expression)
+            }
+        }
+    }
+    for refinement in model.refinements {
+        for field in refinement.fields {
+            scan(field.expression)
+        }
+    }
+    for constant in model.constants {
+        scan(constant.value)
+    }
+    for variable in model.variables {
+        scan(variable.initial)
     }
     return shapes
 }

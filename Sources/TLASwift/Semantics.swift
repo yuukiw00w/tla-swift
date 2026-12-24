@@ -416,6 +416,8 @@ private let reservedNames: Set<String> = [
     "IF", "THEN", "ELSE", "LET", "IN", "CASE", "OTHER", "Null",
     // The element-sum helpers code generation emits.
     "ElementSumSeq", "ElementSumSet", "ElementSumValues",
+    // The string case-conversion helpers code generation emits.
+    "UppercasedString", "LowercasedString",
 ]
 
 func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
@@ -6772,16 +6774,17 @@ func inferType(
             return found.type
         }
         switch (name, baseType) {
-        case ("count", .array), ("count", .set):
+        case ("count", .array), ("count", .set), ("count", .string):
             return .int
-        case ("isEmpty", .array), ("isEmpty", .set):
+        case ("isEmpty", .array), ("isEmpty", .set),
+             ("isEmpty", .string):
             return .bool
         case ("first", .array(let element)):
             return .optional(element)
         case ("count", _), ("isEmpty", _), ("first", _):
             throw TLAError.semantic(
                 line: expression.line,
-                message: "'.\(name)' requires \(name == "first" ? "an array" : "an array or set"), "
+                message: "'.\(name)' requires \(name == "first" ? "an array" : "an array, set, or string"), "
                     + "found \(baseType?.swiftName ?? "an unknown type")"
             )
         case ("values", _):
@@ -6796,7 +6799,8 @@ func inferType(
                 line: expression.line,
                 message: "member '.\(name)' is not supported; collections support "
                     + ".count, .isEmpty, and .first (arrays), and a "
-                    + "record view's fields are read by name"
+                    + "record view's fields are read by name, and a "
+                    + "string's .count / .isEmpty"
             )
         }
     case .allSatisfy(let base, let predicate):
@@ -6894,6 +6898,110 @@ func inferType(
             }
         }
         let baseType = try inferType(of: base, types: types, enums: enums, operators: operators)
+        // String operations: a string is a sequence of
+        // characters, so these read as Len / SubSeq /
+        // existential forms in the generated module and
+        // evaluate the same way here. The slice methods
+        // read as String, where Swift spells them
+        // Substring (so `String(label.prefix(2))` and the
+        // bare form are the same term).
+        if method == "stringify" {
+            // Interpolation's conversion, built by the
+            // parser and the DSL's `Stringify`.
+            guard arguments.isEmpty else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "string interpolation converts one value")
+            }
+            switch baseType {
+            case .int, .bool, .string:
+                return .string
+            case .enumeration(_, let cases)
+                where cases.allSatisfy({ $0.payloads.isEmpty }):
+                return .string
+            default:
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "string interpolation supports Int, "
+                        + "Bool, String, and plain enum cases, found "
+                        + "\(baseType?.swiftName ?? "an unknown type"); "
+                        + "convert the value explicitly first")
+            }
+        }
+        if ["hasPrefix", "hasSuffix", "prefix", "suffix",
+            "dropFirst", "dropLast", "uppercased",
+            "lowercased"].contains(method)
+            || (method == "contains" && baseType == .string) {
+            guard baseType == .string else {
+                throw TLAError.semantic(
+                    line: expression.line,
+                    message: "'\(method)' requires a string, found "
+                        + "\(baseType?.swiftName ?? "an unknown type")")
+            }
+            switch method {
+            case "hasPrefix", "hasSuffix", "contains":
+                guard arguments.count == 1 else {
+                    throw TLAError.semantic(
+                        line: expression.line,
+                        message: "'\(method)' takes 1 argument, "
+                            + "found \(arguments.count)")
+                }
+                let argumentType = try inferType(
+                    of: arguments[0], types: types, enums: enums,
+                    operators: operators)
+                if let argumentType, argumentType != .string {
+                    throw TLAError.semantic(
+                        line: arguments[0].line,
+                        message: "'\(method)' argument is "
+                            + "\(argumentType.swiftName), expected String")
+                }
+                return .bool
+            case "prefix", "suffix":
+                guard arguments.count == 1 else {
+                    throw TLAError.semantic(
+                        line: expression.line,
+                        message: "'\(method)' takes 1 argument, "
+                            + "found \(arguments.count)")
+                }
+                let argumentType = try inferType(
+                    of: arguments[0], types: types, enums: enums,
+                    operators: operators)
+                if let argumentType, argumentType != .int {
+                    throw TLAError.semantic(
+                        line: arguments[0].line,
+                        message: "'\(method)' argument is "
+                            + "\(argumentType.swiftName), expected Int")
+                }
+                return .string
+            case "dropFirst", "dropLast":
+                guard arguments.count <= 1 else {
+                    throw TLAError.semantic(
+                        line: expression.line,
+                        message: "'\(method)' takes at most 1 "
+                            + "argument, found \(arguments.count)")
+                }
+                if let argument = arguments.first {
+                    let argumentType = try inferType(
+                        of: argument, types: types, enums: enums,
+                        operators: operators)
+                    if let argumentType, argumentType != .int {
+                        throw TLAError.semantic(
+                            line: argument.line,
+                            message: "'\(method)' argument is "
+                                + "\(argumentType.swiftName), expected Int")
+                    }
+                }
+                return .string
+            default: // uppercased / lowercased
+                guard arguments.isEmpty else {
+                    throw TLAError.semantic(
+                        line: expression.line,
+                        message: "'\(method)' takes no arguments, "
+                            + "found \(arguments.count)")
+                }
+                return .string
+            }
+        }
         switch method {
         case "contains":
             let elementType: ValueType
@@ -7404,8 +7512,12 @@ private func evaluatePrimary(
         switch (name, baseValue) {
         case ("count", .array(let elements)), ("count", .set(let elements)):
             return .int(elements.count)
+        case ("count", .string(let text)):
+            return .int(text.count)
         case ("isEmpty", .array(let elements)), ("isEmpty", .set(let elements)):
             return .bool(elements.isEmpty)
+        case ("isEmpty", .string(let text)):
+            return .bool(text.isEmpty)
         case ("first", .array(let elements)):
             return .optional(elements.first)
         default:
@@ -7510,6 +7622,117 @@ private func evaluatePrimary(
             }
             return .int(total)
         }
+        if method == "stringify" {
+            // Interpolation's conversion, with Swift's
+            // spellings: Bool is "true" / "false" (not
+            // TLC's ToString), a plain enum case is its
+            // name, and a string is itself.
+            let baseValue = try evaluate(
+                base, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+            switch baseValue {
+            case .int(let value):
+                return .string("\(value)")
+            case .bool(let value):
+                return .string(value ? "true" : "false")
+            case .string:
+                return baseValue
+            case .enumeration(_, let caseName, let payloads)
+                where payloads.isEmpty:
+                return .string(caseName)
+            default:
+                throw TLAError.evaluation(
+                    message: "string interpolation of \(baseValue)")
+            }
+        }
+        if ["hasPrefix", "hasSuffix", "prefix", "suffix",
+            "dropFirst", "dropLast", "uppercased",
+            "lowercased"].contains(method) {
+            let baseValue = try evaluate(
+                base, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+            guard case .string(let text) = baseValue else {
+                throw TLAError.evaluation(
+                    message: "'\(method)' on \(baseValue)")
+            }
+            func stringArgument() throws(TLAError) -> String {
+                guard arguments.count == 1 else {
+                    throw TLAError.evaluation(
+                        message: "'\(method)' is not an expression here")
+                }
+                let value = try evaluate(
+                    arguments[0], environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+                guard case .string(let argument) = value else {
+                    throw TLAError.evaluation(
+                        message: "'\(method)' argument \(value)")
+                }
+                return argument
+            }
+            func lengthArgument(
+                default fallback: Int?
+            ) throws(TLAError) -> Int {
+                if arguments.isEmpty, let fallback {
+                    return fallback
+                }
+                guard arguments.count == 1 else {
+                    throw TLAError.evaluation(
+                        message: "'\(method)' is not an expression here")
+                }
+                let value = try evaluate(
+                    arguments[0], environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+                guard case .int(let length) = value else {
+                    throw TLAError.evaluation(
+                        message: "'\(method)' argument \(value)")
+                }
+                // Swift traps on a negative slice length;
+                // the step crashes instead of clamping.
+                guard length >= 0 else {
+                    throw TLAError.evaluation(
+                        message: "'\(method)(\(length))' traps in "
+                            + "Swift (negative length)")
+                }
+                return length
+            }
+            switch method {
+            case "hasPrefix":
+                return .bool(text.hasPrefix(try stringArgument()))
+            case "hasSuffix":
+                return .bool(text.hasSuffix(try stringArgument()))
+            case "prefix":
+                return .string(
+                    String(text.prefix(try lengthArgument(default: nil))))
+            case "suffix":
+                return .string(
+                    String(text.suffix(try lengthArgument(default: nil))))
+            case "dropFirst":
+                return .string(
+                    String(text.dropFirst(try lengthArgument(default: 1))))
+            case "dropLast":
+                return .string(
+                    String(text.dropLast(try lengthArgument(default: 1))))
+            case "uppercased":
+                // ASCII letters only, as the generated
+                // helper operator maps them; other
+                // characters pass through unchanged.
+                return .string(String(text.map { character in
+                    character.isASCII && character.isLowercase
+                        ? Character(character.uppercased())
+                        : character
+                }))
+            default: // lowercased
+                return .string(String(text.map { character in
+                    character.isASCII && character.isUppercase
+                        ? Character(character.lowercased())
+                        : character
+                }))
+            }
+        }
         guard method == "contains", arguments.count == 1 else {
             throw TLAError.evaluation(message: "method '\(method)' is not an expression")
         }
@@ -7518,6 +7741,14 @@ private func evaluatePrimary(
         switch baseValue {
         case .array(let elements), .set(let elements):
             return .bool(elements.contains { valuesEqual($0, element) })
+        case .string(let text):
+            guard case .string(let needle) = element else {
+                throw TLAError.evaluation(
+                    message: "'contains' argument \(element)")
+            }
+            // Swift's contains("") holds; the generated
+            // existential over start positions agrees.
+            return .bool(needle.isEmpty || text.contains(needle))
         default:
             throw TLAError.evaluation(message: "'contains' on \(baseValue)")
         }

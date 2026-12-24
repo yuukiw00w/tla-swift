@@ -1645,6 +1645,45 @@ struct Parser {
             return Expr(.literal(.int(value)), line: token.line)
         case .stringLiteral(let value):
             return Expr(.literal(.string(value)), line: token.line)
+        case .interpolatedString(let segments):
+            // `"n=\(n)"` is concatenation with each
+            // interpolated expression converted by the
+            // `stringify` call analysis types (Int, Bool,
+            // String, and plain enum cases convert; the
+            // rest is a diagnostic there).
+            var parts: [Expr] = []
+            for segment in segments {
+                switch segment {
+                case .literal(let text):
+                    parts.append(Expr(
+                        .literal(.string(text)), line: token.line))
+                case .expression(let source):
+                    var subLexer = Lexer(source: source)
+                    var subParser = Parser(
+                        tokens: try subLexer.tokenize())
+                    let inner = try subParser.parseExpression()
+                    guard subParser.current.kind == .endOfFile else {
+                        throw TLAError.parse(
+                            line: token.line,
+                            message: "unexpected "
+                                + "\(subParser.current.description) "
+                                + "in string interpolation")
+                    }
+                    parts.append(Expr(
+                        .call(
+                            base: inner, method: "stringify",
+                            arguments: []),
+                        line: token.line))
+                }
+            }
+            guard var combined = parts.first else {
+                return Expr(.literal(.string("")), line: token.line)
+            }
+            for part in parts.dropFirst() {
+                combined = Expr(
+                    .binary(.add, combined, part), line: token.line)
+            }
+            return combined
         case .identifier("nil"):
             return Expr(.nilLiteral, line: token.line)
         case .identifier("true"):
@@ -1666,6 +1705,24 @@ struct Parser {
             }
             if isSymbol("(") {
                 let arguments = try parseCallArguments()
+                // `String(label.prefix(2))` is the identity
+                // on a string term (the slice methods read
+                // as String here, where Swift spells them
+                // Substring), and `String(describing: x)`
+                // is interpolation's conversion.
+                if name == "String", arguments.count == 1,
+                   let only = arguments.first {
+                    if only.label == nil {
+                        return try parsePostfix(only.value)
+                    }
+                    if only.label == "describing" {
+                        return try parsePostfix(Expr(
+                            .call(
+                                base: only.value,
+                                method: "stringify", arguments: []),
+                            line: token.line))
+                    }
+                }
                 return try parsePostfix(Expr(
                     .functionCall(name: name, arguments: arguments),
                     line: token.line

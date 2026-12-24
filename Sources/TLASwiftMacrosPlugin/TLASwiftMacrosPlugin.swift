@@ -1326,8 +1326,8 @@ struct ModelMembers {
     /// expression in the model subset becomes an initial
     /// term, as the source frontend reads it (`let limit =
     /// 1 + 1` is `limit == 1 + 1`, not `limit == 2`). An
-    /// expression outside the subset (a global constant, a
-    /// string interpolation) keeps the concrete reading:
+    /// expression outside the subset (a global constant)
+    /// keeps the concrete reading:
     /// its value is fixed before the model runs.
     func initialDeclaration(
         name: String, annotation: String?, initial: ExprSyntax,
@@ -1347,8 +1347,14 @@ struct ModelMembers {
         }
         if initial.is(NilLiteralExprSyntax.self)
             || initial.is(IntegerLiteralExprSyntax.self)
-            || initial.is(BooleanLiteralExprSyntax.self)
-            || initial.is(StringLiteralExprSyntax.self) {
+            || initial.is(BooleanLiteralExprSyntax.self) {
+            return concrete()
+        }
+        if let literal = initial.as(StringLiteralExprSyntax.self),
+           literal.segments.allSatisfy({
+               if case .stringSegment = $0 { return true }
+               return false
+           }) {
             return concrete()
         }
         if let member = initial.as(MemberAccessExprSyntax.self),
@@ -2411,13 +2417,43 @@ func translateExpr(
         return "TLASwift.Term(\(literal.trimmedDescription))"
     }
     if let literal = expr.as(StringLiteralExprSyntax.self) {
-        guard literal.segments.allSatisfy({
-            if case .stringSegment = $0 { return true }
-            return false
-        }) else {
-            throw unsupported(expr, "string interpolation")
+        // Interpolation is concatenation with each
+        // segment converted by `Stringify`, as the source
+        // frontend reads it.
+        var parts: [String] = []
+        for segment in literal.segments {
+            switch segment {
+            case .stringSegment(let text):
+                if !text.content.text.isEmpty {
+                    // The segment text is the literal as
+                    // written, escapes included, so it
+                    // re-emits verbatim.
+                    parts.append(
+                        "TLASwift.Term(\""
+                            + text.content.text + "\")")
+                }
+            case .expressionSegment(let expression):
+                guard expression.expressions.count == 1,
+                      let only = expression.expressions.first,
+                      only.label == nil
+                else {
+                    throw unsupported(
+                        expr,
+                        "string interpolation with a format "
+                            + "specifier; interpolate the value "
+                            + "itself")
+                }
+                parts.append(
+                    "TLASwift.Stringify("
+                        + (try translateExpr(
+                            only.expression, context: context))
+                        + ")")
+            }
         }
-        return "TLASwift.Term(\(literal.trimmedDescription))"
+        if parts.isEmpty {
+            return "TLASwift.Term(\"\")"
+        }
+        return "(" + parts.joined(separator: " + ") + ")"
     }
     if expr.is(FloatLiteralExprSyntax.self) {
         throw unsupported(expr, "a floating-point literal")
@@ -2722,6 +2758,21 @@ func translateCall(
                     + "as? Int ?? 0'; its fields are "
                     + fields.joined(separator: ", "))
         }
+        if name == "String", call.arguments.count == 1,
+           call.trailingClosure == nil,
+           let only = call.arguments.first {
+            // `String(label.prefix(2))` is the identity on
+            // a string term; `String(describing: x)` is
+            // interpolation's conversion.
+            let inner = try translateExpr(
+                only.expression, context: context)
+            if only.label == nil {
+                return inner
+            }
+            if only.label?.text == "describing" {
+                return "TLASwift.Stringify(\(inner))"
+            }
+        }
         guard context.helpers.contains(name) else {
             throw ModelDiagnostic(
                 node: Syntax(call),
@@ -2835,6 +2886,37 @@ func translateCall(
         }
         return "\(try translateExpr(base, context: context))"
             + ".allSatisfy { \(body) }"
+    }
+    // String operations translate to the DSL's string
+    // term methods of the same name.
+    if ["hasPrefix", "hasSuffix", "prefix", "suffix",
+        "dropFirst", "dropLast", "uppercased",
+        "lowercased"].contains(method) {
+        guard call.trailingClosure == nil else {
+            throw unsupported(call, "the method '\(method)' here")
+        }
+        let baseTerm = try translateExpr(base, context: context)
+        if method == "uppercased" || method == "lowercased" {
+            guard call.arguments.isEmpty else {
+                throw unsupported(call, "the method '\(method)' here")
+            }
+            return "\(baseTerm).\(method)()"
+        }
+        if (method == "dropFirst" || method == "dropLast")
+            && call.arguments.isEmpty {
+            return "\(baseTerm).\(method)()"
+        }
+        guard call.arguments.count == 1,
+              let argument = call.arguments.first,
+              argument.label == nil
+        else {
+            throw unsupported(call, "the method '\(method)' here")
+        }
+        let argumentTerm = try translateExpr(
+            argument.expression, context: context,
+            expectedType: ["hasPrefix", "hasSuffix"]
+                .contains(method) ? "String" : "Int")
+        return "\(baseTerm).\(method)(\(argumentTerm))"
     }
     guard call.trailingClosure == nil,
           method == "contains", call.arguments.count == 1,
@@ -4080,11 +4162,18 @@ func translateActionExpression(
 ) throws -> String {
     if let sequence = expr.as(SequenceExprSyntax.self) {
         let elements = Array(sequence.elements)
-        guard elements.count == 3 else {
+        guard elements.count >= 3, elements.count % 2 == 1 else {
             throw unsupported(expr, "this statement")
         }
         let target = elements[0]
-        let value = elements[2]
+        // The right-hand side may itself be a sequence
+        // (`label = label + suffix`): everything after
+        // the assignment operator, re-wrapped.
+        let value: ExprSyntax = elements.count == 3
+            ? elements[2]
+            : ExprSyntax(SequenceExprSyntax(
+                elements: ExprListSyntax(
+                    Array(elements.dropFirst(2)))))
         if elements[1].is(AssignmentExprSyntax.self) {
             return try translateAssign(
                 target: target, value: value, compound: nil, context: context)

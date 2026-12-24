@@ -1324,6 +1324,81 @@ public protocol OptionalModelValue: ModelValue {
 }
 extension Optional: OptionalModelValue where Wrapped: ModelValue {}
 
+extension Term where T == String {
+    /// String operations, as in the source frontend: a
+    /// string is a sequence of characters, so `count` is
+    /// its length, the affix tests and `contains` read
+    /// substrings, the slice methods clamp at the ends
+    /// (and trap the step on a negative length, as Swift
+    /// does), and the case conversions map ASCII letters
+    /// only.
+    public var count: Term<Int> { map(.member(base: expr, name: "count")) }
+    public var isEmpty: Term<Bool> { map(.member(base: expr, name: "isEmpty")) }
+
+    public func hasPrefix(_ prefix: Term<String>) -> Term<Bool> {
+        map(
+            .call(base: expr, method: "hasPrefix", arguments: [prefix.expr]),
+            extraRefs: prefix.refs)
+    }
+
+    public func hasSuffix(_ suffix: Term<String>) -> Term<Bool> {
+        map(
+            .call(base: expr, method: "hasSuffix", arguments: [suffix.expr]),
+            extraRefs: suffix.refs)
+    }
+
+    public func contains(_ substring: Term<String>) -> Term<Bool> {
+        map(
+            .call(base: expr, method: "contains", arguments: [substring.expr]),
+            extraRefs: substring.refs)
+    }
+
+    public func prefix(_ length: Term<Int>) -> Term<String> {
+        map(
+            .call(base: expr, method: "prefix", arguments: [length.expr]),
+            extraRefs: length.refs)
+    }
+
+    public func suffix(_ length: Term<Int>) -> Term<String> {
+        map(
+            .call(base: expr, method: "suffix", arguments: [length.expr]),
+            extraRefs: length.refs)
+    }
+
+    public func dropFirst(_ length: Term<Int> = Term<Int>(1)) -> Term<String> {
+        map(
+            .call(base: expr, method: "dropFirst", arguments: [length.expr]),
+            extraRefs: length.refs)
+    }
+
+    public func dropLast(_ length: Term<Int> = Term<Int>(1)) -> Term<String> {
+        map(
+            .call(base: expr, method: "dropLast", arguments: [length.expr]),
+            extraRefs: length.refs)
+    }
+
+    public func uppercased() -> Term<String> {
+        map(.call(base: expr, method: "uppercased", arguments: []))
+    }
+
+    public func lowercased() -> Term<String> {
+        map(.call(base: expr, method: "lowercased", arguments: []))
+    }
+}
+
+/// Interpolation's conversion as a term: `Stringify(n)`
+/// in the DSL is `"\\(n)"` in the source and macro
+/// frontends. Int, Bool, String, and plain enum cases
+/// convert (Bool with Swift's spelling); analysis refuses
+/// the rest.
+public func Stringify<T: ModelValue>(_ term: Term<T>) -> Term<String> {
+    Term<String>(
+        expr: Expr(
+            .call(base: term.expr, method: "stringify", arguments: []),
+            line: 1),
+        refs: term.refs)
+}
+
 extension Term where T: ArrayModelValue {
     public var count: Term<Int> { map(.member(base: expr, name: "count")) }
     public var isEmpty: Term<Bool> { map(.member(base: expr, name: "isEmpty")) }
@@ -1483,6 +1558,34 @@ extension Var where T: ArrayModelValue {
     public func contains(_ element: Term<T.Element>) -> Term<Bool> {
         term.contains(element)
     }
+}
+
+extension Var where T == String {
+    public var count: Term<Int> { term.count }
+    public var isEmpty: Term<Bool> { term.isEmpty }
+    public func hasPrefix(_ prefix: Term<String>) -> Term<Bool> {
+        term.hasPrefix(prefix)
+    }
+    public func hasSuffix(_ suffix: Term<String>) -> Term<Bool> {
+        term.hasSuffix(suffix)
+    }
+    public func contains(_ substring: Term<String>) -> Term<Bool> {
+        term.contains(substring)
+    }
+    public func prefix(_ length: Term<Int>) -> Term<String> {
+        term.prefix(length)
+    }
+    public func suffix(_ length: Term<Int>) -> Term<String> {
+        term.suffix(length)
+    }
+    public func dropFirst(_ length: Term<Int> = Term<Int>(1)) -> Term<String> {
+        term.dropFirst(length)
+    }
+    public func dropLast(_ length: Term<Int> = Term<Int>(1)) -> Term<String> {
+        term.dropLast(length)
+    }
+    public func uppercased() -> Term<String> { term.uppercased() }
+    public func lowercased() -> Term<String> { term.lowercased() }
 }
 
 extension Var where T == [Int] {
