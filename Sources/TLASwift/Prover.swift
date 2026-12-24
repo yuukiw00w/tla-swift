@@ -1977,7 +1977,9 @@ extension Prover {
                 upper = upper.map { min($0, otherUpper) }
                     ?? otherUpper
             }
-            excluded.formUnion(other.excluded)
+            if !other.excluded.isEmpty {
+                excluded.formUnion(other.excluded)
+            }
         }
 
         /// Whether every value in this interval lies in
@@ -2011,16 +2013,85 @@ extension Prover {
     /// The interval fact of a linear comparison, or nil
     /// when the shape is not one (a nonlinear side, a
     /// side constraint, a non-comparison). `negated`
-    /// reads the comparison under a `not`.
+    /// reads the comparison under a `not`. Cached per
+    /// prover (see `comparisonFactCache`).
     func comparisonFact(
         _ expression: Expr, negated: Bool = false
+    ) -> ComparisonFact? {
+        // Only small comparisons are cached: hashing a
+        // long sum leaf costs as much as its form, and
+        // those leaves are not the repeated conjuncts.
+        func isAddChain(_ side: Expr) -> Bool {
+            guard case .binary(let op, let left, let right)
+                    = side.kind,
+                  op == .add || op == .subtract
+            else { return false }
+            for child in [left, right] {
+                if case .binary(let childOp, _, _) = child.kind,
+                   childOp == .add || childOp == .subtract {
+                    return true
+                }
+            }
+            return false
+        }
+        func isCacheable(_ expr: Expr) -> Bool {
+            switch expr.kind {
+            case .label(_, let body), .unary(.not, let body):
+                return isCacheable(body)
+            case .binary(_, let left, let right):
+                return !isAddChain(left) && !isAddChain(right)
+            default:
+                return true
+            }
+        }
+        guard isCacheable(expression) else {
+            return comparisonFactUncached(
+                expression, negated: negated)
+        }
+        let key = ComparisonFactKey(
+            expression: expression, negated: negated)
+        if let cached = comparisonFactCache.facts[key] {
+            return cached
+        }
+        let fact = comparisonFactUncached(
+            expression, negated: negated)
+        comparisonFactCache.facts[key] = fact
+        return fact
+    }
+
+    func comparisonFactUncached(
+        _ expression: Expr, negated: Bool
     ) -> ComparisonFact? {
         switch expression.kind {
         case .label(_, let body):
             return comparisonFact(body, negated: negated)
+        case .literal(.bool(let value)):
+            return .constant(value != negated)
         case .unary(.not, let inner):
             return comparisonFact(inner, negated: !negated)
         case .binary(let op, let left, let right):
+            // A literal equality is a constant: the
+            // unrolled `while let` exit depths past the
+            // first carry `nil != nil` as a guard, and
+            // recognising it makes those paths'
+            // combinations contradictory on their facts
+            // alone instead of solving each one.
+            if op == .equal || op == .notEqual {
+                func literalValue(_ side: Expr) -> Value? {
+                    switch side.kind {
+                    case .literal(let value): return value
+                    case .nilLiteral: return .optional(nil)
+                    default: return nil
+                    }
+                }
+                if let leftValue = literalValue(left),
+                   let rightValue = literalValue(right) {
+                    var holds = leftValue == rightValue
+                    if op == .notEqual { holds.toggle() }
+                    if negated { holds.toggle() }
+                    return .constant(holds)
+                }
+            }
             let effective: BinaryOperator
             switch (op, negated) {
             case (.less, false), (.greaterOrEqual, true):
@@ -2139,17 +2210,15 @@ extension Prover {
         case .literal:
             return .some(nil)
         case .identifier(let name):
-            if let constant = model.constantValues[name] {
-                guard case .int(let value) = constant
-                else { return .some(nil) }
+            switch identifierReading(name) {
+            case .constant(let value):
                 return .some(LinearForm(constant: value))
+            case .integerVariable:
+                let key = proofKey(stateName: name, after: after)
+                return .some(LinearForm(coefficients: [key: 1]))
+            case .other:
+                return .some(nil)
             }
-            guard variableIndexByName[name] != nil
-                    && isIntegerVariable(name)
-                    || extraIntegerNames.contains(name)
-            else { return .some(nil) }
-            let key = proofKey(stateName: name, after: after)
-            return .some(LinearForm(coefficients: [key: 1]))
         case .unary(.negate, let inner):
             switch simpleLinearForm(inner, after: after) {
             case .some(let form):
@@ -2157,24 +2226,117 @@ extension Prover {
             case .none:
                 return .none
             }
-        case .binary(.add, let left, let right),
-             .binary(.subtract, let left, let right):
-            let sign: Int
-            if case .binary(.add, _, _) = expression.kind {
-                sign = 1
-            } else {
-                sign = -1
-            }
-            switch (simpleLinearForm(left, after: after),
-                    simpleLinearForm(right, after: after)) {
-            case (.some(let leftForm), .some(let rightForm)):
-                guard let leftForm, let rightForm else {
-                    return .some(nil)
+        case .binary(.add, _, _), .binary(.subtract, _, _):
+            // Flatten the add/subtract chain and accumulate
+            // into one form: a while-unrolled sum leaf is a
+            // chain a hundred terms long, and merging a
+            // copied coefficient dictionary at every node
+            // made each leaf quadratic. The outcome matches
+            // the pairwise reading: a term the general
+            // lineariser might handle (`.none`) wins over a
+            // term that cannot linearise (`.some(nil)`), and
+            // overflow gives up the same way.
+            var terms: [(sign: Int, term: Expr)] = [(1, expression)]
+            var leaves: [(sign: Int, term: Expr)] = []
+            while let (sign, term) = terms.popLast() {
+                switch term.kind {
+                case .binary(.add, let left, let right):
+                    terms.append((sign, right))
+                    terms.append((sign, left))
+                case .binary(.subtract, let left, let right):
+                    terms.append((-sign, right))
+                    terms.append((sign, left))
+                case .unary(.negate, let inner):
+                    terms.append((-sign, inner))
+                default:
+                    leaves.append((sign, term))
                 }
-                return .some(leftForm.adding(rightForm, sign: sign))
-            default:
-                return .none
             }
+            // Coefficients accumulate in a short array
+            // (a sum leaf mentions a variable or two), not
+            // a dictionary hashed per term.
+            var constant = 0
+            var coefficients: [(name: String, value: Int)] = []
+            var sawUnlinearisable = false
+            func addConstant(_ value: Int, sign: Int) -> Bool {
+                let (signed, signOverflow) = value
+                    .multipliedReportingOverflow(by: sign)
+                let (sum, overflow) = constant
+                    .addingReportingOverflow(signed)
+                guard !signOverflow, !overflow else {
+                    return false
+                }
+                constant = sum
+                return true
+            }
+            func addCoefficient(
+                _ name: String, _ value: Int, sign: Int
+            ) -> Bool {
+                let (signed, signOverflow) = value
+                    .multipliedReportingOverflow(by: sign)
+                guard !signOverflow else { return false }
+                if let index = coefficients.firstIndex(
+                    where: { $0.name == name }) {
+                    let (sum, overflow) = coefficients[index]
+                        .value.addingReportingOverflow(signed)
+                    guard !overflow else { return false }
+                    coefficients[index].value = sum
+                } else {
+                    coefficients.append((name, signed))
+                }
+                return true
+            }
+            for (sign, leaf) in leaves {
+                // The common leaf shapes inline, without a
+                // recursive call and a form allocation each.
+                switch leaf.kind {
+                case .literal(.int(let value)):
+                    guard addConstant(value, sign: sign) else {
+                        return .some(nil)
+                    }
+                    continue
+                case .identifier(let name):
+                    switch identifierReading(name) {
+                    case .constant(let value):
+                        guard addConstant(value, sign: sign)
+                        else { return .some(nil) }
+                    case .integerVariable:
+                        guard addCoefficient(
+                            proofKey(
+                                stateName: name, after: after),
+                            1, sign: sign)
+                        else { return .some(nil) }
+                    case .other:
+                        sawUnlinearisable = true
+                    }
+                    continue
+                default:
+                    break
+                }
+                switch simpleLinearForm(leaf, after: after) {
+                case .none:
+                    return .none
+                case .some(nil):
+                    sawUnlinearisable = true
+                case .some(let form?):
+                    guard addConstant(
+                        form.constant, sign: sign)
+                    else { return .some(nil) }
+                    for (name, coefficient)
+                        in form.coefficients {
+                        guard addCoefficient(
+                            name, coefficient, sign: sign)
+                        else { return .some(nil) }
+                    }
+                }
+            }
+            if sawUnlinearisable { return .some(nil) }
+            return .some(LinearForm(
+                coefficients: Dictionary(
+                    uniqueKeysWithValues: coefficients
+                        .filter { $0.value != 0 }
+                        .map { ($0.name, $0.value) }),
+                constant: constant))
         case .binary(.multiply, let left, let right):
             switch (simpleLinearForm(left, after: after),
                     simpleLinearForm(right, after: after)) {
@@ -2395,6 +2557,81 @@ extension Prover {
         return (facts, contradictory)
     }
 
+    /// The interval facts of several conjunct groups
+    /// combined: the facts `syntacticFacts` collects over
+    /// the concatenation, from each group's own facts.
+    /// Branch combinations merge precomputed group facts
+    /// instead of rescanning every conjunct of every
+    /// combination -- a while-unrolled invariant has a
+    /// hundred branches of a hundred conjuncts each, and
+    /// the combinations multiply.
+    func mergedSyntacticFacts(
+        _ groups: [(
+            facts: [FormKey: FormInterval], contradictory: Bool
+        )]
+    ) -> (facts: [FormKey: FormInterval], contradictory: Bool) {
+        var facts: [FormKey: FormInterval] = [:]
+        var contradictory = false
+        for group in groups {
+            if group.contradictory { contradictory = true }
+            for (key, interval) in group.facts {
+                var merged = facts[key] ?? FormInterval()
+                merged.merge(interval)
+                if merged.isEmpty { contradictory = true }
+                facts[key] = merged
+            }
+        }
+        return (facts, contradictory)
+    }
+
+    /// The interval facts of each branch, sharing the
+    /// work along common conjunct prefixes: the branches
+    /// of a while-unrolled invariant are prefixes of one
+    /// another (`count > 0`, `count - 1 > 0`, ...), so
+    /// collecting each branch's facts from scratch merges
+    /// the same condition facts a hundred times over.
+    /// Consecutive branches reuse the facts of their
+    /// common prefix; the facts are the ones
+    /// `syntacticFacts` collects per branch.
+    func branchSyntacticFacts(
+        _ branches: [[Expr]]
+    ) -> [(
+        facts: [FormKey: FormInterval], contradictory: Bool
+    )] {
+        var results: [(
+            facts: [FormKey: FormInterval], contradictory: Bool
+        )] = []
+        results.reserveCapacity(branches.count)
+        var previousBranch: [Expr] = []
+        // Facts of each prefix of the previous branch:
+        // entry `i` covers its first `i` conjuncts.
+        var previousPrefixFacts: [(
+            facts: [FormKey: FormInterval], contradictory: Bool
+        )] = [(facts: [:], contradictory: false)]
+        for branch in branches {
+            var common = 0
+            while common < branch.count,
+                  common < previousBranch.count,
+                  branch[common] == previousBranch[common] {
+                common += 1
+            }
+            var prefixFacts = Array(
+                previousPrefixFacts.prefix(common + 1))
+            var current = prefixFacts[common]
+            for conjunct in branch[common...] {
+                current = mergedSyntacticFacts([
+                    current,
+                    syntacticFacts(assumptions: [conjunct]),
+                ])
+                prefixFacts.append(current)
+            }
+            results.append(current)
+            previousBranch = branch
+            previousPrefixFacts = prefixFacts
+        }
+        return results
+    }
+
     /// Whether the goal follows from the assumption
     /// conjuncts by the syntactic shapes above.
     func syntacticallyImplies(
@@ -2402,6 +2639,16 @@ extension Prover {
     ) -> Bool {
         let (facts, contradictory) = syntacticFacts(
             assumptions: assumptions)
+        if contradictory { return true }
+        return goalImplied(goal, facts: facts, budget: 64)
+    }
+
+    /// `syntacticallyImplies` from precomputed facts.
+    func syntacticallyImplies(
+        facts: [FormKey: FormInterval],
+        contradictory: Bool,
+        goal: Expr
+    ) -> Bool {
         if contradictory { return true }
         return goalImplied(goal, facts: facts, budget: 64)
     }
@@ -2472,10 +2719,14 @@ extension Prover {
             }
             return comparisonImplied(goal, facts: facts)
         case .conditional(let condition, let then, let otherwise):
-            if goalImplied(then, facts: facts, budget: budget)
-                && goalImplied(otherwise, facts: facts, budget: budget) {
-                return true
-            }
+            // Decide by the condition first: when a side is
+            // already decided, the then-and-else check is
+            // subsumed by that side's check, so skipping it
+            // returns the same answer. Evaluating it first
+            // re-evaluated the taken subtree at every level
+            // of a nested conditional -- a while-unrolled
+            // invariant is 100 levels deep, and the work
+            // doubled per level the facts decided.
             if goalImplied(condition, facts: facts, budget: budget) {
                 return goalImplied(then, facts: facts, budget: budget)
             }
@@ -2485,7 +2736,8 @@ extension Prover {
                 return goalImplied(
                     otherwise, facts: facts, budget: budget)
             }
-            return false
+            return goalImplied(then, facts: facts, budget: budget)
+                && goalImplied(otherwise, facts: facts, budget: budget)
         default:
             return comparisonImplied(goal, facts: facts)
         }
@@ -3454,6 +3706,19 @@ private struct Prover {
     let variableNames: [String]
     let variableIndexByName: [String: Int]
     var undecided: (reason: String, obligation: String?)?
+    /// Branch combinations left in this proof's work
+    /// budget. The step search multiplies invariant
+    /// branches by guard branches by negated branches by
+    /// paths; a while-unrolled model reaches millions of
+    /// combinations, each carrying a hundred conjuncts of
+    /// preparation, so past the budget the search stops
+    /// and reports undecided with the budget as the
+    /// reason instead of running until killed. A
+    /// refutation found before the budget runs out still
+    /// stands.
+    static let workBudget = 100_000
+    var remainingWork = workBudget
+    var workBudgetExceeded = false
     /// Proof-introduced names (`NEW CONSTANT n`, PICK/TAKE
     /// binders) treated as integer variables by the linear
     /// fragment, for THEOREM/PROOF obligations.
@@ -3498,8 +3763,62 @@ private struct Prover {
         variables: [String: ProofVariable]
     )]] = [:]
     var invariantBranchCache: (
-        branches: [[Expr]], failure: String?
+        branches: [[Expr]],
+        facts: [(
+            facts: [FormKey: FormInterval], contradictory: Bool
+        )],
+        failure: String?
     )?
+    /// Comparison facts by expression: the unrolled
+    /// branches repeat the same condition conjuncts
+    /// (`count - 1 > 0` in every deeper branch, every
+    /// path, every action), and each fact's linear form
+    /// is rebuilt from scratch without this. A reference
+    /// box because the syntactic fast path reads facts
+    /// through non-mutating calls; the model and extra
+    /// integer names a fact depends on are fixed for this
+    /// prover, and copies share both.
+    final class ComparisonFactCache {
+        var facts: [ComparisonFactKey: ComparisonFact?] = [:]
+        var identifierReadings: [String: IdentifierReading] = [:]
+    }
+    /// How an identifier reads in the linear fragment: a
+    /// constant's value, an integer variable, or neither.
+    /// Cached because a sum leaf mentions the same
+    /// variable a hundred times and each reading otherwise
+    /// hashes the name through three dictionaries.
+    enum IdentifierReading {
+        case constant(Int)
+        case integerVariable
+        case other
+    }
+    func identifierReading(_ name: String) -> IdentifierReading {
+        if let cached =
+            comparisonFactCache.identifierReadings[name] {
+            return cached
+        }
+        let reading: IdentifierReading
+        if let constant = model.constantValues[name] {
+            if case .int(let value) = constant {
+                reading = .constant(value)
+            } else {
+                reading = .other
+            }
+        } else if variableIndexByName[name] != nil
+                    && isIntegerVariable(name)
+                    || extraIntegerNames.contains(name) {
+            reading = .integerVariable
+        } else {
+            reading = .other
+        }
+        comparisonFactCache.identifierReadings[name] = reading
+        return reading
+    }
+    struct ComparisonFactKey: Hashable {
+        let expression: Expr
+        let negated: Bool
+    }
+    let comparisonFactCache = ComparisonFactCache()
 
     mutating func extractedConstraints(
         _ leaf: Expr
@@ -3575,7 +3894,8 @@ private struct Prover {
             if let counterexample = stepCounterexample(for: action) {
                 return .refuted(counterexample)
             }
-            if provedOnly, let undecided {
+            if provedOnly || workBudgetExceeded,
+               let undecided {
                 return .undecided(
                     reason: undecided.reason,
                     obligation: undecided.obligation)
@@ -3680,7 +4000,8 @@ private struct Prover {
                 {
                     return .refuted(counterexample)
                 }
-                if provedOnly, let undecided {
+                if provedOnly || workBudgetExceeded,
+                   let undecided {
                     return .unproven(reason: undecided.reason)
                 }
             }
@@ -3691,7 +4012,8 @@ private struct Prover {
                 {
                     return .refuted(counterexample)
                 }
-                if provedOnly, let undecided {
+                if provedOnly || workBudgetExceeded,
+                   let undecided {
                     return .unproven(reason: undecided.reason)
                 }
             }
@@ -4353,61 +4675,91 @@ private func expandChildren(
 
 /// Disjunctive normal form: branches of conjuncts, with
 /// negation pushed to the leaves. Nil when the branch cap is
-/// exceeded.
+/// exceeded. Branches are built under a shared prefix: a
+/// while-unrolled invariant is a conditional nested a
+/// hundred deep, and prepending each level's condition to
+/// every branch below it copied the branches at every
+/// level (cubic in the depth). Carrying the prefix down
+/// and materialising it once per leaf branch is quadratic,
+/// with the same branches in the same order and the same
+/// cap failures.
 private func dnf(_ expression: Expr, negated: Bool) -> [[Expr]]? {
+    dnf(expression, negated: negated, prefix: [])
+}
+
+private func dnf(
+    _ expression: Expr, negated: Bool, prefix: [Expr]
+) -> [[Expr]]? {
     let branchCap = 256
-    func cross(_ left: [[Expr]], _ right: [[Expr]]) -> [[Expr]]? {
-        guard left.count * right.count <= branchCap else { return nil }
-        return left.flatMap { l in right.map { l + $0 } }
+    // The cross product of two relative branch sets under
+    // the prefix, or nil past the cap.
+    func cross(
+        _ left: [[Expr]], _ right: [[Expr]]
+    ) -> [[Expr]]? {
+        guard left.count * right.count <= branchCap
+        else { return nil }
+        return left.flatMap { l in
+            right.map { prefix + l + $0 }
+        }
     }
     switch expression.kind {
     case .label(_, let body):
-        return dnf(body, negated: negated)
+        return dnf(body, negated: negated, prefix: prefix)
     case .unary(.not, let inner):
-        return dnf(inner, negated: !negated)
+        return dnf(inner, negated: !negated, prefix: prefix)
     case .binary(.and, let left, let right):
         if negated {
-            guard let l = dnf(left, negated: true),
-                  let r = dnf(right, negated: true),
+            guard let l = dnf(
+                    left, negated: true, prefix: prefix),
+                  let r = dnf(
+                    right, negated: true, prefix: prefix),
                   l.count + r.count <= branchCap
             else { return nil }
             return l + r
         }
-        guard let l = dnf(left, negated: false),
-              let r = dnf(right, negated: false)
+        guard let l = dnf(left, negated: false, prefix: []),
+              let r = dnf(right, negated: false, prefix: [])
         else { return nil }
         return cross(l, r)
     case .binary(.or, let left, let right):
         if negated {
-            guard let l = dnf(left, negated: true),
-                  let r = dnf(right, negated: true)
+            guard let l = dnf(left, negated: true, prefix: []),
+                  let r = dnf(right, negated: true, prefix: [])
             else { return nil }
             return cross(l, r)
         }
-        guard let l = dnf(left, negated: false),
-              let r = dnf(right, negated: false),
+        guard let l = dnf(
+                left, negated: false, prefix: prefix),
+              let r = dnf(
+                right, negated: false, prefix: prefix),
               l.count + r.count <= branchCap
         else { return nil }
         return l + r
     case .binary(.implies, let left, let right):
         if negated {
-            guard let l = dnf(left, negated: false),
-                  let r = dnf(right, negated: true)
+            guard let l = dnf(left, negated: false, prefix: []),
+                  let r = dnf(right, negated: true, prefix: [])
             else { return nil }
             return cross(l, r)
         }
-        guard let l = dnf(left, negated: true),
-              let r = dnf(right, negated: false),
+        guard let l = dnf(
+                left, negated: true, prefix: prefix),
+              let r = dnf(
+                right, negated: false, prefix: prefix),
               l.count + r.count <= branchCap
         else { return nil }
         return l + r
     case .binary(.iff, let left, let right):
         let first = negated
-            ? (dnf(left, negated: false), dnf(right, negated: true))
-            : (dnf(left, negated: false), dnf(right, negated: false))
+            ? (dnf(left, negated: false, prefix: []),
+               dnf(right, negated: true, prefix: []))
+            : (dnf(left, negated: false, prefix: []),
+               dnf(right, negated: false, prefix: []))
         let second = negated
-            ? (dnf(left, negated: true), dnf(right, negated: false))
-            : (dnf(left, negated: true), dnf(right, negated: true))
+            ? (dnf(left, negated: true, prefix: []),
+               dnf(right, negated: false, prefix: []))
+            : (dnf(left, negated: true, prefix: []),
+               dnf(right, negated: true, prefix: []))
         guard let a = first.0, let b = first.1,
               let c = second.0, let d = second.1,
               let ab = cross(a, b), let cd = cross(c, d),
@@ -4415,12 +4767,34 @@ private func dnf(_ expression: Expr, negated: Bool) -> [[Expr]]? {
         else { return nil }
         return ab + cd
     case .conditional(let condition, let thenExpr, let elseExpr):
-        guard let c = dnf(condition, negated: false),
-              let notC = dnf(condition, negated: true),
-              let thenBranches = dnf(thenExpr, negated: negated),
-              let elseBranches = dnf(elseExpr, negated: negated),
-              let first = cross(c, thenBranches),
-              let second = cross(notC, elseBranches),
+        guard let c = dnf(condition, negated: false, prefix: []),
+              let notC = dnf(condition, negated: true, prefix: [])
+        else { return nil }
+        // A single condition branch rides down as prefix;
+        // several combine with the relative branches, as
+        // before, with the cap checked before combining.
+        let first: [[Expr]]?
+        if c.count == 1 {
+            first = dnf(
+                thenExpr, negated: negated, prefix: prefix + c[0])
+        } else if let thenBranches = dnf(
+            thenExpr, negated: negated, prefix: []) {
+            first = cross(c, thenBranches)
+        } else {
+            first = nil
+        }
+        let second: [[Expr]]?
+        if notC.count == 1 {
+            second = dnf(
+                elseExpr, negated: negated,
+                prefix: prefix + notC[0])
+        } else if let elseBranches = dnf(
+            elseExpr, negated: negated, prefix: []) {
+            second = cross(notC, elseBranches)
+        } else {
+            second = nil
+        }
+        guard let first, let second,
               first.count + second.count <= branchCap
         else { return nil }
         return first + second
@@ -4428,7 +4802,7 @@ private func dnf(_ expression: Expr, negated: Bool) -> [[Expr]]? {
         let leaf = negated
             ? Expr(.unary(.not, expression), line: expression.line, column: expression.column)
             : expression
-        return [[leaf]]
+        return [prefix + [leaf]]
     }
 }
 
@@ -4569,7 +4943,7 @@ private enum LinearSolution {
 /// the partition lookup, each combined coefficient); the
 /// indexed form hashes each name once, on entry, and the
 /// rounds are array scans and merges.
-private struct IndexedTerm {
+private struct IndexedTerm: Hashable {
     var variable: Int
     var coefficient: Int
 }
@@ -4643,6 +5017,11 @@ private struct IndexedConstraint {
 /// of a combined constraint for the magnitude cap and the
 /// normalisation gcd leave all of them
 /// unchanged, so outcomes, reasons, and witnesses stand.
+/// Redundant bounds on one form are dropped before the
+/// rounds (only the tightest in each direction is kept);
+/// the feasible set is unchanged, though a system that
+/// would have blown a cap on redundant bounds alone now
+/// decides instead of giving up.
 private func solveLinear(
     _ constraints: [LinearConstraint], variables: [String]
 ) -> LinearSolution {
@@ -4713,6 +5092,80 @@ private func solveLinear(
     for constraint in system
     where constraint.terms.isEmpty && constraint.rhs < 0 {
         return .infeasible
+    }
+    // Drop redundant bounds on one form, keeping only the
+    // tightest in each direction: a while-unrolled branch
+    // carries a hundred bounds on the loop variable
+    // (`count > 0`, `count - 1 > 0`, ...), and elimination
+    // pairs every positive bound with every negative one,
+    // so the redundant bounds square the rounds. The kept
+    // bound implies each dropped one, so the feasible set
+    // -- and with it infeasibility and the witness bounds
+    // back-substitution reads -- is unchanged.
+    struct FormBoundKey: Hashable {
+        var terms: [IndexedTerm]
+        var flipped: Bool
+    }
+    var tightest: [FormBoundKey: (
+        index: Int, rhs: Int, divisor: Int
+    )] = [:]
+    var keep = [Bool](repeating: true, count: system.count)
+    for (index, constraint) in system.enumerated()
+    where !constraint.terms.isEmpty {
+        if constraint.terms.contains(
+            where: { $0.coefficient == Int.min }) {
+            continue
+        }
+        var divisor = 0
+        for term in constraint.terms {
+            divisor = gcd(divisor, abs(term.coefficient))
+        }
+        guard divisor > 0 else { continue }
+        var terms = constraint.terms.map {
+            IndexedTerm(
+                variable: $0.variable,
+                coefficient: $0.coefficient / divisor)
+        }
+        var flipped = false
+        if terms[0].coefficient < 0 {
+            flipped = true
+            terms = terms.map {
+                IndexedTerm(
+                    variable: $0.variable,
+                    coefficient: -$0.coefficient)
+            }
+        }
+        let key = FormBoundKey(terms: terms, flipped: flipped)
+        guard let existing = tightest[key] else {
+            tightest[key] = (index, constraint.rhs, divisor)
+            continue
+        }
+        // The tighter bound is the smaller `rhs / divisor`
+        // in either direction. On overflow keep both.
+        let (left, leftOverflow) = constraint.rhs
+            .multipliedReportingOverflow(by: existing.divisor)
+        let (right, rightOverflow) = existing.rhs
+            .multipliedReportingOverflow(by: divisor)
+        if leftOverflow || rightOverflow { continue }
+        if left < right {
+            keep[existing.index] = false
+            tightest[key] = (index, constraint.rhs, divisor)
+        } else {
+            keep[index] = false
+        }
+    }
+    if keep.contains(false) {
+        system = system.enumerated().compactMap {
+            keep[$0.offset] ? $0.element : nil
+        }
+        occurrenceCounts = [Int](
+            repeating: 0, count: occurrenceCounts.count)
+        for constraint in system {
+            for term in constraint.terms
+            where term.coefficient != 0 {
+                occurrenceCounts[term.variable] += 1
+            }
+        }
     }
     // The occurrence counts are maintained across rounds:
     // the constraints a round removes are subtracted and
@@ -9488,9 +9941,13 @@ extension Prover {
                     break
                 }
             }
-            invariantBranchCache = (branches, failure)
+            invariantBranchCache = (
+                branches,
+                branchSyntacticFacts(branches),
+                failure)
         }
         let invariantBranches = invariantBranchCache!.branches
+        let invariantBranchFacts = invariantBranchCache!.facts
         if let failure = invariantBranchCache!.failure {
             recordUndecided(failure, obligation: action.name)
             return nil
@@ -9505,11 +9962,13 @@ extension Prover {
                     action: action, path: path, arguments: arguments,
                     parameterValues: parameterValues,
                     invariantBranches: invariantBranches,
+                    invariantBranchFacts: invariantBranchFacts,
                     operatorsByName: operatorsByName)
                 {
                     return counterexample
                 }
-                if provedOnly, undecided != nil {
+                if provedOnly || workBudgetExceeded,
+                   undecided != nil {
                     return nil
                 }
             }
@@ -9523,6 +9982,9 @@ extension Prover {
         arguments: [Value],
         parameterValues: [String: Value],
         invariantBranches: [[Expr]],
+        invariantBranchFacts: [(
+            facts: [FormKey: FormInterval], contradictory: Bool
+        )],
         operatorsByName: [String: AnalyzedOperator]
     ) -> ProofCounterexample? {
         // Substitute the parameter values everywhere they are
@@ -9573,6 +10035,40 @@ extension Prover {
         }
         let relational = !primeConstraints.isEmpty
 
+        // Guard branches.
+        var guardBranches: [[Expr]] = [[]]
+        for guardExpression in guards {
+            guard let branches = dnf(guardExpression, negated: false)
+            else {
+                recordUndecided(
+                    "a guard of '\(action.name)' has too many "
+                        + "disjunctive branches",
+                    obligation: action.name)
+                return nil
+            }
+            guardBranches = guardBranches.flatMap { existing in
+                branches.map { existing + $0 }
+            }
+            if guardBranches.count > 256 {
+                recordUndecided(
+                    "the guards of '\(action.name)' have too many "
+                        + "disjunctive branches",
+                    obligation: action.name)
+                return nil
+            }
+        }
+
+        // A path whose every guard branch already
+        // contradicts itself has no step (the unrolled
+        // `while let` depths past the first guard on
+        // `nil != nil`): skip preparing its after-state
+        // and negated branches entirely.
+        let guardBranchFacts = branchSyntacticFacts(
+            guardBranches)
+        if guardBranchFacts.allSatisfy(\.contradictory) {
+            return nil
+        }
+
         // The after-state reading of each predicate: substitute
         // assignments (non-relational) or prime the variables
         // (relational, with assignment equalities added below).
@@ -9618,29 +10114,6 @@ extension Prover {
             afterPredicates.append(after)
         }
 
-        // Guard branches.
-        var guardBranches: [[Expr]] = [[]]
-        for guardExpression in guards {
-            guard let branches = dnf(guardExpression, negated: false)
-            else {
-                recordUndecided(
-                    "a guard of '\(action.name)' has too many "
-                        + "disjunctive branches",
-                    obligation: action.name)
-                return nil
-            }
-            guardBranches = guardBranches.flatMap { existing in
-                branches.map { existing + $0 }
-            }
-            if guardBranches.count > 256 {
-                recordUndecided(
-                    "the guards of '\(action.name)' have too many "
-                        + "disjunctive branches",
-                    obligation: action.name)
-                return nil
-            }
-        }
-
         // Relational step constraints, as extra conjuncts:
         // the prime constraints, assignment equalities, and
         // UNCHANGED variables.
@@ -9679,11 +10152,49 @@ extension Prover {
         let negatedBranchSets = afterPredicates.map {
             dnf($0, negated: true)
         }
-        for invariantBranch in invariantBranches {
-            for guardBranch in guardBranches {
+        // Charge this path's branch combinations against
+        // the work budget before preparing their facts.
+        let combinations = invariantBranches.count
+            * guardBranches.count
+            * negatedBranchSets.reduce(0) {
+                $0 + ($1?.count ?? 0)
+            }
+        remainingWork -= combinations
+        if remainingWork < 0 {
+            workBudgetExceeded = true
+            undecided = (
+                reason: "the proof search exceeded its work "
+                    + "budget of \(Self.workBudget) branch "
+                    + "combinations "
+                    + "(a while-unrolled invariant multiplies "
+                    + "branches by paths); the obligation is "
+                    + "neither proved nor refuted",
+                obligation: action.name)
+            return nil
+        }
+        // Interval facts per branch group, computed once:
+        // the combination loops below merge these instead
+        // of rescanning every conjunct per combination.
+        let relationalFacts = syntacticFacts(
+            assumptions: relationalConjuncts)
+        let negatedBranchFactSets = negatedBranchSets.map {
+            $0.map { branchSyntacticFacts($0) }
+        }
+        for (invariantIndex, invariantBranch)
+            in invariantBranches.enumerated() {
+            for (guardIndex, guardBranch)
+                in guardBranches.enumerated() {
+                let baseFacts = mergedSyntacticFacts([
+                    invariantBranchFacts[invariantIndex],
+                    guardBranchFacts[guardIndex],
+                    relationalFacts,
+                ])
                 for (index, negatedBranches)
                     in negatedBranchSets.enumerated() {
-                    guard let negatedBranches else {
+                    guard let negatedBranches,
+                          let negatedBranchFacts =
+                            negatedBranchFactSets[index]
+                    else {
                         recordUndecided(
                             "the negated invariant has too many "
                                 + "disjunctive branches",
@@ -9697,13 +10208,33 @@ extension Prover {
                     // variant bound against its binding), so
                     // no negated branch of it can hold.
                     if syntacticallyImplies(
-                        assumptions: invariantBranch + guardBranch
-                            + relationalConjuncts,
+                        facts: baseFacts.facts,
+                        contradictory: baseFacts.contradictory,
                         goal: afterPredicates[index])
                     {
                         continue
                     }
-                    for negatedBranch in negatedBranches {
+                    for (negatedIndex, negatedBranch)
+                        in negatedBranches.enumerated() {
+                        // A combination whose interval facts
+                        // already contradict each other is
+                        // infeasible -- no step satisfies the
+                        // invariant branch, the guards, and
+                        // this negated branch together (the
+                        // unrolled invariant's branch fixes
+                        // the loop count, and only the
+                        // matching negated branch agrees).
+                        // Extraction would find the same
+                        // contradiction constraint by
+                        // constraint; merging the precomputed
+                        // facts finds it without extracting
+                        // a hundred conjuncts per combination.
+                        if mergedSyntacticFacts([
+                            baseFacts,
+                            negatedBranchFacts[negatedIndex],
+                        ]).contradictory {
+                            continue
+                        }
                         let conjuncts = invariantBranch + guardBranch
                             + relationalConjuncts + negatedBranch
                         if let counterexample = solveBranch(

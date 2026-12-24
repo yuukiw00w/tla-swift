@@ -1023,6 +1023,11 @@ func proveTemporalModel(
     } else {
         chosen = model.temporalProperties
     }
+    // No properties: do not build the engine, whose
+    // initialiser proves the invariants for its hypothesis
+    // -- that proof is the expensive part, and its result
+    // would be discarded.
+    guard !chosen.isEmpty else { return [] }
     var engine = TemporalProver(model: model, smt: smt)
     engine.variantOverride = variantOverride
     engine.viaOverride = viaOverride
