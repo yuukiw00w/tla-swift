@@ -5190,3 +5190,70 @@ site generation succeeds (9 pages + llms.txt). macOS
 verification of this slice is pending the next build-Mac
 permission (2026-12-24 covered slices 41-90; slice 91 was
 docs only; slices 92-102 pending).
+
+## Hundred-and-third slice: Examples residual clusters
+
+The clusters slices 101-102 recorded are mostly closed.
+Three YoYo defects: LET bindings substituted in
+declaration order left an earlier binding's name inside a
+later binding's value (substitution now iterates to a
+fixpoint, in lowering and in the solver); the predicate
+solver expanded a definition reference one layer only, so
+`ENABLED Next` never reached the action conjunction (it
+now expands until a structural shape appears); and
+parameterized LET operators read inside an existential's
+domain were inlined only in a few shapes and never
+registered with the solver (call inlining walks every
+shape with shadowing, parameterless bindings fold into
+parameterized values, the solver registers LET operators
+as `evaluate` does, and combined fairness paths substitute
+parameters into prime constraints too).
+
+Fairness is general now. `WF_e(A)` where e is a subset of
+the variables or A is not a Next disjunct — a conjunction,
+an existential over one, an IF — is formula fairness:
+enabled means `A /\ e' /= e` is satisfiable in the state
+(the predicate solver decides; a formula it cannot bound
+is a crash, never a guessed enabled, since overstating
+enabled would strengthen fairness), taken means a step
+satisfies A and changes e. Fairness naming Next disjuncts
+over every variable keeps the action path. A subset box
+subscript in Spec (`[][Next]_x`) is accepted; successors
+still come from Next, as TLC generates them. Temporal
+properties read `P => <>Q` (P in the initial state only,
+not `P ~> Q`) and `[]<><<A>>_e` / `<><<A>>_e` (A-steps
+recur / occur; the violating cycle is a fair cycle
+traversing no A-step).
+
+Parser and INSTANCE gaps: infix operator definitions for
+`&`, `&&`, `**`, `++`, `||`, `$$`, `??`, `$`, `?` with
+precedences from the corpus's recorded groupings (`&`
+with `*`, `++` with `+`), one precedence-climbing loop
+for user and builtin operators; `RECURSIVE` declarations
+propagate through EXTENDS and INSTANCE; recursion
+detection respects binder / LET shadowing; INSTANCE
+substitution alpha-renames inner binders and parameters a
+substitution value would capture or rebind.
+
+Two identity defects: a sequence rebuilt as a function
+hashed apart from the equal array (AlternatingBit's Lose
+explored states twice), and dictionary entry order leaked
+into the fingerprint — both hash canonically now. The
+SYMMETRY set is closed under composition, closing the
+FlashProtocol count discrepancy from slice 101
+(2,786 -> 2,024, the manifest count) and GermanData
+(1,461 -> 852).
+
+Examples conformance goes from 49/90 to 67/90. Remaining
+23: parser gaps (13), unexpanded INSTANCE unknown names
+(8), the PaxosHowToWinATuringAward pair, and
+EWD998ChanTrace's trace path.
+
+Pinned by Slice103Tests (13 tests, written first; one
+expectation corrected to the hand-counted 5 states). VM
+full suite 1040 tests pass (1027 + 13); corpus 900 batch
+895/900 (99.4%) unchanged; site generation succeeds
+(9 pages + llms.txt). macOS verification of this slice is
+pending the next build-Mac permission (2026-12-24 covered
+slices 41-90; slice 91 was docs only; slices 92-103
+pending).

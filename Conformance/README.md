@@ -1030,3 +1030,63 @@ cannot bound a primed variable there), EWD998ChanTrace on a
 trace-file path relative to the Examples root rather than the
 module directory, and Hanoi_anim on the `Bits` module's
 infix `&` operator definition (parser gap cluster).
+
+Slice 103 (2026-12-25) worked the remaining clusters. The
+YoYo pair fell to three defects: LET bindings were
+substituted in declaration order, so a later binding's
+value kept an earlier binding's name (`noSndrs` defined
+from `upMsgs`); the predicate solver expanded a definition
+reference only one layer, so `ENABLED Next` with
+`Next == Up` stopped at the identifier and tried to
+enumerate primed variables from domains that do not exist;
+and parameterized LET operators (`senders(v)`, read inside
+an existential's domain) were inlined only in binary /
+unary / conditional shapes and never registered with the
+solver, while the combined fairness action's paths did not
+substitute the action parameter into their prime
+constraints. Fairness is now general: `WF_e(A)` with e a
+subset of the variables (the cat's `WF_cat_box(Move_Cat)`,
+kvstore's `WF_op(...)`, AlternatingBit's `WF_cvars(...)`)
+or A a general action formula (nbacc's existential over a
+conjunction, spanning's IF) is formula fairness — enabled
+is `A /\ e' /= e` decided by the predicate solver, taken
+is a step satisfying A that changes e — while fairness
+naming Next disjuncts over every variable still attaches
+to actions. Infix operator definitions read `&`, `&&`,
+`**`, `++`, `||`, `$$`, `??`, `$`, `?` (Hanoi's Bits
+module), with one precedence-climbing loop for user and
+builtin operators so mixed forms group by precedence.
+`RECURSIVE` declarations travel through EXTENDS and
+INSTANCE (CarTalk), a LET binding shadowing its own
+definition's name is not recursion (QueensPluscal), and
+INSTANCE substitution alpha-renames inner binders and
+parameters that a substitution value would capture or
+rebind (the German protocol). Temporal properties also
+read `P => <>Q` with P at the initial state only
+(Chang-Roberts) and `[]<><<A>>_e` / `<><<A>>_e` as
+recurring / occurring A-steps (LiveHourClock). Two state
+identity defects surfaced along the way: a sequence
+rebuilt as a function (`[j \in 1..Len(q)-1 |-> ...]`,
+AlternatingBit's Lose) hashed apart from the Append-built
+array, and dictionary entry order leaked into the
+fingerprint; and the SYMMETRY permutation set is closed
+under composition, so `Permutations(NODE) \union
+Permutations(DATA)` identifies up to both together.
+
+After slice 103: **67/90 match** (49 -> 67; verdict and,
+where both exhaust, distinct-state count). Newly matching
+include YoYo x2, Moving Cat x2, kvstore, AlternatingBit
+(240 states), Hanoi x2, CarTalk, N-Queens x2, GermanData
+(852), FlashProtocol (2,024, closing the slice-101 count
+discrepancy), Chang-Roberts, LiveHourClock, nbacc,
+spanning, and SpanTree. The remaining 23 fail before or
+during evaluation: parser gaps (Paxos `[expr]` and `!`
+shapes, acp / byzpaxos / locks `<<` / `<` definition
+shapes, bcastByz binder form, LearnProofs / SDP definition
+shapes, sums_even TAKE; 13), unknown names from
+unexpanded INSTANCE shapes (CachingMemory x3, ewd840 /
+ewd998 x3, SpanTreeTest4Nodes, glowingRaccoon; 8), the
+PaxosHowToWinATuringAward pair (one of each), and
+EWD998ChanTrace's trace path relative to the Examples
+root. No intentional deviation was added; the corpus
+deviation above is unchanged (900 batch still 895/900).

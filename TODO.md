@@ -4273,3 +4273,45 @@ then implement smallest-first:
       subset-subscript fairness, FlashProtocol symmetry
       reduction, INSTANCE unknown-name shapes, infix
       operator definitions (Bits/Bitwise)
+
+## Slice 103: Examples residual clusters
+- [x] YoYo x2: LET substitution to a fixpoint (later
+      bindings reading earlier ones), solver definition
+      expansion to a structural shape (ENABLED Next),
+      parameterized LET operators inlined in every shape
+      and registered with the solver, combined fairness
+      paths substituting prime constraints
+- [x] Formula fairness: WF_e(A) for subset subscripts
+      (Cat, kvstore, AlternatingBit) and general action
+      formulas (nbacc, spanning); enabled by solver,
+      taken by step evaluation; subset box subscript in
+      Spec accepted
+- [x] Infix operator definitions &, &&, **, ++, ||, $$,
+      ??, $, ? (Hanoi Bits); unified precedence climbing
+- [x] RECURSIVE through EXTENDS/INSTANCE (CarTalk);
+      shadow-aware recursion detection (QueensPluscal);
+      INSTANCE alpha-renaming of binders/parameters
+      (German protocol)
+- [x] Temporal classification: P => <>Q initial-only
+      (Chang-Roberts), []<><<A>>_e / <><<A>>_e
+      (LiveHourClock)
+- [x] State identity: sequence-as-function hashes as the
+      array, dictionary entry order out of the
+      fingerprint; SYMMETRY set closed under composition
+      (FlashProtocol 2024, GermanData 852, manifest counts)
+- [x] Examples conformance 49/90 -> 67/90 (remaining 23:
+      parser gaps 13, INSTANCE unknown names 8,
+      PaxosHowToWinATuringAward pair, EWD998ChanTrace
+      trace path; recorded in Conformance/README.md)
+- [x] Slice103Tests, 13 tests written first. VM full
+      suite 1040 tests pass (1027 + 13); corpus 900 batch
+      895/900 (99.4%) unchanged; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-103 pending)
+- [ ] Next candidates: INSTANCE unknown-name shapes
+      (CachingMemory, ewd840/998), Paxos definition
+      shapes, wider Examples batch (runtime <= 5s),
+      real TLC/SANY revalidation of post-slice-91
+      examples
