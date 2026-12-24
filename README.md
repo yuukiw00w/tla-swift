@@ -832,9 +832,15 @@ the suggestion added.
   the limit instead of silently truncating -- in the generated
   TLA+ that path is `FALSE`, so TLC sees no successor there
   while the checker reports the crash, the same stricter-than-
-  TLC stance as overflow. `break` and `continue` are clear
-  errors; fold the exit condition into the loop condition.
-  See `Examples/while-loops.swift`.
+  TLC stance as overflow. `break` and `continue`, labelled
+  and unlabelled, work in `while` / `repeat`-`while` / `for`
+  loops and `switch` (an unlabelled `break` in a switch
+  inside a loop breaks the switch, as in Swift), including
+  `guard ... else { break }` / `{ continue }`; a jump with
+  no enclosing loop or switch, an unknown label, and
+  `continue` to a switch label are clear errors. See
+  `Examples/while-loops.swift` and
+  `Examples/break-continue.swift`.
 - Struct models: one top-level `struct` (plus enum declarations)
   desugars to the same IR as the top-level spelling -- stored
   properties are state, `mutating` methods are actions, computed
@@ -889,8 +895,7 @@ the suggestion added.
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): `break` / `continue`,
-nested collections, dictionary parameters and
+item): nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point,
 checking real app code in place. Type

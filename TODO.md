@@ -1123,6 +1123,9 @@ then implement smallest-first:
 - [x] Source locations and diagnostics quality (ninety-eighth
       slice, below): column numbers, source snippets with a
       caret, "did you mean" suggestions
+- [x] `break` / `continue`, labelled and unlabelled, in
+      loops and `switch`, including `guard else` jumps
+      (ninety-ninth slice, below)
 
 ## Types and bounds
 
@@ -4119,3 +4122,45 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (next build-Mac
       permission; 2026-12-24 covered slices 41-90, slice 91
       docs only, slices 92-98 pending)
+
+## Ninety-ninth slice (break and continue)
+
+- [x] `break` / `continue` in `while` / `repeat`-`while` /
+      `for` (static, dynamic-array, dynamic-set) and
+      `switch`, labelled and unlabelled with Swift's
+      targeting (unlabelled `break` in a switch in a loop
+      breaks the switch; unlabelled `continue` passes
+      through a switch to the loop), in actions and pure
+      bodies; `guard ... else { break }` / `{ continue }`
+      with the failing clause's negation on the jump path
+- [x] DSL `Break(label:)` / `Continue(label:)` and
+      `label:` on `While` / `WhileLet` / `RepeatWhile` /
+      `ForEach` / `Switch`; macros translate
+      `BreakStmtSyntax` / `ContinueStmtSyntax` /
+      `LabeledStmtSyntax` and a guard else jump, diagnosing
+      a label on anything but a loop or switch
+- [x] One validation pass per body: jump outside a loop or
+      switch, unknown label, `continue` to a switch label,
+      and a label reused on an enclosing statement are
+      semantic errors in every frontend
+- [x] Proceeding paths merge at each iteration boundary
+      (identical outcomes disjoin guards; complementary
+      single-condition guards merge into the conditional
+      value, factoring a shared strict subexpression into
+      a `LET`), so a `continue` beside a fallthrough does
+      not double paths per unrolled depth; overlapping
+      non-complementary paths stay separate. Pure bodies
+      still unroll per branch, as before
+- [x] Slice99Tests, 4 tests (three-frontend byte-identical
+      TLA+ and check results, hand-computed outcomes,
+      diagnostics, `Examples/break-continue.swift` lint
+      clean). Slice92Tests' `break` / `continue` error
+      expectations removed with the reason recorded
+- [x] VM full suite 997 tests pass (993 + 4); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice 91
+      docs only, slices 92-99 pending) and real TLC/SANY
+      re-verification including the break-continue example

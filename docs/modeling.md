@@ -209,7 +209,7 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
-| Dictionary parameters, `break` / `continue`, floating point | Outside the model subset in every frontend, each a clear error. |
+| Dictionary parameters, floating point | Outside the model subset in every frontend, each a clear error. |
 | Tuples wider than four elements: source spells them, DSL/macros diagnose them | The DSL wrapper types (`Tuple1`...`Tuple4`) bound the arity; the source record lowering does not. |
 
 A `struct` that holds state and actions as stored properties and methods
@@ -4953,3 +4953,78 @@ Pinned by Slice98Tests (6 tests). Two exact-message
 expectations gained the column with the reason recorded
 (ErrorTests, Slice97Tests). macOS verification is
 pending the next build-Mac permission (slices 92-98).
+
+## Ninety-ninth slice: break and continue
+
+`break` and `continue`, labelled and unlabelled, join the
+model subset in all three frontends, in `while` /
+`repeat`-`while` / `for` loops (static, dynamic-array, and
+dynamic-set iteration) and in `switch`, in actions and in
+pure bodies alike. Swift's targeting rules hold: an
+unlabelled `break` exits the innermost enclosing loop or
+switch (so inside a switch in a loop it breaks the
+switch), an unlabelled `continue` proceeds to the
+innermost enclosing loop's next iteration (passing through
+a switch), and a labelled jump targets the labelled loop
+or switch. `guard ... else { break }` and
+`guard ... else { continue }` work as in Swift, the else
+path carrying the failing condition's negation (earlier
+clauses held, as they apply left to right). The DSL spells
+`Break(label:)` / `Continue(label:)` with `label:` on
+`While` / `WhileLet` / `RepeatWhile` / `ForEach` /
+`Switch`; the macros translate `BreakStmtSyntax` /
+`ContinueStmtSyntax` / `LabeledStmtSyntax`, diagnosing a
+label on anything but a loop or switch. A jump with no
+enclosing loop or switch, an unknown label, `continue` to
+a switch label, and a label reused on an enclosing
+statement are semantic errors in every frontend (one
+validation pass over the body, before expansion).
+
+Expansion carries a jump on the path like a `return`:
+statements after it in the jumped-over region are still
+checked but do not run, and the target loop or switch
+consumes it -- a `break` path leaves the unroll at that
+depth, a `continue` path proceeds to the next iteration
+(in `repeat`-`while`, to the condition check), and a jump
+to an outer label propagates. In a pure body the same
+jumps select the nested conditional's branch through
+continuation frames for the enclosing loops and switches;
+statements after a jump are checked and discarded.
+
+A branching body whose paths both proceed -- a `continue`
+beside a fallthrough, an if/else assigning on both sides
+-- would otherwise double the paths at every unrolled
+depth, so proceeding paths merge at each iteration
+boundary: identical outcomes disjoin their guards, and
+complementary single-condition guards (the branch the
+paths came from) merge into the conditional value under
+the common guard prefix. Overlapping paths that are
+neither stay separate, since merging them would drop a
+transition. A value both paths share as a strict
+subexpression -- the previous iteration's value, typically
+-- is factored into a `LET` (`tlaMergedValue1`), so the
+merged conditional does not duplicate it at every depth;
+only strict occurrences factor, so the `LET` evaluates
+exactly where both paths would have. Pure bodies do not
+merge this way: a branching pure loop body still unrolls
+per branch, as it did for if/else before this slice.
+
+Pinned by Slice99Tests (4 tests, written first): the same
+model in the source frontend, the DSL, and the macros to
+byte-identical TLA+ and identical check results,
+hand-computed outcomes (while `break`, `for` `continue`,
+labelled break/continue out of nested loops, `guard else
+{ continue }` in `repeat`-`while`, `guard else { break }`
+over a dynamic array, a pure body's `continue` and
+labelled `break` out of a switch), the diagnostics, and
+`Examples/break-continue.swift` (lint clean). Slice92Tests'
+`break` / `continue` error expectations were removed with
+the reason recorded, since they are now supported. VM
+full suite 997 tests pass (993 + 4); corpus 900 batch
+895/900 (99.4%) unchanged, failures still the 5
+verdict-differences; site generation succeeds (9 pages +
+llms.txt). macOS verification of this slice is pending
+the next build-Mac permission (2026-12-24 covered slices
+41-90; slice 91 was docs only; slices 92-99 pending); the
+new example has not been through the real TLC/SANY
+re-verification yet.
