@@ -664,6 +664,24 @@ wrapper or macro attribute (`@State`, `@Model`),
 `@available(..., unavailable)`, and the `lazy` / `weak` /
 `unowned` / `indirect` modifiers.
 
+Errors point at the offending token: a parse error and an
+unknown name or function carry a 1-based column, the CLI
+prints the source line with a caret under it, and an
+unknown name suggests the closest declared one:
+
+```shell
+$ swift run tla Model.swift
+error: Model.swift:4:5: unknown name 'cuont'; did you mean 'count'?
+    cuont < 3
+    ^^^^^
+```
+
+The library spells it `error.rendered(source:)` for one
+file and `error.rendered(sources:)` for a multi-file model
+(the snippet comes from the file the error names);
+`error.description` keeps its wording, with the column and
+the suggestion added.
+
 ## Supported Swift subset
 
 - Enums: top-level `enum Account { case alice, bob }` (several `case`

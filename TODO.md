@@ -1120,8 +1120,9 @@ then implement smallest-first:
       below): accepted and ignored where harmless
       (`private(set)`, `@available`, `@MainActor`, ...), diagnosed
       where they would change meaning (`@State`, `lazy`, ...)
-- [ ] Source locations and diagnostics quality (column numbers, snippets,
-      "did you mean" suggestions)
+- [x] Source locations and diagnostics quality (ninety-eighth
+      slice, below): column numbers, source snippets with a
+      caret, "did you mean" suggestions
 
 ## Types and bounds
 
@@ -4082,3 +4083,39 @@ then implement smallest-first:
       91 docs only, slices 92-97 pending) and real
       TLC/SANY re-verification including the multi-file
       example
+
+## Ninety-eighth slice (diagnostic quality)
+
+- [x] `TLAError.parse` / `.semantic` carry an optional 1-based
+      column (defaulted associated value, so existing
+      constructions and message wording are unchanged apart
+      from the added column); `description` reads
+      `line 4, column 5: ...` when the column is known.
+      Lexer tokens and `Expr` / `Stmt` carry the column, and
+      expression rewriting preserves it, so a parse error and
+      an unknown name or function point at their token.
+      Multi-file remapping keeps the column (each file starts
+      at a line start in the concatenated source)
+- [x] `error.rendered(source:)` / `rendered(sources:)` print
+      `file:line:column: message`, the source line, and a
+      caret spanning the identifier-like token at the column
+      (tabs expanded); an error with no line or an unknown
+      file falls back to `description`. The CLI check / lint /
+      prove paths print the rendered form
+- [x] Unknown name / function suggests the closest declared
+      name within edit distance 2 (a case-only difference
+      always suggests; short or distant names do not):
+      `unknown name 'cuont'; did you mean 'count'?`
+- [x] Slice98Tests, 6 tests (unknown name/function suggestion
+      and caret, parse-error column and snippet, multi-file
+      snippet from its own file, fallback, no distant
+      suggestion). ErrorTests' and Slice97Tests' exact
+      expectations updated for the added column, reason
+      recorded in both
+- [x] VM full suite 993 tests pass (987 + 6); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice 91
+      docs only, slices 92-98 pending)

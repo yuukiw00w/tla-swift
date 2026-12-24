@@ -4909,3 +4909,47 @@ not been through real TLC/SANY re-verification. macOS
 verification of this slice is pending the next build-Mac
 permission (2026-12-24 covered slices 41-90; slice 91 was
 docs only; slices 92-97 are pending).
+
+## Ninety-eighth slice: diagnostic quality
+
+Errors carry a column where the frontend knows one.
+`TLAError.parse` and `.semantic` gained an optional
+`column` associated value with a default, so the several
+hundred existing constructions and the message wording
+are unchanged; `description` inserts `, column N` after
+the line when present. The Swift lexer derives a token's
+column from its offset from its line's start (the lexer
+advances its index directly in many places, so a counter
+would drift), `Expr` and `Stmt` carry the column beside
+the line, and the expression-rewriting passes preserve
+it -- without that, an unknown function lost its column
+in the resolve pass and only the line survived. The
+multi-file layout remaps the line and keeps the column,
+which is exact because each file starts at a line start
+in the concatenated source.
+
+`rendered(source:)` and `rendered(sources:)` print the
+compiler shape -- `file:line:column: message`, the source
+line, and a caret spanning the identifier-like token at
+the column, tabs expanded so the caret lines up. The
+span is read off the source line rather than stored in
+the error, so no frontend has to measure it. An error
+with no line, or naming a file the caller did not pass,
+falls back to the plain description; the CLI's check,
+lint, and prove paths print the rendered form, re-reading
+the files for the snippet.
+
+An unknown name or function suggests the closest
+declared name: edit distance at most 2 on a name of at
+least three characters (a transposition like `cuont`
+suggests `count`; `zebra` suggests nothing), a case-only
+difference always, ties broken by distance then
+alphabetically so the message does not depend on
+dictionary order. Candidates are the names in scope at
+the inference site (state, constants, locals, parameters,
+enum types for a name; helpers for a function).
+
+Pinned by Slice98Tests (6 tests). Two exact-message
+expectations gained the column with the reason recorded
+(ErrorTests, Slice97Tests). macOS verification is
+pending the next build-Mac permission (slices 92-98).
