@@ -212,7 +212,7 @@ func smtAttempt(
     #endif
 }
 
-private enum SolverRun {
+enum SolverRun {
     case output(String)
     case failed(String)
 }
@@ -368,7 +368,7 @@ private func environmentWithStandardPath(
 /// timeout. Arguments follow the solver's own SMT-LIB
 /// stdin convention, by executable name; an unknown name
 /// gets no arguments (the script alone).
-private func runSolver(
+func runSolver(
     executable: String, script: String, timeoutSeconds: Double
 ) -> SolverRun {
     #if os(WASI)
@@ -411,19 +411,42 @@ private func runSolver(
             "SMT solver could not be launched (\(executable)): "
                 + error.localizedDescription)
     }
-    let outputBox = LockedBox(Data())
-    let reader = Thread {
-        let data = stdout.fileHandleForReading
-            .readDataToEndOfFile()
-        outputBox.set(data)
-    }
-    reader.start()
-    DispatchQueue.global().async {
-        stdin.fileHandleForWriting.write(Data(script.utf8))
-        try? stdin.fileHandleForWriting.close()
-    }
     let deadline = Date().addingTimeInterval(
         max(timeoutSeconds, 0.01))
+    // Both pipe ends are serviced by dedicated threads,
+    // never a dispatch queue: under the parallel test
+    // suite the global queue's worker pool saturates with
+    // blocked threads, and a queued stdin write starved
+    // until the solver timeout terminated the solver --
+    // after which the late write into the closed pipe
+    // raised SIGPIPE in the host process (slice 89; the
+    // macOS full-suite failure). The writer additionally
+    // blocks SIGPIPE in its own thread and writes with
+    // POSIX `write` in a poll loop bounded by the
+    // deadline, so a solver that exits without reading
+    // its stdin yields EPIPE inside the backend, never a
+    // signal in the host, and no I/O thread outlives the
+    // run by more than a poll slice.
+    let outputBox = LockedBox(Data())
+    let ioStop = LockedBox(false)
+    let stdoutHandle = stdout.fileHandleForReading
+    let reader = Thread {
+        readSolverOutput(
+            from: stdoutHandle, deadline: deadline,
+            stop: ioStop, box: outputBox)
+    }
+    reader.name = "tla-swift solver reader"
+    reader.qualityOfService = .userInitiated
+    reader.start()
+    let stdinHandle = stdin.fileHandleForWriting
+    let writer = Thread {
+        writeSolverScript(
+            to: stdinHandle, script: script,
+            deadline: deadline, stop: ioStop)
+    }
+    writer.name = "tla-swift solver writer"
+    writer.qualityOfService = .userInitiated
+    writer.start()
     while process.isRunning, Date() < deadline {
         Thread.sleep(forTimeInterval: 0.005)
     }
@@ -436,6 +459,7 @@ private func runSolver(
         if process.isRunning {
             kill(process.processIdentifier, SIGKILL)
         }
+        ioStop.set(true)
         return .failed(
             "SMT solver timed out after "
                 + "\(timeoutSeconds) seconds "
@@ -446,11 +470,144 @@ private func runSolver(
     while !reader.isFinished, Date() < drainDeadline {
         Thread.sleep(forTimeInterval: 0.005)
     }
+    ioStop.set(true)
     let output = String(
         decoding: outputBox.get(), as: UTF8.self)
     return .output(output)
     #endif
 }
+
+#if !os(WASI)
+/// Writes the script to the solver's stdin and closes
+/// it, so the solver sees end of input. Runs on its own
+/// thread (see `runSolver`): SIGPIPE is blocked in this
+/// thread, the descriptor is nonblocking, and the poll
+/// loop is bounded by the solver deadline and the stop
+/// flag, so a solver that exits (or closes stdin)
+/// without reading a script larger than the pipe buffer
+/// surfaces as EPIPE here instead of killing the host
+/// process with SIGPIPE, and a solver that never reads
+/// cannot pin the thread past the deadline.
+private func writeSolverScript(
+    to handle: FileHandle, script: String,
+    deadline: Date, stop: LockedBox<Bool>
+) {
+    var signalSet = sigset_t()
+    sigemptyset(&signalSet)
+    sigaddset(&signalSet, SIGPIPE)
+    pthread_sigmask(SIG_BLOCK, &signalSet, nil)
+    let descriptor = handle.fileDescriptor
+    #if canImport(Darwin)
+    // Belt and braces on macOS: this descriptor never
+    // raises SIGPIPE at all.
+    _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
+    #endif
+    setNonblocking(descriptor)
+    let bytes = [UInt8](script.utf8)
+    var offset = 0
+    while offset < bytes.count, !stop.get() {
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 { break }
+        var pollDescriptor = pollfd(
+            fd: descriptor, events: Int16(POLLOUT),
+            revents: 0)
+        let ready = poll(
+            &pollDescriptor, 1, pollSliceMilliseconds(remaining))
+        if ready < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        if ready == 0 { continue }
+        // POLLERR/POLLHUP ride along with POLLOUT when the
+        // reader is gone; the write below then reports
+        // EPIPE, which ends the loop the same way.
+        let written = bytes.withUnsafeBytes { buffer in
+            write(
+                descriptor,
+                buffer.baseAddress!.advanced(by: offset),
+                bytes.count - offset)
+        }
+        if written > 0 {
+            offset += written
+        } else if written < 0,
+                  errno == EINTR || errno == EAGAIN
+                    || errno == EWOULDBLOCK {
+            continue
+        } else {
+            break
+        }
+    }
+    try? handle.close()
+}
+
+/// Reads the solver's stdout (stderr is merged into it)
+/// until end of file, the stop flag, or a grace period
+/// past the solver deadline -- whichever comes first --
+/// and hands the bytes back through `box`. Poll-based
+/// like the writer, so a grandchild process inheriting
+/// the pipe cannot pin the reader thread after the run
+/// has already returned.
+private func readSolverOutput(
+    from handle: FileHandle, deadline: Date,
+    stop: LockedBox<Bool>, box: LockedBox<Data>
+) {
+    let descriptor = handle.fileDescriptor
+    setNonblocking(descriptor)
+    let hardDeadline = deadline.addingTimeInterval(3)
+    var data = Data()
+    var chunk = [UInt8](repeating: 0, count: 8192)
+    while !stop.get() {
+        let remaining = hardDeadline.timeIntervalSinceNow
+        if remaining <= 0 { break }
+        var pollDescriptor = pollfd(
+            fd: descriptor, events: Int16(POLLIN),
+            revents: 0)
+        let ready = poll(
+            &pollDescriptor, 1, pollSliceMilliseconds(remaining))
+        if ready < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        if ready == 0 { continue }
+        let count = chunk.withUnsafeMutableBytes { buffer in
+            read(descriptor, buffer.baseAddress, buffer.count)
+        }
+        if count > 0 {
+            data += chunk.prefix(count)
+            // Publish incrementally: if the drain wait in
+            // `runSolver` expires first (a grandchild
+            // holding the pipe open), the caller still
+            // sees everything read so far.
+            box.set(data)
+        } else if count == 0 {
+            break
+        } else if errno == EINTR || errno == EAGAIN
+            || errno == EWOULDBLOCK {
+            continue
+        } else {
+            break
+        }
+    }
+    box.set(data)
+    try? handle.close()
+}
+
+/// One poll wait: at most 100 ms, so the stop flag and
+/// the deadline are honored promptly, and at least 1 ms
+/// so a nearly-expired deadline does not busy-spin.
+private func pollSliceMilliseconds(
+    _ remaining: TimeInterval
+) -> Int32 {
+    Int32(max(1, min(remaining, 0.1) * 1000))
+}
+
+private func setNonblocking(_ descriptor: Int32) {
+    let flags = fcntl(descriptor, F_GETFL)
+    if flags >= 0 {
+        _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)
+    }
+}
+#endif
 
 /// A lock-guarded cell for handing pipe output back from
 /// the reader thread.
