@@ -2,8 +2,8 @@
 
 Static documentation site, modelled on the tla-ts website's docs
 section (the original is a React/Vite app with a playground and bug
-showcase; this is the dependency-free equivalent, with static
-versions of both).
+showcase; this is the dependency-free equivalent, with a live
+Wasm playground and a static bug showcase).
 
 - Sources: `content/*.md`, one page per file. Example code is
   embedded with `{{example:Name.swift}}` placeholders that resolve
@@ -15,21 +15,20 @@ versions of both).
   internal links, and writes an `llms.txt` concatenating the sources.
   Fails on a missing example, a broken internal link, or a content
   page missing from the navigation list in the script.
-- Playground: `content/playground.md` plus `playground.json`, a
-  static example browser. Pick one of eight shipped examples, read
-  and edit its Swift source, and see the generated TLA+ and the
-  check result (verdict, exit code, explored states, counterexample
-  trace). Editing marks those outputs stale — they describe the
-  unedited example — and the page offers reset, download of the
-  edited model, and copying the `swift run tla ...` command, so the
-  honest path from an edit to a verdict is one local run. A
-  `#example=<file>` hash deep-links an example; without JavaScript
-  the first example renders statically.
-  Why static instead of a live Wasm playground, as of the
-  eighty-sixth slice's feasibility check: the checker does
-  compile and run as WebAssembly (below), but the module is
-  far too large to ship on a dependency-free static page, so
-  for now the results are pre-generated instead.
+- Playground: `content/playground.md` plus `playground.json`, an
+  example browser with a live checker. Pick one of eight shipped
+  examples, read and edit its Swift source, and see the generated
+  TLA+ and the check result (verdict, exit code, explored states,
+  counterexample trace). The first paint is pre-generated;
+  editing marks those outputs stale, and **Run checker in
+  browser** runs the checker compiled to WebAssembly
+  (`tla-playground.wasm`, below) in a Web Worker on the edited
+  source and replaces both outputs with its verdict. Reset,
+  download of the edited model, and copying the
+  `swift run tla ...` command remain, so the local path is one
+  run away. A `#example=<file>` hash deep-links an example;
+  without JavaScript (or if the module fails to load) the
+  pre-generated results are the fallback.
   `playground.json` is captured from real
   `tla` runs by `generate_playground.py` (`swift build` first, then
   `python3 website/generate_playground.py`); `build_site.py` fails
@@ -95,12 +94,36 @@ versions of both).
   (4 / 3 states exhausted, violation at 24, deep model
   exhausted). A source-frontend-only target split could
   shrink it further but is no longer needed to reach
-  low-single-digit-MB gzipped; (3) build it in the Pages
-  workflow with the Wasm SDK, run it in a Web Worker
-  behind a small JS/WASI shim, keep the pre-generated
-  results as the no-JS/first-paint fallback, and pin the
-  module's verdicts against `playground.json` in CI. Until
-  (3) lands, the static page above is the honest shape.
+  low-single-digit-MB gzipped; (3) done in the ninetieth
+  slice: `Sources/tla-wasm` is the checker as a
+  Foundation-free stdin/stdout filter (argv[1] = model
+  file name, source on stdin, the CLI's exact output and
+  exit code on stdout/stderr; the verdict rendering is
+  the library's `renderCheckResult`, shared with the CLI
+  so the two cannot drift), built by
+  `website/build-playground-wasm.sh` (installs the pinned
+  Swift 6.4.3 Wasm SDK if missing -- from
+  download.swift.org with a pinned checksum, or a local
+  bundle via `TLA_WASM_SDK_BUNDLE` -- then
+  `-c release -Osize --strip-all`, linker stack 8 MiB;
+  measured on the Linux VM: 11,673,046 bytes, 3,500,017
+  gzipped) into `website/wasm/tla-playground.wasm`
+  (gitignored). `build_site.py` copies it into `dist/`
+  when present, with `website/playground-worker.js` (the
+  Web Worker; compiled module cached, fresh instance per
+  run) and `website/wasi-shim.js` (a dependency-free WASI
+  preview1 host: args/stdin/stdout/stderr/clocks/random
+  are real, filesystem and sockets report BADF/NOENT/
+  NOSYS, the no-preopen surface). The pre-generated
+  results stay as the no-JS/first-paint fallback, and
+  `website/check-playground-wasm.mjs` pins the built
+  module against `playground.json` -- every example's
+  TLA+, check text, exit code, and state count, plus an
+  edited model and an unparseable one -- running it
+  through the same shim under Node, so what CI verifies
+  is what the browser runs. What remains unverified is
+  the browser itself (no browser run yet) and the GitHub
+  workflows below.
 - Bug showcase: `content/showcase.md` plus `showcase.json`, six
   classic bugs as broken/fixed pairs of shipped examples (negative
   balance, check-then-act race, lock-order deadlock, starvation
@@ -115,8 +138,11 @@ versions of both).
   twin's exit code is wrong, and `Slice64Tests` pins every pair
   against the library's `check`.
 - CI builds the site on every push/PR (the `site` job in
-  `.github/workflows/ci.yml`); `.github/workflows/pages.yml` deploys
-  `website/dist` to GitHub Pages. Neither has run on GitHub yet —
-  the repository does not exist there — and Pages needs enabling
-  with "GitHub Actions" as the source.
+  `.github/workflows/ci.yml`) and builds + pins the Wasm
+  playground (the `wasm` job: setup-swift 6.4.3, the build
+  script, the Node harness); `.github/workflows/pages.yml`
+  does the same build and pin before deploying `website/dist`
+  (module included) to GitHub Pages. Neither has run on
+  GitHub yet — the repository does not exist there — and
+  Pages needs enabling with "GitHub Actions" as the source.
 - `dist/` is generated output and is gitignored; do not commit it.

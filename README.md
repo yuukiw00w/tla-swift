@@ -1073,17 +1073,20 @@ Markdown sources under `website/content/`, built by the
 dependency-free `python3 website/build_site.py` into
 `website/dist/` (gitignored) with internal-link checking and
 example code embedded from `Examples/` at build time, so pages
-cannot drift from the shipped examples. Its playground page is a
-static example browser — eight shipped examples with their
-generated TLA+ and check results pre-generated from real `tla`
-runs and pinned by tests; the source is editable in the browser,
-editing marks the outputs stale, and the edited model downloads
-for a local `swift run tla` (the checker does not run in the
-browser yet; the eighty-sixth slice verified it compiles and
-runs as WebAssembly, and the eighty-eighth dropped the core's
-Foundation dependency, shrinking the stripped module from
-~58 MB to ~12 MB, ~3.5 MB gzipped; website/README.md records
-the measurements and the remaining integration step). Its
+cannot drift from the shipped examples. Its playground page is an
+example browser with a live checker — eight shipped examples with
+their generated TLA+ and check results pre-generated from real
+`tla` runs and pinned by tests as the first paint/fallback; the
+source is editable in the browser, editing marks the outputs
+stale, and Run checker in browser runs the checker compiled to
+WebAssembly in a Web Worker on the edited source (the
+eighty-sixth slice verified it compiles and runs as WebAssembly,
+the eighty-eighth dropped the core's Foundation dependency,
+shrinking the stripped module from ~58 MB to ~12 MB, ~3.5 MB
+gzipped, and the ninetieth wired it into the page and the Pages
+workflow, pinning the module's verdicts against the
+pre-generated results in CI; website/README.md records the
+measurements and the design). Its
 bug showcase page pairs six classic bugs (negative balance,
 check-then-act race, lock-order deadlock, starvation without
 fairness, duplicate delivery, unbounded growth) as broken/fixed

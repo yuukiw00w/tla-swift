@@ -3674,3 +3674,82 @@ then implement smallest-first:
       closes the fake-solver timeout/SIGPIPE failure and
       covers slice 88's macOS paths (`pthread_mutex`
       `CoreLock`, the Foundation environment dictionary)
+
+## Ninetieth slice: live Wasm playground
+
+- [x] Step (3) of the slice-86 Wasm integration design,
+      on the prerequisites slices 87 (macro split) and 88
+      (Foundation removal) laid. `Sources/tla-wasm` is the
+      checker as a Foundation-free stdin/stdout filter
+      (argv[1] = model file name, Swift source on stdin,
+      the CLI's exact output and exit code: generated TLA+
+      then the `Check: ...` block, 0/1, parse errors 2 on
+      stderr); it builds and runs on the host too, where
+      its output is byte-identical to `tla` on the same
+      model. The verdict rendering moved into the library
+      as `renderCheckResult` (`RenderedCheckResult`), now
+      shared by the CLI and the Wasm executable, and the
+      Slice63/64 tests' reproduced copies were replaced
+      by it. Pinned by Slice90Tests (written first): the
+      rendering reproduces every `playground.json` entry's
+      check text, exit code, and state count from the
+      library's `check`, exit codes follow the verdict,
+      and the live assets exist
+- [x] `website/build-playground-wasm.sh` builds the module
+      reproducibly: installs the pinned official Swift
+      6.4.3 Wasm SDK (`swift-6.4.3-RELEASE_wasm`) if
+      missing -- download.swift.org URL with pinned
+      checksum, or a local bundle via
+      `TLA_WASM_SDK_BUNDLE` -- then
+      `swift build --swift-sdk ... -c release --product
+      tla-wasm -Xswiftc -Osize -Xlinker --strip-all
+      -Xlinker -z -Xlinker stack-size=8388608` into
+      `website/wasm/tla-playground.wasm` (gitignored).
+      Measured on the Linux VM: 11,673,046 bytes,
+      3,500,017 gzipped. The Pages workflow runs the same
+      script (setup-swift 6.4.3) before building the site,
+      and CI gained a `wasm` job doing the same; neither
+      has run on GitHub (repository still does not exist
+      there), so the setup-swift step and SDK download are
+      unverified
+- [x] Browser path: `website/playground-worker.js` (Web
+      Worker; compiled module cached, fresh instance per
+      run) behind `website/wasi-shim.js`, a
+      dependency-free WASI preview1 host (args, stdin,
+      stdout/stderr, clocks, randomness real; filesystem
+      and sockets report BADF/NOENT/NOSYS, the no-preopen
+      surface). The playground page gains **Run checker in
+      browser**: edited source goes to the worker, the
+      verdict replaces the outputs, stale marking tracks
+      which source the shown result describes, parse
+      errors (exit 2) and a missing module leave the
+      previous result in place with an honest status line.
+      The pre-generated `playground.json` results remain
+      the no-JS/first-paint fallback; `build_site.py`
+      copies worker/shim always and the module when built
+- [x] Verdict pin: `website/check-playground-wasm.mjs`
+      runs the built module through the same shim under
+      Node and matches every `playground.json` entry
+      (TLA+, check text, exit code, explored states), an
+      edited counter (`count < 5`: violation at 6 states,
+      a verdict no pre-generated entry carries), and an
+      unparseable model (exit 2, stderr, empty stdout):
+      all 10 cases pass on the VM. It runs in CI's `wasm`
+      job and in the Pages workflow before deploy. The
+      browser itself is still unverified (no real-browser
+      run); what is pinned is the module plus the exact
+      shim the browser loads
+- [x] VM full suite 950 tests pass (947 + 3); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt, worker/shim/module copied into
+      dist/). README, website/README (integration design
+      step (3) done), and the playground page updated
+- [ ] macOS verification of this slice, with slices
+      41-89: the build Mac was bundle-synced to da36932
+      (slice 89) on 2026-12-24 but nothing has run there;
+      this slice is not synced. Awaiting the user's
+      explicit confirmation to run the synced code on
+      the Mac; when permitted, sync this slice too and
+      run the full suite there (it also covers the new
+      `tla-wasm` target's Darwin build)
