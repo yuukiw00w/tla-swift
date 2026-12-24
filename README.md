@@ -742,9 +742,27 @@ strong fairness of `Examples/flap-strong-fair.swift`,
   accepted. An enum may be nested in the struct and spelled plainly
   (`Phase`, `Phase.running`) or qualified (`Job.Phase`,
   `Job.Phase.running`); the IR names enums flatly, so a nested enum
-  and a top-level enum of the same name collide. Several structs,
-  nested structs, and mixing a struct with top-level state/actions
-  are clear errors. See `Examples/struct-counter.swift`.
+  and a top-level enum of the same name collide. A struct may also
+  be nested in the model struct (or in another nested struct) and
+  held as state through a stored property of that type
+  (`var progress = Progress()`): the property desugars to one flat
+  state variable per leaf field (`progress.done` is the variable
+  `progressDone`), field reads and assignments rewrite to the flat
+  name, assigning the whole value through the memberwise
+  initializer (or a copy of another value of the same type)
+  assigns every field in declaration order with omitted fields at
+  their defaults, and comparing two whole values is the
+  conjunction of the field comparisons. A whole value is not a
+  term: it cannot be read, passed, returned, or stored in a
+  collection, and a `let` field changes only by assigning the
+  whole value, as in Swift. The DSL spells the same property
+  `StructVar("progress", fields: [StructField("done", initial: 0),
+  ...])`, read field by field through typed handles
+  (`let done: Var<Int> = progress.done`) and assigned whole with
+  `Assign(progress, fields: [...])`; the macros take the nested
+  struct as written. Several top-level structs and mixing a struct
+  with top-level state/actions are clear errors. See
+  `Examples/struct-counter.swift` and `Examples/nested-struct.swift`.
 - Expressions: identifiers, `Int` / `Bool` / `String` literals,
   `+ - * / %` (`+` also concatenates strings; `/` and `%` truncate
   toward zero as in Swift, with a correction in the generated TLA+,

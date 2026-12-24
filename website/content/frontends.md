@@ -15,7 +15,12 @@ annotations beyond the doc-comment [tags](tags.html).
 
 The supported subset covers enums as finite domains (including an
 enum nested in the struct, spelled plainly or qualified as
-`Job.Phase`), dictionaries as total functions over their key
+`Job.Phase`), a struct nested in the struct (or in another
+nested struct) held as state through a property of the type
+(`var progress = Progress()`, read and assigned field by
+field, assigned whole through the memberwise initializer;
+the property desugars to flat field variables, so the
+generated TLA+ is the flat spelling's), dictionaries as total functions over their key
 domain, arrays as TLA+ sequences, sets, optionals (`nil` is the TLC
 model value `Null`), guards and early returns as enabling
 conditions (several in one `if` / `guard`, applied left to
@@ -43,6 +48,9 @@ code generator as the source frontend. Because a model is a value,
 model families parameterise over constants and fragments compose.
 Collection literal terms, term-form constants and initial values,
 record views (a `RecordView` handle read as `view.count`),
+nested-struct state (a `StructVar` handle read field by
+field through typed `Var` handles, assigned whole with
+`Assign(progress, fields: [...])`),
 predicate components over a `Derived<Bool>` handle,
 step predicates, helpers, statement-bodied predicates and
 helpers (`Return(value)`, a `Guard` whose else returns), and
@@ -68,8 +76,9 @@ subscript real Swift requires, `(view["count"] as? Int ?? 0)`),
 and constant/initial expressions are part
 of the subset; a misplaced tag is a macro diagnostic. An enum may
 be nested in the struct with `@ModelEnum` on it (`@Symmetric`
-beside it for interchangeable cases); the DSL takes the nested
-type directly. One spelling
+beside it for interchangeable cases), and a plain nested
+struct may be held as state through a property of its type;
+the DSL takes the nested type directly. One spelling
 differs:
 annotated code is real Swift, so dictionary reads need the
 `default:` form, which the macro drops because model dictionaries are

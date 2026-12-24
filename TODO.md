@@ -222,9 +222,11 @@ struct spelling of the counter). Decisions recorded up front:
   clear error until quantification/recursive operators land.
 - One top-level `struct` (plus enum declarations) desugars to the IR:
   stored properties are state, `mutating` methods are actions,
-  computed properties and `-> Bool` methods are as above. Several
-  structs, a nested struct, and mixing a struct with top-level
-  state/actions are clear errors.
+  computed properties and `-> Bool` methods are as above. A struct
+  nested in it (or in another nested struct) is held as state
+  through a property of the type, desugaring to flat field
+  variables (eighty-fifth slice). Several top-level structs and
+  mixing a struct with top-level state/actions are clear errors.
 
 - [x] Local `let` / `var` bindings in actions, invariants, helpers, and
       computed properties, substituted so sequential semantics hold;
@@ -888,6 +890,64 @@ domain-inference scope and caps).
       generated record and field selections are the shapes
       slice 77 verified)
 
+## Eighty-fifth slice: nested struct state
+
+- [x] A struct nested in the model struct (or in another
+      nested struct) held as state through a stored
+      property of that type, in every frontend: the
+      property desugars to one flat state variable per
+      leaf field (`progress.done` is `progressDone`,
+      `wrapper.inner.value` is `wrapperInnerValue`), so
+      the generated module is the flat spelling's byte
+      for byte and checker/prover/lint/VIEW work on the
+      flat names unchanged. Field reads/assignments
+      (compound, subscript into a collection field,
+      collection mutation), qualified type spellings
+      (`Worker.Queue`), enum/collection/optional/
+      dictionary fields, whole assignment through the
+      memberwise initializer (omitted fields at their
+      defaults) or a same-type copy, and whole `==`/`!=`
+      as the field comparisons' conjunction. A `let`
+      field changes only by whole assignment, as in
+      Swift; a `let` whole property's fields are
+      constants
+- [x] A whole value is not a term: reading, passing,
+      returning, locally binding, or storing it in a
+      collection/optional is a semantic error naming the
+      fields, as are unknown field/memberwise label,
+      unlabelled argument, field without argument or
+      default, recursive type, flat-name collision, and
+      method/computed/initializer/nested-enum/tag inside
+      the nested struct
+- [x] DSL `StructVar`/`StructField` handle
+      (`Declare(progress)` pins it; typed field handles
+      `let done: Var<Int> = progress.done`,
+      `wrapper.structField("inner").value`;
+      `Assign(progress, fields: [...])` whole assignment;
+      DSL fields all mutable); macros take the plain
+      nested struct as written and generate flat handles,
+      the same misuses as diagnostics
+- [x] Equivalence pinned (`Slice85Tests`, 10 tests):
+      source against flat spelling, DSL, and macros
+      (byte-identical TLA+, identical checks), nested in
+      nested in all three, collections/enums/qualified
+      names, whole comparison/copy, the errors, and
+      `Examples/nested-struct.swift` exhausting (CLI
+      exit 0, lint clean). Slice6Tests' nested-struct
+      error assertion updated: declaring one now compiles
+- [x] VM full suite 935 tests pass (925 + 10); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt). README, docs/modeling.md, and
+      website frontends page updated
+- [ ] macOS verification of this slice (Mac permission not
+      obtained; bundle-sync and run the full suite there
+      when permitted, with slices 41-84)
+- [ ] Real TLC/SANY re-verification including
+      `Examples/nested-struct.swift` (no Java in the VM;
+      its generated module is the flat spelling's, whose
+      shapes slice 77 verified)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct
@@ -918,8 +978,7 @@ generates the `ModelEnum` conformance.
 - [x] Macro gaps closed in the thirty-fourth slice (below):
       helper methods, loops and switch in actions, `@always` /
       `@actionConstraint`, actions with up to eight parameters.
-      Still diagnostics: nested structs (nested enums landed
-      in the eightieth slice), `while`, value-binding switch
+      Still diagnostics: `while`, value-binding switch
       patterns, recursive helpers; dictionary reads need the
       `default:` spelling real Swift requires
 - [ ] Constraints that remain by design: macros see syntax only,

@@ -571,9 +571,12 @@ follows it without growing the IR:
   `Job.Phase.running`, `Job.Phase.allCases`) wherever a top-level
   enum is; the IR names enums flatly, so a nested enum and a
   top-level enum of the same name are one name declared twice,
-  and the generated module is the top-level spelling's. A method that assigns to a stored property
+  and the generated module is the top-level spelling's. A struct
+  may likewise be nested in the model struct (or in another nested
+  struct) and held as state through a stored property of that type;
+  the eighty-fifth slice below is the full account. A method that assigns to a stored property
   without `mutating` is an error, as the Swift compiler would insist.
-  Several structs, a nested struct, and mixing a struct with top-level
+  Several top-level structs and mixing a struct with top-level
   state or functions are clear errors: several model objects are a
   composition story the IR does not have yet. The equivalence test is
   literal: the struct counter and the top-level counter generate
@@ -4338,3 +4341,103 @@ permission not obtained), with slices 41-83, as does real
 TLC/SANY re-verification including the new example (no
 Java in the VM; its generated record and field selections
 are the shapes slice 77 verified).
+
+## Eighty-fifth slice: nested struct state
+
+A struct nested in the model struct (or in another nested
+struct) can be held as state through a stored property of
+that type, in every frontend. The IR has no record state
+variable, so the property desugars to one flat state
+variable per leaf field -- `progress.done` is the variable
+`progressDone`, `wrapper.inner.value` is
+`wrapperInnerValue` -- as the struct sugar itself desugars
+to the top-level spelling and a nested enum's flat name is
+its identity. The generated module is therefore the flat
+spelling's, byte for byte, and the checker, prover, lint,
+VIEW/SYMMETRY, and the before-state tuple all work on the
+flat names unchanged (a step predicate reads
+`before.progressDone`).
+
+```swift
+struct Job {
+    struct Progress {
+        var done = 0
+        var total = 2
+        var open = true
+    }
+    var progress = Progress()
+    mutating func advance() {
+        guard progress.open, progress.done < progress.total
+        else { return }
+        progress.done += 1
+        if progress.done == progress.total {
+            progress.open = false
+        }
+    }
+    mutating func reset() {
+        guard !progress.open else { return }
+        progress = Progress(done: 0, open: true)
+    }
+}
+```
+
+Field reads and assignments (including compound,
+subscript-into-a-collection-field, and collection
+mutation, `queue.items.append(x)`) rewrite to the flat
+name; the type may be spelled plainly or qualified
+(`Worker.Queue`, `Self.Progress`), and a field's type may
+be an enum, a collection, an optional, a dictionary, or
+another nested struct. Assigning the whole value through
+the memberwise initializer -- omitted fields at their
+defaults -- or copying another property of the same type
+assigns every leaf field in declaration order, and
+comparing two whole values with `==` / `!=` is the
+conjunction of the field comparisons (negated for `!=`).
+A `let` field of a `var` value changes only that way, as
+replacing the whole value replaces it in Swift; a `let`
+whole property's fields are constants. A whole value is
+not a term: reading it, passing it, returning it, binding
+it locally, or storing it in a collection or optional is
+a semantic error naming the fields, as are an unknown
+field, an unknown or unlabelled memberwise argument, a
+field with neither argument nor default, a recursive
+type, a flat name colliding with another declaration, and
+a method, computed property, initializer, nested enum, or
+tag inside the nested struct. Declaring a nested struct
+without holding it is not an error.
+
+The DSL spells the property `StructVar("progress",
+fields: [StructField("done", initial: 0), ...])`, pinned
+with `Declare(progress)`; a field handle is a `Var` of the
+field's type, bound with its type written
+(`let done: Var<Int> = progress.done`, or
+`progress.field("open", as: Bool.self)` where the type
+cannot be inferred), a nested field's handle is
+`wrapper.structField("inner").value`, and
+`Assign(progress, fields: [MappingField("done", Term(0)),
+...])` assigns the whole value with omitted fields at
+their initial values. DSL fields are all mutable; a `let`
+field is the source frontend's. The macros take the
+nested struct as written -- a plain nested `struct`, no
+attribute -- and generate one flat handle per leaf field,
+so field reads, whole assignment and comparison, and
+collection mutation translate to the flat handles; the
+same misuses are macro diagnostics naming the fields.
+
+Slice85Tests (10 tests) pins the source spelling against
+the flat spelling, the DSL handle, and the macro form
+(byte-identical TLA+, identical check results), nested
+in nested in all three frontends, collection/enum/
+dictionary fields with qualified names, whole comparison
+and copy, the semantic errors, and
+`Examples/nested-struct.swift` exhausting (CLI exit 0,
+lint clean). One existing assertion changed with the
+semantics: Slice6Tests' nested struct, an error until
+this slice, now compiles. VM full suite 935 tests pass
+(925 + 10); corpus 900 batch 895/900 (99.4%) unchanged,
+failures still the 5 verdict-differences; site generation
+succeeds (9 pages + llms.txt). macOS verification stays
+pending (Mac permission not obtained), with slices 41-84,
+as does real TLC/SANY re-verification including the new
+example (no Java in the VM; its generated module is the
+flat spelling's, whose shapes slice 77 verified).
