@@ -4164,3 +4164,40 @@ then implement smallest-first:
       permission; 2026-12-24 covered slices 41-90, slice 91
       docs only, slices 92-99 pending) and real TLC/SANY
       re-verification including the break-continue example
+
+## Hundredth slice (prove over while-unrolled invariants)
+
+- [x] Branch combinations whose interval facts already
+      contradict each other are pruned before extraction
+      (facts precomputed per invariant/guard/negated branch
+      group, sharing common conjunct prefixes); a path
+      whose guards all contradict themselves (`nil != nil`
+      past the first `while let` depth, now a constant
+      fact) is skipped before after-state preparation
+- [x] Redundant bounds on one form dropped before
+      Fourier-Motzkin elimination (tightest per direction
+      kept, feasible set unchanged); conditional goals
+      decided by their condition first instead of
+      re-evaluating the taken subtree per level; DNF built
+      under a shared prefix; add/subtract chains flattened
+      into one form; comparison facts and identifier
+      readings cached per prover
+- [x] Work budget of 100,000 branch combinations in the
+      step search: past it, undecided naming the budget,
+      never a guessed proof; an earlier refutation stands.
+      `Examples/while-loops.swift` prove: past a
+      three-minute cutoff before, undecided (budget) in
+      about two seconds release after
+- [x] `proveTemporal` with no properties returns empty
+      without building the engine (whose initialiser
+      proved the invariants for a discarded hypothesis)
+- [x] Slice100Tests, 4 tests with time limits (consume
+      undecided and fill proved verdicts unchanged, drain
+      hits the budget, temporal-empty). VM full suite
+      1001 tests pass (997 + 4); corpus 900 batch 895/900
+      (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-100 pending)

@@ -269,7 +269,16 @@ nonlinear conjuncts the witness does not satisfy (a square's
 upper bound, say), relevant string variables, evaluation
 traps, branch explosions —
 the answer is `undecided` (exit 3) with a reason, never a guessed
-proof. Crash-freedom is not part of the obligation, and the
+proof. The step search also carries a work budget of 100,000
+branch combinations (invariant branches × guard branches ×
+negated branches, summed over paths): a while-unrolled invariant
+multiplies a hundred branches by a hundred paths, and past the
+budget the search stops and reports `undecided` naming the
+budget instead of running until killed — a refutation found
+before the budget runs out still stands. Combinations whose
+interval facts already contradict each other are pruned before
+solving, so the unrolled branches mostly cost their facts, not
+an elimination each. Crash-freedom is not part of the obligation, and the
 checker's search pruning (`@constraint`, `@actionConstraint`,
 VIEW, SYMMETRY) is not assumed, so a proof here implies the
 invariant in the checker while a refuting step might be one the

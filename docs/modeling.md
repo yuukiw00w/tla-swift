@@ -5028,3 +5028,63 @@ the next build-Mac permission (2026-12-24 covered slices
 41-90; slice 91 was docs only; slices 92-99 pending); the
 new example has not been through the real TLC/SANY
 re-verification yet.
+
+## Hundredth slice: prove over while-unrolled invariants
+
+`tla prove Examples/while-loops.swift` did not finish. The
+invariant `small` unrolls to a conditional nested a hundred
+deep (102 DNF branches, each a hundred conjuncts), each
+action loop to a hundred paths, and the step search
+multiplied invariant branches by negated branches by paths,
+solving every combination from scratch: extraction and
+Fourier-Motzkin over two hundred constraints per combination,
+most of them redundant bounds on the loop variable. The
+syntactic fast path also re-evaluated a conditional goal's
+taken subtree at every level, and the CLI proved the
+invariants a second time for a temporal engine with no
+properties to prove.
+
+The search now prunes first and solves second. Interval
+facts are precomputed per branch group (invariant, guard,
+negated), sharing common conjunct prefixes between
+consecutive branches, and a combination whose facts already
+contradict each other -- the invariant branch fixes the loop
+count, only the matching negated branch agrees -- is
+infeasible without extraction. A path whose every guard
+branch contradicts itself (the unrolled `while let` depths
+past the first guard on `nil != nil`, now read as a constant
+fact) is skipped before its after-state is prepared.
+Redundant bounds on one form are dropped before elimination,
+keeping only the tightest in each direction, so the feasible
+set is unchanged. A conditional goal is decided by its
+condition first, which returns the same answer as the
+then-and-else check it subsumes. DNF branches are built
+under a shared prefix instead of copying branch arrays at
+every conditional level, add/subtract chains flatten into
+one accumulated form, comparison facts and identifier
+readings are cached per prover, and a temporal engine with
+no properties is not built.
+
+What pruning cannot decide is bounded honestly: the step
+search carries a work budget of 100,000 branch combinations
+(invariant × guard × negated, summed over paths), and past
+it the search stops and reports undecided naming the budget,
+never a guessed proof; a refutation found before the budget
+runs out still stands. `Examples/while-loops.swift` now
+reports that undecided in about two seconds (release; it
+previously ran past a three-minute cutoff), and the smaller
+shapes keep their verdicts: the consume model stays
+undecided on the cap branch's trapping witness, and the fill
+model still proves.
+
+Pinned by Slice100Tests (4 tests, written first, with time
+limits): the consume and fill models above, the drain model
+hitting the work budget with the budget named in the reason,
+and `proveTemporal` with no properties returning empty
+without proving the invariants. VM full suite 1001 tests
+pass (997 + 4); corpus 900 batch 895/900 (99.4%) unchanged,
+failures still the 5 verdict-differences; site generation
+succeeds (9 pages + llms.txt). macOS verification of this
+slice is pending the next build-Mac permission (2026-12-24
+covered slices 41-90; slice 91 was docs only; slices 92-100
+pending).
