@@ -948,6 +948,69 @@ domain-inference scope and caps).
       its generated module is the flat spelling's, whose
       shapes slice 77 verified)
 
+## Eighty-sixth slice: Wasm playground feasibility
+
+- [x] Measured with the official Swift Wasm SDK
+      (`swift-6.4.3-RELEASE_wasm` from download.swift.org,
+      installed into the VM, not committed):
+      `swift build --swift-sdk swift-6.4.3-RELEASE_wasm
+      --target TLASwift` builds the whole library for
+      wasm32-unknown-wasip1 after three gates, each pinned
+      by Slice86Tests (3 tests, written first): threads off
+      on WASI (`threadingAvailable` -- the large-stack
+      pipeline runs inline, the search stays serial whatever
+      `workers` asks; a browser cannot assume
+      SharedArrayBuffer and Pages cannot send COOP/COEP),
+      the SMT backend reporting the obligation unproven
+      instead of spawning a solver (`Process` /
+      `DispatchQueue` / `kill` do not exist on WASI; the
+      missing-solver outcome, never a proof), and two
+      64-bit-Int assumptions made width-independent (the
+      Fourier-Motzkin magnitude cap clamps to `Int.max` on
+      wasm32, giving up earlier as undecided; the
+      fingerprint seed multiplies in `Int64` so the reported
+      string is width-independent). `DispatchSemaphore`
+      also does not exist on WASI, so the worker-thread
+      body is compiled out there, not just bypassed
+- [x] Runtime spike (throwaway executable in temp, not
+      committed): `compile`/`check` on the bounded counter,
+      the fair job, a violating bank, and a 200-term nested
+      expression under Node's WASI host produced the host's
+      verdicts (4 and 3 states exhausted, violation at 24,
+      deep model exhausted). Debug frames overflow the
+      default JS call stack in the recursive
+      rewrite/evaluate paths; release frames fit, with the
+      linker stack set via `-Xlinker -z -Xlinker
+      stack-size=8388608`
+- [x] Blockers are size and build cost, not correctness:
+      release module 71 MB, 56 MB with `-Osize
+      --strip-all`, ~20 MB gzipped (code ~20 MB, data
+      segment ~38 MB, mostly Foundation ICU data), against
+      5.4 MB / 1.6 MB gzipped for a stdlib-only hello world.
+      Any consumer build also compiles the SwiftSyntax
+      macro plugin for the host first (the `TLASwift`
+      target depends on the macro target), minutes and
+      gigabytes even for a source-only playground.
+      Integration design recorded in website/README.md:
+      split the macro declarations out of the core target,
+      drop the core's Foundation dependency and/or split a
+      source-frontend-only target, then build in the Pages
+      workflow and run in a Web Worker with the
+      pre-generated results as fallback. The playground
+      page and README now state the measured position
+      instead of "no Wasm build"
+- [x] VM full suite 938 tests pass (935 + 3); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still the
+      5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] Live in-browser checking remains open: the size
+      work above (macro-declaration split, Foundation
+      removal / source-only target) is the next step, not
+      a port of the checker
+- [ ] macOS verification of this slice (Mac permission
+      not obtained; bundle-sync and run the full suite
+      there when permitted, with slices 41-85)
+
 ## Swift Macros frontend (landed, twenty-fifth slice)
 
 Same IR, third frontend (docs/modeling.md). `@Model` on a struct

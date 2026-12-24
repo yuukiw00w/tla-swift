@@ -32,11 +32,16 @@ counterexample trace for each bug. The [CLI](cli.html) page covers
 ## Why not live in the browser?
 
 A live playground would mean compiling the checker to WebAssembly.
-That is not a small step today: it needs a Swift Wasm SDK build of
-a library that uses Foundation threading (the checker runs on a
-dedicated large-stack thread), subprocesses for the SMT backend,
-and a SwiftSyntax macro plugin, none of which map onto a static
-page without a porting effort of its own. Until that is worth
-doing, this page stays dependency-free static HTML with
-pre-generated, test-pinned results, and the honest stale marking
-above instead of pretending an edit was checked.
+That was measured in the eighty-sixth slice: with the Swift Wasm
+SDK the library builds for wasm32-unknown-wasip1 and `compile` /
+`check` produce the host's verdicts under a WASI host, once
+threading is off (the pipeline runs inline, the search stays
+serial) and the SMT backend reports obligations unproven instead
+of spawning a solver process. What blocks shipping it is size:
+the release module is about 56 MB stripped, roughly 20 MB
+gzipped, mostly Foundation data, which is too much for a static
+page. Until the core drops that dependency (the integration
+design is recorded in `website/README.md`), this page stays
+dependency-free static HTML with pre-generated, test-pinned
+results, and the honest stale marking above instead of
+pretending an edit was checked.

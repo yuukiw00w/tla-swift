@@ -1075,7 +1075,10 @@ generated TLA+ and check results pre-generated from real `tla`
 runs and pinned by tests; the source is editable in the browser,
 editing marks the outputs stale, and the edited model downloads
 for a local `swift run tla` (the checker does not run in the
-browser; website/README.md records why there is no Wasm build). Its
+browser yet; the eighty-sixth slice verified it compiles and
+runs as WebAssembly, but the ~56 MB module -- mostly Foundation
+data -- is too large to ship, and website/README.md records the
+measurements and the integration design). Its
 bug showcase page pairs six classic bugs (negative balance,
 check-then-act race, lock-order deadlock, starvation without
 fairness, duplicate delivery, unbounded growth) as broken/fixed

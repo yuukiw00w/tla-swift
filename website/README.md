@@ -25,13 +25,12 @@ versions of both).
   honest path from an edit to a verdict is one local run. A
   `#example=<file>` hash deep-links an example; without JavaScript
   the first example renders statically.
-  Why static instead of a live Wasm playground: compiling the
-  checker to WebAssembly needs a Swift Wasm SDK build of a library
-  that uses Foundation threading (a dedicated large-stack thread),
-  subprocesses for the SMT backend, and a SwiftSyntax macro plugin.
-  None of that maps onto a dependency-free static page without a
-  porting effort of its own, so for now the results are
-  pre-generated instead. `playground.json` is captured from real
+  Why static instead of a live Wasm playground, as of the
+  eighty-sixth slice's feasibility check: the checker does
+  compile and run as WebAssembly (below), but the module is
+  far too large to ship on a dependency-free static page, so
+  for now the results are pre-generated instead.
+  `playground.json` is captured from real
   `tla` runs by `generate_playground.py` (`swift build` first, then
   `python3 website/generate_playground.py`); `build_site.py` fails
   if an entry's source drifted from `Examples/`, and `Slice63Tests`
@@ -39,6 +38,54 @@ versions of both).
   and explored-state count against the library's `compile`/`check`,
   so the page cannot show a result the current checker would not
   produce.
+- Wasm feasibility (eighty-sixth slice, measured on the Linux
+  VM, Swift 6.4.3): with the official Swift Wasm SDK
+  (`swift-6.4.3-RELEASE_wasm`, 89 MB artifact bundle from
+  download.swift.org, installed with `swift sdk install`),
+  `swift build --swift-sdk swift-6.4.3-RELEASE_wasm --target
+  TLASwift` builds the whole library for
+  wasm32-unknown-wasip1 after three gates, all in the tree:
+  threads off on WASI (`threadingAvailable`: the large-stack
+  pipeline runs inline and the search stays serial, since a
+  browser page cannot assume SharedArrayBuffer and GitHub
+  Pages cannot send COOP/COEP), the SMT backend reporting
+  the obligation unproven instead of spawning a solver
+  process (`Process` does not exist on WASI), and two
+  64-bit-Int assumptions made width-independent (the
+  Fourier-Motzkin magnitude cap clamps to `Int.max`, the
+  fingerprint seed multiplies in `Int64`). A spike executable
+  calling `compile`/`check` on the bounded counter, the fair
+  job, a violating bank, and a 200-term nested expression
+  produced the host's verdicts under Node's WASI host
+  (4 / 3 states exhausted, violation at 24, deep model
+  exhausted), so the source-frontend surface is live-capable
+  as-is. The blockers are size and build cost, not
+  correctness: the release module is 71 MB (56 MB with
+  `-Osize --strip-all`, ~20 MB gzipped; code ~20 MB and a
+  ~38 MB data segment that is mostly Foundation's ICU data),
+  against 5.4 MB / 1.6 MB gzipped for a stdlib-only hello
+  world. Debug builds also overflow the default JS call
+  stack in the recursive rewrite/evaluate paths (release
+  frames fit; the linker stack size is set with
+  `-Xlinker -z -Xlinker stack-size=8388608`). And because
+  the `TLASwift` target depends on the macro target, any
+  consumer build first compiles the SwiftSyntax macro
+  plugin for the host (minutes, gigabytes) even for a
+  source-only playground. Integration design, in order:
+  (1) split the macro declarations out of the core target so
+  a playground build never builds SwiftSyntax; (2) drop the
+  core's Foundation dependency (the remaining uses are
+  locks, path trimming, and file reads in the JSON/Toolbox
+  corners -- replace or gate them) and/or split a
+  source-frontend-only target (parser, semantics, checker,
+  codegen) from the prover/DSL/TLA+ frontend, targeting a
+  low-single-digit-MB gzipped module; (3) build it in the
+  Pages workflow with the Wasm SDK, run it in a Web Worker
+  behind a small JS/WASI shim, keep the pre-generated
+  results as the no-JS/first-paint fallback, and pin the
+  module's verdicts against `playground.json` in CI. Until
+  (1) and (2) land, the static page above is the honest
+  shape.
 - Bug showcase: `content/showcase.md` plus `showcase.json`, six
   classic bugs as broken/fixed pairs of shipped examples (negative
   balance, check-then-act race, lock-order deadlock, starvation
