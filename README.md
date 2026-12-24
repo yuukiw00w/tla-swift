@@ -628,12 +628,19 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 ## Supported Swift subset
 
 - Enums: top-level `enum Account { case alice, bob }` (several `case`
-  lines allowed; raw values and associated values are a semantic error).
-  An enum is the Swift analogue of a tla-ts literal union: a parameter of
-  enum type ranges over exactly the cases, which is how a domain is
-  narrowed. Cases print in TLA+ as strings (`{"alice", "bob"}`), as
-  tla-ts prints `"alice" | "bob"`, and traces stay Swift-like
-  (`transfer(from: .alice, amount: -3)`).
+  lines allowed; raw values are a semantic error). An enum is the
+  Swift analogue of a tla-ts literal union: a parameter of enum type
+  ranges over exactly the cases, which is how a domain is narrowed.
+  Cases print in TLA+ as strings (`{"alice", "bob"}`), as tla-ts
+  prints `"alice" | "bob"`, and traces stay Swift-like
+  (`transfer(from: .alice, amount: -3)`). Associated values are part
+  of the domain: `enum Status { case idle; case failed(code: Int) }`
+  ranges over every case/payload combination (an `Int` payload over
+  `-3...3`; `@bounded` narrows it), a payload case prints as a
+  record (`[tag |-> "failed", code |-> 3]`), and switch binds the
+  payload (`case .failed(let code)`). A recursive payload, a
+  payload labelled `tag`, and `allCases` on a payload enum are
+  semantic errors. See `Examples/payload-enum.swift`.
 - State: top-level `var count = 0` with an `Int`, `Bool`, `String`, or
   enum initial value (optional type annotation, e.g. `var count: Int = 0`,
   `var owner: Account = .alice`; `.alice` and `Account.alice` both work).
@@ -793,8 +800,8 @@ strong fairness of `Examples/flap-strong-fair.swift`,
 - `//` and nested `/* */` comments; semicolons are optional.
 
 Not supported yet (each is a clear parse or semantic error, and a TODO
-item): `break` / `continue`, enum raw /
-associated values, nested collections, dictionary parameters and
+item): `break` / `continue`, enum raw values,
+nested collections, dictionary parameters and
 iteration, closures and recursion, multiple files and
 imports, floating point, string interpolation,
 checking real app code in place. Type
@@ -863,7 +870,9 @@ equivalent to the source spelling. See
 The same model can be written as real declarations the Swift
 compiler parses and type-checks. `@Model` on a struct generates the
 DSL construction code as a `tlaModel` member; `@ModelEnum` on an
-enum generates its `ModelEnum` conformance. Stored properties are
+enum generates its `ModelEnum` conformance (or, for an enum with
+associated values, its `ModelPayloadEnum` conformance and case
+declaration; the DSL spelling writes that declaration out). Stored properties are
 state, `mutating` methods are actions, computed properties are
 derived operators, and `-> Bool` methods are invariants, with
 type-safe tag attributes (`@Fair`, `@Eventually`, `@View`,

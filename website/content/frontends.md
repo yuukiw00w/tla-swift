@@ -13,9 +13,11 @@ methods are the actions. This is what the `tla` CLI reads, and what
 the [Quickstart](quickstart.html) shows. It needs no imports and no
 annotations beyond the doc-comment [tags](tags.html).
 
-The supported subset covers enums as finite domains (including an
-enum nested in the struct, spelled plainly or qualified as
-`Job.Phase`), a struct nested in the struct (or in another
+The supported subset covers enums as finite domains (including
+associated values — a payload ranges over its type's bounds, a
+parameter of the enum type over every case/payload combination,
+and switch binds the payload — and an enum nested in the struct,
+spelled plainly or qualified as `Job.Phase`), a struct nested in the struct (or in another
 nested struct) held as state through a property of the type
 (`var progress = Progress()`, read and assigned field by
 field, assigned whole through the memberwise initializer;

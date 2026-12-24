@@ -1094,8 +1094,9 @@ then implement smallest-first:
       literals, static ranges, and dynamic sets landed in the sixth
       slice, `guard` / early `return` in the second, `switch` in
       the third
-- [ ] Enums with associated values and raw values (plain enums landed in
-      the third slice), tuples. Optionals landed in the fourth slice
+- [x] Enums with associated values (ninety-fourth slice, below;
+      plain enums landed in the third slice)
+- [ ] Enum raw values, tuples. Optionals landed in the fourth slice
 - [x] Arrays and sets: literals, indexing, mutation; sequences / sets
       in TLA+ (fifth slice). Iteration and nested collections remain.
       Dictionaries (total functions over a finite key domain) landed in
@@ -3869,3 +3870,58 @@ then implement smallest-first:
       permission; 2026-12-24 covered slices 41-90, slice
       91 docs only) and real TLC/SANY re-verification
       including `Examples/dynamic-array-iteration.swift`
+
+## Ninety-fourth slice (enums with associated values)
+
+- [x] `enum Status { case idle; case failed(code: Int) }` as a
+      finite domain in the source frontend: a payload ranges
+      over its type's bounds-table domain (an `Int` payload
+      over -3...3), a parameter of the enum type over every
+      case/payload combination, `@bounded` narrows it
+      (`[.idle, .failed(code: 5)]`). In TLA+ a plain case
+      stays its string (byte-compatible) and a payload case
+      is a record `[tag |-> "failed", code |-> 3]`
+      (unlabeled payloads are `arg1`, `arg2`, ...); the
+      parameter domain is the union of the plain strings and
+      each payload case's record set. Equality distinguishes
+      payloads; state, constants, parameters, collections,
+      optionals, and dictionary keys carry payload values.
+      Switch binds payloads (`case .failed(let code)`,
+      `case let .failed(code)`, `case .failed(_)`, literal
+      `case .failed(2)` matching only that payload and not
+      covering the case); the binding guard is record-set
+      membership over the payload type's full set and the
+      payload read is guarded the same way, so neither
+      errors in TLC on a plain case's string. Diagnostics: a
+      payload case used without its payload, a wrong label,
+      a recursive payload (direct, through another enum, or
+      through a collection), a payload labelled `tag`, a
+      dictionary payload, `allCases` on a payload enum, and
+      `@symmetric` on a payload enum (a SYMMETRY set permutes
+      model values, not records; a payload holding a
+      symmetric case permutes inside the payload)
+- [x] DSL `ModelPayloadEnum` (case declaration written out;
+      values read back with `Mirror`), `Term.case` /
+      `EnumPayloadTerm` construction, and binding
+      `Case(_:binding:payload:)` (one and two payloads);
+      macros `@ModelEnum` generates the `ModelPayloadEnum`
+      conformance and declaration for a `Hashable` payload
+      enum, and `@Model` translates payload construction and
+      binding switch patterns. Source/DSL/macro
+      byte-identical TLA+ and check results pinned
+      (Slice94Tests, 6 tests; `Examples/payload-enum.swift`,
+      72 states, lint clean, CLI exit 0; `tla prove` on it
+      is undecided, exit 3 -- the linear fragment does not
+      decide payload steps, and reports so rather than
+      guessing). EnumTests' and Slice80Tests' old
+      associated-value error expectations updated with the
+      reason recorded (semantics change, not a weakening)
+- [x] VM full suite 967 tests pass (961 + 6); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-94 pending) and real
+      TLC/SANY re-verification including
+      `Examples/payload-enum.swift`

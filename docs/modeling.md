@@ -50,7 +50,8 @@ There are three frontends, because they serve different purposes:
      array of components) that a larger model splices in several times.
      The source frontend, reading one file of declarations, cannot do this.
    - Bounds can be expressed in types and values. A `ModelEnum`'s cases
-     are its finite domain (`allCases`), the Swift-native analogue of
+     are its finite domain (`allCases`; a `ModelPayloadEnum`'s domain
+     is every case/payload combination), the Swift-native analogue of
      tla-ts's literal unions for narrowing a parameter (see "Narrowing a
      domain" below), and `Param<Int>("amount", in: 1...2)` narrows a
      parameter to an explicit finite domain (the source frontend's
@@ -107,7 +108,8 @@ both frontends (`Tests/TLASwiftTests/DSLTests.swift`).
 3. **Swift Macros frontend** (implemented, twenty-fifth slice):
    `@Model` on a real struct, generating the DSL construction code
    for the same model as a `tlaModel` member, and `@ModelEnum` on
-   a plain enum, generating its `ModelEnum` conformance. The
+   an enum, generating its `ModelEnum` conformance (or
+   `ModelPayloadEnum` for associated values). The
    classification is the source frontend's struct sugar — stored
    `var` properties are state (an initial value is required),
    stored `let` properties are constants, computed properties are
@@ -207,7 +209,7 @@ spelled). What still differs, and why:
 | Dictionary reads in macros need `default:` | Real Swift requires it; the model dictionary is total, so the macro drops the default. |
 | Multiple `if` / `guard` conditions: source/macros spell them (`if open, let value = pending, value > 0`), the DSL writes nested `If` / `IfLet` and several `Guard`s | Statement-builder shape, not semantics; the nested form is what the spelling lowers to. |
 | Statement bodies in predicates/helpers: source/macros write `return` in branches, the DSL writes `Return(value)` and a `Guard` else that returns | Statement-builder shape, not semantics; analysis desugars both to the same conditional expression. |
-| Dictionary parameters, `break` / `continue`, enum raw/associated values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
+| Dictionary parameters, `break` / `continue`, enum raw values, floating point, string interpolation | Outside the model subset in every frontend, each a clear error. |
 
 A `struct` that holds state and actions as stored properties and methods
 is an extension of the source frontend that desugars into the IR — not a
@@ -298,10 +300,65 @@ Cases are strings in TLA+, as tla-ts prints a literal union:
 prints as `"alice"`. Traces stay Swift-like: `transfer(from: .alice,
 amount: -3)`. Enum state variables and constants work the same way
 (`var owner: Account = .alice`); `.alice` needs an expected type, as in
-Swift, and `Account.alice` is always available. Raw values and
-associated values are a semantic error for now. (In the DSL frontend
-the same narrowing is a `ModelEnum` conformance — an enum's
-`allCases` are the domain — over the same IR.)
+Swift, and `Account.alice` is always available. Raw values are a
+semantic error. (In the DSL frontend the same narrowing is a
+`ModelEnum` conformance — an enum's `allCases` are the domain —
+over the same IR.)
+
+Associated values are part of the domain too (slice 94):
+
+```swift
+enum Status { case idle; case failed(code: Int) }
+
+var status: Status = .idle
+func fail(code: Int) {
+    if status == .idle { status = .failed(code: code) }
+}
+func recover() {
+    switch status {
+    case .idle: lastCode = 0
+    case .failed(let code):
+        lastCode = code
+        status = .idle
+    }
+}
+func report(next: Status) { status = next }
+```
+
+A payload ranges over its type's bounds-table domain (an `Int`
+payload over `-3...3`), so a parameter of the enum type ranges
+over every case/payload combination, and `@bounded` / `Param(in:)`
+narrow that as usual (`@bounded next [.idle, .failed(code: 5)]`).
+In TLA+ a plain case stays its string and a payload case is a
+record carrying the tag and the payload fields
+(`[tag |-> "failed", code |-> 3]`; an unlabeled payload's field
+is `arg1`, `arg2`, ...), so the parameter domain prints as the
+union of the plain strings and each payload case's record set
+(`{"idle"} \cup [tag: {"failed"}, code: -3..3]`). Equality
+distinguishes payloads. Switch binds payloads
+(`case .failed(let code)`, `case let .failed(code)`,
+`case .failed(_)`, literal payloads `case .failed(2)` matching
+only that payload and not covering the case for
+exhaustiveness); the binding guard is record-set membership
+over the payload type's full set, so a state payload outside
+the parameter bounds still matches, and the payload read is
+guarded the same way so the untaken branch cannot error in
+TLC. A payload that reaches its own enum (directly, through
+another enum, or through a collection) would make the domain
+infinite and is a semantic error, as are a payload labelled
+`tag` (the record's tag field), a dictionary payload, a
+payload case used without its payload, and `allCases` on a
+payload enum (it is not `CaseIterable`, as in Swift).
+`@symmetric` on a payload enum is a semantic error: a SYMMETRY
+set permutes model values, and a record is not one; a payload
+holding a symmetric enum's case permutes inside the payload.
+The DSL spelling is `ModelPayloadEnum` (the case declaration
+is written out, or generated by `@ModelEnum` in the macros
+frontend, where the enum must be `Hashable`), construction is
+`Term<Status>.case("failed", payloads: [EnumPayloadTerm("code", code)])`,
+and a binding switch case is
+`Case("failed", binding: "code", payload: status.term.payload("code", as: Int.self))`.
+See `Examples/payload-enum.swift`.
 
 An explicit domain is also spelled directly, as the DSL's
 `Param(..., in:)` and the macros' `@Bounded` spell it: a
@@ -4089,10 +4146,13 @@ macro reference -- both measured), so a peer tag `@Symmetric`
 beside `@ModelEnum` declares interchangeable cases for a
 nested enum, while external enums keep
 `@Model(symmetric: User.self)`. `@ModelEnum` also validates
-the plain-enum subset itself now -- raw type or values,
-associated values, no cases, duplicate cases, generic -- with
-the source frontend's messages, at top level too; previously
-those reached the compiler as a broken conformance. The DSL
+the model-enum subset itself now -- raw type or values, no
+cases, duplicate cases, generic -- with the source
+frontend's messages, at top level too; previously those
+reached the compiler as a broken conformance. (Associated
+values joined the subset in slice 94: `@ModelEnum` then
+generates the `ModelPayloadEnum` conformance and its case
+declaration instead.) The DSL
 needed no change: `Var<Job.Phase>` already named the nested
 type, and its flat name is what the IR records.
 
