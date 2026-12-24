@@ -935,3 +935,56 @@ eventually-always models — masked in the coarse comparison above,
 where any violation agreed with any violation. Fixed (longest
 operator first, `<>[]` spelled `<>\[\]`); our side of the
 comparison is pinned by Slice38Tests.
+
+## tlaplus/Examples models
+
+`run_examples.py` checks this checker against the public
+[tlaplus/Examples](https://github.com/tlaplus/Examples) models
+(MIT-licensed; not vendored — point the script at a checkout).
+Each specification's `manifest.json` records, per model, the
+mode, TLC's result, its runtime, and often the distinct-state
+count. The harness runs the exhaustive-search models whose
+recorded runtime is at most 1 second and whose recorded
+distinct states are at most 200,000 (90 models), compares the
+verdict, and compares distinct-state counts whenever both
+sides exhaust the space. Deadlock checking is on, as in TLC
+by default, unless the `.cfg` says `CHECK_DEADLOCK`.
+
+First run (slice 101, 2026-12-25): 25/90 matched. The
+mismatches were triaged into defects, each fixed test-first
+(Slice101Tests): prose before/after the module (TLA+ treats
+it as a comment; digit-leading module names too), the
+`\union` / `\intersect` / `\times` operator spellings,
+proof-only EXTENDS modules (TLAPS, FiniteSetTheorems,
+NaturalsInduction, FunctionTheorems), a `.cfg` constant
+assignment overriding a definition (`Sentinel = Sentinel`),
+quantified temporal properties (`\A n \in 1..12: []<>(hr =
+n)`), fairness over a disjunction of actions
+(`SF_vars(Take(p) \/ Release(p))`), INSTANCE refinement with
+a primed substituted expression in a PROPERTY (in Next the
+same form still fails evaluation, as in TLC), subscript
+substitution (`Mapping!avars`), parameterized action
+definitions inside a step predicate, `UNCHANGED` in a step
+predicate, TLAPS proofs without the `PROOF` keyword, named
+`ASSUME` facts, named QED steps, `LET x == CHOOSE x ...`
+rebinding, and action names kept through a disjunction under
+a quantifier so fairness can name them.
+
+After the fixes: **45/90 match** (verdict and, where both
+exhaust, distinct-state count). The remaining 45 are known
+gaps, not verdict disagreements on models that run to
+completion — with one exception: FlashProtocol's
+MCFlashWithMutex succeeds on both sides but explores 2,786
+states against the manifest's 2,024, so its `SYMMETRY`
+reduction is weaker here than TLC's (open). The rest fail
+before or during evaluation: CommunityModules not bundled
+(Functions, SVG, UndirectedGraphs, VectorClocks,
+SequencesExt; 7 models), fairness over a variable-subset
+subscript or other unsupported fairness shapes (8), parser
+gaps (recursive operators without `RECURSIVE`, PlusCal and
+toolbox shapes, infix-operator definitions; 16), unknown
+names from unexpanded INSTANCE/definition shapes (10),
+temporal-property classification (2), and a binder
+rebinding TLC accepts (1). No intentional deviation was
+added in this slice; the corpus deviation above is
+unchanged (900 batch still 895/900).

@@ -5088,3 +5088,45 @@ succeeds (9 pages + llms.txt). macOS verification of this
 slice is pending the next build-Mac permission (2026-12-24
 covered slices 41-90; slice 91 was docs only; slices 92-100
 pending).
+
+## Hundred-first slice: tlaplus/Examples conformance
+
+The corpus grew beyond tla-ts: `Conformance/run_examples.py`
+runs the exhaustive-search models from the public
+tlaplus/Examples repository (not vendored; each
+specification's `manifest.json` records TLC's verdict,
+runtime, and usually the distinct-state count) whose
+recorded runtime is at most a second and distinct states at
+most 200,000 — 90 models, verdict compared, counts compared
+where both sides exhaust. First run 25/90; the mismatches
+were real-world shapes the tla-ts corpus never exercised,
+each fixed test-first: prose around the module, `\union` /
+`\intersect` / `\times` spellings, proof-only EXTENDS
+modules, `.cfg` assignments overriding definitions,
+quantified temporal properties, fairness over a disjunction
+of actions, INSTANCE refinement whose substituted
+expression is primed (a PROPERTY reads it in the after
+state; in Next it still fails evaluation, matching TLC and
+the corpus), subscript substitution, parameterized action
+definitions and `UNCHANGED` inside step predicates, TLAPS
+proofs without the `PROOF` keyword, named `ASSUME` facts,
+named QED steps, `LET x == CHOOSE x` rebinding, and action
+names surviving a disjunction under a quantifier.
+
+After the fixes 45/90 match. The remaining 45 are recorded
+in `Conformance/README.md` by cluster: unbundled
+CommunityModules, subset-subscript and other fairness
+shapes, parser gaps, unknown names from unexpanded
+INSTANCE shapes, property classification, one rebinding —
+and one open count discrepancy, FlashProtocol exploring
+2,786 states against the manifest's 2,024 under `SYMMETRY`,
+so symmetry reduction is weaker than TLC's there. No new
+intentional deviation.
+
+Pinned by Slice101Tests (11 tests, written first). VM full
+suite 1012 tests pass (1001 + 11); corpus 900 batch 895/900
+(99.4%) unchanged, failures still the 5 verdict-differences;
+site generation succeeds (9 pages + llms.txt). macOS
+verification of this slice is pending the next build-Mac
+permission (2026-12-24 covered slices 41-90; slice 91 was
+docs only; slices 92-101 pending).

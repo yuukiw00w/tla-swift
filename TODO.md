@@ -4201,3 +4201,37 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (next build-Mac
       permission; 2026-12-24 covered slices 41-90, slice
       91 docs only, slices 92-100 pending)
+
+## Slice 101: tlaplus/Examples conformance
+- [x] `Conformance/run_examples.py`: exhaustive-search
+      models from a tlaplus/Examples checkout (not
+      vendored), recorded runtime <= 1s and distinct
+      states <= 200,000, verdict + distinct-count compared
+      against each specification's manifest.json
+- [x] First run 25/90; defects fixed test-first: module
+      prose, `\union`/`\intersect`/`\times`, proof-only
+      EXTENDS (TLAPS/FiniteSetTheorems/NaturalsInduction/
+      FunctionTheorems), cfg definition override,
+      quantified temporal properties, fairness over action
+      disjunction, primed substituted expression in
+      PROPERTY (still fails in Next, as in TLC), subscript
+      substitution, parameterized definitions and UNCHANGED
+      in step predicates, PROOF-keyword-less TLAPS proofs,
+      named ASSUME/QED, LET/CHOOSE rebinding, action names
+      through quantified disjunction
+- [x] After fixes 45/90 match; remaining clusters recorded
+      in Conformance/README.md (CommunityModules, fairness
+      shapes, parser gaps, unknown names, property
+      classification, rebinding; FlashProtocol SYMMETRY
+      count 2786 vs manifest 2024 open). No new intentional
+      deviation
+- [x] Slice101Tests, 11 tests written first. VM full suite
+      1012 tests pass (1001 + 11); corpus 900 batch 895/900
+      (99.4%) unchanged; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-101 pending)
+- [ ] Next candidates: CommunityModules subset (Functions,
+      SequencesExt), subset-subscript fairness, FlashProtocol
+      symmetry reduction, INSTANCE unknown-name shapes
