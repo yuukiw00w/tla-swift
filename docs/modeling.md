@@ -5366,3 +5366,50 @@ slice 91 was docs only; slices 92-107 pending). The TLAPM
 gap that remains, stated plainly: no Isabelle/Zenon
 backends, no general PTL calculus, and definitions usable
 by default outside ONLY.
+
+
+Slice 108 adds JSON output to every command and pins the
+exit-code table end to end. `--format human|json` (`--json`
+for short) on check, lint, prove, and tlapm: JSON mode
+prints exactly one object on stdout and nothing else (no
+generated TLA+, no `Checking ...` line), carrying the
+command, a status word, the process exit code in
+`exitCode`, and the structured detail -- verdict and
+explored states, the counterexample trace with each step's
+action and state, lint diagnostics with rule/file/line,
+proof obligations with counterexample steps, or the
+diagnostic error with file/line/column and the human
+snippet form. Even a usage error after the flag is one
+JSON object (the flag is detected by an early scan, then
+validated in each command's own parsing; the last
+`--format` wins). Values keep their types: integers,
+booleans, strings, and arrays are native JSON, while enum
+cases, dictionaries, optionals, sets, model values, and
+infinite sets are tagged objects (`{"type":"enum",...}`),
+so `.alice` is distinguishable from `"alice"` and a set
+from an array. The renderers live in the library
+(`JSONOutput.swift`, hand-rolled and Foundation-free like
+the rest of the core, keys in insertion order), sharing
+the exit code with the human rendering; the human format
+is the default and is unchanged.
+
+The exit-code table is now per command in the README,
+the website CLI page, and `--help`: 0 success (check: no
+violation exhausted or within bound; lint: clean;
+prove/tlapm: proved), 1 failure with a witness (check:
+violation, deadlock, crash, or postcondition; lint:
+warnings; prove/tlapm: refuted), 2 usage/file/parse/
+semantic error on every command, 3 prove undecided or
+tlapm unproven (including no theorems). Slice108Tests
+pin every renderer's status and exit code, and CLI smoke
+runs covered all four commands in JSON mode at exits
+0/1/2/3 plus the human rendering unchanged.
+
+Pinned by Slice108Tests (7 tests, written first). VM full
+suite 1088 tests pass (1081 + 7); corpus 900 batch
+895/900 (99.4%) unchanged; site generation succeeds
+(9 pages + llms.txt). macOS verification of this slice is
+pending the next build-Mac permission (2026-12-24 covered
+slices 41-90; slice 91 was docs only; slices 92-108
+pending). Remaining CLI parity: config file discovery
+and watch mode.

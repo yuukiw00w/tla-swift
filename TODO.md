@@ -1208,11 +1208,12 @@ then implement smallest-first:
 ## CLI, API, errors
 
 - [x] `prove` API alongside `compile` / `check` (thirty-fifth slice)
-- [ ] CLI options parity: output formats (human / JSON),
-      config file discovery, watch mode (`-workers` landed in
-      the twenty-eighth slice)
+- [ ] CLI options parity: output formats (human / JSON landed
+      in slice 108), config file discovery, watch mode
+      (`-workers` landed in the twenty-eighth slice)
 - [ ] Error taxonomy parity with tla-ts `errors.ts`, documented per class
-- [ ] Exit code table documented and tested end to end
+- [x] Exit code table documented and tested end to end
+      (slice 108, below)
 
 ## Conformance, benchmarks, ecosystem
 

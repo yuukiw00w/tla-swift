@@ -1,21 +1,38 @@
 # CLI
 
 ```shell
-swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.tla>
-swift run tla lint [-config FILE] <file.swift...|file.tla>
-swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
+swift run tla [--format human|json] [--max-states N] [-checkDeadlock]
+              [TLC flags] <file.swift...|file.tla>
+swift run tla lint [--format human|json] [-config FILE]
+                   <file.swift...|file.tla>
+swift run tla prove [--format human|json] [-config FILE]
+                    [--invariant NAME] [--lemma NAME]
                     <file.swift...|file.tla>
-swift run tla tlapm [-config FILE] [--variant EXPR] [--via EXPR]
+swift run tla tlapm [--format human|json] [-config FILE]
+                    [--variant EXPR] [--via EXPR]
                     [--smt[=PATH]] <file.tla>
 swift run tla --help
 ```
 
-| Exit code | Meaning |
-|---|---|
-| 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound |
-| 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes; a counterexample trace is printed. For `lint`, at least one warning. For `prove`, an obligation was refuted |
-| 2 | Usage, file, parse, or semantic error |
-| 3 | `prove`/`tlapm` could not decide (outside the linear fragment, or a `tlapm` module with no theorems: nothing was discharged) |
+| Exit code | check | lint | prove | tlapm |
+|---|---|---|---|---|
+| 0 | No violation: state space exhausted, or none within the `--max-states` bound (a temporal property left undecided by the bound says so) | No warnings | Proved | Every obligation proved |
+| 1 | Invariant/temporal/action property violated, deadlock reached (only with `-checkDeadlock`), model crashed, or postcondition failed; a trace is printed | At least one warning | Refuted by a counterexample | An obligation refuted |
+| 2 | Usage, file, parse, or semantic error | Same | Same | Same |
+| 3 | — | — | Undecided / temporal property unproven | Some obligation unproven, including a module with no theorems (nothing was discharged) |
+
+Every command takes `--format human|json` (`--json` for short).
+JSON mode prints exactly one object on stdout and nothing else —
+no generated TLA+, no `Checking ...` line — carrying `command`,
+`status`, `exitCode` (the process exit code), and the structured
+detail: verdict and explored states, the counterexample trace
+(each step's action and state), lint diagnostics, proof
+obligations, or the diagnostic error with file/line/column.
+Values keep their types: integers, booleans, strings, and arrays
+are native JSON; enum cases, dictionaries, optionals, sets, and
+model values are tagged objects (`{"type":"enum",...}`), so
+`.alice` is distinguishable from `"alice"` and a set from an
+array. The human format is the default and is unchanged.
 
 ## Check and compile
 
