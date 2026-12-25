@@ -10753,10 +10753,7 @@ private func evaluateExceptAndControl(
                 }
                 guard valuesEqual(componentKey, keyValue) else { continue }
                 result = try applyingExcept(
-                    TLAExceptUpdate(
-                        path: Array(update.path.dropFirst()),
-                        value: update.value),
-                    to: result,
+                    update, pathIndex: 1, to: result,
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -11537,16 +11534,27 @@ private func evaluateBinary(
         case .greaterOrEqual:
             let pair = try intPair(leftValue, rightValue, ">=")
             return .bool(pair.0 >= pair.1)
-        case .equal:
-            try checkModelValueComparison(leftValue, rightValue)
-            try checkInfiniteComparison(leftValue, rightValue)
-            try checkComparable(leftValue, rightValue)
-            return .bool(valuesEqual(leftValue, rightValue))
-        case .notEqual:
-            try checkModelValueComparison(leftValue, rightValue)
-            try checkInfiniteComparison(leftValue, rightValue)
-            try checkComparable(leftValue, rightValue)
-            return .bool(!valuesEqual(leftValue, rightValue))
+        case .equal, .notEqual:
+            // A trivially comparable pair passes all three
+            // checks below -- except two model values, whose
+            // typed-spelling rule `checkModelValueComparison`
+            // still decides -- so the common scalar equality
+            // (a phase name, a seat) skips them.
+            let bothModelValues: Bool
+            if case .modelValue = leftValue,
+               case .modelValue = rightValue {
+                bothModelValues = true
+            } else {
+                bothModelValues = false
+            }
+            if bothModelValues
+                || !areTriviallyComparable(leftValue, rightValue) {
+                try checkModelValueComparison(leftValue, rightValue)
+                try checkInfiniteComparison(leftValue, rightValue)
+                try checkComparable(leftValue, rightValue)
+            }
+            let equal = valuesEqual(leftValue, rightValue)
+            return .bool(binaryOperator == .equal ? equal : !equal)
         case .iff:
             guard case .bool(let leftBool) = leftValue,
                   case .bool(let rightBool) = rightValue else {
@@ -12208,13 +12216,18 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
 
 private func applyingExcept(
     _ update: TLAExceptUpdate,
+    pathIndex: Int = 0,
     to base: Value,
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
     variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
-    guard let component = update.path.first else {
+    // The path is walked by index: rebuilding the remaining
+    // path array (and the update carrying it) per level
+    // allocated on every EXCEPT, the philosophers profile's
+    // common successor shape.
+    guard pathIndex < update.path.count else {
         // `@` reads the old value at this path.
         let atID = NameInterner.id(for: "@")
         let saved = environment.savedValues(forIDs: [atID])
@@ -12225,7 +12238,7 @@ private func applyingExcept(
         )
     }
     let key: Value
-    switch component {
+    switch update.path[pathIndex] {
     case .key(let keyExpression):
         key = try evaluate(
             keyExpression, environment: &environment, operators: &operators, depth: depth, variables: variables
@@ -12233,7 +12246,6 @@ private func applyingExcept(
     case .field(let name):
         key = .string(name)
     }
-    let rest = TLAExceptUpdate(path: Array(update.path.dropFirst()), value: update.value)
     switch base {
     case .array(var elements):
         guard case .int(let position) = key,
@@ -12242,7 +12254,8 @@ private func applyingExcept(
             return base
         }
         elements[position - 1] = try applyingExcept(
-            rest, to: elements[position - 1],
+            update, pathIndex: pathIndex + 1,
+            to: elements[position - 1],
             environment: &environment, operators: &operators, depth: depth, variables: variables
         )
         return .array(elements)
@@ -12273,7 +12286,8 @@ private func applyingExcept(
         entries[index] = DictionaryEntry(
             key: entries[index].key,
             value: try applyingExcept(
-                rest, to: entries[index].value,
+                update, pathIndex: pathIndex + 1,
+                to: entries[index].value,
                 environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         )
@@ -14958,12 +14972,8 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
         return
     case (.dictionary(let leftEntries), .dictionary(let rightEntries)):
         guard leftEntries.count == rightEntries.count else { return }
-        let leftSorted = leftEntries
-            .map { (key: setElementSortKey($0.key), entry: $0) }
-            .sorted { $0.key < $1.key }.map(\.entry)
-        let rightSorted = rightEntries
-            .map { (key: setElementSortKey($0.key), entry: $0) }
-            .sorted { $0.key < $1.key }.map(\.entry)
+        let leftSorted = sortedDictionaryEntries(leftEntries)
+        let rightSorted = sortedDictionaryEntries(rightEntries)
         // Domains are compared before values: differing keys
         // decide the comparison without reaching the values.
         for (leftEntry, rightEntry) in zip(leftSorted, rightSorted) {
@@ -15064,6 +15074,28 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
 /// functions, independent of entry order.
 func valuesEqual(_ left: Value, _ right: Value) -> Bool {
     if left == right { return true }
+    // Two plain scalars that are not structurally equal are
+    // not equal under any of the readings below (optional
+    // promotion, tuple/function, set): the search paths
+    // compare model values and strings per candidate, and
+    // walking the remaining cases per pair showed there.
+    switch (left, right) {
+    case (.bool, .bool), (.bool, .int), (.bool, .string),
+         (.bool, .modelValue), (.bool, .enumeration),
+         (.int, .bool), (.int, .int), (.int, .string),
+         (.int, .modelValue), (.int, .enumeration),
+         (.string, .bool), (.string, .int), (.string, .string),
+         (.string, .modelValue), (.string, .enumeration),
+         (.modelValue, .bool), (.modelValue, .int),
+         (.modelValue, .string), (.modelValue, .modelValue),
+         (.modelValue, .enumeration),
+         (.enumeration, .bool), (.enumeration, .int),
+         (.enumeration, .string), (.enumeration, .modelValue),
+         (.enumeration, .enumeration):
+        return false
+    default:
+        break
+    }
     if case .optional(let wrapped) = left {
         return wrapped.map { valuesEqual($0, right) } ?? false
     }
@@ -15073,6 +15105,16 @@ func valuesEqual(_ left: Value, _ right: Value) -> Bool {
     if case .dictionary(let leftEntries) = left,
        case .dictionary(let rightEntries) = right {
         guard leftEntries.count == rightEntries.count else { return false }
+        // Records built the same way carry their entries in
+        // the same order; the pairwise pass decides those
+        // without a search per entry. Duplicate keys are
+        // rejected at construction, so a pairwise match is
+        // the match the search below would find.
+        if zip(leftEntries, rightEntries).allSatisfy({
+            $0.key == $1.key && valuesEqual($0.value, $1.value)
+        }) {
+            return true
+        }
         return leftEntries.allSatisfy { entry in
             rightEntries.first(where: { $0.key == entry.key })
                 .map { valuesEqual(entry.value, $0.value) } ?? false

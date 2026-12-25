@@ -1119,84 +1119,296 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
             break
         }
     }
+    // Decorate-sort: each sort key is a built string, so compute
+    // it once per element, not once per comparison.
+    let keyed = elements.map { (key: setElementSortKey($0), value: $0) }
+    if isMergeSafeSet(elements) {
+        // Every element is a dictionary (or every one an array)
+        // with no optional/set/infinite part inside, so two
+        // elements are `valuesEqual` exactly when their sort
+        // keys are equal. Sorting the keyed pairs and dropping
+        // adjacent duplicates then gives the same result as
+        // the structural dedup plus quadratic merge below --
+        // the stable sort keeps the first spelling of a
+        // duplicate, as the input-order dedup did -- without
+        // hashing every record into a `Set` or comparing every
+        // pair. This is the commit benchmark's `messages`
+        // union shape. An already canonical input (the common
+        // case for state values) returns as-is.
+        if zip(keyed, keyed.dropFirst())
+            .allSatisfy({ $0.key < $1.key }) {
+            return elements
+        }
+        var unique: [Value] = []
+        unique.reserveCapacity(keyed.count)
+        // Distinct values can share a key (the key joins
+        // components with separators a string field can also
+        // contain), so a duplicate is checked against every
+        // kept element with the same key, not just the last.
+        var lastKey: String?
+        var keptWithKey: [Value] = []
+        for pair in keyed.sorted(by: { $0.key < $1.key }) {
+            if pair.key != lastKey {
+                lastKey = pair.key
+                keptWithKey = []
+            }
+            if keptWithKey.contains(where: {
+                valuesEqual($0, pair.value)
+            }) {
+                continue
+            }
+            unique.append(pair.value)
+            keptWithKey.append(pair.value)
+        }
+        return unique
+    }
     // Structural dedup first (hashable, linear); the valuesEqual
     // pass then only merges cross-representation duplicates
     // (a tuple and the equal function), which are rare and few.
     var seen: Set<Value> = []
-    var unique: [Value] = []
-    for element in elements where seen.insert(element).inserted {
-        unique.append(element)
+    var unique: [(key: String, value: Value)] = []
+    for pair in keyed where seen.insert(pair.value).inserted {
+        unique.append(pair)
     }
     if unique.count > 1,
        unique.contains(where: {
-           if case .dictionary = $0 { return true }
-           if case .array = $0 { return true }
+           if case .dictionary = $0.value { return true }
+           if case .array = $0.value { return true }
            return false
        }) {
-        var merged: [Value] = []
-        for element in unique where !merged.contains(where: {
-            valuesEqual($0, element)
+        var merged: [(key: String, value: Value)] = []
+        for pair in unique where !merged.contains(where: {
+            valuesEqual($0.value, pair.value)
         }) {
-            merged.append(element)
+            merged.append(pair)
         }
         unique = merged
     }
-    // Decorate-sort: each sort key is a built string, so compute
-    // it once per element, not once per comparison. An already
-    // canonical set (the common case for state values) returns
-    // as-is.
-    let keyed = unique.map { (key: setElementSortKey($0), value: $0) }
-    if zip(keyed, keyed.dropFirst()).allSatisfy({ $0.key < $1.key }) {
-        return unique
+    if zip(unique, unique.dropFirst())
+        .allSatisfy({ $0.key < $1.key }) {
+        return unique.map(\.value)
     }
-    return keyed.sorted { $0.key < $1.key }.map(\.value)
+    return unique.sorted { $0.key < $1.key }.map(\.value)
+}
+
+/// Whether sort-key equality decides `valuesEqual` for every
+/// element: all dictionaries or all arrays, with no optional
+/// (promotion makes unequal keys equal), set (element order
+/// is not identity, but is in the key), or infinite part
+/// inside. Cross-representation duplicates (a tuple and the
+/// equal function) are excluded by the single top case.
+private func isMergeSafeSet(_ elements: [Value]) -> Bool {
+    guard let first = elements.first else { return false }
+    switch first {
+    case .dictionary:
+        return elements.allSatisfy {
+            if case .dictionary = $0 { return isKeyFaithful($0) }
+            return false
+        }
+    case .array:
+        return elements.allSatisfy {
+            if case .array = $0 { return isKeyFaithful($0) }
+            return false
+        }
+    default:
+        return false
+    }
+}
+
+private func isKeyFaithful(_ value: Value) -> Bool {
+    switch value {
+    case .bool, .int, .string, .modelValue:
+        return true
+    case .enumeration(_, _, let payloads):
+        return payloads.allSatisfy { isKeyFaithful($0.value) }
+    case .dictionary(let entries):
+        return entries.allSatisfy {
+            isKeyFaithful($0.key) && isKeyFaithful($0.value)
+        }
+    case .array(let elements):
+        return elements.allSatisfy(isKeyFaithful)
+    case .optional, .set, .infiniteSet:
+        return false
+    }
 }
 
 func setElementSortKey(_ value: Value) -> String {
+    var key = ""
+    appendSortKey(value, into: &key)
+    return key
+}
+
+/// The sort key built by appending into one string: the
+/// mapped-and-joined construction allocated an intermediate
+/// string per component, and building keys for a set of
+/// records (the commit benchmark's `messages` union, per
+/// successor) showed in the profile. The key bytes are
+/// exactly what the joined construction produced.
+private func appendSortKey(_ value: Value, into key: inout String) {
     switch value {
-    case .bool(let bool): return "0\(bool ? 1 : 0)"
+    case .bool(let bool):
+        key += bool ? "01" : "00"
     case .int(let int):
-        // Sign bucket plus zero-padded magnitude, so numeric order
-        // survives string comparison.
-        let magnitude = String(int.magnitude)
-        let padded = String(repeating: "0", count: max(0, 20 - magnitude.count)) + magnitude
-        return int < 0 ? "10" + padded.map { String(9 - Int(String($0))!) }.joined()
-            : "11" + padded
-    case .string(let string): return "2\(string)"
+        // Sign bucket plus zero-padded magnitude, so numeric
+        // order survives string comparison; a negative's
+        // digits are complemented so larger magnitudes sort
+        // first.
+        key += int < 0 ? "10" : "11"
+        var magnitude = int.magnitude
+        var digits: [UInt8] = []
+        repeat {
+            digits.append(UInt8(magnitude % 10))
+            magnitude /= 10
+        } while magnitude > 0
+        for _ in digits.count..<20 {
+            key.append(int < 0 ? "9" : "0")
+        }
+        for digit in digits.reversed() {
+            let shown = int < 0 ? 9 - digit : digit
+            key.unicodeScalars.append(
+                UnicodeScalar(UInt8(ascii: "0") + shown))
+        }
+    case .string(let string):
+        key.append("2")
+        key += string
     case .enumeration(let typeName, let caseName, let payloads):
-        return "3\(typeName).\(caseName)(" + payloads.map { setElementSortKey($0.value) }.joined(separator: ",") + ")"
-    case .optional(let wrapped): return wrapped.map { "4" + setElementSortKey($0) } ?? "4"
-    case .modelValue(let name): return "45\(name)"
+        key.append("3")
+        key += typeName
+        key.append(".")
+        key += caseName
+        key.append("(")
+        for (index, payload) in payloads.enumerated() {
+            if index > 0 { key.append(",") }
+            appendSortKey(payload.value, into: &key)
+        }
+        key.append(")")
+    case .optional(let wrapped):
+        key.append("4")
+        if let wrapped { appendSortKey(wrapped, into: &key) }
+    case .modelValue(let name):
+        key += "45"
+        key += name
     case .infiniteSet(let set):
         // TLC's value order puts Nat before Int.
         switch set {
-        case .nat: return "460"
-        case .int: return "461"
-        case .string: return "462"
-        default: return "463\(set)"
+        case .nat: key += "460"
+        case .int: key += "461"
+        case .string: key += "462"
+        default: key += "463\(set)"
         }
     case .set(let elements):
         // TLC's normalized order compares sets by size first.
-        let size = String(elements.count)
-        let paddedSize = String(
-            repeating: "0", count: max(0, 10 - size.count)) + size
-        return "5" + paddedSize
-            + elements.map(setElementSortKey).joined(separator: ",")
+        key.append("5")
+        appendPaddedCount(elements.count, into: &key)
+        for (index, element) in elements.enumerated() {
+            if index > 0 { key.append(",") }
+            appendSortKey(element, into: &key)
+        }
     case .array(let elements):
         // TLC's normalized order compares tuples by length first.
-        let size = String(elements.count)
-        let paddedSize = String(
-            repeating: "0", count: max(0, 10 - size.count)) + size
-        return "6" + paddedSize
-            + elements.map(setElementSortKey).joined(separator: ",")
+        key.append("6")
+        appendPaddedCount(elements.count, into: &key)
+        for (index, element) in elements.enumerated() {
+            if index > 0 { key.append(",") }
+            appendSortKey(element, into: &key)
+        }
     case .dictionary(let entries):
-        let size = String(entries.count)
-        let paddedSize = String(
-            repeating: "0", count: max(0, 10 - size.count)) + size
-        let body = entries
-            .sorted { setElementSortKey($0.key) < setElementSortKey($1.key) }
-            .map { setElementSortKey($0.key) + ":" + setElementSortKey($0.value) }
-            .joined(separator: ",")
-        return "7" + paddedSize + body
+        key.append("7")
+        appendPaddedCount(entries.count, into: &key)
+        for (index, entry) in sortedDictionaryEntries(entries)
+            .enumerated() {
+            if index > 0 { key.append(",") }
+            appendSortKey(entry.key, into: &key)
+            key.append(":")
+            appendSortKey(entry.value, into: &key)
+        }
     }
+}
+
+private func appendPaddedCount(_ count: Int, into key: inout String) {
+    var digits: [UInt8] = []
+    var remaining = count
+    repeat {
+        digits.append(UInt8(remaining % 10))
+        remaining /= 10
+    } while remaining > 0
+    for _ in digits.count..<10 {
+        key.append("0")
+    }
+    for digit in digits.reversed() {
+        key.unicodeScalars.append(
+            UnicodeScalar(UInt8(ascii: "0") + digit))
+    }
+}
+
+/// Dictionary entries in sort-key order of their keys. When
+/// every key is the same scalar kind the scalar itself
+/// orders exactly as its sort key does (a record's string
+/// field names, a function's model-value or integer domain),
+/// so no key strings are built; sorting records by built
+/// keys per comparison was the commit profile's largest
+/// single routine. The sort is stable either way, so equal
+/// keys keep their input order as before.
+func sortedDictionaryEntries(
+    _ entries: [DictionaryEntry]
+) -> [DictionaryEntry] {
+    guard entries.count > 1, let first = entries.first else {
+        return entries
+    }
+    switch first.key {
+    case .string:
+        if entries.allSatisfy({
+            if case .string = $0.key { return true }
+            return false
+        }) {
+            return entries.sorted {
+                guard case .string(let left) = $0.key,
+                      case .string(let right) = $1.key
+                else { return false }
+                return left < right
+            }
+        }
+    case .modelValue:
+        if entries.allSatisfy({
+            if case .modelValue = $0.key { return true }
+            return false
+        }) {
+            return entries.sorted {
+                guard case .modelValue(let left) = $0.key,
+                      case .modelValue(let right) = $1.key
+                else { return false }
+                return left < right
+            }
+        }
+    case .int:
+        if entries.allSatisfy({
+            if case .int = $0.key { return true }
+            return false
+        }) {
+            return entries.sorted {
+                guard case .int(let left) = $0.key,
+                      case .int(let right) = $1.key
+                else { return false }
+                return left < right
+            }
+        }
+    case .bool:
+        if entries.allSatisfy({
+            if case .bool = $0.key { return true }
+            return false
+        }) {
+            return entries.sorted {
+                guard case .bool(let left) = $0.key,
+                      case .bool(let right) = $1.key
+                else { return false }
+                return !left && right
+            }
+        }
+    default:
+        break
+    }
+    return entries
+        .map { (key: setElementSortKey($0.key), entry: $0) }
+        .sorted { $0.key < $1.key }
+        .map(\.entry)
 }

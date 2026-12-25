@@ -56,12 +56,52 @@ private func mix(_ word: UInt64, into hash: inout UInt64) {
     hash &*= 0x0000_0100_0000_01b3
 }
 
+/// Strings mix eight bytes at a time (little-endian chunks,
+/// the tail zero-padded; the length is mixed first, so the
+/// padding cannot alias a shorter string). The byte-at-a-time
+/// FNV loop over every state string -- phase names, record
+/// field names, model values -- was a visible slice of the
+/// commit profile. The chunking is by byte position, so the
+/// result does not depend on the string's storage.
 private func mixString(_ string: String, into hash: inout UInt64) {
     mix(UInt64(string.utf8.count), into: &hash)
-    for byte in string.utf8 {
-        hash ^= UInt64(byte)
+    forEachStringChunk(string) { chunk in
+        hash ^= chunk
         hash &*= 0x0000_0100_0000_01b3
     }
+}
+
+private func forEachStringChunk(
+    _ string: String, _ body: (UInt64) -> Void
+) {
+    let handled = string.utf8.withContiguousStorageIfAvailable {
+        buffer -> Bool in
+        var offset = 0
+        while offset < buffer.count {
+            var chunk: UInt64 = 0
+            let end = min(offset + 8, buffer.count)
+            for index in offset..<end {
+                chunk |= UInt64(buffer[index])
+                    << UInt64((index - offset) * 8)
+            }
+            body(chunk)
+            offset = end
+        }
+        return true
+    }
+    if handled == true { return }
+    var chunk: UInt64 = 0
+    var shift: UInt64 = 0
+    for byte in string.utf8 {
+        chunk |= UInt64(byte) << shift
+        shift += 8
+        if shift == 64 {
+            body(chunk)
+            chunk = 0
+            shift = 0
+        }
+    }
+    if shift > 0 { body(chunk) }
 }
 
 private func mixValue(
@@ -241,10 +281,12 @@ private struct FingerprintMixer {
 
     mutating func mixString(_ string: String) {
         mix(UInt64(string.utf8.count))
-        for byte in string.utf8 {
-            hi ^= UInt64(byte)
+        // The hi half performs exactly the free `mixString`
+        // operations per chunk, so `hi` stays `fastStateHash`.
+        forEachStringChunk(string) { chunk in
+            hi ^= chunk
             hi &*= 0x0000_0100_0000_01b3
-            lo ^= UInt64(byte) &+ 0x9e37
+            lo ^= chunk &+ 0x9e37_79b9_7f4a_7c15
             lo &*= 0x0000_0100_0000_01c3
         }
     }
