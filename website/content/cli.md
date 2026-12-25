@@ -151,8 +151,16 @@ brings a hidden fact or definition back for that leaf).
 `BY ONLY`/`USE ONLY` restrict an obligation to exactly the
 cited facts and definitions, as in TLAPM (uncited definitions
 stay folded); a bare `BY PTL` on a temporal goal is attempted
-by the built-in temporal rules, while Isabelle/Zenon/LS4
-stay unproven with the reason named. `tla tlapm <file.tla>`
+by the built-in temporal rules; `BY Isabelle` /
+`BY Isa("blast")` / `BY Zenon` request those external
+backends (discovered from `$TLA_ISABELLE` / `$TLA_ZENON`
+or PATH, or `--isabelle=PATH` / `--zenon=PATH`), with
+the obligation translated to an Isabelle/HOL theory
+session or a TPTP problem and only the backend's
+success response proving -- failure, absence, timeout,
+or an untranslatable goal stays unproven, and a backend
+never refutes. `BY LS4` stays unproven with the reason
+named. `tla tlapm <file.tla>`
 is the same engine restricted to THEOREM/PROOF obligations.
 ASSUME/PROVE may nest as an assumption item or a
 `SUFFICES` step (and as a BY/USE/HIDE fact here), with
@@ -189,5 +197,6 @@ reach the goal (an antecedent the facts already
 establish, or a consequent the goal or facts already
 read), so irrelevant instances do not split the
 assumption branches. There is no
-Isabelle/Zenon/PTL backend: this is the
-minimal TLAPM analogue, not a TLAPM reimplementation.
+Isabelle/TLA+ object logic, extended Zenon, or general
+PTL backend: this is the minimal TLAPM analogue, not a
+TLAPM reimplementation.

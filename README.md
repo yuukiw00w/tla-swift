@@ -334,8 +334,8 @@ an elimination each. Crash-freedom is not part of the obligation, and the
 checker's search pruning (`@constraint`, `@actionConstraint`,
 VIEW, SYMMETRY) is not assumed, so a proof here implies the
 invariant in the checker while a refuting step might be one the
-checker prunes. There is no Isabelle backend: this is the
-minimal TLAPM analogue, not a TLAPM reimplementation. The
+checker prunes. This is the minimal TLAPM analogue, not
+a TLAPM reimplementation. The
 library entry points are
 `prove(source:moduleName:invariants:lemmas:)`,
 `proveTLA(source:config:...)`, and `prove(_:moduleName:...)` for
@@ -464,10 +464,11 @@ the full context before it may be cited). A bare `BY PTL`
 on a temporal goal is attempted by the built-in temporal
 rules -- WF1/SF1/variant obligations and leads-to chains
 through discharged steps, including legs whose first
-source Init implies for an eventually goal. A `BY` naming
-Isabelle, Zenon, or LS4 stays unproven with the built-in
-attempt's reason appended; those backends are not
-available and are never substituted silently. A proved ASSUME/PROVE lemma
+source Init implies for an eventually goal. A `BY`
+naming Isabelle or Zenon requests that external backend
+(see below); a `BY` naming LS4 stays unproven with the
+built-in attempt's reason appended -- that backend is
+not available and is never substituted silently. A proved ASSUME/PROVE lemma
 or step establishes the implication, not the bare goal.
 The step structure is checked against the goal and
 context each step stands in: `TAKE` introduces only
@@ -495,9 +496,27 @@ statements. `OMITTED` and unknown `BY` facts are
 reported as unproven obligations (exit 3), never as
 proved; a refuted obligation exits 1. A `BY SMTT(...)` step requests the SMT
 backend explicitly and discovers a solver even without
-`--smt` (other backends stay unproven), and a `SMTT` fact
-anywhere in the list requests it for the expression facts
-too. A temporal
+`--smt`, and a `SMTT` fact anywhere in the list requests
+it for the expression facts too. `BY Isabelle`,
+`BY Isa("blast")`, and `BY Zenon` likewise request those
+external backends, discovered from `$TLA_ISABELLE` /
+`$TLA_ZENON` or `PATH` (or `--isabelle=PATH` /
+`--zenon=PATH`): the obligation -- cited/context facts
+plus the goal -- is translated to an Isabelle/HOL
+theory session or a TPTP first-order problem (ordered
+-ring axioms for the arithmetic symbols), and only the
+backend's success response proves. Failure, a missing
+executable, a timeout, and a goal outside the
+translatable fragment (integer/Bool arithmetic and
+logic, quantification over Int/Nat/BOOLEAN/ranges;
+temporal goals included) stay unproven with the reason
+named; a backend never refutes. Facts outside the
+fragment are dropped, which only makes the goal harder.
+The Isabelle tactic is checked against an allowlist
+(auto, blast, force, simp, arith, metis, ...), so a
+proof script cannot smuggle `sorry` into the generated
+theory. This is deliberately not TLAPM's Isabelle/TLA+
+object logic or its extended Zenon. A temporal
 obligation takes the same supplied ranking and
 intermediates as a PROPERTY obligation: a `\* @variant
 EXPR` or repeatable `\* @via EXPR` annotation in the
@@ -577,11 +596,12 @@ citable in a context full of other names. The registry
 `Examples/prove-seq-closure.tla`, and
 `Examples/prove-seq-elements.tla` are the shapes. The
 library entry point is
-`proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
+`proveTheoremsTLA(source:config:modules:variant:via:smt:isabelle:zenon:)`,
 returning `[TheoremProofResult]` with per-obligation
 statuses. TLAPM
-proper — Isabelle/Zenon backends and a general PTL
-calculus — remains out of scope.
+proper — the Isabelle/TLA+ object logic, the extended
+Zenon, and a general PTL calculus — remains out of
+scope.
 
 ## Temporal properties
 

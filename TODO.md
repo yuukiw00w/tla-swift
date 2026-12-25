@@ -4911,3 +4911,38 @@ then implement smallest-first:
       (retain/release in the tree-walking evaluator,
       TransitiveClosure ASSUME enumeration),
       Isabelle/Zenon backends proper
+
+## Slice 119: Isabelle/Zenon backend invocation
+
+- [x] `BY Isabelle` / `BY Isa("blast")` / `BY Zenon`
+      invoke external backends (ProofBackends.swift)
+      under the SMT soundness contract: obligation
+      translated to an Isabelle/HOL theory session
+      (`isabelle build`) or a TPTP problem for Zenon
+      (ordered-ring axioms for arithmetic), only the
+      success response proves, failure/absence/timeout/
+      untranslatable goal stay unproven with the reason,
+      never a refutation
+- [x] Discovery $TLA_ISABELLE / $TLA_ZENON then PATH,
+      explicit options, --isabelle[=PATH] /
+      --zenon[=PATH] CLI flags; Isabelle tactic
+      allowlist (no `sorry` smuggling); bare backend
+      asks it alone, beside facts built-in fallback
+      with both reasons named; expression facts
+      attempted too; shared external-process runner
+- [x] Slice119Tests, 11 tests (fake backends; real
+      tests gated on PATH discovery). VM full suite
+      1190 tests pass (1179 + 11); corpus 900 batch
+      895/900 (99.4%) unchanged; site builds
+      (9 pages + llms.txt). Real Zenon from
+      the TLAPS 1.5.0 bundle (temp, uncommitted) proves
+      `n + 0 = n` and stays unproven naming its error
+      on the nonlinear obligation; the bundle's
+      Isabelle 2011-1 has no `build` tool and the
+      official archive download failed, so real modern
+      Isabelle is unverified
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-119 pending)
+- [ ] Next candidates: remaining timeout performance,
+      real modern Isabelle verification, LS4/PTL
+      backend proper

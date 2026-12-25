@@ -5543,7 +5543,7 @@ violation exits 1, undecided/unproven exits 3.
 | `file` | `TlaFileError` | CLI only: `code: "file"` in JSON, exit 2. The library takes source text, so no file error reaches it |
 | `usage` | (CLI argument errors) | `TLAError.invalidModuleName` / `.invalidBound`, and bare CLI messages, exit 2 |
 | `undecided` / unproven | `TlaProofError`, `TlapmBugError`, `TlaProverError`, `TlaMethodError` | Not thrown: `ProofResult.undecided` / an unproven obligation with a reason, exit 3. A refuted obligation exits 1. Nothing is reported proved that was not discharged |
-| (no counterpart) | `TlaZenonError`, `TlaIsabelleError`, the SMT family (`SmtUnsupportedError`, `SmtCanceledError`, `SmtMemoryOutError`, `SmtRewriterCanceledError`, `SmtSatCanceledError`, `SmtTacticError`, `SmtDefaultError`, `SmtInvariantError`, `NlsatUnsupportedError`, `PddMemoryOutError`, `SmtParseError`) | No Zenon/Isabelle backend: a `BY` naming one stays unproven with the reason. The SMT backend shells out to an external solver; solver absence, timeout, `unknown`, and untranslatable obligations are undecided with a reason, never a guessed verdict |
+| (no counterpart) | `TlaZenonError`, `TlaIsabelleError`, the SMT family (`SmtUnsupportedError`, `SmtCanceledError`, `SmtMemoryOutError`, `SmtRewriterCanceledError`, `SmtSatCanceledError`, `SmtTacticError`, `SmtDefaultError`, `SmtInvariantError`, `NlsatUnsupportedError`, `PddMemoryOutError`, `SmtParseError`) | The Zenon/Isabelle/SMT backends shell out to external provers; absence, timeout, failure/`unknown`, and untranslatable obligations are unproven/undecided with a reason, never a guessed verdict (slice 119) |
 | (no counterpart) | `TlaUnsupportedError`, `TlaJavaException` | An unsupported construct is a `semantic` diagnostic naming it; there is no Java layer to leak exceptions from |
 | (no counterpart) | Resource limits: `TlaOutOfMemoryError`, `TlaStackOverflowError`, `TlaStackLimitError`, `TlaHeapLimitError`, `TlaHeapBudgetError`, `TlaStoreLimitError`, `TlaDumpLimitError`, `TlaStoppedAttemptError` | No V8 heap/stack budgets. Search is bounded by `--max-states` and says so ("no violation within bound ... not a proof"); prover search budgets report undecided with the budget named. Entry points run on a 512 MiB-stack worker thread |
 | (no counterpart) | Internal-consistency classes: `TlaNativeDifferenceError`, `TlaStepEngineFallback`, `TlaStepEngineDifferenceError`, `TlaWithheldValueError`, `TlaGraphError`, `TlaInvariantError` | tla-ts engine internals (native/step-engine cross-checks, worker value withholding) with no analogue in this implementation |
@@ -5737,3 +5737,47 @@ within noise. Examples stay 115/120 — none of the
 five timeouts reaches the 60 s cap yet — and the
 corpus 900 batch stays 895/900. Pinned by
 Slice118Tests (5 tests).
+
+## Slice 119: Isabelle/Zenon backend invocation
+
+`BY Isabelle`, `BY Isa("blast")`, and `BY Zenon` now
+request external backends (`ProofBackends.swift`), under
+the SMT backend's soundness contract. The obligation --
+context/cited facts plus the goal, usable definitions
+expanded, hidden definitions folded as opaque atoms --
+is translated to an Isabelle/HOL theory session
+(`isabelle build`, exit status is the success response)
+or a TPTP first-order problem for Zenon (`zenon -p0
+-itptp -`, `PROOF-FOUND` is the success response;
+ordered-ring axioms carry the arithmetic symbols, since
+FOF has no arithmetic theory). Only success proves;
+failure, a missing executable, a timeout, and a goal
+outside the translatable fragment (integer/Bool
+arithmetic and logic, quantification over
+Int/Nat/BOOLEAN/ranges/finite sets; temporal goals
+included) stay unproven with the reason named, and a
+backend never refutes. Facts outside the fragment are
+dropped, which only makes the goal harder. A bare
+backend request asks that backend alone; beside cited
+facts the built-in prover remains the fallback and the
+reason names both, and a backend fact anywhere in the
+list also attempts the expression facts, as SMTT does.
+Discovery is `$TLA_ISABELLE` / `$TLA_ZENON`, then PATH,
+or the explicit options / `--isabelle=PATH` /
+`--zenon=PATH` flags; the Isabelle tactic is checked
+against an allowlist so a proof script cannot smuggle
+`sorry` into the generated theory. This is not TLAPM's
+Isabelle/TLA+ object logic or its extended Zenon: set
+theory beyond the fragment stays unproven. The external
+process runner is now shared by all three backends
+(slice-89 pipe servicing unchanged). Verified with fake
+backends (Slice119Tests) and against the real Zenon from
+the TLAPS 1.5.0 bundle in a temp directory (not
+committed): it proves `n + 0 = n` from the generated
+problem and stays unproven, naming its own error, on
+the nonlinear obligation it cannot close. The bundle's
+Isabelle is 2011-1, which has no `build` tool, so the
+real-Isabelle path is unverified against a modern
+Isabelle (the official Linux archive download failed
+with an empty reply); the gated real-backend tests run
+wherever `isabelle`/`zenon` are on PATH.
