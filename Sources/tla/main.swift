@@ -13,6 +13,8 @@ usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.tla
        tla prove [-config FILE] [--invariant NAME] [--lemma NAME] [--variant EXPR]
                  [--via EXPR] [--smt[=PATH]] [--smt-timeout SECONDS]
                  <file.swift...|file.tla>
+       tla tlapm [-config FILE] [--variant EXPR] [--via EXPR]
+                 [--smt[=PATH]] [--smt-timeout SECONDS] <file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
 temporal properties (doc-comment tags such as /// @eventually).
@@ -101,6 +103,22 @@ through intermediate Spec => P ~> R steps closed by QED.
 What the obligations cannot discharge is
 unproven unless the finite checker refutes it or
 exhausts the graph.
+
+tlapm is the TLAPM entry point: it decomposes the
+THEOREM/PROOF declarations of one .tla module into
+obligations and discharges what the built-in prover
+can (induction, the linear fragment, WF1/SF1/variant
+temporal rules, and the SMT backend when requested by
+--smt or a BY SMTT step). BY ONLY / USE ONLY restrict
+an obligation to the cited facts and definitions, as
+in TLAPM. A BY naming Isabelle, Zenon, or LS4 stays
+unproven with the reason -- those backends are not
+available and are never substituted silently; a bare
+BY PTL on a temporal goal is attempted by the
+built-in temporal rules. Exit 0 when every obligation
+is proved, 1 when one is refuted, 3 when some stay
+unproven (including a module with no theorems: nothing
+was discharged), 2 on a usage or parse error.
 
 lint statically reports model smells decidable without exploring
 the state space: nothing checked (no invariant or property),
@@ -286,7 +304,11 @@ if CommandLine.arguments.dropFirst().first == "lint" {
 // `tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
 // <file>`: inductive invariant proving. Exit 0 proved, 1
 // refuted with a counterexample step, 3 undecided, 2 error.
-if CommandLine.arguments.dropFirst().first == "prove" {
+// `tla tlapm <file.tla>` is the same obligation engine
+// restricted to a module's THEOREM/PROOF declarations.
+let proveCommand = CommandLine.arguments.dropFirst().first
+if proveCommand == "prove" || proveCommand == "tlapm" {
+    let isTLAPM = proveCommand == "tlapm"
     var proveArguments = Array(CommandLine.arguments.dropFirst(2))
     var proveConfigPath: String?
     var proveFilePaths: [String] = []
@@ -350,14 +372,28 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                         proveSMT?.timeoutSeconds ?? 10)
             } else if argument.hasPrefix("-") {
                 FileHandle.standardError.write(Data("\(usage)\n".utf8))
-                fail("unknown prove option '\(argument)'")
+                fail("unknown \(proveCommand ?? "prove") "
+                    + "option '\(argument)'")
             } else {
                 proveFilePaths.append(argument)
             }
         }
     }
-    validateFileList(proveFilePaths, command: "prove")
+    validateFileList(
+        proveFilePaths, command: proveCommand ?? "prove")
     let proveFilePath = proveFilePaths[0]
+    if isTLAPM {
+        guard proveFilePath.hasSuffix(".tla") else {
+            fail("tlapm takes one .tla module, got "
+                + "\((proveFilePath as NSString).lastPathComponent)")
+        }
+        guard proveInvariants.isEmpty,
+              proveLemmas.isEmpty else {
+            fail("tlapm does not take --invariant/--lemma; "
+                + "it discharges the module's "
+                + "THEOREM/PROOF obligations")
+        }
+    }
     let proveSource = swiftSources([proveFilePath])[0].source
     let attempt: ProofAttempt
     var temporalResults: [TemporalProofResult] = []
@@ -421,6 +457,17 @@ if CommandLine.arguments.dropFirst().first == "prove" {
                     }
                     exit(exitCode)
                 }
+            }
+            if isTLAPM {
+                // Reaching here means the module declared
+                // no theorems (a non-empty list exits
+                // above): nothing was discharged, so this
+                // is unproven, not a vacuous success.
+                print("Prove: no THEOREM/PROOF "
+                    + "obligations in "
+                    + "\((proveFilePath as NSString).lastPathComponent); "
+                    + "nothing was discharged")
+                exit(3)
             }
             attempt = try proveTLAWithSuggestions(
                 source: proveSource, config: config,

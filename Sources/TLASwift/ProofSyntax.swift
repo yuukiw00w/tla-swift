@@ -49,7 +49,14 @@
 /// definition back for that leaf. Definitions start
 /// usable here (the prover unfolds operators by
 /// default, unlike TLAPM), so `USE DEF` is what undoes
-/// a `HIDE DEF`. A `BY SMTT(...)` step requests the SMT
+/// a `HIDE DEF`; but `BY ONLY` / `USE ONLY` restrict
+/// the obligation (or the rest of the sequence) to
+/// exactly the cited facts and definitions, as in
+/// TLAPM -- context facts do not carry in and uncited
+/// definitions stay folded. An expression fact under
+/// ONLY is still discharged from the full context
+/// before it may be cited. A `BY SMTT(...)` step
+/// requests the SMT
 /// backend (SMTBackend.swift), discovering a solver when
 /// none was configured. A `BY`/`USE`/`HIDE` name may also
 /// cite a library lemma of an `EXTENDS`-ed standard
@@ -57,15 +64,21 @@
 /// discharged from no context before it may be assumed,
 /// and a universal fact in context -- lemma or not -- is
 /// instantiated at the terms the context gives
-/// memberships for. Everything else -- `OMITTED`, a
-/// `BY` naming
-/// another backend or an unknown fact, a step form outside
-/// the fragment -- is reported as an unproven obligation
-/// with a reason, never as proved. This is deliberately far
-/// from TLAPM: no Isabelle/Zenon/PTL backends, no liveness
-/// proof script language, and no proof
-/// checking of the step structure beyond the obligations
-/// each step generates.
+/// memberships for. A bare `BY PTL` on a temporal
+/// goal is attempted by the built-in temporal rules
+/// (WF1/SF1/variant obligations and leads-to chains
+/// through discharged steps), which is the part of PTL
+/// implemented here. Everything else -- `OMITTED`, a
+/// `BY` naming another backend (Isabelle/Zenon/LS4,
+/// reported unproven with the built-in attempt's
+/// reason appended, never substituted silently) or an
+/// unknown fact, a step form outside the fragment --
+/// is reported as an unproven obligation with a
+/// reason, never as proved. This is deliberately far
+/// from TLAPM: no Isabelle/Zenon backends, no general
+/// PTL calculus, and no proof checking of the step
+/// structure beyond the obligations each step
+/// generates.
 
 /// One obligation generated from a theorem proof.
 public struct TheoremObligation: Equatable, Sendable {
@@ -217,8 +230,12 @@ struct TLAProofStatement {
         case take(binders: [TLABinder])
         case witness([Expr])
         case define([(name: String, parameters: [String], body: Expr)])
-        /// `USE facts [DEF defs]`: add to the context.
-        case use(facts: [TLAProofFact], defs: [String])
+        /// `USE [ONLY] facts [DEF defs]`: add to the
+        /// context, or with ONLY replace the context by
+        /// exactly the cited facts and definitions.
+        case use(
+            facts: [TLAProofFact], defs: [String],
+            only: Bool)
         /// `HIDE facts [DEF defs]`: remove from the context.
         case hide(facts: [TLAProofFact], defs: [String])
         case qed
@@ -434,11 +451,23 @@ extension TLAParser {
                         + "statement")
             }
             advance()
+            var only = false
+            if isKeyword("ONLY") {
+                guard keyword == "USE" else {
+                    throw error(
+                        "HIDE ONLY is not a proof step; "
+                            + "ONLY belongs to USE and BY")
+                }
+                advance()
+                only = true
+            }
             let (facts, defs) = try parseProofFactList(
                 what: keyword)
             return TLAProofStatement(
                 form: keyword == "USE"
-                    ? .use(facts: facts, defs: defs)
+                    ? .use(
+                        facts: facts, defs: defs,
+                        only: only)
                     : .hide(facts: facts, defs: defs),
                 assumptions: [], newNames: [], goal: nil,
                 line: line)
@@ -1195,6 +1224,12 @@ private struct ProofContext {
     /// obligation that is not discharged is unproven,
     /// never refuted: hiding only narrows the search.
     var hiddenFacts: [Expr] = []
+    /// The context was reset by `USE ONLY`: only the
+    /// cited facts are in it and uncited definitions
+    /// stay folded. A narrowed obligation that is not
+    /// discharged is unproven, never refuted, exactly
+    /// as with HIDE.
+    var onlyRestricted = false
     /// The `@variant` annotation in scope for temporal
     /// obligations: the theorem's, replaced by a step's
     /// own annotation for that step's subtree. Raw text,
@@ -1293,10 +1328,11 @@ private struct TheoremEngine {
             obligations.append(obligation(
                 goal: goal, context: context, name: name,
                 line: line, byFacts: nil))
-        case .by(let facts, let defs, _, _):
+        case .by(let facts, let defs, let only, _):
             obligations.append(obligation(
                 goal: goal, context: context, name: name,
-                line: line, byFacts: (facts, defs)))
+                line: line,
+                byFacts: (facts, defs, only)))
         case .steps(let steps):
             dischargeSteps(
                 steps, goal: goal, context: &context,
@@ -2362,12 +2398,68 @@ private struct TheoremEngine {
         return mentioned.sorted()
     }
 
-    func hiddenDefinitionReason(_ names: [String]) -> String {
-        "the goal mentions hidden definition(s) "
+    func hiddenDefinitionReason(
+        _ names: [String], only: Bool = false
+    ) -> String {
+        if only {
+            return "the goal mentions definition(s) "
+                + names.joined(separator: ", ")
+                + " not cited under BY ONLY / USE ONLY; "
+                + "cite them in the DEF list or drop "
+                + "ONLY -- the narrowed obligation is "
+                + "unproven, not refuted"
+        }
+        return "the goal mentions hidden definition(s) "
             + names.joined(separator: ", ")
             + " (HIDE DEF); USE DEF or BY DEF unfolds "
             + "them -- the narrowed obligation is "
             + "unproven, not refuted"
+    }
+
+    /// Every definition name a context could unfold:
+    /// module operators and local DEFINEs. Under
+    /// `BY ONLY` / `USE ONLY` all of them stay folded
+    /// except the cited ones, as in TLAPM, where
+    /// definitions are not usable by default.
+    func allDefinitionNames(
+        _ context: ProofContext
+    ) -> Set<String> {
+        Set(model.operatorsByName.keys)
+            .union(context.definitions.keys)
+    }
+
+    /// Whether a BY name invokes the PTL backend.
+    func isPTLInvocation(_ factName: String) -> Bool {
+        factName == "PTL" || factName.hasPrefix("PTL(")
+    }
+
+    /// Whether an expression mentions a temporal
+    /// operator anywhere (leads-to, eventually, always),
+    /// so a bare `BY PTL` is attempted by the built-in
+    /// temporal rules rather than reported unavailable
+    /// outright.
+    func mentionsTemporal(_ expression: Expr) -> Bool {
+        switch expression.kind {
+        case .leadsTo, .eventually, .always:
+            return true
+        default:
+            return expressionChildren(of: expression)
+                .contains { mentionsTemporal($0) }
+        }
+    }
+
+    /// Definition names cited bare in a fact list.
+    func citedDefinitionNames(
+        _ facts: [TLAProofFact], context: ProofContext
+    ) -> Set<String> {
+        var names: Set<String> = []
+        for fact in facts {
+            if case .name(let factName) = fact,
+               isDefinition(factName, context: context) {
+                names.insert(factName)
+            }
+        }
+        return names
     }
 
     /// Resolves a `BY`/`USE`/`HIDE` name citation against
@@ -2448,11 +2540,13 @@ private struct TheoremEngine {
         let isUse: Bool
         let facts: [TLAProofFact]
         let defs: [String]
+        var only = false
         switch step.statement.form {
-        case .use(let useFacts, let useDefs):
+        case .use(let useFacts, let useDefs, let useOnly):
             isUse = true
             facts = useFacts
             defs = useDefs
+            only = useOnly
         case .hide(let hideFacts, let hideDefs):
             isUse = false
             facts = hideFacts
@@ -2577,6 +2671,22 @@ private struct TheoremEngine {
                                 + "it is not assumed")
                     }
                 }
+            }
+            if only {
+                // USE ONLY replaces the context: the
+                // cited facts are all of it, uncited
+                // definitions stay folded, and CASE
+                // implications do not carry over unless
+                // cited as steps above.
+                tentative.facts = []
+                tentative.caseImplications = []
+                tentative.hiddenFacts = []
+                tentative.hiddenDefinitions =
+                    allDefinitionNames(context)
+                    .subtracting(defs)
+                    .subtracting(citedDefinitionNames(
+                        facts, context: context))
+                tentative.onlyRestricted = true
             }
             context = tentative
             for addition in additions {
@@ -2707,7 +2817,10 @@ private struct TheoremEngine {
         context: ProofContext,
         name: String,
         line: Int,
-        byFacts: (facts: [TLAProofFact], defs: [String])?
+        byFacts: (
+            facts: [TLAProofFact], defs: [String],
+            only: Bool
+        )?
     ) -> TheoremObligation {
         func unproven(_ reason: String) -> TheoremObligation {
             TheoremObligation(
@@ -2721,12 +2834,32 @@ private struct TheoremEngine {
         // for this leaf alone, and a BY step/theorem
         // citation brings a hidden fact back for this
         // leaf alone; the enclosing context is unchanged.
+        // BY ONLY restricts the leaf to the cited facts
+        // and definitions, as in TLAPM: context facts do
+        // not carry in, CASE implications do not close
+        // the goal unless cited, and uncited definitions
+        // stay folded even though definitions otherwise
+        // start usable here. An expression fact is still
+        // discharged from the full context -- it is a
+        // claim to establish before it may be cited --
+        // but the goal itself sees only what was cited.
+        let only = byFacts?.only ?? false
         var effectiveContext = context
         if let byFacts {
-            effectiveContext.hiddenDefinitions
-                .subtract(byFacts.defs)
+            if only {
+                effectiveContext.hiddenDefinitions =
+                    allDefinitionNames(context)
+                    .subtracting(byFacts.defs)
+                    .subtracting(citedDefinitionNames(
+                        byFacts.facts, context: context))
+                effectiveContext.caseImplications = []
+                effectiveContext.onlyRestricted = true
+            } else {
+                effectiveContext.hiddenDefinitions
+                    .subtract(byFacts.defs)
+            }
         }
-        var facts = context.facts
+        var facts = only ? [] : context.facts
         var backendSMT: SMTBackendOptions?
         var unavailableBackend: String?
         if let byFacts {
@@ -2838,7 +2971,9 @@ private struct TheoremEngine {
                         // cannot discharge from the cited
                         // facts.
                         if byFacts.facts.count == 1,
-                           byFacts.defs.isEmpty {
+                           byFacts.defs.isEmpty,
+                           !isPTLInvocation(factName)
+                            || !mentionsTemporal(goal) {
                             return unproven(
                                 "BY \(factName): that proof "
                                     + "backend is not available "
@@ -2846,6 +2981,16 @@ private struct TheoremEngine {
                                     + "was attempted with the "
                                     + "built-in prover only")
                         }
+                        // A bare BY PTL on a temporal goal
+                        // is attempted by the built-in
+                        // temporal rules (WF1/SF1/variant
+                        // obligations and leads-to chains
+                        // through discharged steps in
+                        // context): that is the part of
+                        // PTL this prover implements. If
+                        // they cannot discharge it, the
+                        // obligation stays unproven naming
+                        // PTL, never proved by fiat.
                         unavailableBackend = factName
                         continue
                     } else {
@@ -2860,7 +3005,9 @@ private struct TheoremEngine {
                         effectiveDefinitions(effectiveContext)
                     let substituted = substitutingDefinitions(
                         expression, definitions: definitions)
-                    let substitutedFacts = facts.map {
+                    let dischargeFacts = only
+                        ? context.facts + facts : facts
+                    let substitutedFacts = dischargeFacts.map {
                         substitutingDefinitions(
                             $0, definitions: definitions)
                     }
@@ -2921,15 +3068,27 @@ private struct TheoremEngine {
         // the fragment said about the folded form.
         let goalMentions = hiddenMentions(
             in: substitutedGoal, context: effectiveContext)
+        let restricted = only
+            || effectiveContext.onlyRestricted
         switch result.status {
         case .unproven where !goalMentions.isEmpty:
             return unproven(
-                hiddenDefinitionReason(goalMentions))
+                hiddenDefinitionReason(
+                    goalMentions, only: restricted))
         case .refuted where !goalMentions.isEmpty,
              .refutedState where !goalMentions.isEmpty:
             return unproven(
-                hiddenDefinitionReason(goalMentions))
+                hiddenDefinitionReason(
+                    goalMentions, only: restricted))
         case .refuted, .refutedState:
+            if restricted {
+                return unproven(
+                    "not discharged from the BY ONLY / "
+                        + "USE ONLY cited facts and "
+                        + "definitions alone -- the "
+                        + "narrowed obligation is "
+                        + "unproven, not refuted")
+            }
             var hidden: [String] = []
             if !effectiveContext.hiddenDefinitions.isEmpty {
                 hidden.append(
@@ -2953,14 +3112,29 @@ private struct TheoremEngine {
                     + "unproven, not refuted")
         case .proved:
             return result
-        case .unproven:
+        case .unproven(let reason):
             if let unavailableBackend {
+                if isPTLInvocation(unavailableBackend) {
+                    return unproven(
+                        "BY \(unavailableBackend): no "
+                            + "PTL backend; the built-in "
+                            + "temporal rules attempted "
+                            + "the obligation and could "
+                            + "not discharge it (\(reason))")
+                }
                 return unproven(
                     "BY \(unavailableBackend): that proof "
                         + "backend is not available "
                         + "(SMTT is); the obligation "
                         + "was attempted with the "
-                        + "built-in prover only")
+                        + "built-in prover only "
+                        + "(\(reason))")
+            }
+            if restricted {
+                return unproven(
+                    "not discharged from the BY ONLY / "
+                        + "USE ONLY cited facts and "
+                        + "definitions alone (\(reason))")
             }
             return result
         }
@@ -3897,7 +4071,7 @@ private struct TheoremEngine {
             // their fairness was already checked against it.
             if temporalChainCloses(
                 antecedent: antecedent, consequent: consequent,
-                facts: facts) {
+                facts: facts, context: context) {
                 return obligation(.proved)
             }
             // The temporal engine reads the consequent
@@ -4506,11 +4680,16 @@ private struct TheoremEngine {
     /// antecedent, structurally) chain to `Spec => P ~> Q`,
     /// and a discharged `Spec => <>R` or `Spec => []<>R`
     /// first leg chains to `Spec => <>Q` / `Spec => []<>Q`.
-    /// Only facts already in the context count, and those
-    /// are exactly the steps discharged so far (plus ASSUME
-    /// items, which the theorem may use as given).
-    func temporalChainCloses(
-        antecedent: Expr, consequent: Expr, facts: [Expr]
+    /// An eventually goal also closes through legs whose
+    /// first source the model's Init implies (`Init => P`
+    /// discharged by the linear fragment): the behaviour
+    /// starts in P, so the chain reaches Q. Only facts
+    /// already in the context count, and those are exactly
+    /// the steps discharged so far (plus ASSUME items,
+    /// which the theorem may use as given).
+    mutating func temporalChainCloses(
+        antecedent: Expr, consequent: Expr, facts: [Expr],
+        context: ProofContext
     ) -> Bool {
         var legs: [(source: Expr, target: Expr)] = []
         var eventuallyFirst: [Expr] = []
@@ -4559,8 +4738,31 @@ private struct TheoremEngine {
                     && chainReaches(from: $0.target, to: target)
             }
         case .eventually(let target):
-            return eventuallyFirst.contains {
+            if eventuallyFirst.contains(where: {
                 chainReaches(from: $0, to: target)
+            }) {
+                return true
+            }
+            guard let initParts = expandedModelInitParts(
+                context: context), !initParts.isEmpty
+            else { return false }
+            let initial = initParts.dropFirst().reduce(
+                initParts[0]
+            ) {
+                Expr(
+                    .binary(.and, $0, $1), line: target.line)
+            }
+            return legs.contains { leg in
+                guard chainReaches(
+                    from: leg.target, to: target)
+                else { return false }
+                let implication = Expr(
+                    .binary(.implies, initial, leg.source),
+                    line: target.line)
+                return dischargeGoal(
+                    implication, facts: [],
+                    context: context, name: "chain",
+                    line: target.line).isProved
             }
         case .always(let inner):
             guard case .eventually(let target) = inner.kind
