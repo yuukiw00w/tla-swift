@@ -1312,8 +1312,7 @@ struct PredicateSolver {
     }
 
     private func containsEnabled(_ expression: Expr) -> Bool {
-        if case .enabled = expression.kind { return true }
-        return children(of: expression).contains(where: containsEnabled)
+        expression.containsEnabled
     }
 
     // MARK: Target occurrences
@@ -1591,7 +1590,21 @@ struct PredicateSolver {
     private func rewriteTargets(
         _ expression: Expr, bound: Set<String>
     ) -> Expr {
+        // Prune subtrees the rewrite cannot change: in an
+        // action only a prime starts a rewrite, in Init
+        // only a variable read does. The summary proves
+        // absence without walking the subtree, which was
+        // rebuilt whole per definition expansion
+        // (slice 122).
+        let variableBloom = variables.reduce(into: UInt64(0)) {
+            $0 |= Expr.nameBloomBit(for: $1)
+        }
         func rewrite(_ expr: Expr, _ bound: Set<String>) -> Expr {
+            if primed {
+                if !expr.containsPrime { return expr }
+            } else if expr.nameBloom & variableBloom == 0 {
+                return expr
+            }
             switch expr.kind {
             case .prime(let inner):
                 if primed, case .identifier(let name) = inner.kind,

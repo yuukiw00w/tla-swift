@@ -6449,10 +6449,21 @@ private func substitutionScan(
     in expression: Expr,
     candidates: [String],
     renamingNames: Set<String>?,
+    candidateBloom: UInt64,
     found: inout [Bool],
     renamingFound: inout Bool,
     hasBinder: inout Bool
 ) {
+    // A subtree reading none of the candidate names
+    // decides nothing but binder presence, which the
+    // summary already knows (slice 122). A candidate
+    // occurring only as a binder name is not a read:
+    // dropping it changes nothing, as every occurrence
+    // under that binder is shadowed.
+    if expression.nameBloom & candidateBloom == 0 {
+        if expression.containsBinder { hasBinder = true }
+        return
+    }
     func visit(_ name: String) {
         for index in candidates.indices
         where !found[index] && candidates[index] == name {
@@ -6498,7 +6509,8 @@ private func substitutionScan(
     forEachExpressionChild(of: expression) { child in
         substitutionScan(
             in: child, candidates: candidates,
-            renamingNames: renamingNames, found: &found,
+            renamingNames: renamingNames,
+            candidateBloom: candidateBloom, found: &found,
             renamingFound: &renamingFound,
             hasBinder: &hasBinder)
         return !(hasBinder && renamingFound
@@ -6510,7 +6522,8 @@ func substituting(
     _ expression: Expr,
     assignments: [(name: String, value: Expr)],
     renaming: (names: Set<String>, prefix: String)? = nil,
-    valueNames: [Set<String>]? = nil
+    valueNames: [Set<String>]? = nil,
+    candidateBloom: UInt64 = .max
 ) -> Expr {
     // Entry point (valueNames nil): one name scan decides
     // relevance. A substitution whose names never appear
@@ -6534,16 +6547,35 @@ func substituting(
             repeating: false, count: assignments.count)
         var renamingFound = renaming == nil
         var hasBinder = false
+        var scanBloom: UInt64 = 0
+        for assignment in assignments {
+            scanBloom |= Expr.nameBloomBit(for: assignment.name)
+        }
+        if let renaming {
+            for name in renaming.names {
+                scanBloom |= Expr.nameBloomBit(for: name)
+            }
+        }
         substitutionScan(
             in: expression,
             candidates: assignments.map(\.name),
             renamingNames: renaming?.names,
+            candidateBloom: scanBloom,
             found: &found, renamingFound: &renamingFound,
             hasBinder: &hasBinder)
         let relevant = zip(assignments, found)
             .filter(\.1).map(\.0)
         if relevant.isEmpty, renaming == nil || !renamingFound {
             return expression
+        }
+        var bloom: UInt64 = 0
+        for assignment in relevant {
+            bloom |= Expr.nameBloomBit(for: assignment.name)
+        }
+        if let renaming {
+            for name in renaming.names {
+                bloom |= Expr.nameBloomBit(for: name)
+            }
         }
         return substituting(
             expression, assignments: relevant,
@@ -6552,7 +6584,18 @@ func substituting(
                 ? relevant.map { namesAppearing(in: $0.value) }
                 : Array(
                     repeating: Set<String>(),
-                    count: relevant.count))
+                    count: relevant.count),
+            candidateBloom: bloom)
+    }
+    // Prune subtrees that read none of the candidate
+    // names: rebuilding them per successor was the
+    // remaining YoYoAllGraphs cost (slice 122). The
+    // bloom is a superset of the read names, so a
+    // disjoint summary proves nothing below can be
+    // replaced or renamed, and no inserted value can
+    // be captured there.
+    if expression.nameBloom & candidateBloom == 0 {
+        return expression
     }
     // Capture avoidance: a binder whose name appears
     // free in an assignment value would capture that
@@ -6611,7 +6654,7 @@ func substituting(
             }
             return substituting(
                 renamed, assignments: assignments,
-                renaming: renaming, valueNames: valueNames)
+                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
         }
     }
     // Assignments narrowed by shadowing keep their
@@ -6662,29 +6705,29 @@ func substituting(
                         label: $0.label,
                         value: substituting(
                             $0.value, assignments: assignments,
-                            renaming: renaming, valueNames: valueNames))
+                            renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
                 }),
             line: expression.line, column: expression.column)
     case .enumPayload(let base, let caseName, let index):
         return Expr(
             .enumPayload(
                 base: substituting(
-                    base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                    base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 caseName: caseName, index: index),
             line: expression.line, column: expression.column)
     case .enumCaseMatch(let subject, let typeName, let caseName):
         return Expr(
             .enumCaseMatch(
                 subject: substituting(
-                    subject, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                    subject, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 typeName: typeName, caseName: caseName),
             line: expression.line, column: expression.column)
     case .dictionaryLiteral(let entries):
         return Expr(
             .dictionaryLiteral(entries.map {
                 DictionaryLiteralEntry(
-                    key: substituting($0.key, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                    value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                    key: substituting($0.key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                    value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
                 )
             }),
             line: expression.line, column: expression.column
@@ -6692,38 +6735,38 @@ func substituting(
     case .index(let base, let key):
         return Expr(
             .index(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .dictionaryUpdate(let base, let key, let value):
         return Expr(
             .dictionaryUpdate(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .coalesce(let left, let right):
         return Expr(
             .coalesce(
-                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .unwrap(let inner):
-        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
+        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .arrayLiteral(let elements):
         return Expr(
-            .arrayLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames) }),
+            .arrayLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom) }),
             line: expression.line, column: expression.column
         )
     case .setLiteral(let elements):
         return Expr(
-            .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames) }),
+            .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom) }),
             line: expression.line, column: expression.column
         )
     case .tupleLiteral(let elements):
@@ -6733,35 +6776,35 @@ func substituting(
                     label: $0.label,
                     value: substituting(
                         $0.value, assignments: assignments,
-                        renaming: renaming, valueNames: valueNames))
+                        renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
             }),
             line: expression.line, column: expression.column
         )
     case .member(let base, let name):
         return Expr(
-            .member(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames), name: name),
+            .member(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom), name: name),
             line: expression.line, column: expression.column
         )
     case .call(let base, let method, let arguments):
         return Expr(
             .call(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 method: method,
-                arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames) }
+                arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom) }
             ),
             line: expression.line, column: expression.column
         )
     case .allSatisfy(let base, let predicate):
         return Expr(
             .allSatisfy(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 predicate: {
                     let kept = keeping { $0 != "$0" }
                     return substituting(
                         predicate,
                         assignments: kept.assignments,
                         renaming: renaming,
-                        valueNames: kept.valueNames)
+                        valueNames: kept.valueNames, candidateBloom: candidateBloom)
                 }()
             ),
             line: expression.line, column: expression.column
@@ -6769,44 +6812,44 @@ func substituting(
     case .append(let base, let element):
         return Expr(
             .append(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .tail(let base):
-        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
+        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .arrayUpdate(let base, let index, let value):
         return Expr(
             .arrayUpdate(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                index: substituting(index, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                index: substituting(index, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .setInsert(let base, let element):
         return Expr(
             .setInsert(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .setRemove(let base, let element):
         return Expr(
             .setRemove(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .conditional(let condition, let thenExpr, let elseExpr):
         return Expr(
             .conditional(
-                condition: substituting(condition, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                then: substituting(thenExpr, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                else: substituting(elseExpr, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                condition: substituting(condition, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                then: substituting(thenExpr, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                else: substituting(elseExpr, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
@@ -6814,7 +6857,7 @@ func substituting(
         let substitutedArguments = arguments.map {
             CallArgument(
                 label: $0.label,
-                value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             )
         }
         // An operator constant substituted through
@@ -6884,13 +6927,13 @@ func substituting(
         }
         return expression
     case .unary(let unaryOperator, let inner):
-        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
+        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .binary(let binaryOperator, let left, let right):
         return Expr(
             .binary(
                 binaryOperator,
-                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
@@ -6901,7 +6944,7 @@ func substituting(
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                     tupleNames: $0.tupleNames
                 )
             },
@@ -6910,22 +6953,22 @@ func substituting(
                 return substituting(
                     body, assignments: kept.assignments,
                     renaming: renaming,
-                    valueNames: kept.valueNames)
+                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .setBuilder(let element, let binders, let predicate):
         let shadowed = Set(binders.flatMap(\.boundNames))
         let inner = keeping { !shadowed.contains($0) }
         return Expr(.setBuilder(
-            element: substituting(element, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames),
+            element: substituting(element, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames, candidateBloom: candidateBloom),
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                     tupleNames: $0.tupleNames
                 )
             },
-            predicate: predicate.map { substituting($0, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames) }
+            predicate: predicate.map { substituting($0, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames, candidateBloom: candidateBloom) }
         ), line: expression.line, column: expression.column)
     case .functionConstructor(let binders, let body):
         let shadowed = Set(binders.flatMap(\.boundNames))
@@ -6933,7 +6976,7 @@ func substituting(
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                     tupleNames: $0.tupleNames
                 )
             },
@@ -6942,50 +6985,50 @@ func substituting(
                 return substituting(
                     body, assignments: kept.assignments,
                     renaming: renaming,
-                    valueNames: kept.valueNames)
+                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .functionSet(let domain, let codomain):
         return Expr(.functionSet(
-            domain: substituting(domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
-            codomain: substituting(codomain, assignments: assignments, renaming: renaming, valueNames: valueNames)
+            domain: substituting(domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+            codomain: substituting(codomain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .recordSet(let fields):
         return Expr(.recordSet(fields: fields.map {
             TLARecordField(
                 name: $0.name,
-                domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             )
         }), line: expression.line, column: expression.column)
     case .except(let base, let updates):
         return Expr(.except(
-            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
             updates: updates.map { update in
                 TLAExceptUpdate(
                     path: update.path.map { component in
                         switch component {
                         case .key(let key):
-                            return .key(substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames))
+                            return .key(substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
                         case .field:
                             return component
                         }
                     },
                     // `@` is not an assignable name; substitution of
                     // other names inside the value is still right.
-                    value: substituting(update.value, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                    value: substituting(update.value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
                 )
             }
         ), line: expression.line, column: expression.column)
     case .tlaIndex(let base, let key):
         return Expr(.tlaIndex(
-            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-            key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames)
+            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+            key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .choose(let binder, let body):
         return Expr(.choose(
             binder: TLABinder(
                 name: binder.name,
-                domain: substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                domain: substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 tupleNames: binder.tupleNames
             ),
             body: {
@@ -6993,7 +7036,7 @@ func substituting(
                 return substituting(
                     body, assignments: kept.assignments,
                     renaming: renaming,
-                    valueNames: kept.valueNames)
+                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .letIn(let bindings, let body):
@@ -7012,7 +7055,7 @@ func substituting(
                             binding.value,
                             assignments: kept.assignments,
                             renaming: renaming,
-                            valueNames: kept.valueNames)
+                            valueNames: kept.valueNames, candidateBloom: candidateBloom)
                     }()
                 )
             },
@@ -7021,48 +7064,48 @@ func substituting(
                 return substituting(
                     body, assignments: kept.assignments,
                     renaming: renaming,
-                    valueNames: kept.valueNames)
+                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .prime(let inner):
-        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
+        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .unchanged(let inner):
         return Expr(
-            .unchanged(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column
+            .unchanged(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column
         )
     case .always(let inner):
-        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
+        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .eventually(let inner):
         return Expr(
-            .eventually(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column
+            .eventually(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column
         )
     case .leadsTo(let left, let right):
         return Expr(.leadsTo(
-            substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
-            substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
+            substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+            substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .actionBox(let body, let subscriptExpression, let isAlways):
         return Expr(.actionBox(
-            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames),
+            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
             subscript: substituting(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming, valueNames: valueNames),
+                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
             isAlways: isAlways
         ), line: expression.line, column: expression.column)
     case .actionDiamond(let body, let subscriptExpression):
         return Expr(.actionDiamond(
-            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames),
+            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
             subscript: substituting(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming, valueNames: valueNames)
+                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .fairness(let isStrong, let subscriptExpression, let action):
         return Expr(.fairness(
             isStrong: isStrong,
             subscript: substituting(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming, valueNames: valueNames),
-            action: substituting(action, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+            action: substituting(action, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .trap:
         return expression
@@ -7076,26 +7119,26 @@ func substituting(
                 return substituting(
                     body, assignments: kept.assignments,
                     renaming: renaming,
-                    valueNames: kept.valueNames)
+                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .enabled(let inner):
         return Expr(
-            .enabled(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)),
+            .enabled(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)),
             line: expression.line, column: expression.column
         )
     case .label(let name, let body):
         return Expr(
             .label(
                 name: name,
-                body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .subexpression(let base, let selector):
         return Expr(
             .subexpression(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 selector: selector
             ),
             line: expression.line, column: expression.column
@@ -7103,9 +7146,9 @@ func substituting(
     case .subexpressionApply(let base, let arguments):
         return Expr(
             .subexpressionApply(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
                 arguments: arguments.map {
-                    substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                    substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
                 }
             ),
             line: expression.line, column: expression.column
@@ -7113,8 +7156,8 @@ func substituting(
     case .actionCompose(let left, let right):
         return Expr(
             .actionCompose(
-                left: substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                right: substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
+                left: substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                right: substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )

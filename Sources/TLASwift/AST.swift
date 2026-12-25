@@ -652,6 +652,42 @@ struct Expr: Equatable, Hashable, Sendable {
     /// (see Interning.swift). Derived from the name alone, so
     /// equality is unaffected: equal names intern to equal ids.
     let nameID: Int
+    /// A bloom summary of the names this subtree reads as
+    /// an identifier, an operator call, or a member-access
+    /// base: the three places substitution can replace or
+    /// rename a name, in the low 56 bits. The top bits
+    /// flag whether the subtree contains a prime, a
+    /// binder (the shapes substitution's capture check
+    /// recognises), or an ENABLED. Derived from the kind
+    /// alone, so equality is unaffected. Substitution
+    /// and target rewriting prune a subtree whose summary
+    /// proves nothing below can change instead of
+    /// rebuilding it per successor (slice 122); a bloom
+    /// false positive only costs the rebuild, never a
+    /// missed replacement.
+    let nameBloom: UInt64
+
+    static let primeFlag: UInt64 = 1 << 56
+    static let binderFlag: UInt64 = 1 << 57
+    static let enabledFlag: UInt64 = 1 << 58
+
+    var containsPrime: Bool { nameBloom & Expr.primeFlag != 0 }
+    var containsBinder: Bool { nameBloom & Expr.binderFlag != 0 }
+    var containsEnabled: Bool { nameBloom & Expr.enabledFlag != 0 }
+
+    /// The bloom bit for one name.
+    static func nameBloomBit(for name: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in name.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        // Splitmix finaliser: FNV's low bits are weak for
+        // the short names models use.
+        hash ^= hash >> 30
+        hash &*= 0xbf58_476d_1ce4_e5b9
+        hash ^= hash >> 27
+        return 1 << (hash % 56)
+    }
 
     init(_ kind: Kind, line: Int, column: Int = 0) {
         self.kind = kind
@@ -663,6 +699,7 @@ struct Expr: Equatable, Hashable, Sendable {
         default:
             nameID = -1
         }
+        nameBloom = Expr.nameBloom(of: kind)
     }
 
     /// Rebuilding an identifier/call expression whose name is
@@ -676,6 +713,120 @@ struct Expr: Equatable, Hashable, Sendable {
         self.line = line
         self.column = column
         self.nameID = nameID
+        nameBloom = Expr.nameBloom(of: kind)
+    }
+
+    /// The bloom summary of a kind: its own read name, if
+    /// any, OR-ed with every child expression's summary.
+    /// The switch is exhaustive so a new kind cannot
+    /// silently drop its children's names.
+    private static func nameBloom(of kind: Kind) -> UInt64 {
+        switch kind {
+        case .identifier(let name), .functionCall(let name, _):
+            var bloom = nameBloomBit(for: name)
+            if case .functionCall(_, let arguments) = kind {
+                for argument in arguments {
+                    bloom |= argument.value.nameBloom
+                }
+            }
+            return bloom
+        case .memberAccess(let typeName, _):
+            return typeName.map { nameBloomBit(for: $0) } ?? 0
+        case .literal, .nilLiteral, .trap:
+            return 0
+        case .prime(let inner):
+            return inner.nameBloom | primeFlag
+        case .enabled(let inner):
+            return inner.nameBloom | enabledFlag
+        case .lambda(_, let inner):
+            return inner.nameBloom | binderFlag
+        case .unary(_, let inner), .unwrap(let inner),
+             .tail(let inner),
+             .unchanged(let inner), .always(let inner),
+             .eventually(let inner),
+             .label(_, let inner),
+             .subexpression(let inner, _),
+             .member(let inner, _),
+             .enumPayload(let inner, _, _),
+             .enumCaseMatch(let inner, _, _):
+            return inner.nameBloom
+        case .binary(_, let left, let right),
+             .coalesce(let left, let right),
+             .leadsTo(let left, let right),
+             .index(let left, let right),
+             .tlaIndex(let left, let right),
+             .append(let left, let right),
+             .setInsert(let left, let right),
+             .setRemove(let left, let right),
+             .allSatisfy(let left, let right),
+             .functionSet(let left, let right),
+             .actionBox(let left, let right, _),
+             .actionDiamond(let left, let right),
+             .fairness(_, let left, let right),
+             .actionCompose(let left, let right):
+            return left.nameBloom | right.nameBloom
+        case .conditional(let condition, let then, let otherwise),
+             .dictionaryUpdate(let condition, let then, let otherwise),
+             .arrayUpdate(let condition, let then, let otherwise):
+            return condition.nameBloom | then.nameBloom
+                | otherwise.nameBloom
+        case .dictionaryLiteral(let entries):
+            return entries.reduce(into: UInt64(0)) {
+                $0 |= $1.key.nameBloom | $1.value.nameBloom
+            }
+        case .arrayLiteral(let elements), .setLiteral(let elements):
+            return elements.reduce(into: UInt64(0)) {
+                $0 |= $1.nameBloom
+            }
+        case .tupleLiteral(let elements),
+             .enumCase(_, _, let elements):
+            return elements.reduce(into: UInt64(0)) {
+                $0 |= $1.value.nameBloom
+            }
+        case .call(let base, _, let arguments),
+             .subexpressionApply(let base, let arguments):
+            return arguments.reduce(into: base.nameBloom) {
+                $0 |= $1.nameBloom
+            }
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            return binders.reduce(
+                into: body.nameBloom | binderFlag
+            ) {
+                $0 |= $1.domain.nameBloom
+            }
+        case .setBuilder(let element, let binders, let predicate):
+            var bloom = element.nameBloom | binderFlag
+                | (predicate?.nameBloom ?? 0)
+            for binder in binders {
+                bloom |= binder.domain.nameBloom
+            }
+            return bloom
+        case .recordSet(let fields):
+            return fields.reduce(into: UInt64(0)) {
+                $0 |= $1.domain.nameBloom
+            }
+        case .except(let base, let updates):
+            var bloom = base.nameBloom
+            for update in updates {
+                bloom |= update.value.nameBloom
+                for component in update.path {
+                    if case .key(let key) = component {
+                        bloom |= key.nameBloom
+                    }
+                }
+            }
+            return bloom
+        case .choose(let binder, let body):
+            return binder.domain.nameBloom | body.nameBloom
+                | binderFlag
+        case .letIn(let bindings, let body):
+            return bindings.reduce(
+                into: body.nameBloom | binderFlag
+            ) {
+                $0 |= $1.value.nameBloom
+            }
+        }
     }
 }
 

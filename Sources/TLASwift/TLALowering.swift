@@ -3100,8 +3100,7 @@ struct TLALowering {
     }
 
     func containsEnabled(_ expression: Expr) -> Bool {
-        if case .enabled = expression.kind { return true }
-        return children(of: expression).contains(where: containsEnabled)
+        expression.containsEnabled
     }
 
     func isFairnessForm(_ expression: Expr) -> Bool {
