@@ -57,8 +57,9 @@
 /// (ProofSyntax.swift), temporal properties discharge by
 /// WF1/variant obligations (TemporalProver.swift), and
 /// the standard modules carry library lemmas
-/// (LibraryLemmas.swift), but there is no
-/// Isabelle/Zenon/PTL backend. It
+/// (LibraryLemmas.swift) and Isabelle/Zenon backend
+/// invocation (ProofBackends.swift), but no general PTL
+/// backend. It
 /// proves safety invariants of the analysed model only, and
 /// without the checker's search pruning: `@constraint` /
 /// `@actionConstraint` / VIEW / SYMMETRY assumptions are not

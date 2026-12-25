@@ -15,10 +15,12 @@ usage: tla [--format human|json] [--max-states N] [-checkDeadlock]
        tla prove [--format human|json] [-config FILE] [--watch]
                  [--invariant NAME] [--lemma NAME] [--variant EXPR]
                  [--via EXPR] [--smt[=PATH]] [--smt-timeout SECONDS]
+                 [--isabelle[=PATH]] [--zenon[=PATH]]
                  <file.swift...|file.tla|file.cfg>
        tla tlapm [--format human|json] [-config FILE] [--watch]
                  [--variant EXPR] [--via EXPR]
                  [--smt[=PATH]] [--smt-timeout SECONDS]
+                 [--isabelle[=PATH]] [--zenon[=PATH]]
                  <file.tla|file.cfg>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
@@ -114,7 +116,13 @@ obligations the linear fragment cannot decide (nonlinear
 arithmetic, quantification over infinite domains); unsat proves,
 a sat model refutes only after exact verification, and
 unknown/timeout/no solver stays undecided. A BY SMTT step in a
-.tla proof requests the backend even without --smt.
+.tla proof requests the backend even without --smt. Likewise
+BY Isabelle / BY Isa("blast") / BY Zenon steps request those
+external backends (discovered from $TLA_ISABELLE / $TLA_ZENON
+or PATH, or --isabelle=PATH / --zenon=PATH): the obligation is
+translated to an Isabelle/HOL theory or a TPTP problem, only
+the backend's success response proves, and failure, absence,
+timeout, or an untranslatable goal stays unproven.
 
 prove discharges the induction obligations Init => Inv and
 Inv /\\ Next => Inv' for the invariants (their conjunction is
@@ -150,12 +158,13 @@ tlapm is the TLAPM entry point: it decomposes the
 THEOREM/PROOF declarations of one .tla module into
 obligations and discharges what the built-in prover
 can (induction, the linear fragment, WF1/SF1/variant
-temporal rules, and the SMT backend when requested by
---smt or a BY SMTT step). BY ONLY / USE ONLY restrict
-an obligation to the cited facts and definitions, as
-in TLAPM. A BY naming Isabelle, Zenon, or LS4 stays
-unproven with the reason -- those backends are not
-available and are never substituted silently; a bare
+temporal rules, the SMT backend when requested by
+--smt or a BY SMTT step, and the Isabelle/Zenon
+backends when a BY step names them). BY ONLY / USE
+ONLY restrict an obligation to the cited facts and
+definitions, as in TLAPM. A BY naming LS4 stays
+unproven with the reason -- that backend is not
+available and is never substituted silently; a bare
 BY PTL on a temporal goal is attempted by the
 built-in temporal rules. Exit 0 when every obligation
 is proved, 1 when one is refuted, 3 when some stay
@@ -649,6 +658,8 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
     var proveVariant: String?
     var proveVia: [String] = []
     var proveSMT: SMTBackendOptions?
+    var proveIsabelle: IsabelleBackendOptions?
+    var proveZenon: ZenonBackendOptions?
     while !proveArguments.isEmpty {
         let argument = proveArguments.removeFirst()
         func nextProveValue(_ flag: String) -> String {
@@ -678,6 +689,11 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
             proveVia.append(nextProveValue("--via"))
         case "--smt":
             proveSMT = proveSMT ?? SMTBackendOptions()
+        case "--isabelle":
+            proveIsabelle = proveIsabelle
+                ?? IsabelleBackendOptions()
+        case "--zenon":
+            proveZenon = proveZenon ?? ZenonBackendOptions()
         case "--smt-timeout":
             let value = nextProveValue("--smt-timeout")
             guard let seconds = Double(value), seconds > 0 else {
@@ -709,6 +725,19 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                         argument.dropFirst("--smt=".count)),
                     timeoutSeconds:
                         proveSMT?.timeoutSeconds ?? 10)
+            } else if argument.hasPrefix("--isabelle=") {
+                proveIsabelle = IsabelleBackendOptions(
+                    executablePath: String(
+                        argument.dropFirst(
+                            "--isabelle=".count)),
+                    timeoutSeconds:
+                        proveIsabelle?.timeoutSeconds ?? 60)
+            } else if argument.hasPrefix("--zenon=") {
+                proveZenon = ZenonBackendOptions(
+                    executablePath: String(
+                        argument.dropFirst("--zenon=".count)),
+                    timeoutSeconds:
+                        proveZenon?.timeoutSeconds ?? 10)
             } else if argument.hasPrefix("-") {
                 if !jsonOutput {
                     FileHandle.standardError.write(
@@ -764,7 +793,9 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                     modules: siblingFiles(beside: proveFilePath),
                     variant: proveVariant,
                     via: proveVia,
-                    smt: proveSMT)
+                    smt: proveSMT,
+                    isabelle: proveIsabelle,
+                    zenon: proveZenon)
                 if !theorems.isEmpty {
                     if jsonOutput {
                         let rendered = renderTheoremProofsJSON(

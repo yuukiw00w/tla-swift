@@ -322,7 +322,7 @@ func processEnvironment() -> [String: String] {
     // can spawn on WASI anyway, so the two keys discovery
     // reads, via `getenv`, are the whole dictionary.
     var environment: [String: String] = [:]
-    for key in ["PATH", "TLA_SMT_SOLVER"] {
+    for key in ["PATH", "TLA_SMT_SOLVER", "TLA_ISABELLE", "TLA_ZENON"] {
         if let value = getenv(key) {
             environment[key] = String(cString: value)
         }

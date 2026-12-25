@@ -371,11 +371,6 @@ private func environmentWithStandardPath(
 func runSolver(
     executable: String, script: String, timeoutSeconds: Double
 ) -> SolverRun {
-    #if os(WASI)
-    // `Process` does not exist on WASI; report the
-    // obligation unproven instead of spawning anything.
-    return .failed(smtSubprocessUnavailableReason)
-    #else
     let name = lastPathComponent(of: executable)
     let arguments: [String]
     switch name {
@@ -386,11 +381,46 @@ func runSolver(
     default:
         arguments = []
     }
+    switch runExternalProcess(
+        executable: executable, arguments: arguments,
+        input: script, timeoutSeconds: timeoutSeconds,
+        label: "SMT solver")
+    {
+    case .failed(let reason):
+        return .failed(reason)
+    case .output(let output, _):
+        return .output(output)
+    }
+}
+
+/// The outcome of one external backend process run: its
+/// merged stdout/stderr and exit status, or why it could
+/// not run to completion. Shared by the SMT, Isabelle,
+/// and Zenon backends, which differ only in arguments,
+/// input, and how success is read from the output.
+enum ExternalProcessRun {
+    case output(String, status: Int32)
+    case failed(String)
+}
+
+/// Runs an external backend process with `input` on its
+/// standard input, enforcing the timeout. The pipe
+/// servicing (dedicated threads, SIGPIPE blocked in the
+/// writer) is the slice-89 arrangement; see below.
+func runExternalProcess(
+    executable: String, arguments: [String], input: String,
+    timeoutSeconds: Double, label: String
+) -> ExternalProcessRun {
+    #if os(WASI)
+    // `Process` does not exist on WASI; report the
+    // obligation unproven instead of spawning anything.
+    return .failed(smtSubprocessUnavailableReason)
+    #else
     guard let plan = solverLaunchPlan(
         executable: executable, arguments: arguments)
     else {
         return .failed(
-            "SMT solver not found or not executable: "
+            "\(label) not found or not executable: "
                 + executable)
     }
     let process = Process()
@@ -408,7 +438,7 @@ func runSolver(
         try process.run()
     } catch {
         return .failed(
-            "SMT solver could not be launched (\(executable)): "
+            "\(label) could not be launched (\(executable)): "
                 + error.localizedDescription)
     }
     let deadline = Date().addingTimeInterval(
@@ -441,7 +471,7 @@ func runSolver(
     let stdinHandle = stdin.fileHandleForWriting
     let writer = Thread {
         writeSolverScript(
-            to: stdinHandle, script: script,
+            to: stdinHandle, script: input,
             deadline: deadline, stop: ioStop)
     }
     writer.name = "tla-swift solver writer"
@@ -461,7 +491,7 @@ func runSolver(
         }
         ioStop.set(true)
         return .failed(
-            "SMT solver timed out after "
+            "\(label) timed out after "
                 + "\(timeoutSeconds) seconds "
                 + "(the obligation stays unproven)")
     }
@@ -473,7 +503,7 @@ func runSolver(
     ioStop.set(true)
     let output = String(
         decoding: outputBox.get(), as: UTF8.self)
-    return .output(output)
+    return .output(output, status: process.terminationStatus)
     #endif
 }
 
