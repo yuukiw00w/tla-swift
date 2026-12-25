@@ -1208,9 +1208,10 @@ then implement smallest-first:
 ## CLI, API, errors
 
 - [x] `prove` API alongside `compile` / `check` (thirty-fifth slice)
-- [ ] CLI options parity: output formats (human / JSON landed
-      in slice 108), config file discovery, watch mode
-      (`-workers` landed in the twenty-eighth slice)
+- [x] CLI options parity: output formats (human / JSON landed
+      in slice 108), config file discovery and watch mode
+      (slice 109, below; `-workers` landed in the
+      twenty-eighth slice)
 - [ ] Error taxonomy parity with tla-ts `errors.ts`, documented per class
 - [x] Exit code table documented and tested end to end
       (slice 108, below)
@@ -4453,6 +4454,62 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (next build-Mac
       permission; 2026-12-24 covered slices 41-90, slice
       91 docs only, slices 92-107 pending)
+- [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      tlaplus/Examples batch (runtime <= 5s; approval
+      pending), Isabelle/Zenon backends proper
+
+## Slice 109: config discovery and watch mode
+
+- [x] Config discovery as in TLC / tla-ts, on every
+      command: `-config` wins over the sibling `.cfg`
+      beside the model (`Counter.tla` reads
+      `Counter.cfg`), a missing explicit config is a
+      file error rather than a silent fall back, and
+      the run prints which config it read
+      (`Checking TwoPhaseCommit.tla with
+      TwoPhaseCommit.cfg (discovered beside the
+      model)`); the JSON object carries it as a
+      `config` field (`{"path", "source":
+      "explicit"|"discovered"}`, or null). A `.cfg` or
+      extensionless input names its model
+      (`tla Counter.cfg` / `tla Counter` check
+      `Counter.tla`, or `Counter.swift` with no `.tla`
+      sibling). A `.cfg` beside (or given for) a Swift
+      model -- previously `-config` was silently
+      ignored there -- now governs the generated
+      module: its SPECIFICATION / INVARIANT / PROPERTY
+      / CONSTANTS govern check/lint/prove of the
+      generated TLA+ instead of the doc-comment tags
+      (a liveness PROPERTY sees the generated Spec,
+      which carries no fairness; documented)
+- [x] `--watch` on every command
+      (`--watch-interval SECONDS`, default 0.5): polls
+      the model, its `.cfg`, and sibling
+      `.tla`/`.cfg`/`.swift` modules by content
+      fingerprint and reruns the command as a child
+      process on any change (edit, deletion,
+      recreation, sibling appearing), printing each
+      run's outcome and exit code until Ctrl-C. With
+      `--format json` each run is one JSON object per
+      line on stdout and banners go to stderr. The
+      pure pieces (discovery, model resolution,
+      snapshots, child arguments) live in the library
+      (`ConfigDiscovery.swift`)
+- [x] Slice109Tests, 9 tests written first (red
+      confirmed). VM full suite 1097 tests pass
+      (1088 + 9); corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). CLI checked by hand:
+      discovered/explicit/.cfg-input/extensionless
+      check, Swift model with sibling .cfg, lint and
+      prove via .cfg input, missing explicit config
+      exit 2, and a JSON watch run rerunning on edit
+      with banners on stderr
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-109 pending)
 - [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
       CausalOrder function-set enumeration, wider
       tlaplus/Examples batch (runtime <= 5s; approval

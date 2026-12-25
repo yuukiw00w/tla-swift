@@ -5413,3 +5413,55 @@ pending the next build-Mac permission (2026-12-24 covered
 slices 41-90; slice 91 was docs only; slices 92-108
 pending). Remaining CLI parity: config file discovery
 and watch mode.
+
+
+Slice 109 adds config file discovery and watch mode,
+closing the CLI parity item. Discovery follows TLC /
+tla-ts on every command: `-config` wins over the
+sibling `.cfg` beside the model, a missing explicit
+config is a file error rather than a silent fall back
+to the sibling, and the run prints which config it
+read (`Checking TwoPhaseCommit.tla with
+TwoPhaseCommit.cfg (discovered beside the model)`);
+the JSON object carries the discovery as a `config`
+field (`{"path", "source": "explicit"|"discovered"}`,
+or null). A `.cfg` or extensionless input names its
+model (`tla Counter.cfg` and `tla Counter` check
+`Counter.tla`, or `Counter.swift` when no `.tla`
+sibling exists). A `.cfg` beside (or given for) a
+Swift model -- where `-config` was previously
+silently ignored -- now governs the generated module:
+its SPECIFICATION / INVARIANT / PROPERTY / CONSTANTS
+govern check, lint, and prove of the generated TLA+
+instead of the doc-comment tags, so a liveness
+PROPERTY there sees the generated Spec, which carries
+no fairness; that is documented in the usage text,
+README, and website CLI page.
+
+`--watch` (with `--watch-interval SECONDS`, default
+0.5) polls the model, its `.cfg`, and sibling
+`.tla`/`.cfg`/`.swift` modules by content fingerprint
+and reruns the command as a child process (the same
+arguments minus the watch flags) on any change --
+edit, deletion, recreation, or a sibling appearing --
+printing each run's outcome and exit code until
+Ctrl-C. With `--format json` each run is one JSON
+object per line on stdout and the watch banners go to
+stderr, so stdout stays machine-readable. The pure
+pieces (discovery, model resolution, snapshots, child
+arguments) live in the library
+(`ConfigDiscovery.swift`, Foundation-free like the
+rest of the core).
+
+Pinned by Slice109Tests (9 tests, written first). VM
+full suite 1097 tests pass (1088 + 9); corpus 900
+batch 895/900 (99.4%) unchanged; site generation
+succeeds (9 pages + llms.txt). CLI checked by hand:
+discovered, explicit, `.cfg`-input, and extensionless
+check; a Swift model with a sibling `.cfg`; lint and
+prove via `.cfg` input; missing explicit config exit
+2; and a JSON watch run rerunning on edit with
+banners on stderr. macOS verification of this slice
+is pending the next build-Mac permission (2026-12-24
+covered slices 41-90; slice 91 was docs only; slices
+92-109 pending).

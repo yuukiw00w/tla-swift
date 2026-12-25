@@ -2,15 +2,15 @@
 
 ```shell
 swift run tla [--format human|json] [--max-states N] [-checkDeadlock]
-              [TLC flags] <file.swift...|file.tla>
-swift run tla lint [--format human|json] [-config FILE]
-                   <file.swift...|file.tla>
-swift run tla prove [--format human|json] [-config FILE]
+              [--watch] [TLC flags] <file.swift...|file.tla|file.cfg>
+swift run tla lint [--format human|json] [-config FILE] [--watch]
+                   <file.swift...|file.tla|file.cfg>
+swift run tla prove [--format human|json] [-config FILE] [--watch]
                     [--invariant NAME] [--lemma NAME]
-                    <file.swift...|file.tla>
-swift run tla tlapm [--format human|json] [-config FILE]
+                    <file.swift...|file.tla|file.cfg>
+swift run tla tlapm [--format human|json] [-config FILE] [--watch]
                     [--variant EXPR] [--via EXPR]
-                    [--smt[=PATH]] <file.tla>
+                    [--smt[=PATH]] <file.tla|file.cfg>
 swift run tla --help
 ```
 
@@ -33,6 +33,31 @@ are native JSON; enum cases, dictionaries, optionals, sets, and
 model values are tagged objects (`{"type":"enum",...}`), so
 `.alice` is distinguishable from `"alice"` and a set from an
 array. The human format is the default and is unchanged.
+
+## Config discovery and watch mode
+
+Config discovery follows TLC / tla-ts: a model reads the
+`.cfg` beside it (`Counter.tla` reads `Counter.cfg`) unless
+`-config` names another, the run prints which config it
+read, and the JSON object carries it as a `config` field
+(`{"path": ..., "source": "explicit"|"discovered"}`, or
+`null`). A `.cfg` or extensionless input names its model:
+`tla Counter.cfg` and `tla Counter` check `Counter.tla`,
+or `Counter.swift` when no `.tla` sibling exists. A `.cfg`
+beside (or given for) a Swift model applies to the
+generated module: its `SPECIFICATION` / `INVARIANT` /
+`PROPERTY` / `CONSTANTS` govern the check, lint, or proof
+of the generated TLA+ instead of the doc-comment tags, so
+a liveness `PROPERTY` there sees the generated `Spec`,
+which carries no fairness.
+
+Every command takes `--watch`: it polls the model, its
+`.cfg`, and sibling `.tla`/`.cfg`/`.swift` modules
+(`--watch-interval SECONDS`, default 0.5) and reruns the
+command when one changes, printing each run's own outcome
+and exit code, until Ctrl-C. With `--format json` each run
+is one JSON object per line on stdout and the watch
+banners go to stderr.
 
 ## Check and compile
 
@@ -67,7 +92,7 @@ beside it when one exists, as TLC does:
 
 ```shell
 $ swift run tla Examples/TwoPhaseCommit.tla
-Checking TwoPhaseCommit.tla with TwoPhaseCommit.cfg
+Checking TwoPhaseCommit.tla with TwoPhaseCommit.cfg (discovered beside the model)
 Check: no violation; state space exhausted (explored 9 states)
 ```
 
