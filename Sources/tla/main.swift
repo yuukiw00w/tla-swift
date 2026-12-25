@@ -9,16 +9,17 @@ import Darwin
 
 let usage = """
 usage: tla [--format human|json] [--max-states N] [-checkDeadlock]
-           [TLC flags] <file.swift...|file.tla>
-       tla lint [--format human|json] [-config FILE]
-                <file.swift...|file.tla>
-       tla prove [--format human|json] [-config FILE]
+           [--watch] [TLC flags] <file.swift...|file.tla|file.cfg>
+       tla lint [--format human|json] [-config FILE] [--watch]
+                <file.swift...|file.tla|file.cfg>
+       tla prove [--format human|json] [-config FILE] [--watch]
                  [--invariant NAME] [--lemma NAME] [--variant EXPR]
                  [--via EXPR] [--smt[=PATH]] [--smt-timeout SECONDS]
-                 <file.swift...|file.tla>
-       tla tlapm [--format human|json] [-config FILE]
+                 <file.swift...|file.tla|file.cfg>
+       tla tlapm [--format human|json] [-config FILE] [--watch]
                  [--variant EXPR] [--via EXPR]
-                 [--smt[=PATH]] [--smt-timeout SECONDS] <file.tla>
+                 [--smt[=PATH]] [--smt-timeout SECONDS]
+                 <file.tla|file.cfg>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
 temporal properties (doc-comment tags such as /// @eventually).
@@ -30,7 +31,18 @@ ignored; any other import is an error, since tla-swift does not
 load modules -- pass the model's files together instead.
 A .tla file is checked directly, reading the .cfg beside it
 (Counter.tla reads Counter.cfg) when one exists, and loading
-sibling .tla modules named by EXTENDS or INSTANCE.
+sibling .tla modules named by EXTENDS or INSTANCE. Config
+discovery, as in TLC / tla-ts: -config wins over the sibling
+.cfg, the run prints which config it read (the JSON output
+carries it as the config field), and a .cfg or extensionless
+input names its model (Counter.cfg checks Counter.tla, or
+Counter.swift when no .tla sibling exists; Counter checks
+Counter.tla / Counter.swift). A .cfg beside (or given for) a
+Swift model applies to the generated module: the cfg's
+SPECIFICATION / INVARIANT / PROPERTY / CONSTANTS govern the
+check, lint, or proof of the generated TLA+ instead of the
+doc-comment tags, so a liveness PROPERTY there sees the
+generated Spec, which carries no fairness.
 
 options:
   --format FORMAT  human (default) or json: one JSON object on
@@ -48,6 +60,16 @@ options:
   -deadlock        do not check deadlock (TLC's flag, overriding
                    the .cfg)
   -config FILE     read this .cfg instead of the sibling one
+  --watch          rerun on change: poll the model, its
+                   .cfg, and sibling .tla/.cfg/.swift
+                   modules, and rerun the command when
+                   one changes (Ctrl-C stops; the exit
+                   code is the watcher's, each run prints
+                   its own outcome; with --format json
+                   each run is one JSON object per line
+                   and watch banners go to stderr)
+  --watch-interval SECONDS
+                   watch poll interval (default 0.5)
   -continue        keep searching after a violation (the first is
                    still the reported outcome)
   -dfid N          depth-first iterative deepening to level N
@@ -272,9 +294,182 @@ func siblingFiles(besideAny paths: [String]) -> [String: String] {
     return files
 }
 
+
+/// Whether a path exists, for config discovery.
+func pathExists(_ path: String) -> Bool {
+    FileManager.default.fileExists(atPath: path)
+}
+
+/// The config a run reads: `-config` wins, then a
+/// `.cfg` given as the input, then the sibling `.cfg`
+/// beside the model. Printed in human output and
+/// carried in JSON, so discovery is never silent.
+func configDiscovery(
+    modelPath: String,
+    explicitPath: String?,
+    impliedPath: String?
+) -> ConfigDiscovery {
+    discoverConfig(
+        modelPath: modelPath,
+        explicitPath: explicitPath ?? impliedPath,
+        fileExists: pathExists)
+}
+
+/// Reads the discovered config, if any.
+func readConfig(_ discovery: ConfigDiscovery) throws -> String? {
+    guard let path = discovery.path else { return nil }
+    return try String(contentsOfFile: path, encoding: .utf8)
+}
+
+/// The human line naming the config a run read.
+func configLine(
+    command: String, modelPath: String,
+    discovery: ConfigDiscovery
+) -> String {
+    let model = (modelPath as NSString).lastPathComponent
+    guard let path = discovery.path else {
+        return "\(command) \(model) (no .cfg; invariants "
+            + "and properties inferred)"
+    }
+    let name = (path as NSString).lastPathComponent
+    let origin = discovery.source == .explicit
+        ? "explicit" : "discovered beside the model"
+    return "\(command) \(model) with \(name) (\(origin))"
+}
+
+// Watch mode: poll the model, its config, and sibling
+// modules, rerunning the command as a child process
+// (the same arguments minus the watch flags) whenever
+// a snapshot changes. The child prints its own
+// outcome and exit code; the watcher runs until
+// Ctrl-C. Banners go to stderr in JSON mode so stdout
+// stays one JSON object per run (JSON Lines).
+if CommandLine.arguments.contains("--watch"),
+   !CommandLine.arguments.contains("-h"),
+   !CommandLine.arguments.contains("--help") {
+    let rawArguments = Array(CommandLine.arguments.dropFirst())
+    var watchInterval = 0.5
+    for (index, argument) in rawArguments.enumerated() {
+        let value: String?
+        if argument == "--watch-interval",
+           index + 1 < rawArguments.count {
+            value = rawArguments[index + 1]
+        } else if argument.hasPrefix("--watch-interval=") {
+            value = String(
+                argument.dropFirst("--watch-interval=".count))
+        } else {
+            value = nil
+        }
+        if let value {
+            guard let seconds = Double(value), seconds > 0 else {
+                fail("--watch-interval requires a positive "
+                    + "number, got '\(value)'")
+            }
+            watchInterval = seconds
+        }
+    }
+    if rawArguments.last == "--watch-interval" {
+        fail("--watch-interval requires a value")
+    }
+    // Watched paths: the inputs and -config value named
+    // on the command line, plus sibling modules beside
+    // each input (recomputed per poll, so a sibling
+    // appearing is itself a change).
+    func watchedPaths() -> [String] {
+        var paths: [String] = []
+        var previous: String?
+        for argument in rawArguments {
+            if previous == "-config" {
+                paths.append(argument)
+            } else if argument.hasSuffix(".tla")
+                || argument.hasSuffix(".swift")
+                || argument.hasSuffix(".cfg")
+                || resolveModelPath(
+                    argument, fileExists: pathExists) != nil
+                    && !argument.hasPrefix("-")
+                    && argument != currentCommand {
+                paths.append(argument)
+                if let resolved = resolveModelPath(
+                    argument, fileExists: pathExists) {
+                    paths.append(resolved)
+                    let directory = (resolved as NSString)
+                        .deletingLastPathComponent
+                    let siblings = (try? FileManager.default
+                        .contentsOfDirectory(
+                            atPath: directory.isEmpty
+                                ? "." : directory)) ?? []
+                    for sibling in siblings
+                    where sibling.hasSuffix(".tla")
+                        || sibling.hasSuffix(".cfg")
+                        || sibling.hasSuffix(".swift") {
+                        paths.append(directory.isEmpty
+                            ? sibling
+                            : "\(directory)/\(sibling)")
+                    }
+                }
+            }
+            previous = argument
+        }
+        return Array(Set(paths)).sorted()
+    }
+    func snapshot() -> WatchSnapshot {
+        watchSnapshot(paths: watchedPaths()) { path in
+            try? String(contentsOfFile: path, encoding: .utf8)
+        }
+    }
+    func banner(_ message: String) {
+        if jsonOutput {
+            FileHandle.standardError.write(
+                Data("[watch] \(message)\n".utf8))
+        } else {
+            print("[watch] \(message)")
+        }
+    }
+    let childArguments = watchChildArguments(rawArguments)
+    let executable = Bundle.main.executableURL
+        ?? URL(fileURLWithPath: CommandLine.arguments[0])
+    banner("watching \(watchedPaths().count) files; "
+        + "press Ctrl-C to stop")
+    var lastSnapshot = snapshot()
+    while true {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = childArguments
+        do {
+            try process.run()
+        } catch {
+            fail("cannot rerun for watch: "
+                + "\(error.localizedDescription)")
+        }
+        process.waitUntilExit()
+        banner("exit \(process.terminationStatus); "
+            + "waiting for changes")
+        while true {
+            Thread.sleep(forTimeInterval: watchInterval)
+            let current = snapshot()
+            let changed = current.changedPaths(
+                comparedTo: lastSnapshot)
+            if !changed.isEmpty {
+                banner("changed: "
+                    + changed.map {
+                        ($0 as NSString).lastPathComponent
+                    }.joined(separator: ", ")
+                    + "; rerunning")
+                lastSnapshot = current
+                break
+            }
+        }
+    }
+}
+
 /// Validates a file list: several .swift files, or one
-/// .tla file, never a mix.
-func validateFileList(_ paths: [String], command: String) {
+/// .tla file, never a mix. A `.cfg` or extensionless
+/// input names its model (see `resolveModelPath`); the
+/// `.cfg` it came from is returned as the implied
+/// config, which `-config` still overrides.
+func validateFileList(
+    _ paths: [String], command: String
+) -> (paths: [String], impliedConfig: String?) {
     guard !paths.isEmpty else {
         if jsonOutput {
             fail("no input file")
@@ -282,19 +477,31 @@ func validateFileList(_ paths: [String], command: String) {
         FileHandle.standardError.write(Data("\(usage)\n".utf8))
         exit(2)
     }
-    let tlaFiles = paths.filter { $0.hasSuffix(".tla") }
-    let swiftFiles = paths.filter { $0.hasSuffix(".swift") }
-    if tlaFiles.count + swiftFiles.count != paths.count {
-        let other = paths.first {
-            !$0.hasSuffix(".tla") && !$0.hasSuffix(".swift")
-        }!
-        fail("expected a .swift model or a .tla module, "
-            + "got \((other as NSString).lastPathComponent)")
+    var resolved: [String] = []
+    var impliedConfig: String?
+    for path in paths {
+        guard let model = resolveModelPath(
+            path, fileExists: pathExists) else {
+            if path.hasSuffix(".cfg") {
+                fail("no model beside "
+                    + "\((path as NSString).lastPathComponent): "
+                    + "expected a sibling .tla or .swift file")
+            }
+            fail("expected a .swift model, a .tla module, "
+                + "or a .cfg naming one, got "
+                + "\((path as NSString).lastPathComponent)")
+        }
+        if path.hasSuffix(".cfg") {
+            impliedConfig = path
+        }
+        resolved.append(model)
     }
-    if !tlaFiles.isEmpty, paths.count > 1 {
+    let tlaFiles = resolved.filter { $0.hasSuffix(".tla") }
+    if !tlaFiles.isEmpty, resolved.count > 1 {
         fail("\(command) takes several .swift files as one "
             + "model, or one .tla file; do not mix them")
     }
+    return (resolved, impliedConfig)
 }
 
 // `tla lint [-config FILE] <file>`: static model smells,
@@ -338,25 +545,34 @@ if CommandLine.arguments.dropFirst().first == "lint" {
             }
         }
     }
-    validateFileList(lintFilePaths, command: "lint")
+    let lintValidated = validateFileList(
+        lintFilePaths, command: "lint")
+    lintFilePaths = lintValidated.paths
     let lintFilePath = lintFilePaths[0]
+    let lintDiscovery = configDiscovery(
+        modelPath: lintFilePath,
+        explicitPath: lintConfigPath,
+        impliedPath: lintValidated.impliedConfig)
     let lintSource = swiftSources([lintFilePath])[0].source
     let diagnostics: [LintDiagnostic]
     do {
+        let config = try readConfig(lintDiscovery)
         if lintFilePath.hasSuffix(".tla") {
-            let siblingConfig =
-                String(lintFilePath.dropLast(".tla".count)) + ".cfg"
-            let effectiveConfig = lintConfigPath
-                ?? (FileManager.default.fileExists(atPath: siblingConfig)
-                    ? siblingConfig : nil)
-            var config: String?
-            if let effectiveConfig {
-                config = try String(
-                    contentsOfFile: effectiveConfig, encoding: .utf8)
-            }
             diagnostics = try lintTLA(
                 source: lintSource, config: config,
                 modules: siblingFiles(beside: lintFilePath))
+        } else if config != nil {
+            // A .cfg for a Swift model governs the
+            // generated module (see the usage text).
+            let generated = try compile(
+                sources: swiftSources(lintFilePaths),
+                moduleName: moduleName(
+                    fromFileName:
+                        (lintFilePath as NSString).lastPathComponent),
+                files: siblingFiles(besideAny: lintFilePaths))
+            diagnostics = try lintTLA(
+                source: generated, config: config,
+                modules: siblingFiles(besideAny: lintFilePaths))
         } else {
             diagnostics = try lint(
                 sources: swiftSources(lintFilePaths),
@@ -372,9 +588,15 @@ if CommandLine.arguments.dropFirst().first == "lint" {
     }
     if jsonOutput {
         let rendered = renderLintDiagnosticsJSON(
-            diagnostics, defaultFile: lintFilePath)
+            diagnostics, defaultFile: lintFilePath,
+            config: lintDiscovery)
         print(rendered.text)
         exit(rendered.exitCode)
+    }
+    if lintDiscovery.path != nil {
+        print(configLine(
+            command: "Linting", modelPath: lintFilePath,
+            discovery: lintDiscovery))
     }
     if diagnostics.isEmpty {
         print("\(lintFilePaths.joined(separator: " ")): "
@@ -481,9 +703,19 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
             }
         }
     }
-    validateFileList(
+    let proveValidated = validateFileList(
         proveFilePaths, command: proveCommand ?? "prove")
+    proveFilePaths = proveValidated.paths
     let proveFilePath = proveFilePaths[0]
+    let proveDiscovery = configDiscovery(
+        modelPath: proveFilePath,
+        explicitPath: proveConfigPath,
+        impliedPath: proveValidated.impliedConfig)
+    if !jsonOutput, proveDiscovery.path != nil {
+        print(configLine(
+            command: "Proving", modelPath: proveFilePath,
+            discovery: proveDiscovery))
+    }
     if isTLAPM {
         guard proveFilePath.hasSuffix(".tla") else {
             fail("tlapm takes one .tla module, got "
@@ -501,16 +733,7 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
     var temporalResults: [TemporalProofResult] = []
     do {
         if proveFilePath.hasSuffix(".tla") {
-            let siblingConfig =
-                String(proveFilePath.dropLast(".tla".count)) + ".cfg"
-            let effectiveConfig = proveConfigPath
-                ?? (FileManager.default.fileExists(atPath: siblingConfig)
-                    ? siblingConfig : nil)
-            var config: String?
-            if let effectiveConfig {
-                config = try String(
-                    contentsOfFile: effectiveConfig, encoding: .utf8)
-            }
+            let config = try readConfig(proveDiscovery)
             // A module with THEOREM/PROOF declarations:
             // decompose each proof into obligations and
             // discharge what the prover can. Exit 0 when
@@ -528,7 +751,8 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                     if jsonOutput {
                         let rendered = renderTheoremProofsJSON(
                             theorems,
-                            command: isTLAPM ? "tlapm" : "prove")
+                            command: isTLAPM ? "tlapm" : "prove",
+                            config: proveDiscovery)
                         print(rendered.text)
                         exit(rendered.exitCode)
                     }
@@ -570,7 +794,8 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
             if isTLAPM {
                 if jsonOutput {
                     let rendered = renderTheoremProofsJSON(
-                        [], command: "tlapm")
+                        [], command: "tlapm",
+                        config: proveDiscovery)
                     print(rendered.text)
                     exit(rendered.exitCode)
                 }
@@ -597,6 +822,31 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                     variant: proveVariant,
                     via: proveVia,
                     modules: siblingFiles(beside: proveFilePath),
+                    smt: proveSMT)
+            }
+        } else if let config = try readConfig(proveDiscovery) {
+            // A .cfg for a Swift model governs the
+            // generated module (see the usage text).
+            let generated = try compile(
+                sources: swiftSources(proveFilePaths),
+                moduleName: moduleName(
+                    fromFileName:
+                        (proveFilePath as NSString).lastPathComponent),
+                files: siblingFiles(besideAny: proveFilePaths))
+            attempt = try proveTLAWithSuggestions(
+                source: generated, config: config,
+                invariants: proveInvariants.isEmpty
+                    ? nil : proveInvariants,
+                lemmas: proveLemmas,
+                modules: siblingFiles(besideAny: proveFilePaths),
+                smt: proveSMT)
+            if proveInvariants.isEmpty {
+                temporalResults = try proveTemporalTLA(
+                    source: generated, config: config,
+                    variant: proveVariant,
+                    via: proveVia,
+                    modules: siblingFiles(
+                        besideAny: proveFilePaths),
                     smt: proveSMT)
             }
         } else {
@@ -629,7 +879,8 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
     }
     if jsonOutput {
         let rendered = renderProofAttemptJSON(
-            attempt, temporal: temporalResults)
+            attempt, temporal: temporalResults,
+            config: proveDiscovery)
         print(rendered.text)
         exit(rendered.exitCode)
     }
@@ -876,8 +1127,13 @@ while !arguments.isEmpty {
     }
 }
 
-validateFileList(filePaths, command: "tla")
+let validated = validateFileList(filePaths, command: "tla")
+filePaths = validated.paths
 let filePath = filePaths[0]
+let discovery = configDiscovery(
+    modelPath: filePath,
+    explicitPath: configPath,
+    impliedPath: validated.impliedConfig)
 let source = swiftSources([filePath])[0].source
 
 let fileName = (filePath as NSString).lastPathComponent
@@ -886,20 +1142,11 @@ let module = moduleName(fromFileName: fileName)
 let result: CheckResult
 do {
     if filePath.hasSuffix(".tla") {
-        let siblingConfig = String(filePath.dropLast(".tla".count)) + ".cfg"
-        let effectiveConfig = configPath
-            ?? (FileManager.default.fileExists(atPath: siblingConfig)
-                ? siblingConfig : nil)
-        var config: String?
-        if let effectiveConfig {
-            config = try String(
-                contentsOfFile: effectiveConfig, encoding: .utf8)
-            if !jsonOutput {
-                print("Checking \(fileName) with "
-                    + "\((effectiveConfig as NSString).lastPathComponent)")
-            }
-        } else if !jsonOutput {
-            print("Checking \(fileName) (no .cfg; invariants and properties inferred)")
+        let config = try readConfig(discovery)
+        if !jsonOutput {
+            print(configLine(
+                command: "Checking", modelPath: filePath,
+                discovery: discovery))
         }
         // Sibling .tla modules, loaded on demand by EXTENDS /
         // INSTANCE name; a generated module's REFINES hint loads
@@ -920,11 +1167,27 @@ do {
         if !jsonOutput {
             print(tla, terminator: "")
         }
-        result = try check(
-            sources: sources, moduleName: module,
-            maxStates: maxStates, checkDeadlock: checkDeadlock,
-            options: options, files: files
-        )
+        if let config = try readConfig(discovery) {
+            // A .cfg for a Swift model governs the
+            // generated module (see the usage text).
+            if !jsonOutput {
+                print(configLine(
+                    command: "Checking", modelPath: filePath,
+                    discovery: discovery))
+            }
+            result = try checkTLA(
+                source: tla, config: config,
+                maxStates: maxStates,
+                checkDeadlock: checkDeadlock,
+                options: options, modules: files)
+        } else {
+            result = try check(
+                sources: sources, moduleName: module,
+                maxStates: maxStates,
+                checkDeadlock: checkDeadlock,
+                options: options, files: files
+            )
+        }
     }
 } catch let error as TLAError {
     failDiagnostic(error, paths: filePaths)
@@ -959,7 +1222,7 @@ if options.simulation?.statistics == true {
 // The verdict block and its exit code are the library's
 // rendering, shared with the Wasm playground executable.
 let rendered = jsonOutput
-    ? renderCheckResultJSON(result)
+    ? renderCheckResultJSON(result, config: discovery)
     : renderCheckResult(result)
 print(rendered.text)
 exit(rendered.exitCode)

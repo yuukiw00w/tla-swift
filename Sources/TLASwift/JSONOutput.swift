@@ -154,10 +154,28 @@ private func counterexampleJSON(
     return .object(fields)
 }
 
+/// The `config` field carrying a config discovery:
+/// the path read and whether it was explicit,
+/// discovered beside the model, or absent (null).
+private func configJSON(
+    _ config: ConfigDiscovery
+) -> (String, JSONValue) {
+    guard let path = config.path else {
+        return ("config", .null)
+    }
+    return ("config", .object([
+        ("path", .string(path)),
+        ("source", .string(config.source.rawValue)),
+    ]))
+}
+
 /// A check result as one JSON object, with the same exit
 /// code `renderCheckResult` assigns the human rendering.
+/// A config discovery, when given, is carried as the
+/// `config` field.
 public func renderCheckResultJSON(
-    _ result: CheckResult
+    _ result: CheckResult,
+    config: ConfigDiscovery? = nil
 ) -> RenderedCheckResult {
     let exitCode = renderCheckResult(result).exitCode
     var fields: [(String, JSONValue)] = [
@@ -253,6 +271,9 @@ public func renderCheckResultJSON(
             ("exploredStates", .int(exploredStates)),
         ]
     }
+    if let config {
+        fields.append(configJSON(config))
+    }
     return RenderedCheckResult(
         text: JSONValue.object(fields).rendered,
         exitCode: exitCode)
@@ -278,10 +299,11 @@ extension TemporalPropertyKind {
 /// its human output does).
 public func renderLintDiagnosticsJSON(
     _ diagnostics: [LintDiagnostic],
-    defaultFile: String? = nil
+    defaultFile: String? = nil,
+    config: ConfigDiscovery? = nil
 ) -> RenderedCheckResult {
     let exitCode: Int32 = diagnostics.isEmpty ? 0 : 1
-    let object = JSONValue.object([
+    var fields: [(String, JSONValue)] = [
         ("command", .string("lint")),
         ("status", .string(
             diagnostics.isEmpty ? "clean" : "warnings")),
@@ -296,9 +318,13 @@ public func renderLintDiagnosticsJSON(
                     ?? .null),
             ])
         })),
-    ])
+    ]
+    if let config {
+        fields.append(configJSON(config))
+    }
     return RenderedCheckResult(
-        text: object.rendered, exitCode: exitCode)
+        text: JSONValue.object(fields).rendered,
+        exitCode: exitCode)
 }
 
 /// A proof attempt (invariant induction plus temporal
@@ -309,7 +335,8 @@ public func renderLintDiagnosticsJSON(
 /// the outcome undecided, as in the human rendering.
 public func renderProofAttemptJSON(
     _ attempt: ProofAttempt,
-    temporal: [TemporalProofResult]
+    temporal: [TemporalProofResult],
+    config: ConfigDiscovery? = nil
 ) -> RenderedCheckResult {
     let invariantAttemptIsVacuous = !temporal.isEmpty
         && attempt.result == .undecided(
@@ -384,15 +411,19 @@ public func renderProofAttemptJSON(
     } else {
         status = "proved"
     }
-    let object = JSONValue.object([
+    var fields: [(String, JSONValue)] = [
         ("command", .string("prove")),
         ("status", .string(status)),
         ("exitCode", .int(Int(exitCode))),
         ("invariant", .object(invariantFields)),
         ("temporal", .array(temporalJSON)),
-    ])
+    ]
+    if let config {
+        fields.append(configJSON(config))
+    }
     return RenderedCheckResult(
-        text: object.rendered, exitCode: exitCode)
+        text: JSONValue.object(fields).rendered,
+        exitCode: exitCode)
 }
 
 /// THEOREM/PROOF obligation results as one JSON object,
@@ -402,7 +433,8 @@ public func renderProofAttemptJSON(
 /// no theorems at all, where nothing was discharged.
 public func renderTheoremProofsJSON(
     _ theorems: [TheoremProofResult],
-    command: String
+    command: String,
+    config: ConfigDiscovery? = nil
 ) -> RenderedCheckResult {
     var exitCode: Int32 = theorems.isEmpty ? 3 : 0
     let theoremsJSON = theorems.map { theorem -> JSONValue in
@@ -452,14 +484,18 @@ public func renderTheoremProofsJSON(
     } else {
         status = "proved"
     }
-    let object = JSONValue.object([
+    var fields: [(String, JSONValue)] = [
         ("command", .string(command)),
         ("status", .string(status)),
         ("exitCode", .int(Int(exitCode))),
         ("theorems", .array(theoremsJSON)),
-    ])
+    ]
+    if let config {
+        fields.append(configJSON(config))
+    }
     return RenderedCheckResult(
-        text: object.rendered, exitCode: exitCode)
+        text: JSONValue.object(fields).rendered,
+        exitCode: exitCode)
 }
 
 /// A diagnostic error as one JSON object (exit 2), with
