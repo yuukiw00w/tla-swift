@@ -120,6 +120,8 @@ states (default 10000). If the bound cuts the search off, the output says so
 explicitly ("no violation within bound ... this is not a proof"). Only
 "state space exhausted" means the invariants hold for the whole model.
 Unlike tla-ts, there is no TLAPM reimplementation; `tla prove`
+(and `tla tlapm <file.tla>`, the same obligation engine
+restricted to a module's THEOREM/PROOF declarations)
 discharges safety invariants by induction over the linear integer
 fragment, temporal properties by WF1/SF1/variant proof obligations
 under the fairness tags, and decomposes THEOREM/PROOF proofs
@@ -402,7 +404,20 @@ that is not discharged is unproven, never refuted, and an
 explicit BY citation brings a hidden fact or definition
 back for that leaf. Definitions start usable (the prover
 unfolds operators by default, unlike TLAPM), so `USE DEF`
-is what undoes a `HIDE DEF`. A proved ASSUME/PROVE lemma
+is what undoes a `HIDE DEF`; but `BY ONLY` and `USE ONLY`
+restrict the obligation (or the rest of the sequence) to
+exactly the cited facts and definitions, as in TLAPM:
+context facts do not carry in, CASE implications close the
+goal only when cited, and uncited definitions stay folded
+(an expression fact under ONLY is still discharged from
+the full context before it may be cited). A bare `BY PTL`
+on a temporal goal is attempted by the built-in temporal
+rules -- WF1/SF1/variant obligations and leads-to chains
+through discharged steps, including legs whose first
+source Init implies for an eventually goal. A `BY` naming
+Isabelle, Zenon, or LS4 stays unproven with the built-in
+attempt's reason appended; those backends are not
+available and are never substituted silently. A proved ASSUME/PROVE lemma
 or step establishes the implication, not the bare goal.
 The step structure is checked against the goal and
 context each step stands in: `TAKE` introduces only
@@ -515,8 +530,8 @@ library entry point is
 `proveTheoremsTLA(source:config:modules:smt:variant:via:)`,
 returning `[TheoremProofResult]` with per-obligation
 statuses. TLAPM
-proper — Isabelle/Zenon/PTL backends and a
-temporal proof script language — remains out of scope.
+proper — Isabelle/Zenon backends and a general PTL
+calculus — remains out of scope.
 
 ## Temporal properties
 

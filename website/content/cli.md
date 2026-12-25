@@ -5,6 +5,8 @@ swift run tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.
 swift run tla lint [-config FILE] <file.swift...|file.tla>
 swift run tla prove [-config FILE] [--invariant NAME] [--lemma NAME]
                     <file.swift...|file.tla>
+swift run tla tlapm [-config FILE] [--variant EXPR] [--via EXPR]
+                    [--smt[=PATH]] <file.tla>
 swift run tla --help
 ```
 
@@ -13,7 +15,7 @@ swift run tla --help
 | 0 | No violation: the state space was exhausted, or none was found within the `--max-states` bound |
 | 1 | An invariant or temporal property is violated, a deadlock is reached (only with `-checkDeadlock`), or the model crashes; a counterexample trace is printed. For `lint`, at least one warning. For `prove`, an obligation was refuted |
 | 2 | Usage, file, parse, or semantic error |
-| 3 | `prove` could not decide (outside the linear fragment) |
+| 3 | `prove`/`tlapm` could not decide (outside the linear fragment, or a `tlapm` module with no theorems: nothing was discharged) |
 
 ## Check and compile
 
@@ -98,6 +100,12 @@ steps add facts and definitions to the context for the rest of a
 proof sequence or remove them (hiding only narrows the search: a
 narrowed obligation is unproven, never refuted, and a BY citation
 brings a hidden fact or definition back for that leaf).
+`BY ONLY`/`USE ONLY` restrict an obligation to exactly the
+cited facts and definitions, as in TLAPM (uncited definitions
+stay folded); a bare `BY PTL` on a temporal goal is attempted
+by the built-in temporal rules, while Isabelle/Zenon/LS4
+stay unproven with the reason named. `tla tlapm <file.tla>`
+is the same engine restricted to THEOREM/PROOF obligations.
 ASSUME/PROVE may nest as an assumption item or a
 `SUFFICES` step (and as a BY/USE/HIDE fact here), with
 its assumptions scoped to that subproof; it is not a

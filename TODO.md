@@ -1202,7 +1202,8 @@ then implement smallest-first:
       `OMITTED`; forty-third slice, below)
 - [ ] Obligation generation and backends (decide: port, or shell out is
       explicitly not acceptable for parity with tla-ts rules)
-- [ ] `tla tlapm Module.tla` CLI entry point
+- [x] `tla tlapm Module.tla` CLI entry point
+      (slice 107, below)
 
 ## CLI, API, errors
 
@@ -4409,3 +4410,49 @@ then implement smallest-first:
       guard evaluation at 3,921 states), EWD998ChanTrace
       CausalOrder function-set enumeration, wider
       tlaplus/Examples batch (runtime <= 5s)
+
+## Slice 107: TLAPM residuals
+
+- [x] `BY ONLY` / `USE ONLY` actually restrict the
+      obligation (or the rest of the sequence) to the
+      cited facts and definitions, as in TLAPM: the ONLY
+      flag was parsed and ignored, and definitions were
+      usable by default even where the script asked for
+      ONLY. Context facts do not carry in, CASE
+      implications close the goal only when cited, and
+      uncited definitions stay folded; an expression fact
+      under ONLY is still discharged from the full context
+      before it may be cited. A narrowed obligation that
+      is not discharged is unproven, never refuted, with
+      the uncited definitions named. `HIDE ONLY` is a
+      parse error
+- [x] Liveness proof scripts: a bare `BY PTL` on a
+      temporal goal is attempted by the built-in temporal
+      rules (WF1/SF1/variant obligations and leads-to
+      chains through discharged steps); an eventually
+      goal also closes through legs whose first source the
+      model's Init implies. Isabelle/Zenon/LS4 stay
+      unproven with the built-in attempt's reason appended
+      -- never substituted silently, and a bare `BY Zenon`
+      still proves nothing
+- [x] `tla tlapm [-config FILE] [--variant EXPR]
+      [--via EXPR] [--smt[=PATH]] <file.tla>`: the
+      THEOREM/PROOF obligation engine as its own entry
+      point. Exit 0 all proved, 1 refuted, 3 unproven
+      (including a module with no theorems: nothing was
+      discharged), 2 usage/parse error; `.swift` files and
+      `--invariant`/`--lemma` are rejected
+- [x] Slice107Tests, 7 tests written first. VM full
+      suite 1081 tests pass (1074 + 7); corpus 900 batch
+      895/900 (99.4%) unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). CLI checked by hand: tlapm
+      proved exit 0, no-theorems exit 3, backend unproven
+      exit 3, .swift/--invariant exit 2
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-107 pending)
+- [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      tlaplus/Examples batch (runtime <= 5s; approval
+      pending), Isabelle/Zenon backends proper

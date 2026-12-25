@@ -5325,3 +5325,44 @@ batch 895/900 (99.4%) unchanged; site generation succeeds
 pending the next build-Mac permission (2026-12-24 covered
 slices 41-90; slice 91 was docs only; slices 92-104
 pending).
+
+
+Slice 107 takes the TLAPM residuals that the built-in prover
+can discharge soundly. `BY ONLY` and `USE ONLY` now actually
+restrict the obligation (or the rest of the proof sequence)
+to exactly the cited facts and definitions, as in TLAPM: the
+ONLY flag was parsed and ignored before, and definitions
+were usable by default even where the script asked for ONLY.
+Context facts do not carry in, CASE implications close the
+goal only when cited as steps, and uncited definitions stay
+folded; an expression fact under ONLY is still discharged
+from the full context before it may be cited, which is this
+prover's expression-fact contract. A narrowed obligation
+that is not discharged is unproven, never refuted, with the
+uncited definitions named. Ordinary `BY`/`USE` keep the
+documented deviation that definitions start usable.
+
+For liveness proof scripts, a bare `BY PTL` on a temporal
+goal is attempted by the built-in temporal rules (WF1/SF1/
+variant obligations and leads-to chains through discharged
+steps), and an eventually goal now also closes through legs
+whose first source the model's Init implies, so a script
+staging `Spec => (x = 0) ~> (x = 1)`, `Spec => (x = 1) ~>
+(x = 2)` closes `Spec => <>(x = 2)` with `QED BY PTL`.
+Isabelle/Zenon/LS4 invocations stay unproven with the
+built-in attempt's reason appended -- never substituted
+silently -- and a bare `BY Zenon` still proves nothing.
+`tla tlapm <file.tla>` is the THEOREM/PROOF obligation
+engine as its own entry point (exit 0 proved, 1 refuted, 3
+unproven including a module with no theorems, 2 usage or
+parse error).
+
+Pinned by Slice107Tests (7 tests, written first). VM full
+suite 1081 tests pass (1074 + 7); corpus 900 batch 895/900
+(99.4%) unchanged; site generation succeeds (9 pages +
+llms.txt). macOS verification of this slice is pending the
+next build-Mac permission (2026-12-24 covered slices 41-90;
+slice 91 was docs only; slices 92-107 pending). The TLAPM
+gap that remains, stated plainly: no Isabelle/Zenon
+backends, no general PTL calculus, and definitions usable
+by default outside ONLY.
