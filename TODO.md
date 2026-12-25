@@ -4819,3 +4819,51 @@ then implement smallest-first:
       (MCCRDT, GameOfLife, SlidingPuzzles,
       TransitiveClosure, YoYoAllGraphs),
       Isabelle/Zenon backends proper
+
+## Slice 117: timeout performance, common bottlenecks (115/120)
+
+- [x] Profiled the 5 remaining timeouts (gprofng, release):
+      set canonicalisation / comparability validation of
+      already-canonical values, sort-key building, name
+      collection per substitution and LET evaluation, and
+      YoYoAllGraphs' Init (98.7% in solveInit:
+      IsStronglyConnected over all 1,024 edge subsets via
+      path enumeration)
+- [x] Bundled UndirectedGraphs AreConnectedIn /
+      ConnectedComponents are reachability closures
+      (equivalent on finite graphs; pinned incl. empty and
+      loop-edge graphs). YoYoAllGraphs Init: >45 s at a
+      100-state bound -> 2.3 s; 1,000 states in 9.4 s
+- [x] canonicalSetElements scalar already-canonical fast
+      path + memoised canonical forms; sortedDictionaryEntries
+      already-sorted fast path; sort-key cache covers sets;
+      validateComparableElements memoises successes;
+      areTriviallyComparable covers structural pairs
+      (edge sets, message records) soundly
+- [x] namesAppearing accumulates into one set (and counts
+      memberAccess bases); substituting scans names once,
+      returns the expression untouched when no assignment
+      name appears, and precomputes assignment value names
+      for capture checks; capturedBindings collects names
+      once for environment + operators
+- [x] Same-session interleaved A/B, release, bounded runs:
+      SlidingPuzzles 1,000 states 7.3 s -> 4.4 s (-40%),
+      MCCRDT 1,000 states 2.07 s -> 1.92 s, YoYoAllGraphs
+      as above; GameOfLife 2,000 states 1.79 s -> 1.95 s
+      (no improvement; evaluator retain/release and
+      name interning dominate there). None of the 5
+      reaches the 60 s cap yet: MCCRDT 25,000 states,
+      GameOfLife 65,536, SlidingPuzzles (Klotski),
+      TransitiveClosure (ASSUME equivalence over all
+      relations), YoYoAllGraphs 26,731 at ~9 ms/state
+- [x] Slice117Tests, 10 tests. VM full suite 1174 tests
+      pass (1164 + 10); corpus 900 batch 895/900
+      (99.4%) unchanged; Examples 115/120, remaining 5
+      the same 60 s timeouts; no verdict or state count
+      changed anywhere
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-117 pending)
+- [ ] Next candidates: evaluator-level performance
+      (retain/release, captured-binding installation,
+      name interning) for the remaining timeouts,
+      Isabelle/Zenon backends proper

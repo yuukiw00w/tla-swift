@@ -5697,3 +5697,22 @@ state counts unchanged. Remaining 5 are 60 s timeouts
 (MCCRDT, GameOfLife, SlidingPuzzles, TransitiveClosure,
 YoYoAllGraphs). Corpus 900 batch 895/900 unchanged.
 Pinned by Slice116Tests (4 tests).
+Slice 117 profiled the five remaining Examples timeouts
+and fixed the common bottlenecks: bundled
+UndirectedGraphs connectivity is a reachability closure
+instead of path enumeration over function sets
+(YoYoAllGraphs' Init, 98.7% of its profile, went from
+>45 s at a 100-state bound to 2.3 s), canonicalisation
+and comparability validation memoise and take
+already-canonical fast paths, structural pairs
+(edge sets, message records) are trivially comparable,
+name collection accumulates into one set, and
+substitution returns the expression untouched when no
+assignment name appears instead of rebuilding the tree.
+Bounded same-session A/B: SlidingPuzzles 1,000 states
+7.3 s to 4.4 s, MCCRDT 1,000 states 2.07 s to 1.92 s,
+GameOfLife 2,000 states 1.79 s to 1.95 s (no
+improvement; evaluator retain/release dominates).
+Examples stay 115/120 — none of the five reaches the
+60 s cap yet — and the corpus 900 batch stays 895/900.
+Pinned by Slice117Tests (10 tests).

@@ -1420,3 +1420,32 @@ mismatches are all 60 s timeouts: FiniteMonotonic MCCRDT
 TransitiveClosure, and YoYoAllGraphs (26,731). No new
 intentional deviation; the corpus 900 batch stays 895/900
 (99.4%), failures still the 5 verdict-differences.
+Slice 117 (2026-12-25/26) profiled the remaining five
+timeouts and fixed their common bottlenecks without
+changing any verdict or state count: the bundled
+UndirectedGraphs `AreConnectedIn` / `ConnectedComponents`
+are reachability closures (equivalent on finite graphs)
+instead of path enumeration over `Seq(node)`-bounded
+function sets and maximal-connected-subset search —
+YoYoAllGraphs spent 98.7% of its profile in Init
+(`IsStronglyConnected` over all 1,024 edge subsets) and
+went from >45 s at a 100-state bound to 2.3 s (1,000
+states in 9.4 s); set canonicalisation and comparability
+validation memoise their results and take
+already-canonical fast paths; structural value pairs
+(edge sets, message records) skip the full comparability
+walk when sound; name collection accumulates into one
+set; and substitution scans names once, returning the
+expression untouched when no assignment name appears,
+instead of rebuilding the tree and re-scanning assignment
+values at every binder. Same-session interleaved A/B
+(release, bounded runs): SlidingPuzzles 1,000 states
+7.3 s to 4.4 s, MCCRDT 1,000 states 2.07 s to 1.92 s,
+GameOfLife 2,000 states 1.79 s to 1.95 s (no improvement
+— evaluator retain/release and name interning dominate
+there). The batch stays **115/120**: MCCRDT (25,000
+states), GameOfLife (65,536), SlidingPuzzles,
+TransitiveClosure, and YoYoAllGraphs (26,731, now
+exploration-bound at ~9 ms/state) still exceed the 60 s
+per-model cap. No new intentional deviation; the corpus
+900 batch stays 895/900 (99.4%).
