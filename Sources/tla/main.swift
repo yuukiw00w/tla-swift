@@ -200,10 +200,10 @@ let currentCommand: String = {
     }
 }()
 
-func fail(_ message: String) -> Never {
+func fail(_ message: String, code: String = "usage") -> Never {
     if jsonOutput {
         print(renderMessageErrorJSON(
-            message, command: currentCommand).text)
+            message, command: currentCommand, code: code).text)
         exit(2)
     }
     FileHandle.standardError.write(Data("error: \(message)\n".utf8))
@@ -251,6 +251,18 @@ func siblingFiles(beside path: String) -> [String: String] {
 /// names no file and cannot be placed in one keeps the
 /// first path as its prefix, as before.
 func failDiagnostic(_ error: TLAError, paths: [String]) -> Never {
+    // A config error's line is the .cfg's own; rendering
+    // it against the model files would point the snippet
+    // at the wrong file, so it keeps its plain form.
+    if error.code == "config" {
+        if jsonOutput {
+            print(renderErrorJSON(
+                error, command: currentCommand,
+                rendered: error.description).text)
+            exit(2)
+        }
+        fail(error.description)
+    }
     let rendered = error.rendered(sources: swiftSources(paths))
     if jsonOutput {
         print(renderErrorJSON(
@@ -275,8 +287,10 @@ func swiftSources(_ paths: [String]) -> [SourceFile] {
                 source: try String(
                     contentsOfFile: path, encoding: .utf8))
         } catch {
-            fail("cannot read \(path): "
-                + "\(error.localizedDescription)")
+            fail(
+                "cannot read \(path): "
+                    + "\(error.localizedDescription)",
+                code: "file")
         }
     }
 }
@@ -438,8 +452,10 @@ if CommandLine.arguments.contains("--watch"),
         do {
             try process.run()
         } catch {
-            fail("cannot rerun for watch: "
-                + "\(error.localizedDescription)")
+            fail(
+                "cannot rerun for watch: "
+                    + "\(error.localizedDescription)",
+                code: "file")
         }
         process.waitUntilExit()
         banner("exit \(process.terminationStatus); "
@@ -483,9 +499,11 @@ func validateFileList(
         guard let model = resolveModelPath(
             path, fileExists: pathExists) else {
             if path.hasSuffix(".cfg") {
-                fail("no model beside "
-                    + "\((path as NSString).lastPathComponent): "
-                    + "expected a sibling .tla or .swift file")
+                fail(
+                    "no model beside "
+                        + "\((path as NSString).lastPathComponent): "
+                        + "expected a sibling .tla or .swift file",
+                    code: "file")
             }
             fail("expected a .swift model, a .tla module, "
                 + "or a .cfg naming one, got "

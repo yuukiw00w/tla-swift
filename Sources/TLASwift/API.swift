@@ -499,12 +499,50 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
     case semantic(line: Int?, column: Int? = nil, message: String)
     /// Evaluating an expression failed during checking (overflow, ...).
     case evaluation(message: String)
+    /// The .cfg is malformed (tla-ts's `TlaConfigError`),
+    /// distinct from a spec parse error. Line is the
+    /// .cfg's own, 1-based.
+    case config(line: Int?, column: Int? = nil, message: String)
+    /// An EXTENDS / INSTANCE / import names a module
+    /// that is not there (tla-ts's
+    /// `TlaMissingModuleError`), distinct from other
+    /// semantic errors.
+    case missingModule(
+        name: String, line: Int? = nil, column: Int? = nil,
+        message: String)
     case invalidModuleName(String)
     case invalidBound(Int)
     /// An error in one file of a multi-file model, naming
     /// the file it came from; the inner error's line and
     /// column are that file's.
     indirect case inFile(name: String, error: TLAError)
+
+    /// The stable classification code for this error's
+    /// class, mirroring tla-ts's named errors in
+    /// `errors.ts` where tla-swift has the same
+    /// boundary: `parse` (TlaSyntaxError), `semantic`
+    /// (SANY semantic errors), `config`
+    /// (TlaConfigError), `missingModule`
+    /// (TlaMissingModuleError), `evaluation`
+    /// (TlaEvaluationError), and `usage` for an invalid
+    /// API argument. JSON output carries the same code
+    /// as `error.code` (plus `file` for a CLI file
+    /// error, which never reaches the library). The
+    /// full mapping, including tla-ts classes with no
+    /// counterpart here, is in docs/modeling.md,
+    /// "Error taxonomy". The `inFile` wrapper is
+    /// transparent: the class is the inner error's.
+    public var code: String {
+        switch self {
+        case .parse: return "parse"
+        case .semantic: return "semantic"
+        case .config: return "config"
+        case .missingModule: return "missingModule"
+        case .evaluation: return "evaluation"
+        case .invalidModuleName, .invalidBound: return "usage"
+        case .inFile(_, let error): return error.code
+        }
+    }
 
     public var description: String {
         switch self {
@@ -517,6 +555,11 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
                 line: line, column: column, message: message)
         case .evaluation(let message):
             return message
+        case .config(let line, let column, let message),
+             .missingModule(_, let line, let column, let message):
+            guard let line else { return message }
+            return Self.located(
+                line: line, column: column, message: message)
         case .invalidModuleName(let name):
             return "invalid module name: \(name)"
         case .invalidBound(let bound):
@@ -576,7 +619,9 @@ public enum TLAError: Error, Equatable, Sendable, CustomStringConvertible {
         switch self {
         case .parse(let line, let column, let message):
             place = (line, column, message)
-        case .semantic(let line, let column, let message):
+        case .semantic(let line, let column, let message),
+             .config(let line, let column, let message),
+             .missingModule(_, let line, let column, let message):
             place = line.map { ($0, column, message) }
         case .inFile:
             return rendered(sources: [
@@ -859,8 +904,8 @@ struct SourceLayout: Sendable {
                 error: .semantic(
                     line: place.line, column: column,
                     message: message))
-        case .evaluation, .invalidModuleName, .invalidBound,
-             .inFile:
+        case .evaluation, .config, .missingModule,
+             .invalidModuleName, .invalidBound, .inFile:
             return error
         }
     }

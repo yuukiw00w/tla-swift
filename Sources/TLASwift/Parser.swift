@@ -563,8 +563,8 @@ struct Parser {
         }
         let module = parts[0]
         guard Self.knownModules.contains(module) else {
-            throw TLAError.semantic(
-                line: line,
+            throw TLAError.missingModule(
+                name: module, line: line,
                 message: "unknown module '\(module)' in import: "
                     + "tla-swift does not load modules, so pass the "
                     + "model's files together (tla Model.swift "

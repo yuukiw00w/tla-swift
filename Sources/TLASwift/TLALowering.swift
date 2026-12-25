@@ -44,6 +44,28 @@ private let tlaConfigKeywords: Set<String> = [
 ]
 
 func parseTLAConfig(source: String) throws(TLAError) -> TLAConfig {
+    do {
+        return try parseTLAConfigImpl(source: source)
+    } catch let error {
+        // A malformed .cfg is its own class (tla-ts's
+        // TlaConfigError), not a spec parse error; the
+        // line and message are the .cfg parser's own.
+        switch error {
+        case .parse(let line, let column, let message):
+            throw TLAError.config(
+                line: line, column: column, message: message)
+        case .semantic(let line, let column, let message):
+            throw TLAError.config(
+                line: line, column: column, message: message)
+        default:
+            throw error
+        }
+    }
+}
+
+private func parseTLAConfigImpl(
+    source: String
+) throws(TLAError) -> TLAConfig {
     var parser = try TLAParser(source: source)
     var config = TLAConfig()
     while parser.current.kind != .end {
@@ -898,11 +920,11 @@ struct TLALowering {
             }
             merged.insert(name)
             guard let extended = try loadModule(name) else {
-                throw semanticError(
-                    "EXTENDS \(name): no such module "
+                throw TLAError.missingModule(
+                    name: name,
+                    message: "EXTENDS \(name): no such module "
                         + "(no \(name).tla beside the module, and it "
-                        + "is not a standard module)"
-                )
+                        + "is not a standard module)")
             }
             queue += extended.extends
             for standard in extended.extends
@@ -995,13 +1017,13 @@ struct TLALowering {
         let loaded = try loadModule(instance.module)
         guard let inner = module.innerModules[instance.module]
             ?? loaded else {
-            throw semanticError(
-                "INSTANCE \(instance.module): no such module "
+            throw TLAError.missingModule(
+                name: instance.module, line: instance.line,
+                message: "INSTANCE \(instance.module): "
+                    + "no such module "
                     + "(no \(instance.module).tla beside the "
                     + "module, and it is not a standard or inner "
-                    + "module)",
-                line: instance.line
-            )
+                    + "module)")
         }
         for name in inner.extends
         where !module.extends.contains(name) {

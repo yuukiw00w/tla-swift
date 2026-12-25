@@ -244,6 +244,7 @@ public func renderCheckResultJSON(
             ("exitCode", .int(Int(exitCode))),
             ("exploredStates", .int(crash.exploredStates)),
             ("crash", .object([
+                ("code", .string("evaluation")),
                 ("message", .string(crash.message)),
                 ("trace", traceJSON(crash.trace)),
             ])),
@@ -365,6 +366,8 @@ public func renderProofAttemptJSON(
         if !invariantAttemptIsVacuous { exitCode = 3 }
         invariantFields = [
             ("status", .string(
+                invariantAttemptIsVacuous ? "vacuous" : "undecided")),
+            ("code", .string(
                 invariantAttemptIsVacuous ? "vacuous" : "undecided")),
             ("reason", .string(reason)),
             ("obligation", obligation.map(JSONValue.string)
@@ -517,11 +520,14 @@ public func renderErrorJSON(
         current = inner
     }
     switch current {
-    case .parse(let errorLine, let errorColumn, let errorMessage):
-        line = errorLine
+    case .parse(let parseLine, let errorColumn, let errorMessage):
+        line = parseLine
         column = errorColumn
         message = errorMessage
-    case .semantic(let errorLine, let errorColumn, let errorMessage):
+    case .semantic(let errorLine, let errorColumn, let errorMessage),
+         .config(let errorLine, let errorColumn, let errorMessage),
+         .missingModule(
+            _, let errorLine, let errorColumn, let errorMessage):
         line = errorLine
         column = errorColumn
         message = errorMessage
@@ -531,6 +537,7 @@ public func renderErrorJSON(
         break
     }
     var fields: [(String, JSONValue)] = [
+        ("code", .string(error.code)),
         ("message", .string(message)),
         ("file", file.map(JSONValue.string) ?? .null),
         ("line", line.map(JSONValue.int) ?? .null),
@@ -549,16 +556,22 @@ public func renderErrorJSON(
 }
 
 /// A usage or file error (no structured diagnostic) as
-/// one JSON object, exit 2.
+/// one JSON object, exit 2. `code` is the taxonomy
+/// class: `usage` by default, `file` for a file the
+/// CLI could not read.
 public func renderMessageErrorJSON(
     _ message: String,
-    command: String
+    command: String,
+    code: String = "usage"
 ) -> RenderedCheckResult {
     let object = JSONValue.object([
         ("command", .string(command)),
         ("status", .string("error")),
         ("exitCode", .int(2)),
-        ("error", .object([("message", .string(message))])),
+        ("error", .object([
+            ("code", .string(code)),
+            ("message", .string(message)),
+        ])),
     ])
     return RenderedCheckResult(text: object.rendered, exitCode: 2)
 }
