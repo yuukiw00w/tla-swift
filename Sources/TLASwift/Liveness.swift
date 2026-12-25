@@ -220,7 +220,9 @@ private func checkTemporalProperty(
     }
     if let step = property.stepExpression,
        let subscriptExpression = property.stepSubscriptExpression {
-        check.isStepProperty = true
+        // `[]<>P \/ []<><<A>>_e`: P restricts the allowed
+        // states; the pure step forms hold TRUE everywhere.
+        check.isStepProperty = !property.stepPredicateRestricts
         // The A-steps: edges satisfying A with e changed.
         // Bodies replay from the parent chain where dropped.
         let operators = model.operatorTable

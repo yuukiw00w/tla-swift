@@ -315,6 +315,13 @@ struct AnalyzedTemporalProperty: Equatable, Sendable {
     /// is that A-steps (A true, e changed) recur / occur.
     var stepExpression: Expr? = nil
     var stepSubscriptExpression: Expr? = nil
+    /// `[]<>P \/ []<><<A>>_e` (the expansion of weak
+    /// fairness, MCLiveWriteThroughCache): the predicate
+    /// operator holds P, not TRUE, and the violating cycle
+    /// must stay in the ¬P states as well as avoid A-steps.
+    /// Without this flag a step property's allowed subgraph
+    /// is every state.
+    var stepPredicateRestricts: Bool = false
 
     /// The TLA+ definition name for the property itself, distinct from
     /// the predicate operator of the same base name.
@@ -13595,6 +13602,38 @@ private enum CausalOrderCache {
     }
 }
 
+/// Memo for JsonDeserialize / ndJsonDeserialize: a trace
+/// model's TraceLog definition re-reads and re-parses the
+/// whole trace file on every action-constraint evaluation
+/// (EWD998ChanTrace: 654 lines, once per generated
+/// successor). Keyed by path and the file's exact text, so
+/// an edited file is re-parsed; bounded to a few files.
+private enum DeserializeCache {
+    private final class Table: @unchecked Sendable {
+        let lock = CoreLock()
+        var entries: [String: (text: String, value: Value)] = [:]
+    }
+
+    private static let table = Table()
+
+    static func value(path: String, text: String) -> Value? {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        guard let entry = table.entries[path],
+              entry.text == text else { return nil }
+        return entry.value
+    }
+
+    static func store(path: String, text: String, value: Value) {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        if table.entries.count >= 8, table.entries[path] == nil {
+            table.entries.removeAll()
+        }
+        table.entries[path] = (text, value)
+    }
+}
+
 private func evaluateBuiltin(
     name: String,
     arguments: [Expr],
@@ -13967,6 +14006,17 @@ private func evaluateBuiltin(
         let result = Value.array(ordered)
         CausalOrderCache.store(result, log: log, clock: clock)
         return result
+    case "atoi":
+        // IOUtils' atoi: the integer a string denotes, as
+        // TLC's override parses it (TestGraphs reads its
+        // worker count from IOEnv). A non-numeric string
+        // is an evaluation failure.
+        guard case .string(let text) = try argument(0),
+              let value = Int(trimmingWhitespace(text)) else {
+            throw TLAError.evaluation(
+                message: "atoi expects a string denoting an integer")
+        }
+        return .int(value)
     case "ToString":
         // An interval keeps its .. form, but only when written
         // as one: ToString(1..3) is "1..3".
@@ -14280,11 +14330,23 @@ private func evaluateBuiltin(
         return .bool(true)
     case "JsonDeserialize":
         let path = try jsonPath(of: argument(0), operatorName: name)
-        var reader = JSONReader(try readJSONFile(path: path))
-        return try reader.read()
+        let text = try readJSONFile(path: path)
+        if let cached = DeserializeCache.value(
+            path: "json:" + path, text: text) {
+            return cached
+        }
+        var reader = JSONReader(text)
+        let value = try reader.read()
+        DeserializeCache.store(
+            path: "json:" + path, text: text, value: value)
+        return value
     case "ndJsonDeserialize":
         let path = try jsonPath(of: argument(0), operatorName: name)
         let text = try readJSONFile(path: path)
+        if let cached = DeserializeCache.value(
+            path: "ndjson:" + path, text: text) {
+            return cached
+        }
         var elements: [Value] = []
         for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
             let trimmed = trimmingWhitespace(line)
@@ -14292,7 +14354,10 @@ private func evaluateBuiltin(
             var reader = JSONReader(trimmed)
             elements.append(try reader.read())
         }
-        return .array(elements)
+        let value = Value.array(elements)
+        DeserializeCache.store(
+            path: "ndjson:" + path, text: text, value: value)
+        return value
     case "IsABag":
         return .bool(isABag(try argument(0)))
     case "BagToSet":

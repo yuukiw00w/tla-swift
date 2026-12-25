@@ -275,6 +275,10 @@ private let tlaBundledModules: [String: String] = [
         ---- MODULE GraphTheorems ----
         ====
         """,
+    "WellFoundedInduction": """
+        ---- MODULE WellFoundedInduction ----
+        ====
+        """,
     // CommunityModules (tlaplus/CommunityModules, MIT): the
     // modules real-world specs EXTEND most, bundled as plain
     // TLA+ definitions with equivalent formulations, merged
@@ -726,6 +730,9 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "RandomElement": 1...1, "RandomSubsetSet": 3...3,
     // TransitiveClosure / IOUtils overrides.
     "Warshall": 1...1, "CausalOrder": 4...4, "Serialize": 3...3, "Deserialize": 2...2,
+    // IOUtils: parse an environment string as an integer
+    // (TestGraphs' Workers).
+    "atoi": 1...1,
     // _Possible / _JsonTrace.
     "_Track": 2...2, "_CheckName": 1...1, "_JsonTrace": 0...0,
 ]
@@ -1580,10 +1587,37 @@ struct TLALowering {
                 }
                 return
             }
+            // An IF-then-temporal property (CoffeeCan's
+            // TerminationHypothesis) splits on its condition,
+            // read in the initial state:
+            // (c => THEN) /\ (~c => ELSE).
+            if case .conditional(
+                let condition, let thenBody, let elseBody)
+                = expandedBody.kind,
+               !containsTemporal(condition),
+               !containsPrime(condition) {
+                let conjunction = Expr(
+                    .binary(
+                        .and,
+                        Expr(
+                            .binary(.implies, condition, thenBody),
+                            line: body.line),
+                        Expr(
+                            .binary(
+                                .implies,
+                                Expr(
+                                    .unary(.not, condition),
+                                    line: body.line),
+                                elseBody),
+                            line: body.line)),
+                    line: body.line)
+                try addProperty(name: name, body: conjunction)
+                return
+            }
             switch try classifyProperty(name: name, body: body) {
             case .temporal(
                 let kind, let predicate, let target, let initial,
-                let stepAction, let stepSubscript):
+                let stepAction, let stepSubscript, let stepRestricts):
                 replacedOperators[name] = AnalyzedOperator(
                     name: name, kind: .temporal, parameters: [],
                     returnType: .int, expression: predicate, line: body.line
@@ -1612,6 +1646,7 @@ struct TLALowering {
                 if let stepAction {
                     property.stepExpression = stepPredicate(stepAction)
                     property.stepSubscriptExpression = stepSubscript
+                    property.stepPredicateRestricts = stepRestricts
                 }
                 temporalProperties.append(property)
             case .actionProperty(let predicate):
@@ -2338,6 +2373,26 @@ struct TLALowering {
                             && definitionName == scoped.name)
                 }
                 if targets.isEmpty {
+                    // `Nat <- [ZSequences]ZSeqNat`
+                    // (LeastCircularSubstring): the scoped
+                    // module was merged by EXTENDS and the
+                    // name is a standard operator (or a
+                    // plain merged definition) with no
+                    // `!name` instantiation to replace, so
+                    // the override applies unscoped, as the
+                    // plain `Nat <- MCNat` form does. This
+                    // is broader than TLC's scoping; here
+                    // only the EXTENDed module reads Nat in
+                    // a checked expression.
+                    if mergedExtends.contains(scoped.module),
+                       ["Nat", "Int", "STRING", "Seq"]
+                        .contains(scoped.name)
+                        || definitions[scoped.name] != nil {
+                        pendingOverrides.append((
+                            name: scoped.name, value: scoped.value))
+                        progress = true
+                        continue
+                    }
                     remainingScoped.append(scoped)
                     lastError = semanticError(
                         ".cfg overrides '\(scoped.name)' in module "
@@ -4145,7 +4200,15 @@ struct TLALowering {
     /// Whether a binder domain reads anything but constants,
     /// definitions, and builtins (state, an action
     /// parameter, an earlier binder): such a domain cannot
-    /// be enumerated at lowering time.
+    /// be enumerated at lowering time. Names are collected
+    /// transitively through definition bodies: a domain
+    /// that is a definition filtering a state variable
+    /// (`\E m \in p1aMessages`, SimplifiedFastPaxos;
+    /// `\E sq \in PermSeqs(toSchedule)`, allocator) reads
+    /// state even though only the definition's name is
+    /// syntactically in the domain. A definition's
+    /// parameters are bound inside its body, so they do
+    /// not count; the arguments at the call site do.
     func binderDomainReadsNonConstant(
         _ binders: [TLABinder]
     ) -> Bool {
@@ -4153,9 +4216,39 @@ struct TLALowering {
         for binder in binders {
             var calls: Set<String> = []
             var identifiers: Set<String> = []
-            collectNames(
-                in: binder.domain, calls: &calls,
-                identifiers: &identifiers)
+            var visited: Set<String> = []
+            func collect(_ expression: Expr) {
+                var localCalls: Set<String> = []
+                var localIdentifiers: Set<String> = []
+                collectNames(
+                    in: expression, calls: &localCalls,
+                    identifiers: &localIdentifiers)
+                calls.formUnion(localCalls)
+                identifiers.formUnion(localIdentifiers)
+                for name in localCalls.union(localIdentifiers) {
+                    guard let definition = definitions[name],
+                          visited.insert(name).inserted else {
+                        continue
+                    }
+                    var bodyCalls: Set<String> = []
+                    var bodyIdentifiers: Set<String> = []
+                    collectNames(
+                        in: definition.body, calls: &bodyCalls,
+                        identifiers: &bodyIdentifiers)
+                    let parameters = Set(definition.parameters)
+                    calls.formUnion(bodyCalls.subtracting(parameters))
+                    identifiers.formUnion(
+                        bodyIdentifiers.subtracting(parameters))
+                    for inner in bodyCalls.union(bodyIdentifiers)
+                        .subtracting(parameters) {
+                        if let innerDefinition = definitions[inner],
+                           visited.insert(inner).inserted {
+                            collect(innerDefinition.body)
+                        }
+                    }
+                }
+            }
+            collect(binder.domain)
             let known = Set(module.constants)
                 .union(definitions.keys)
                 .union(tlaBuiltinIdentifiers)
@@ -4406,6 +4499,14 @@ struct TLALowering {
         if case .unchanged(let inner) = expression.kind {
             // UNCHANGED e determines the variables e mentions
             // (e' = e), as far as successor construction cares.
+            // A definition naming a tuple of variables
+            // (`UNCHANGED user_vars`, SDP_Attack_Spec) expands
+            // to its variables, as in determinedVariables.
+            if let names = try? unchangedNames(
+                inner, line: expression.line,
+                column: expression.column) {
+                return Set(names)
+            }
             var calls: Set<String> = []
             var identifiers: Set<String> = []
             collectNames(in: inner, calls: &calls, identifiers: &identifiers)
@@ -4974,27 +5075,49 @@ struct TLALowering {
             // parameterless expansion of a parameterised
             // action) needs its own name, or attaching the
             // fairness would land on the per-instance action.
-            let syntheticName: String =
-                if let existing = actions.first(
-                    where: { $0.name == combinedName }),
-                   existing.parameters.count
-                       != combinedParameters.count {
-                    combinedName + " (all instances)"
-                } else {
-                    combinedName
-                }
-            if let index = actions.firstIndex(
-                where: { $0.name == syntheticName }) {
+            // The same holds between synthetic actions: a
+            // quantified conjunction of fairness
+            // (MCLiveWriteThroughCache's
+            // `\A p : /\ WF_vars(Rsp(p) \/ DoRd(p)) /\ ...`)
+            // expands to one entry per instance, each
+            // combining the same action names over a
+            // different instance, and reusing the first
+            // entry's action would drop the other
+            // instances' fairness entirely. Only an
+            // identical combined action (same parameters
+            // and paths) is reused.
+            if let index = actions.firstIndex(where: {
+                $0.parameters == combinedParameters
+                    && $0.paths == combinedPaths
+                    && ($0.name == combinedName
+                        || $0.name.hasPrefix(combinedName + " ("))
+            }) {
                 actions[index].fairness =
                     entry.isStrong ? .strong : .weak
-            } else {
-                actions.append(AnalyzedAction(
-                    name: syntheticName,
-                    parameters: combinedParameters,
-                    paths: combinedPaths,
-                    line: first.action.line,
-                    fairness: entry.isStrong ? .strong : .weak))
+                continue
             }
+            var syntheticName = combinedName
+            if let existing = actions.first(
+                where: { $0.name == combinedName }),
+               existing.parameters.count
+                   != combinedParameters.count {
+                syntheticName = combinedName + " (all instances)"
+            }
+            if actions.contains(where: { $0.name == syntheticName }) {
+                var suffix = 2
+                while actions.contains(where: {
+                    $0.name == "\(syntheticName) (\(suffix))"
+                }) {
+                    suffix += 1
+                }
+                syntheticName = "\(syntheticName) (\(suffix))"
+            }
+            actions.append(AnalyzedAction(
+                name: syntheticName,
+                parameters: combinedParameters,
+                paths: combinedPaths,
+                line: first.action.line,
+                fairness: entry.isStrong ? .strong : .weak))
         }
     }
 
@@ -5050,7 +5173,8 @@ struct TLALowering {
         case temporal(
             kind: TemporalKind, predicate: Expr, target: Expr?,
             initial: Expr? = nil,
-            stepAction: Expr? = nil, stepSubscript: Expr? = nil)
+            stepAction: Expr? = nil, stepSubscript: Expr? = nil,
+            stepRestricts: Bool = false)
         case actionProperty(predicate: Expr)
         case invariant(predicate: Expr, initialOnly: Bool)
         case fairness(
@@ -5116,6 +5240,67 @@ struct TLALowering {
             )
         case .binary(.implies, let antecedent, let consequent)
         where !containsTemporal(antecedent)
+            && !containsPrime(antecedent)
+            && isAlwaysStatePredicate(consequent):
+            // `P => []Q` (nbacg's AbortValidityLtl): P is
+            // read in the initial state only, and then Q
+            // must hold in every state. Reuses the
+            // alwaysImpliesAlways check with a TRUE
+            // predicate (every state is a P state once the
+            // initial gate passes); not `[](P => []Q)`,
+            // where P may first hold mid-behavior.
+            guard case .always(let target) = consequent.kind else {
+                throw semanticError(
+                    "PROPERTY '\(name)' is not a temporal formula",
+                    line: body.line)
+            }
+            return .temporal(
+                kind: .alwaysImpliesAlways,
+                predicate: Expr(
+                    .literal(.bool(true)), line: body.line),
+                target: target, initial: antecedent)
+        case .binary(.implies, let antecedent, let consequent)
+        where isAlwaysStatePredicate(antecedent)
+            && isEventuallyStatePredicate(consequent):
+            // `([]P) => <>Q` (nbacg's TerminationLtl) is
+            // <>(~P \/ Q): either P fails somewhere or Q
+            // is reached.
+            guard case .always(let predicate) = antecedent.kind,
+                  case .eventually(let target) = consequent.kind
+            else {
+                throw semanticError(
+                    "PROPERTY '\(name)' is not a temporal formula",
+                    line: body.line)
+            }
+            return .temporal(
+                kind: .eventually,
+                predicate: Expr(
+                    .binary(
+                        .or,
+                        Expr(.unary(.not, predicate), line: body.line),
+                        target),
+                    line: body.line),
+                target: nil)
+        case .binary(.or, let left, let right)
+        where containsTemporal(left) || containsTemporal(right):
+            // A disjunction of always-eventually forms.
+            // `[]<>P \/ []<><<A>>_e` is the expansion of
+            // weak fairness (MCLiveWriteThroughCache): the
+            // violation is a fair cycle in the ¬P states
+            // that takes no A-step. `[]<>P \/ []<>Q` is
+            // []<>(P \/ Q), and `<>P \/ <>Q` is <>(P \/ Q).
+            if let classified = try classifyDisjunction(
+                name: name, left: left, right: right, line: body.line) {
+                return classified
+            }
+            throw semanticError(
+                "PROPERTY '\(name)' is not a temporal formula this "
+                    + "checker supports (<>P, []<>P, <>[]P, P ~> Q, "
+                    + "P => <>Q, [][A]_vars, fairness)",
+                line: body.line
+            )
+        case .binary(.implies, let antecedent, let consequent)
+        where !containsTemporal(antecedent)
             && !containsPrime(antecedent):
             // `P => <>Q` (Chang-Roberts' Liveness): P is read
             // in the initial state only; the consequent is an
@@ -5125,7 +5310,8 @@ struct TLALowering {
                 name: name, body: consequent)
             guard case .temporal(
                 let kind, let predicate, let target, let initial,
-                let stepAction, let stepSubscript) = classified,
+                let stepAction, let stepSubscript,
+                let stepRestricts) = classified,
                   initial == nil
             else {
                 throw semanticError(
@@ -5138,7 +5324,8 @@ struct TLALowering {
             return .temporal(
                 kind: kind, predicate: predicate, target: target,
                 initial: antecedent,
-                stepAction: stepAction, stepSubscript: stepSubscript)
+                stepAction: stepAction, stepSubscript: stepSubscript,
+                stepRestricts: stepRestricts)
         case .actionBox(let action, let subscriptExpression, true):
             // `[][A]_e`: the step either satisfies A or leaves
             // e unchanged. Over every variable the unchanged
@@ -5199,6 +5386,86 @@ struct TLALowering {
             // initial state in TLC (it warns and suggests []P or
             // INVARIANT for every state).
             return .invariant(predicate: expanded, initialOnly: true)
+        }
+    }
+
+    /// `[]Q` over a state predicate (no temporal operator
+    /// or prime inside Q).
+    func isAlwaysStatePredicate(_ expression: Expr) -> Bool {
+        guard case .always(let inner) = expression.kind else {
+            return false
+        }
+        return !containsTemporal(inner) && !containsPrime(inner)
+    }
+
+    /// `<>Q` over a state predicate.
+    func isEventuallyStatePredicate(_ expression: Expr) -> Bool {
+        guard case .eventually(let inner) = expression.kind else {
+            return false
+        }
+        return !containsTemporal(inner) && !containsPrime(inner)
+    }
+
+    /// The always-eventually disjunction shapes, or nil
+    /// when neither side has a supported form. Each side
+    /// is expanded first, so a definition naming one side
+    /// classifies like its body.
+    func classifyDisjunction(
+        name: String, left: Expr, right: Expr, line: Int
+    ) throws(TLAError) -> ClassifiedProperty? {
+        enum Side {
+            case predicate(Expr)
+            case step(action: Expr, subscriptExpression: Expr)
+            case eventually(Expr)
+        }
+        func side(_ expression: Expr) throws(TLAError) -> Side? {
+            let expanded = try expanded(expression)
+            if case .always(let inner) = expanded.kind,
+               case .eventually(let predicate) = inner.kind {
+                if case .actionDiamond(
+                    let action, let subscriptExpression)
+                    = predicate.kind {
+                    return .step(
+                        action: action,
+                        subscriptExpression: subscriptExpression)
+                }
+                guard !containsTemporal(predicate),
+                      !containsPrime(predicate) else { return nil }
+                return .predicate(predicate)
+            }
+            if case .eventually(let predicate) = expanded.kind,
+               !containsTemporal(predicate),
+               !containsPrime(predicate) {
+                return .eventually(predicate)
+            }
+            return nil
+        }
+        guard let leftSide = try side(left),
+              let rightSide = try side(right) else { return nil }
+        switch (leftSide, rightSide) {
+        case (.predicate(let predicate),
+              .step(let action, let subscriptExpression)),
+             (.step(let action, let subscriptExpression),
+              .predicate(let predicate)):
+            return .temporal(
+                kind: .alwaysEventually, predicate: predicate,
+                target: nil, stepAction: action,
+                stepSubscript: subscriptExpression,
+                stepRestricts: true)
+        case (.predicate(let first), .predicate(let second)):
+            return .temporal(
+                kind: .alwaysEventually,
+                predicate: Expr(
+                    .binary(.or, first, second), line: line),
+                target: nil)
+        case (.eventually(let first), .eventually(let second)):
+            return .temporal(
+                kind: .eventually,
+                predicate: Expr(
+                    .binary(.or, first, second), line: line),
+                target: nil)
+        default:
+            return nil
         }
     }
 
@@ -5309,6 +5576,40 @@ struct TLALowering {
                 .enabled(plainToBefore(inner, bound: bound)),
                 line: expression.line, column: expression.column
             )
+        case .actionDiamond(let body, let subscriptExpression):
+            // `<<A>>_e` in a step predicate
+            // (EWD998ChanTrace's TraceNextConstraint, via
+            // IsInitiateToken and kin) is A with e changed.
+            return Expr(.binary(
+                .and,
+                stepPredicate(body, bound: bound),
+                Expr(.binary(
+                    .notEqual,
+                    stepPredicate(
+                        Expr(
+                            .prime(subscriptExpression),
+                            line: expression.line),
+                        bound: bound),
+                    stepPredicate(
+                        subscriptExpression, bound: bound)),
+                    line: expression.line)
+            ), line: expression.line, column: expression.column)
+        case .actionBox(let body, let subscriptExpression, _):
+            // `[A]_e` in a step predicate is A or e unchanged.
+            return Expr(.binary(
+                .or,
+                stepPredicate(body, bound: bound),
+                Expr(.binary(
+                    .equal,
+                    stepPredicate(
+                        Expr(
+                            .prime(subscriptExpression),
+                            line: expression.line),
+                        bound: bound),
+                    stepPredicate(
+                        subscriptExpression, bound: bound)),
+                    line: expression.line)
+            ), line: expression.line, column: expression.column)
         case .binary(let binaryOperator, let left, let right):
             return Expr(.binary(
                 binaryOperator,

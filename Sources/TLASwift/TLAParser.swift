@@ -967,6 +967,21 @@ struct TLAParser {
         if let builtin = binaryOperators[symbol] { return builtin.1 }
         switch symbol {
         case "&", "&&", "**": return 12
+        // The definable backslash relations bind like the
+        // builtin comparisons (SANY precedence 5).
+        case "\\preceq", "\\succeq", "\\prec", "\\succ",
+             "\\ll", "\\gg", "\\sim", "\\simeq",
+             "\\approx", "\\asymp", "\\cong", "\\doteq",
+             "\\propto", "\\subset", "\\supset",
+             "\\supseteq", "\\sqsubset", "\\sqsupset":
+            return 5
+        case "\\bigcap", "\\bigcup", "\\sqcap",
+             "\\sqcup", "\\uplus", "\\wr":
+            return 8
+        case "\\otimes", "\\oslash", "\\odot":
+            return 12
+        case "\\bigcirc", "\\bullet", "\\star":
+            return 13
         default: return 11
         }
     }
@@ -982,6 +997,20 @@ struct TLAParser {
         "&", "&&", "||", "**", "++", "$$", "??", "$", "?",
         // The Bitwise module's operators (SDP's `d ^^ k`).
         "^^", "|",
+        // The definable backslash operators, whose
+        // definitions may live in an EXTENDed module this
+        // parser has not seen (LeastCircularSubstring uses
+        // ZSequences' `\\preceq`); lowering rejects a use
+        // nothing defines.
+        "\\preceq", "\\succeq", "\\prec", "\\succ",
+        "\\ll", "\\gg", "\\sim", "\\simeq",
+        "\\approx", "\\asymp", "\\cong", "\\doteq",
+        "\\propto", "\\subset", "\\supset",
+        "\\supseteq", "\\sqsubset", "\\sqsupset",
+        "\\bigcap", "\\bigcup", "\\sqcap",
+        "\\sqcup", "\\uplus", "\\wr",
+        "\\otimes", "\\oslash", "\\odot",
+        "\\bigcirc", "\\bullet", "\\star",
     ]
 
     mutating func parseExpr(

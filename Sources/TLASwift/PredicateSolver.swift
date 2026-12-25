@@ -346,11 +346,17 @@ struct PredicateSolver {
         for conjunct in conjuncts {
             var next: [[String: Value]] = []
             for current in assignments {
+                let before = next.count
                 next += try solveRewritten(
                     conjunct, environment: environment, bound: bound,
                     assignment: current, domains: merged, depth: depth + 1
                 )
-                try spend(next.count)
+                // Charge only the solutions this assignment
+                // added: charging the cumulative count made
+                // the budget grow quadratically and rejected
+                // Inits with far fewer states than the cap
+                // (MCBinarySearch; 500 x 5 initials).
+                try spend(next.count - before)
             }
             assignments = deduplicated(next)
             if assignments.isEmpty { break }

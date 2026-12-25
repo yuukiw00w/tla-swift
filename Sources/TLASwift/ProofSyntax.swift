@@ -308,6 +308,12 @@ struct TLAProofStep {
 // MARK: - Parsing
 
 extension TLAParser {
+    /// Infix operator symbols a BY/DEF fact may cite by
+    /// name (`BY DEF **`): the definable symbols plus the
+    /// backslash definables, mirroring the use table.
+    static let proofOperatorSymbols: Set<String> =
+        definableInfixUseSymbols.union(definableInfixSymbols)
+
     /// Step-form keywords that may stand unnamed after
     /// the level: `<1> SUFFICES ...`, `<*> ASSUME ...`.
     static let unnamedStepKeywords: Set<String> = [
@@ -1023,6 +1029,15 @@ extension TLAParser {
             }
             _ = line
             return "<\(level)>\(label)"
+        }
+        // An infix operator definition cited by its symbol
+        // (`BY DEF Automorphisms, **`, MCQuicksort): the
+        // definition is stored under the symbol, and the
+        // prover's DEF unfolding keys on it.
+        if case .symbol(let symbol) = current.kind,
+           Self.proofOperatorSymbols.contains(symbol) {
+            advance()
+            return symbol
         }
         let name = try expectIdentifier().name
         var fact = name

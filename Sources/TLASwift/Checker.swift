@@ -1040,9 +1040,17 @@ private func runCheckSearch(
     /// The identity a state is deduplicated by: the concrete
     /// state, its VIEW value, and/or the least permuted form under
     /// SYMMETRY (Symmetry.swift). A view that traps, or holds an
-    /// infinite set TLC cannot fingerprint, is a crash.
+    /// infinite set TLC cannot fingerprint, is a crash. The VIEW
+    /// is evaluated at the state's own level (`level`, 1-based):
+    /// EWD998ChanTrace's `<<vars, TLCGet("level")>>` view must
+    /// see the successor's level, not its source state's, or a
+    /// repeated state at a new trace position merges with the
+    /// earlier one. The caller's runtime level is restored, so
+    /// an action constraint still reads the source level. The
+    /// parallel search passes no level: it runs only for pure
+    /// models, whose VIEW cannot read the runtime.
     func identity(
-        of state: borrowing [Value]
+        of state: borrowing [Value], level: Int? = nil
     ) -> (key: [Value]?, crash: String?) {
         // No transform: the key is the concrete state, reported
         // as nil so the caller fingerprints the body it already
@@ -1054,6 +1062,10 @@ private func runCheckSearch(
             guard let view = operators[viewName] else {
                 return (nil, "unknown view '\(viewName)'")
             }
+            let runtime = TLCRuntime.shared
+            let savedLevel = runtime.level
+            if let level { runtime.level = level }
+            defer { runtime.level = savedLevel }
             do throws(TLAError) {
                 let value = try evaluate(
                     view.expression,
@@ -1296,7 +1308,7 @@ private func runCheckSearch(
             action: nil,
             state: displayState(initialState, model: model)
         )]
-        let initialIdentity = identity(of: initialState)
+        let initialIdentity = identity(of: initialState, level: 1)
         if let crash = initialIdentity.crash {
             if let outcome = report(.crashed(Crash(
                 message: crash,
@@ -2004,7 +2016,9 @@ private func runCheckSearch(
                     // SYMMETRY counts as seen, so its invariant and
                     // constraints are not checked and it is not
                     // explored (the corpus view/symmetry cases).
-                    let successorIdentity = identity(of: successor)
+                    let successorIdentity = identity(
+                        of: successor,
+                        level: graph.depths[frontier] + 2)
                     if let crash = successorIdentity.crash {
                         if let outcome = report(.crashed(Crash(
                             message: crash,
