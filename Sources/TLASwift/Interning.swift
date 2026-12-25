@@ -185,16 +185,123 @@ extension Environment: ExpressibleByDictionaryLiteral {
 /// immutable; a table copy shares boxes, and rebinding a
 /// name installs a fresh box, so copies never alias a
 /// mutation.
-final class OperatorBox: Sendable {
+final class OperatorBox: @unchecked Sendable {
     let value: AnalyzedOperator
+    /// Memoised value of a closed constant operator
+    /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
+    /// functions, read repeatedly while solving Init):
+    /// eligibility is decided once by the evaluator
+    /// (pure, closed over constants), then the first
+    /// successful evaluation is kept. Guarded by the
+    /// lock because parallel workers share boxes.
+    private let lock = CoreLock()
+    private var cachedConstantValue: Value?
+    private var constantEligibility: Bool?
+    /// Memoised pure operator calls by argument values
+    /// (TransitiveClosure's TC1(R), read repeatedly for
+    /// one R), with eligibility decided once.
+    private var callCache: [[Value]: Value] = [:]
+    private var callEligibility: Bool?
+    /// Free names the memoised value depends on, with
+    /// the constant value each must read as (nil for a
+    /// definition name, which must be unbound in the
+    /// environment). The evaluator resolves a definition
+    /// body's free names in the caller's environment, so
+    /// a binder shadowing a constant the body reads
+    /// would poison the cache if the first evaluation
+    /// happened under it, and a cached value would
+    /// wrongly override the binder on later reads. The
+    /// cache is only read or stored when the
+    /// environment is clean for these names.
+    private var constantRelevantNames: [(id: Int, constant: Value?)]?
+    private var callRelevantNames: [(id: Int, constant: Value?)]?
 
     init(_ value: AnalyzedOperator) {
         self.value = value
+    }
+
+    func cachedValue() -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedConstantValue
+    }
+
+    func storeCachedValue(_ value: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedConstantValue = value
+    }
+
+    func eligibility() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return constantEligibility
+    }
+
+    func storeEligibility(_ eligible: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        constantEligibility = eligible
+    }
+
+    func cachedCallValue(arguments: [Value]) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return callCache[arguments]
+    }
+
+    func storeCallValue(arguments: [Value], value: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        if callCache.count < 100_000 {
+            callCache[arguments] = value
+        }
+    }
+
+    func callEligibilityValue() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return callEligibility
+    }
+
+    func storeCallEligibility(_ eligible: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        callEligibility = eligible
+    }
+
+    func relevantNames(
+        call: Bool
+    ) -> [(id: Int, constant: Value?)]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return call ? callRelevantNames : constantRelevantNames
+    }
+
+    func storeRelevantNames(
+        _ names: [(id: Int, constant: Value?)], call: Bool
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if call {
+            callRelevantNames = names
+        } else {
+            constantRelevantNames = names
+        }
     }
 }
 
 struct OperatorTable: Sendable {
     private var byID: [Int: OperatorBox] = [:]
+    /// Names bound to constant values in the evaluation
+    /// environment, for closed-constant memoisation.
+    /// Nil where the table's creator did not say, which
+    /// disables memoisation.
+    var constantNames: Set<String>?
+    /// The constant values behind `constantNames`, so
+    /// memoisation can tell a constant read from a
+    /// binder shadowing the constant's name.
+    var constantValues: [String: TLASwift.Value]?
 
     init() {}
 

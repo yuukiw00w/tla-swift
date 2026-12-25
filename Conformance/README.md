@@ -1360,3 +1360,31 @@ intentional deviation beyond the scoped-override
 fallback above and the earlier CausalOrder pick; the
 corpus 900 batch stays 895/900 (99.4%), failures still
 the 5 verdict-differences.
+
+Slice 115 (2026-12-25) took the batch from **107/120 to
+112/120**. The parse and unknown-name clusters closed:
+`\cdot` action composition (FiniteMonotonic parses and
+checks; MCCRDT now times out at 60 s instead),
+subexpression instantiation `!(args)` (MCQuicksort and
+byzpaxos match), the cfg `= [Module]` scoped-override
+form (NanoBlockchain matches), nested INSTANCE chains
+`EWD998Chan!EWD998!TD!Safe` (EWD998ChanID matches,
+14 states), operator-constant INSTANCE substitution
+(TestGraphs now runs but times out in fairness-enabled
+exploration), and lazy function-set enumeration
+(MCBinarySearch matches). Along the way, constant
+folding learned not to fold expressions that read a
+binder-bound name free (a binder shadowing a model
+value had folded Paxos invariants to FALSE and crashed
+four models), and the predicate solver stopped
+truncating partial assignments mid-search (it had
+misjudged ACP's fairness-enabled predicate). The
+remaining 8 mismatches are all 60 s timeouts:
+FiniteMonotonic MCCRDT (25,000 states), GameOfLife
+(65,536), SimplifiedFastPaxos (1,207), SlidingPuzzles,
+TestGraphs (2,590), TransitiveClosure, YoYoAllGraphs
+(26,731), and EWD998ChanTrace (661 states; it matched
+in 55.0 s in slice 114 and now sits just over the
+timeout — performance, not verdict). No new intentional
+deviation; the corpus 900 batch stays 895/900 (99.4%),
+failures still the 5 verdict-differences.

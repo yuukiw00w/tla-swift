@@ -19,6 +19,11 @@ struct GraphEdge: Equatable, Sendable {
     /// plus any abstract `@refines` fair instances the mapped
     /// step takes.
     var fairInstances: Set<ActionInstance> = []
+    /// Whether the step satisfies every `<>[][A]_e`
+    /// Spec assumption, decided when the edge is
+    /// generated (before/after bodies in hand) rather
+    /// than by replaying bodies in liveness checking.
+    var satisfiesSpecAssumptions = true
 }
 
 /// Whether a formula-fairness instance is enabled in a state:
@@ -34,13 +39,22 @@ func formulaFairnessEnabled(
     let line = instance.action.line
     let changed = Expr(.unary(.not, Expr(.binary(
         .equal,
-        Expr(.prime(instance.subscriptExpression), line: line),
+        Expr(
+            .prime(
+                instance.enabledSubscript
+                    ?? instance.subscriptExpression),
+            line: line),
         instance.subscriptExpression), line: line)), line: line)
     let predicate = Expr(
-        .binary(.and, instance.action, changed), line: line)
+        .binary(
+            .and, instance.enabledAction ?? instance.action,
+            changed),
+        line: line)
     var solver = PredicateSolver(
-        variables: model.variables.map(\.name),
+        variables: model.variables.map(\.name)
+            + instance.mappedNames,
         operators: operators, primed: true)
+    solver.solutionLimit = 1
     do throws(TLAError) {
         let solutions = try solver.solve(
             predicate,
@@ -50,6 +64,157 @@ func formulaFairnessEnabled(
     } catch {
         return (false, "fairness enabled check crashed: "
             + crashMessage(error))
+    }
+}
+
+/// Concrete variables a formula-fairness enabled check
+/// reads in the current state, transitively through
+/// operator definitions (primed reads are the solver's
+/// targets, not current reads). The enabled result is
+/// cached per distinct tuple of these values: a
+/// refinement's abstract action reads only the mapped
+/// state, which repeats across many concrete states
+/// (TestGraphs), and re-solving it per state dominated
+/// the check. Nil when the check can observe more than
+/// the current state (TLC runtime, randomness): the
+/// result must not be cached at all. A definition body
+/// resolves its free names in the definition's scope,
+/// not the caller's binder scope, so expanding one
+/// resets the bound set to its parameters.
+func formulaFairnessReadVariables(
+    _ instance: FormulaFairness.Instance,
+    model: AnalyzedModel, operators: OperatorTable
+) -> [String]? {
+    let variableNames = Set(model.variables.map(\.name))
+    let uncacheableNames = impureNames.union([
+        "RandomElement", "RandomSubset",
+        "RandomSetOfSubsets", "RandomSubsetSet",
+        "TestRandomSetOfSubsets", "TLCEvalDefinition",
+    ])
+    func isUncacheable(_ name: String) -> Bool {
+        let plain = name.split(separator: "!")
+            .last.map(String.init) ?? name
+        return uncacheableNames.contains(plain)
+    }
+    var result: Set<String> = []
+    var uncacheable = false
+    func walk(
+        _ expr: Expr, bound: Set<String>, visited: Set<String>
+    ) {
+        switch expr.kind {
+        case .prime(let inner):
+            // Primed reads are solver targets, but an
+            // impure name under the prime (TLCGet' and
+            // the like) still observes the run.
+            walkImpure(inner, visited: visited)
+        case .identifier(let name):
+            if isUncacheable(name) { uncacheable = true }
+            if variableNames.contains(name), !bound.contains(name) {
+                result.insert(name)
+            } else if !bound.contains(name),
+                      !visited.contains(name),
+                      let definition = operators[name],
+                      definition.parameters.isEmpty {
+                walk(
+                    definition.expression, bound: [],
+                    visited: visited.union([name]))
+            }
+        case .functionCall(let name, let arguments):
+            if isUncacheable(name) { uncacheable = true }
+            for argument in arguments {
+                walk(argument.value, bound: bound, visited: visited)
+            }
+            if !bound.contains(name),
+               !visited.contains(name),
+               let definition = operators[name],
+               definition.parameters.count == arguments.count {
+                walk(
+                    definition.expression,
+                    bound: Set(
+                        definition.parameters.map(\.name)),
+                    visited: visited.union([name]))
+            }
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            for binder in binders {
+                walk(binder.domain, bound: bound, visited: visited)
+            }
+            walk(
+                body,
+                bound: bound.union(binders.flatMap(\.boundNames)),
+                visited: visited)
+        case .setBuilder(let element, let binders, let predicate):
+            for binder in binders {
+                walk(binder.domain, bound: bound, visited: visited)
+            }
+            let inner = bound.union(binders.flatMap(\.boundNames))
+            walk(element, bound: inner, visited: visited)
+            if let predicate {
+                walk(predicate, bound: inner, visited: visited)
+            }
+        case .choose(let binder, let body):
+            walk(binder.domain, bound: bound, visited: visited)
+            walk(
+                body, bound: bound.union(binder.boundNames),
+                visited: visited)
+        case .letIn(let bindings, let body):
+            let names = bound.union(bindings.map(\.name))
+            for binding in bindings {
+                walk(
+                    binding.value,
+                    bound: names.union(binding.parameters),
+                    visited: visited)
+            }
+            walk(body, bound: names, visited: visited)
+        case .lambda(let parameters, let body):
+            walk(
+                body, bound: bound.union(parameters),
+                visited: visited)
+        default:
+            for child in expressionChildren(of: expr) {
+                walk(child, bound: bound, visited: visited)
+            }
+        }
+    }
+    func walkImpure(_ expr: Expr, visited: Set<String>) {
+        switch expr.kind {
+        case .identifier(let name):
+            if isUncacheable(name) { uncacheable = true }
+            if !visited.contains(name),
+               let definition = operators[name],
+               definition.parameters.isEmpty {
+                walkImpure(
+                    definition.expression,
+                    visited: visited.union([name]))
+            }
+        case .functionCall(let name, let arguments):
+            if isUncacheable(name) { uncacheable = true }
+            for argument in arguments {
+                walkImpure(argument.value, visited: visited)
+            }
+            if !visited.contains(name),
+               let definition = operators[name],
+               definition.parameters.count == arguments.count {
+                walkImpure(
+                    definition.expression,
+                    visited: visited.union([name]))
+            }
+        default:
+            for child in expressionChildren(of: expr) {
+                walkImpure(child, visited: visited)
+            }
+        }
+    }
+    walk(
+        instance.enabledAction ?? instance.action,
+        bound: [], visited: [])
+    walk(instance.subscriptExpression, bound: [], visited: [])
+    if let enabledSubscript = instance.enabledSubscript {
+        walk(enabledSubscript, bound: [], visited: [])
+    }
+    if uncacheable { return nil }
+    return model.variables.map(\.name).filter {
+        result.contains($0)
     }
 }
 
@@ -89,6 +254,60 @@ func formulaStepTaken(
         return (false, "fairness action formula crashed: "
             + crashMessage(error))
     }
+}
+
+/// Whether a step satisfies `[A]_e`: A holds, or e is
+/// unchanged. For `<>[][A]_e` Spec assumptions, whose
+/// fair cycles may only traverse such steps.
+func formulaStepSatisfiesBox(
+    step: Expr, subscriptExpression: Expr,
+    model: AnalyzedModel, before: [Value], after: [Value],
+    operators: OperatorTable
+) -> (satisfies: Bool, crash: String?) {
+    var operators = operators
+    let variableNames = model.variables.map(\.name)
+    do throws(TLAError) {
+        var beforeEnvironment = environment(for: before, model: model)
+        let beforeValue = try evaluate(
+            subscriptExpression, environment: &beforeEnvironment,
+            operators: &operators, variables: variableNames)
+        var afterEnvironment = environment(for: after, model: model)
+        let afterValue = try evaluate(
+            subscriptExpression, environment: &afterEnvironment,
+            operators: &operators, variables: variableNames)
+        if beforeValue == afterValue { return (true, nil) }
+        var stepEnvironment = environment(for: after, model: model)
+        for (variable, value) in zip(model.variables, before) {
+            stepEnvironment["before.\(variable.name)"] = value
+        }
+        let value = try evaluate(
+            step, environment: &stepEnvironment,
+            operators: &operators, variables: variableNames)
+        guard case .bool(let holds) = value else {
+            return (false, "spec assumption action formula did not "
+                + "evaluate to Bool")
+        }
+        return (holds, nil)
+    } catch {
+        return (false, "spec assumption action formula crashed: "
+            + crashMessage(error))
+    }
+}
+
+func specAssumptionsSatisfied(
+    model: AnalyzedModel, before: [Value], after: [Value],
+    operators: OperatorTable
+) -> (satisfies: Bool, crash: String?) {
+    for assumption in model.specStepAssumptions {
+        let result = formulaStepSatisfiesBox(
+            step: assumption.step,
+            subscriptExpression: assumption.subscriptExpression,
+            model: model, before: before, after: after,
+            operators: operators)
+        if let crash = result.crash { return (false, crash) }
+        if !result.satisfies { return (false, nil) }
+    }
+    return (true, nil)
 }
 
 /// Reconstructed state bodies, cached across trace builds so a
@@ -624,6 +843,10 @@ func modelReadsRuntimeTrace(_ model: AnalyzedModel) -> Bool {
             return reads(body)
         case .subexpression(let base, _):
             return reads(base)
+        case .subexpressionApply(let base, let arguments):
+            return reads(base) || arguments.contains { reads($0) }
+        case .actionCompose(let left, let right):
+            return reads(left) || reads(right)
         case .enumCase(_, _, let arguments):
             return arguments.contains { reads($0.value) }
         case .enumPayload(let base, _, _),
@@ -1100,6 +1323,34 @@ private func runCheckSearch(
     let hasIdentityTransform = model.viewName != nil
         || !model.symmetryPermutations.isEmpty
     var graph = StateGraph()
+    // Spec-assumption step results by before/after
+    // fingerprint pair: duplicate edges to one successor
+    // share the evaluation.
+    struct AssumptionEdgeKey: Hashable {
+        let before: StateFingerprint
+        let after: StateFingerprint
+    }
+    var assumptionEdgeCache: [AssumptionEdgeKey: Bool] = [:]
+    func assumptionSatisfied(
+        before: [Value], after: [Value]
+    ) -> (satisfies: Bool, crash: String?) {
+        guard !model.specStepAssumptions.isEmpty else {
+            return (true, nil)
+        }
+        let key = AssumptionEdgeKey(
+            before: stateFingerprint(of: before),
+            after: stateFingerprint(of: after))
+        if let cached = assumptionEdgeCache[key] {
+            return (cached, nil)
+        }
+        let result = specAssumptionsSatisfied(
+            model: model, before: before, after: after,
+            operators: operators)
+        if result.crash == nil {
+            assumptionEdgeCache[key] = result.satisfies
+        }
+        return result
+    }
     graph.retainBodies = !dropBodies
     graph.combinationsByAction = combinationsByAction
     var identityTable = FingerprintTable()
@@ -1844,12 +2095,22 @@ private func runCheckSearch(
                                         ?? successorFingerprint)
                             }
                             if hasTemporal {
-                                let edge = GraphEdge(
+                                let assumption = assumptionSatisfied(
+                                    before: state, after: successor)
+                                if let crash = assumption.crash,
+                                   let outcome = report(.crashed(Crash(
+                                       message: crash,
+                                       trace: traceToSuccessor(),
+                                       exploredStates: graph.count
+                                   ))) { return outcome }
+                                var edge = GraphEdge(
                                     to: successorIndex,
                                     instance: makeInstance(),
                                     call: action.callDescription(
                                         arguments: arguments),
                                     fairInstances: [makeInstance()])
+                                edge.satisfiesSpecAssumptions =
+                                    assumption.satisfies
                                 if !graph.edges[frontier].contains(edge) {
                                     graph.edges[frontier].append(edge)
                                 }
@@ -1895,6 +2156,21 @@ private func runCheckSearch(
     // did not stop with an outcome, so the serial loop below is
     // only for the one-worker and fallback cases.
     var frontier = parallelWorkers > 1 ? graph.count : 0
+    // Formula-fairness enabled cache, keyed by the
+    // concrete values the enabled check reads.
+    struct FairnessEnabledKey: Hashable {
+        let fairnessIndex: Int
+        let instanceIndex: Int
+        let values: [Value]
+    }
+    let fairnessReadVariables: [[[String]?]] =
+        model.formulaFairness.map { entry in
+            entry.instances.map { instance in
+                formulaFairnessReadVariables(
+                    instance, model: model, operators: operators)
+            }
+        }
+    var fairnessEnabledCache: [FairnessEnabledKey: Bool] = [:]
     while frontier < graph.count,
           !TLCRuntime.shared.exitRequested {
         // The frontier body is retained until expanded below.
@@ -1935,10 +2211,37 @@ private func runCheckSearch(
             if hasTemporal {
                 for (fairnessIndex, entry)
                 in model.formulaFairness.enumerated() {
-                    for instance in entry.instances {
-                        let result = formulaFairnessEnabled(
-                            instance, model: model, state: state,
-                            operators: operators)
+                    for (instanceIndex, instance)
+                    in entry.instances.enumerated() {
+                        let readNames = fairnessReadVariables[
+                            fairnessIndex][instanceIndex]
+                        // Nil read names: the enabled check
+                        // observes more than the state, so
+                        // it is never cached.
+                        let cacheKey = readNames.map { names in
+                            FairnessEnabledKey(
+                                fairnessIndex: fairnessIndex,
+                                instanceIndex: instanceIndex,
+                                values: names.map { name in
+                                    state[variableIndexByName[name]!]
+                                })
+                        }
+                        let result: (enabled: Bool, crash: String?)
+                        if let cacheKey,
+                           let cached =
+                            fairnessEnabledCache[cacheKey] {
+                            result = (cached, nil)
+                        } else {
+                            result = formulaFairnessEnabled(
+                                instance, model: model,
+                                state: state,
+                                operators: operators)
+                            if let cacheKey,
+                               result.crash == nil {
+                                fairnessEnabledCache[cacheKey] =
+                                    result.enabled
+                            }
+                        }
                         if let crash = result.crash,
                            let outcome = report(.crashed(Crash(
                                message: crash,
@@ -2334,12 +2637,22 @@ private func runCheckSearch(
                                 }
                             }
                         }
-                        let edge = GraphEdge(
+                        let assumption = assumptionSatisfied(
+                            before: state, after: successor)
+                        if let crash = assumption.crash,
+                           let outcome = report(.crashed(Crash(
+                               message: crash,
+                               trace: traceToSuccessor(),
+                               exploredStates: graph.count
+                           ))) { return outcome }
+                        var edge = GraphEdge(
                             to: successorIndex, instance: makeInstance(),
                             call: action.callDescription(
                                 arguments: stepArguments),
                             fairInstances: fairInstances
                         )
+                        edge.satisfiesSpecAssumptions =
+                            assumption.satisfies
                         if !graph.edges[frontier].contains(edge) {
                             graph.edges[frontier].append(edge)
                         }

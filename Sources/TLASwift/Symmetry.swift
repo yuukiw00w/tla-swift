@@ -133,11 +133,18 @@ func canonicalIdentity(
 ) -> [Value] {
     guard !permutations.isEmpty else { return base }
     var best: [Value]?
-    var bestKey = ""
+    var bestKey: [UInt8] = []
     for permutation in permutations {
         let candidate = base.map { permuted($0, by: permutation) }
-        let key = candidate.map(valueOrderKey).joined(separator: ";")
-        if best == nil || key < bestKey {
+        // Byte sort keys, not interpolated strings:
+        // SimplifiedFastPaxos canonicalises every
+        // successor over its symmetry group.
+        var key: [UInt8] = []
+        for value in candidate {
+            appendSortKey(value, into: &key)
+            key.append(UInt8(ascii: ";"))
+        }
+        if best == nil || key.lexicographicallyPrecedes(bestKey) {
             best = candidate
             bestKey = key
         }

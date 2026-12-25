@@ -31,6 +31,17 @@ struct PredicateSolver {
     /// when they are the plain variables of `Init`.
     let primed: Bool
     private var budget = 1_000_000
+    /// Keep at most this many solutions of the whole
+    /// predicate (ENABLED and fairness-enabled checks
+    /// only need existence). Applied only to the final
+    /// result in `solve`: truncating partial assignments
+    /// mid-search is unsound, because a later conjunct
+    /// may reject the kept assignment while a dropped
+    /// one would have satisfied it (the fairness action
+    /// `A /\ e' /= e` keeping the stuttering assignment
+    /// made ENABLED false and ACP's AC3_2 a false
+    /// violation).
+    var solutionLimit: Int?
 
     enum Domain {
         case values([Value])
@@ -72,10 +83,14 @@ struct PredicateSolver {
             )
         }
         let rewritten = rewriteTargets(expression, bound: bound)
-        return try solveRewritten(
+        let solutions = try solveRewritten(
             rewritten, environment: environment, bound: bound,
             assignment: assignment, domains: domains, depth: depth
         )
+        if let solutionLimit {
+            return Array(solutions.prefix(solutionLimit))
+        }
+        return solutions
     }
 
     private mutating func solveRewritten(
@@ -203,6 +218,47 @@ struct PredicateSolver {
                 environment: environment, bound: bound,
                 assignment: assignment, domains: domains, depth: depth + 1
             )
+        case .actionCompose(let left, let right):
+            // `A \cdot B`: solve A for the intermediate
+            // state, then B from there for the final
+            // assignment. Both sides' primed variables
+            // were rewritten to the same target names;
+            // the two solves keep them apart. The
+            // incoming assignment/domains constrain the
+            // final state, so they apply to B only. A
+            // variable A does not assign but B reads
+            // unprimed would be an existential over all
+            // values; that is an error here, not a silent
+            // read of the current state.
+            guard primed else { throw temporalError(expanded) }
+            let intermediates = try solveRewritten(
+                left, environment: environment, bound: bound,
+                assignment: [:], domains: [:], depth: depth + 1)
+            let readVariables = unprimedVariablesRead(
+                in: right, operators: operators, variables: variables)
+            var result: [[String: Value]] = []
+            for intermediate in intermediates {
+                let missing = readVariables.filter {
+                    intermediate[$0] == nil
+                }
+                guard missing.isEmpty else {
+                    throw TLAError.evaluation(
+                        message: "action composition: the left "
+                            + "action does not assign "
+                            + missing.sorted().joined(separator: ", ")
+                            + ", which the right action reads")
+                }
+                var intermediateEnvironment = environment
+                for (name, value) in intermediate {
+                    intermediateEnvironment[name] = value
+                }
+                result += try solveRewritten(
+                    right, environment: intermediateEnvironment,
+                    bound: bound, assignment: assignment,
+                    domains: domains, depth: depth + 1)
+                try spend(result.count)
+            }
+            return deduplicated(result)
         case .letIn(let bindings, let body):
             // Parameterized LET operators (YoYo's senders /
             // valSent) register in the operator table for the
@@ -1457,10 +1513,16 @@ struct PredicateSolver {
                 rewritten,
                 assignments: [(name: binders[0].name, value: key)])
         case .letIn(let bindings, let body):
+            // Recursive bindings stay as a LET (see
+            // TLALowering.expanded): substituting them
+            // would unbind their inner references.
+            let bindingNames = Set(bindings.map(\.name))
             let parameterless = bindings
                 .filter {
                     $0.parameters.isEmpty
                         && $0.operatorParameters.isEmpty
+                        && !letBindingIsRecursive(
+                            $0, among: bindingNames)
                 }
                 .map { binding in
                     TLALetBinding(
@@ -1477,7 +1539,11 @@ struct PredicateSolver {
             // those in too, or the registered operator's body
             // names a binding that no longer exists.
             let parameterized = bindings
-                .filter { !$0.parameters.isEmpty }
+                .filter {
+                    !$0.parameters.isEmpty
+                        || letBindingIsRecursive(
+                            $0, among: bindingNames)
+                }
                 .map { binding in
                     var copy = TLALetBinding(
                         name: binding.name,
@@ -1501,6 +1567,10 @@ struct PredicateSolver {
             let selected = try selectSubexpression(
                 base: base, selector: selector, operators: operators)
             return rewriteTargets(selected, bound: bound)
+        case .subexpressionApply(let base, let arguments):
+            let instantiated = try instantiateSubexpression(
+                base: base, arguments: arguments, operators: operators)
+            return rewriteTargets(instantiated, bound: bound)
         default:
             return expression
         }
@@ -1765,6 +1835,10 @@ struct PredicateSolver {
         case .lambda(_, let body), .label(_, let body),
              .subexpression(let body, _):
             return [body]
+        case .subexpressionApply(let base, let arguments):
+            return [base] + arguments
+        case .actionCompose(let left, let right):
+            return [left, right]
         case .enumCase(_, _, let arguments):
             return arguments.map(\.value)
         case .enumPayload(let base, _, _),

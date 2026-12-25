@@ -596,6 +596,11 @@ func normalizingRecordSelections(
         kind = .label(name: name, body: child(body))
     case .subexpression(let base, let selector):
         kind = .subexpression(base: child(base), selector: selector)
+    case .subexpressionApply(let base, let arguments):
+        kind = .subexpressionApply(
+            base: child(base), arguments: arguments.map(child))
+    case .actionCompose(let left, let right):
+        kind = .actionCompose(left: child(left), right: child(right))
     case .enumCase(let typeName, let caseName, let arguments):
         kind = .enumCase(
             typeName: typeName, caseName: caseName,

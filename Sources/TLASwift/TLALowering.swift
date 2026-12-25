@@ -79,11 +79,11 @@ private func parseTLAConfigImpl(
         parser.advance()
         switch keyword {
         case "SPECIFICATION":
-            config.specification = try parser.expectIdentifier().name
+            config.specification = try parseConfigName(&parser)
         case "INIT":
-            config.initName = try parser.expectIdentifier().name
+            config.initName = try parseConfigName(&parser)
         case "NEXT":
-            config.nextName = try parser.expectIdentifier().name
+            config.nextName = try parseConfigName(&parser)
         case "INVARIANT", "INVARIANTS":
             config.invariants += try parseConfigNames(&parser)
         case "PROPERTY", "PROPERTIES":
@@ -97,7 +97,7 @@ private func parseTLAConfigImpl(
         case "_POSSIBLE":
             config.possible += try parseConfigNames(&parser)
         case "_RL_REWARD":
-            config.reward = try parser.expectIdentifier().name
+            config.reward = try parseConfigName(&parser)
         case "CONSTANTS", "CONSTANT":
             while case .identifier(let name) = parser.current.kind,
                   !tlaConfigKeywords.contains(name) {
@@ -125,8 +125,31 @@ private func parseTLAConfigImpl(
                     continue
                 }
                 try parser.expectSymbol("=")
-                let value = try parser.parseExpr(minPrecedence: 0, bullet: nil)
-                config.constants.append((name: name, value: value))
+                if parser.isSymbol("["),
+                   case .identifier = parser.peek(1).kind,
+                   parser.isSymbol("]", at: 2) {
+                    // `NoHash = [Nano]NoHashVal`
+                    // (NanoBlockchain's cfg): the `=` form
+                    // of the scoped definition override,
+                    // pinning Nano's NoHash definition to
+                    // the model value. A bracketed single
+                    // identifier is not an expression on
+                    // its own, so this cannot be confused
+                    // with a record, function set, or
+                    // EXCEPT value (those have more than
+                    // the identifier inside the brackets).
+                    parser.advance()
+                    let scope = try parser.expectIdentifier().name
+                    try parser.expectSymbol("]")
+                    let value = try parser.parseExpr(
+                        minPrecedence: 0, bullet: nil)
+                    config.scopedOverrides.append((
+                        name: name, module: scope, value: value))
+                } else {
+                    let value = try parser.parseExpr(
+                        minPrecedence: 0, bullet: nil)
+                    config.constants.append((name: name, value: value))
+                }
                 if parser.isSymbol(",") { parser.advance() }
             }
         case "CHECK_DEADLOCK":
@@ -144,22 +167,37 @@ private func parseTLAConfigImpl(
             guard config.symmetry == nil else {
                 throw parser.error("the .cfg gives SYMMETRY more than once")
             }
-            config.symmetry = try parser.expectIdentifier().name
+            config.symmetry = try parseConfigName(&parser)
         case "VIEW":
             guard config.view == nil else {
                 throw parser.error("the .cfg gives VIEW more than once")
             }
-            config.view = try parser.expectIdentifier().name
+            config.view = try parseConfigName(&parser)
         case "ALIAS":
             guard config.alias == nil else {
                 throw parser.error("the .cfg gives ALIAS more than once")
             }
-            config.alias = try parser.expectIdentifier().name
+            config.alias = try parseConfigName(&parser)
         default:
             throw parser.error("\(keyword) in a .cfg is not supported yet")
         }
     }
     return config
+}
+
+/// One .cfg name, possibly qualified through INSTANCE
+/// (`SPECIFICATION I!Spec`): the joined spelling is the
+/// generated definition's name.
+private func parseConfigName(
+    _ parser: inout TLAParser
+) throws(TLAError) -> String {
+    var name = try parser.expectIdentifier().name
+    while parser.isSymbol("!"),
+          case .identifier = parser.peek(1).kind {
+        parser.advance()
+        name += "!" + (try parser.expectIdentifier().name)
+    }
+    return name
 }
 
 private func parseConfigNames(
@@ -168,8 +206,7 @@ private func parseConfigNames(
     var names: [String] = []
     while case .identifier(let name) = parser.current.kind,
           !tlaConfigKeywords.contains(name) {
-        names.append(name)
-        parser.advance()
+        names.append(try parseConfigName(&parser))
         if parser.isSymbol(",") { parser.advance() }
     }
     // An empty section (every entry commented out, as in
@@ -881,6 +918,11 @@ struct TLALowering {
     var appliedFairnessCount = 0
     var formulaFairness: [FormulaFairness] = []
     var specProperties: [(name: String, body: Expr)] = []
+    /// `<>[][A]_e` Spec conjuncts, as assumptions.
+    var specAssumptions: [(name: String, body: Expr)] = []
+    var specStepAssumptions: [(
+        step: Expr, subscriptExpression: Expr
+    )] = []
     var initName: String?
     var nextName: String?
     var specName: String?
@@ -888,6 +930,17 @@ struct TLALowering {
     var symmetryPermutations: [Permutation] = []
     var assumeOnly = false
     var hasNextRelation = true
+    /// Cached definitionOperators table, so closed
+    /// constant memoisation (OperatorBox) survives
+    /// across the many lowering evaluations. Keyed by
+    /// the definitions list and constant names it was
+    /// built from; a mutation rebuilds it.
+    final class DefinitionOperatorsCache {
+        var definitions: [TLAModule.Definition]?
+        var constantNames: Set<String>?
+        var table: OperatorTable?
+    }
+    var definitionOperatorsCache = DefinitionOperatorsCache()
 
     var variableNames: Set<String> { Set(module.variables) }
 
@@ -1670,6 +1723,53 @@ struct TLALowering {
             }
         }
 
+        // `<>[][A]_e` Spec assumptions, one per quantified
+        // instance: recorded for the liveness cycle
+        // restriction, not classified as properties.
+        func addSpecAssumption(body: Expr) throws(TLAError) {
+            let expandedBody = try expanded(body)
+            if case .quantified(true, let binders, let inner)
+                = expandedBody.kind {
+                var combinations: [[(name: String, value: Expr)]] = [[]]
+                var earlier: [(
+                    name: String, domain: [Value], domainGuard: Expr?
+                )] = []
+                for binder in binders {
+                    let domain = try binderDomain(
+                        binder, earlier: earlier).domain
+                    earlier.append((binder.name, domain, nil))
+                    combinations = combinations.flatMap { partial in
+                        domain.map {
+                            partial + [(
+                                name: binder.name,
+                                value: Expr(
+                                    .literal($0), line: body.line))]
+                        }
+                    }
+                }
+                for assignments in combinations {
+                    try addSpecAssumption(body: substituting(
+                        inner, assignments: assignments))
+                }
+                return
+            }
+            guard case .eventually(let inner) = expandedBody.kind,
+                  case .actionBox(
+                      let action, let subscriptExpression, true)
+                      = inner.kind
+            else {
+                throw semanticError(
+                    "unsupported Spec temporal assumption",
+                    line: body.line)
+            }
+            specStepAssumptions.append((
+                step: stepPredicate(action),
+                subscriptExpression: subscriptExpression))
+        }
+        for (_, body) in specAssumptions {
+            try addSpecAssumption(body: body)
+        }
+
         if let config {
             for name in config.invariants {
                 invariants.append(try invariant(named: name))
@@ -1843,6 +1943,7 @@ struct TLALowering {
         }
         model.viewName = viewName
         model.formulaFairness = formulaFairness
+        model.specStepAssumptions = specStepAssumptions
         model.symmetryPermutations = symmetryPermutations
         model.assumeOnly = assumeOnly
         model.hasNextRelation = hasNextRelation
@@ -2067,7 +2168,15 @@ struct TLALowering {
     }
 
     func definitionOperators() -> OperatorTable {
-        OperatorTable(module.definitions.map { definition in
+        let constantNames = Set(constantValues.keys)
+        if let table = definitionOperatorsCache.table,
+           definitionOperatorsCache.definitions
+               == module.definitions,
+           definitionOperatorsCache.constantNames
+               == constantNames {
+            return table
+        }
+        var table = OperatorTable(module.definitions.map { definition in
             AnalyzedOperator(
                 name: definition.name, kind: .helper,
                 parameters: definition.parameters.map {
@@ -2080,6 +2189,12 @@ struct TLALowering {
                 operatorParameters: definition.operatorParameters
             )
         })
+        table.constantNames = constantNames
+        table.constantValues = constantValues
+        definitionOperatorsCache.definitions = module.definitions
+        definitionOperatorsCache.constantNames = constantNames
+        definitionOperatorsCache.table = table
+        return table
     }
 
     /// Resolves subexpression references the parser could
@@ -2093,6 +2208,31 @@ struct TLALowering {
         func resolve(_ expression: Expr, bound: Set<String>) -> Expr {
             switch expression.kind {
             case .subexpression(let base, let selector):
+                // A nested INSTANCE chain
+                // (`EWD998Chan!EWD998!TD!Safe`) parses as
+                // nested subexpressions; the whole chain is
+                // one qualified name when INSTANCE
+                // expansion generated that definition.
+                var selectors = [selector]
+                var chainBase = base
+                while case .subexpression(
+                    let inner, let innerSelector) = chainBase.kind {
+                    selectors.insert(innerSelector, at: 0)
+                    chainBase = inner
+                }
+                if selectors.count > 1,
+                   case .identifier(let name) = chainBase.kind,
+                   !bound.contains(name),
+                   selectors.allSatisfy({ !$0.isEmpty }) {
+                    let joined = ([name] + selectors)
+                        .joined(separator: "!")
+                    if definitions[joined] != nil {
+                        return Expr(
+                            .identifier(joined),
+                            line: expression.line,
+                            column: expression.column)
+                    }
+                }
                 if case .identifier(let name) = base.kind,
                    !bound.contains(name) {
                     if selector.isEmpty {
@@ -2112,12 +2252,46 @@ struct TLALowering {
                             .identifier("\(name)!\(selector)"),
                             line: expression.line,
                             column: expression.column)
+                    } else if definitions[name] == nil,
+                              let theorem = module.theorems.first(
+                                where: { $0.name == name }),
+                              let goal = theorem.statement.goal {
+                        // `SafeLemma!2`: select from the
+                        // theorem's statement, as `Name!:`
+                        // reads the whole statement.
+                        return Expr(
+                            .subexpression(
+                                base: resolve(goal, bound: bound),
+                                selector: selector),
+                            line: expression.line,
+                            column: expression.column)
                     }
                 }
                 return Expr(
                     .subexpression(
                         base: resolve(base, bound: bound),
                         selector: selector),
+                    line: expression.line, column: expression.column)
+            case .subexpressionApply(let base, let arguments):
+                // `SafeAtProp!(b, v)`: a theorem name as
+                // the base reads its statement, as
+                // `Name!:` does; a nested INSTANCE chain
+                // base resolves to the qualified name.
+                var resolvedBase = resolve(base, bound: bound)
+                if case .identifier(let name) = base.kind,
+                   !bound.contains(name),
+                   definitions[name] == nil,
+                   let theorem = module.theorems.first(
+                       where: { $0.name == name }),
+                   let goal = theorem.statement.goal {
+                    resolvedBase = resolve(goal, bound: bound)
+                }
+                return Expr(
+                    .subexpressionApply(
+                        base: resolvedBase,
+                        arguments: arguments.map {
+                            resolve($0, bound: bound)
+                        }),
                     line: expression.line, column: expression.column)
             case .quantified(let isUniversal, let binders, let body):
                 let inner = bound.union(binders.flatMap(\.boundNames))
@@ -2911,6 +3085,10 @@ struct TLALowering {
         case .lambda(_, let body), .label(_, let body),
              .subexpression(let body, _):
             return [body]
+        case .subexpressionApply(let base, let arguments):
+            return [base] + arguments
+        case .actionCompose(let left, let right):
+            return [left, right]
         case .enumCase(_, _, let arguments):
             return arguments.map(\.value)
         case .enumPayload(let base, _, _),
@@ -3095,8 +3273,21 @@ struct TLALowering {
             }
             return expression
         case .letIn(let bindings, let body):
+            // A recursive binding (VoteProof's
+            // `LET SA[bb \in Ballot] == ... SA[c] ...`)
+            // cannot substitute into the body: the inner
+            // SA references would be unbound. Keep it as
+            // a LET around the expanded body; the
+            // evaluator registers it and applies it on
+            // demand.
+            let bindingNames = Set(bindings.map(\.name))
+            let recursive = bindings.filter {
+                letBindingIsRecursive($0, among: bindingNames)
+            }
             let parameterless = bindings.filter {
                 $0.parameters.isEmpty
+                    && !letBindingIsRecursive(
+                        $0, among: bindingNames)
             }
             var result = substitutingLetBindings(
                 body, bindings: parameterless)
@@ -3104,7 +3295,11 @@ struct TLALowering {
             // binding (YoYo's senders reads downMsgs): fold
             // those in before inlining its call sites.
             let parameterized = bindings
-                .filter { !$0.parameters.isEmpty }
+                .filter {
+                    !$0.parameters.isEmpty
+                        && !letBindingIsRecursive(
+                            $0, among: bindingNames)
+                }
                 .map { binding in
                     var copy = TLALetBinding(
                         name: binding.name,
@@ -3117,7 +3312,21 @@ struct TLALowering {
             if !parameterized.isEmpty {
                 result = substitutingCalls(result, bindings: parameterized)
             }
-            return try expanded(result, depth: depth + 1)
+            let expandedResult = try expanded(
+                result, depth: depth + 1)
+            guard !recursive.isEmpty else { return expandedResult }
+            let kept = recursive.map { binding in
+                var copy = TLALetBinding(
+                    name: binding.name,
+                    parameters: binding.parameters,
+                    value: substitutingLetBindings(
+                        binding.value, bindings: parameterless))
+                copy.operatorParameters = binding.operatorParameters
+                return copy
+            }
+            return Expr(
+                .letIn(bindings: kept, body: expandedResult),
+                line: expression.line, column: expression.column)
         case .label(_, let body):
             return try expanded(body, depth: depth + 1)
         case .subexpression(let base, let selector):
@@ -3125,6 +3334,11 @@ struct TLALowering {
             let selected = try selectSubexpression(
                 base: base, selector: selector, operators: operators)
             return try expanded(selected, depth: depth + 1)
+        case .subexpressionApply(let base, let arguments):
+            let operators = definitionOperators()
+            let instantiated = try instantiateSubexpression(
+                base: base, arguments: arguments, operators: operators)
+            return try expanded(instantiated, depth: depth + 1)
         default:
             return expression
         }
@@ -3470,6 +3684,22 @@ struct TLALowering {
 
     // MARK: Spec, Init, Next
 
+    /// `<>[][A]_e`: eventually every step is an A step
+    /// or leaves e unchanged (FiniteMonotonic's
+    /// FairSpec). As a Spec conjunct it restricts the
+    /// fair cycles, like fairness.
+    func isEventuallyAlwaysAction(_ expression: Expr) -> Bool {
+        guard let expanded = try? expanded(expression)
+        else { return false }
+        if case .quantified(true, _, let inner) = expanded.kind {
+            return isEventuallyAlwaysAction(inner)
+        }
+        guard case .eventually(let inner) = expanded.kind,
+              case .actionBox(_, _, true) = inner.kind
+        else { return false }
+        return true
+    }
+
     mutating func resolveSpec() throws(TLAError) -> (init: Expr, next: Expr) {
         if let config, let initName = config.initName,
            let nextName = config.nextName {
@@ -3562,12 +3792,24 @@ struct TLALowering {
                     fairness.append((
                         isStrong, action, binders, subscriptExpression
                     ))
+                } else if isEventuallyAlwaysAction(body) {
+                    specAssumptions.append((
+                        name: uniqueName("SpecAssumption"),
+                        body: conjunct
+                    ))
                 } else {
                     specProperties.append((
                         name: uniqueName("SpecProperty"), body: conjunct
                     ))
                 }
             case .always, .eventually, .leadsTo:
+                if isEventuallyAlwaysAction(conjunct) {
+                    specAssumptions.append((
+                        name: uniqueName("SpecAssumption"),
+                        body: conjunct
+                    ))
+                    continue
+                }
                 if containsPrime(conjunct) {
                     throw semanticError(
                         "a temporal conjunct in Spec mentions primed "
@@ -4171,7 +4413,10 @@ struct TLALowering {
             var path = ActionPath()
             path.guards = builder.guards
             path.assignments = module.variables.compactMap { name in
-                builder.assignments[name].map { (name: name, value: $0) }
+                builder.assignments[name].map {
+                    (name: name,
+                     value: factoringRepeatedSubexpressions($0))
+                }
             }
             path.primeConstraints = builder.primeConstraints
             if !conflicting.isEmpty {
@@ -4453,6 +4698,10 @@ struct TLALowering {
             return addingGuard(expanded, to: builders)
         case .literal(.bool(true)):
             return builders
+        case .actionCompose(let left, let right):
+            return try composeActionPaths(
+                left: left, right: right, whole: expanded,
+                into: builders, line: conjunct.line)
         case .actionDiamond, .actionBox(_, _, false):
             return addingPrimeConstraint(expanded, to: builders)
         default:
@@ -4463,6 +4712,672 @@ struct TLALowering {
                 return addingPrimeConstraint(expanded, to: builders)
             }
             return addingGuard(expanded, to: builders)
+        }
+    }
+
+    /// `A \cdot B` as a Next conjunct: compose the two
+    /// actions' paths. The left path's assignments are
+    /// the intermediate state, substituted for the
+    /// unprimed variable reads in the right path's
+    /// guards, assignment right-hand sides, and prime
+    /// constraints (primed reads are the final state and
+    /// stay). A right UNCHANGED x becomes the assignment
+    /// x' = (intermediate x). Shapes substitution cannot
+    /// express -- a relational left action, a right read
+    /// of a variable the left action does not assign, a
+    /// definition mixing primes with unprimed reads --
+    /// stay one prime constraint for the solver, whose
+    /// composition case solves the two actions in turn.
+    func composeActionPaths(
+        left: Expr, right: Expr, whole: Expr,
+        into builders: [PathBuilder], line: Int
+    ) throws(TLAError) -> [PathBuilder] {
+        func actionPaths(
+            _ action: Expr
+        ) throws(TLAError) -> [PathBuilder] {
+            var result: [PathBuilder] = []
+            for disjunct in try flatten(action, operator: .or) {
+                result += try processConjuncts(
+                    try flatten(disjunct, operator: .and),
+                    into: [PathBuilder()])
+            }
+            return result
+        }
+        let leftPaths = try actionPaths(left)
+        let rightPaths = try actionPaths(right)
+        let operators = definitionOperators()
+        guard leftPaths.allSatisfy({ $0.primeConstraints.isEmpty })
+        else {
+            return addingPrimeConstraint(whole, to: builders)
+        }
+        var result: [PathBuilder] = []
+        for builder in builders {
+            for leftPath in leftPaths {
+                for rightPath in rightPaths {
+                    guard let combined = try combinedPath(
+                        builder: builder, left: leftPath,
+                        right: rightPath, operators: operators,
+                        line: line)
+                    else {
+                        return addingPrimeConstraint(whole, to: builders)
+                    }
+                    result.append(combined)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Factors a repeated subexpression of a composed
+    /// assignment into a LET binding, evaluated once
+    /// (LET bindings memoise their first value):
+    /// MCCRDT's Reduction substitutes the intermediate
+    /// counter into Min's set-builder and into every
+    /// entry of the result function, and without
+    /// factoring Min and the intermediate EXCEPT are
+    /// recomputed per entry per successor.
+    private func factoringRepeatedSubexpressions(
+        _ expression: Expr
+    ) -> Expr {
+        func normalized(_ expr: Expr) -> Expr {
+            switch expr.kind {
+            case .quantified(
+                let isUniversal, let binders, let body):
+                return Expr(
+                    .quantified(
+                        isUniversal: isUniversal,
+                        binders: binders.map { binder in
+                            TLABinder(
+                                name: binder.name,
+                                domain: normalized(binder.domain),
+                                tupleNames: binder.tupleNames)
+                        },
+                        body: normalized(body)),
+                    line: 0)
+            case .functionConstructor(let binders, let body):
+                return Expr(
+                    .functionConstructor(
+                        binders: binders.map { binder in
+                            TLABinder(
+                                name: binder.name,
+                                domain: normalized(binder.domain),
+                                tupleNames: binder.tupleNames)
+                        },
+                        body: normalized(body)),
+                    line: 0)
+            case .setBuilder(let element, let binders, let predicate):
+                return Expr(
+                    .setBuilder(
+                        element: normalized(element),
+                        binders: binders.map { binder in
+                            TLABinder(
+                                name: binder.name,
+                                domain: normalized(binder.domain),
+                                tupleNames: binder.tupleNames)
+                        },
+                        predicate: predicate.map(normalized)),
+                    line: 0)
+            case .choose(let binder, let body):
+                return Expr(
+                    .choose(
+                        binder: TLABinder(
+                            name: binder.name,
+                            domain: normalized(binder.domain),
+                            tupleNames: binder.tupleNames),
+                        body: normalized(body)),
+                    line: 0)
+            case .letIn(let bindings, let body):
+                return Expr(
+                    .letIn(
+                        bindings: bindings.map { binding in
+                            var copy = TLALetBinding(
+                                name: binding.name,
+                                parameters: binding.parameters,
+                                value: normalized(binding.value))
+                            copy.operatorParameters =
+                                binding.operatorParameters
+                            return copy
+                        },
+                        body: normalized(body)),
+                    line: 0)
+            case .lambda(let parameters, let body):
+                return Expr(
+                    .lambda(
+                        parameters: parameters,
+                        body: normalized(body)),
+                    line: 0)
+            default:
+                return Expr(
+                    rebuildingExpression(expr) { normalized($0) }
+                        .kind,
+                    line: 0)
+            }
+        }
+        func nodeCount(_ expr: Expr) -> Int {
+            1 + expressionChildren(of: expr).reduce(0) {
+                $0 + nodeCount($1)
+            }
+        }
+        func binderNames(of expr: Expr) -> Set<String> {
+            switch expr.kind {
+            case .quantified(_, let binders, _),
+                 .functionConstructor(let binders, _),
+                 .setBuilder(_, let binders, _):
+                return Set(binders.flatMap(\.boundNames))
+            case .choose(let binder, _):
+                return Set(binder.boundNames)
+            case .letIn(let bindings, _):
+                return Set(bindings.map(\.name))
+                    .union(bindings.flatMap(\.parameters))
+            case .lambda(let parameters, _):
+                return Set(parameters)
+            default:
+                return []
+            }
+        }
+        func eligible(_ expr: Expr) -> Bool {
+            switch expr.kind {
+            case .prime, .unchanged, .enabled, .always,
+                 .eventually, .leadsTo, .actionBox,
+                 .actionDiamond, .fairness, .trap, .lambda,
+                 .subexpression, .subexpressionApply,
+                 .actionCompose, .literal, .identifier:
+                return false
+            case .functionCall(let name, _):
+                let plain = name.split(separator: "!").last
+                    .map(String.init) ?? name
+                if [
+                    "PrintT", "Print", "TLCGet", "TLCSet",
+                    "Assert", "RandomElement", "PickSuccessor",
+                    "Trace",
+                ].contains(plain) {
+                    return false
+                }
+            default:
+                break
+            }
+            return expressionChildren(of: expr).allSatisfy {
+                eligible($0)
+            }
+        }
+        var result = expression
+        for round in 0..<3 {
+            var occurrences: [Expr: [(expr: Expr, bound: Set<String>)]] = [:]
+            func walk(_ expr: Expr, bound: Set<String>) {
+                occurrences[normalized(expr), default: []]
+                    .append((expr, bound))
+                let inner = bound.union(binderNames(of: expr))
+                for child in expressionChildren(of: expr) {
+                    walk(child, bound: inner)
+                }
+            }
+            walk(result, bound: [])
+            let candidate = occurrences
+                .filter { key, sites in
+                    (sites.count >= 3 && nodeCount(key) >= 6
+                        || sites.count >= 2
+                            && key.kind.isFunctionCall)
+                        && eligible(key)
+                        && sites.allSatisfy { site in
+                            site.bound.intersection(
+                                namesAppearing(in: key)
+                                    .subtracting(
+                                        binderNames(of: key))
+                            ).isEmpty
+                        }
+                }
+                .max {
+                    nodeCount($0.key) * $0.value.count
+                        < nodeCount($1.key) * $1.value.count
+                }
+            guard let candidate else { break }
+            let taken = namesAppearing(in: result)
+            var fresh = "__cse\(round)"
+            while taken.contains(fresh) { fresh += "_" }
+            func replace(_ expr: Expr, bound: Set<String>) -> Expr {
+                if normalized(expr) == candidate.key,
+                   bound.intersection(
+                       namesAppearing(in: candidate.key)
+                           .subtracting(
+                               binderNames(of: candidate.key))
+                   ).isEmpty {
+                    return Expr(
+                        .identifier(fresh), line: expr.line)
+                }
+                switch expr.kind {
+                case .quantified(
+                    let isUniversal, let binders, let body):
+                    return Expr(
+                        .quantified(
+                            isUniversal: isUniversal,
+                            binders: binders.map { binder in
+                                TLABinder(
+                                    name: binder.name,
+                                    domain: replace(
+                                        binder.domain,
+                                        bound: bound),
+                                    tupleNames: binder.tupleNames)
+                            },
+                            body: replace(
+                                body,
+                                bound: bound.union(
+                                    binders.flatMap(
+                                        \.boundNames)))),
+                        line: expr.line, column: expr.column)
+                case .functionConstructor(let binders, let body):
+                    return Expr(
+                        .functionConstructor(
+                            binders: binders.map { binder in
+                                TLABinder(
+                                    name: binder.name,
+                                    domain: replace(
+                                        binder.domain,
+                                        bound: bound),
+                                    tupleNames: binder.tupleNames)
+                            },
+                            body: replace(
+                                body,
+                                bound: bound.union(
+                                    binders.flatMap(
+                                        \.boundNames)))),
+                        line: expr.line, column: expr.column)
+                case .setBuilder(
+                    let element, let binders, let predicate):
+                    let inner = bound.union(
+                        binders.flatMap(\.boundNames))
+                    return Expr(
+                        .setBuilder(
+                            element: replace(element, bound: inner),
+                            binders: binders.map { binder in
+                                TLABinder(
+                                    name: binder.name,
+                                    domain: replace(
+                                        binder.domain,
+                                        bound: bound),
+                                    tupleNames: binder.tupleNames)
+                            },
+                            predicate: predicate.map {
+                                replace($0, bound: inner)
+                            }),
+                        line: expr.line, column: expr.column)
+                case .choose(let binder, let body):
+                    return Expr(
+                        .choose(
+                            binder: TLABinder(
+                                name: binder.name,
+                                domain: replace(
+                                    binder.domain, bound: bound),
+                                tupleNames: binder.tupleNames),
+                            body: replace(
+                                body,
+                                bound: bound.union(
+                                    binder.boundNames))),
+                        line: expr.line, column: expr.column)
+                case .letIn(let bindings, let body):
+                    let names = bound.union(bindings.map(\.name))
+                    return Expr(
+                        .letIn(
+                            bindings: bindings.map { binding in
+                                var copy = TLALetBinding(
+                                    name: binding.name,
+                                    parameters: binding.parameters,
+                                    value: replace(
+                                        binding.value,
+                                        bound: names.union(
+                                            binding.parameters)))
+                                copy.operatorParameters =
+                                    binding.operatorParameters
+                                return copy
+                            },
+                            body: replace(body, bound: names)),
+                        line: expr.line, column: expr.column)
+                case .lambda(let parameters, let body):
+                    return Expr(
+                        .lambda(
+                            parameters: parameters,
+                            body: replace(
+                                body,
+                                bound: bound.union(parameters))),
+                        line: expr.line, column: expr.column)
+                default:
+                    return rebuildingExpression(expr) {
+                        replace($0, bound: bound)
+                    }
+                }
+            }
+            result = Expr(
+                .letIn(
+                    bindings: [TLALetBinding(
+                        name: fresh, parameters: [],
+                        value: candidate.value[0].expr)],
+                    body: replace(result, bound: [])),
+                line: result.line, column: result.column)
+        }
+        return result
+    }
+
+    private func combinedPath(
+        builder: PathBuilder, left: PathBuilder, right: PathBuilder,
+        operators: OperatorTable, line: Int
+    ) throws(TLAError) -> PathBuilder? {
+        let rightReads = (right.guards
+            + right.assignments.values
+            + right.primeConstraints
+        ).reduce(into: Set(right.unchanged)) {
+            $0.formUnion(unprimedVariablesRead(
+                in: $1, operators: operators,
+                variables: module.variables))
+        }
+        let intermediateKnown = Set(left.assignments.keys)
+            .union(left.unchanged)
+        guard rightReads.isSubset(of: intermediateKnown) else {
+            return nil
+        }
+        // The left assignments' free names (an action
+        // parameter n in `executed' = [executed EXCEPT
+        // ![n] = @ + 1]`) must not be captured by a
+        // binder of the right action they are substituted
+        // under (Reduction's `[n \in Node |-> ...]`):
+        // rename such right binders first.
+        let leftNames = left.assignments.values.reduce(
+            into: Set<String>()
+        ) { $0.formUnion(namesAppearing(in: $1)) }
+        func substitute(_ expr: Expr) -> Expr? {
+            var taken = leftNames.union(namesAppearing(in: expr))
+            var counter = 0
+            let renamed = alphaRenamingBinders(
+                expr, avoiding: leftNames
+            ) { binder in
+                var candidate: String
+                repeat {
+                    counter += 1
+                    candidate = "\(binder)__compose\(counter)"
+                } while taken.contains(candidate)
+                taken.insert(candidate)
+                return candidate
+            }
+            return substitutingIntermediate(
+                renamed, left: left, bound: [], visited: [],
+                operators: operators)
+        }
+        var guards = builder.guards + left.guards
+        for guardExpr in right.guards {
+            guard let substituted = substitute(guardExpr) else {
+                return nil
+            }
+            guards.append(substituted)
+        }
+        var primeConstraints = builder.primeConstraints
+        for constraint in right.primeConstraints {
+            guard let substituted = substitute(constraint) else {
+                return nil
+            }
+            primeConstraints.append(substituted)
+        }
+        var combined = PathBuilder()
+        combined.guards = guards
+        combined.assignments = builder.assignments
+        combined.unchanged = builder.unchanged
+        combined.primeConstraints = primeConstraints
+        var finalAssignments: [(name: String, value: Expr)] = []
+        for (name, value) in right.assignments {
+            guard let substituted = substitute(value) else {
+                return nil
+            }
+            finalAssignments.append((
+                name,
+                factoringRepeatedSubexpressions(substituted)))
+        }
+        for name in right.unchanged.sorted() {
+            if let intermediate = left.assignments[name] {
+                finalAssignments.append((name, intermediate))
+            } else {
+                // Unchanged by both actions: unchanged
+                // from the current state.
+                combined.unchanged.insert(name)
+            }
+        }
+        return try addingAssignment(
+            finalAssignments, to: [combined], line: line).first
+    }
+
+    private func substitutedBinders(
+        _ binders: [TLABinder], body: Expr, bound: Set<String>,
+        visited: Set<String>,
+        recurse: (Expr, Set<String>, Set<String>) -> Expr?
+    ) -> ([TLABinder], Expr)? {
+        var newBinders: [TLABinder] = []
+        for binder in binders {
+            guard let domain = recurse(binder.domain, bound, visited)
+            else { return nil }
+            newBinders.append(TLABinder(
+                name: binder.name, domain: domain,
+                tupleNames: binder.tupleNames))
+        }
+        guard let newBody = recurse(
+            body, bound.union(binders.flatMap(\.boundNames)), visited)
+        else { return nil }
+        return (newBinders, newBody)
+    }
+
+    /// Replace unprimed state-variable reads with the
+    /// left action's intermediate expressions, expanding
+    /// definitions that read state unprimed (their bodies
+    /// are where the reads are). Primed reads are the
+    /// final state and are left alone, as are bound
+    /// names. Returns nil for a shape substitution
+    /// cannot express, which the caller routes to the
+    /// solver as a whole-composition prime constraint.
+    private func substitutingIntermediate(
+        _ expr: Expr, left: PathBuilder, bound: Set<String>,
+        visited: Set<String>, operators: OperatorTable
+    ) -> Expr? {
+        func recurse(
+            _ child: Expr, bound: Set<String> = bound,
+            visited: Set<String> = visited
+        ) -> Expr? {
+            substitutingIntermediate(
+                child, left: left, bound: bound, visited: visited,
+                operators: operators)
+        }
+        switch expr.kind {
+        case .prime:
+            return expr
+        case .unchanged(let inner):
+            // UNCHANGED e in the right action is
+            // e' = e(intermediate), not UNCHANGED of the
+            // substituted e.
+            guard let substituted = recurse(inner) else { return nil }
+            return Expr(
+                .binary(
+                    .equal,
+                    Expr(.prime(inner), line: expr.line), substituted),
+                line: expr.line, column: expr.column)
+        case .identifier(let name):
+            if bound.contains(name) { return expr }
+            if variableNames.contains(name) {
+                if let intermediate = left.assignments[name] {
+                    return intermediate
+                }
+                return left.unchanged.contains(name) ? expr : nil
+            }
+            guard let definition = definitions[name],
+                  definition.parameters.isEmpty else { return expr }
+            let reads = unprimedVariablesRead(
+                in: definition.body, operators: operators,
+                variables: module.variables)
+            guard !reads.isEmpty else { return expr }
+            guard !containsPrime(definition.body),
+                  !visited.contains(name) else { return nil }
+            // Binders in the expanded body must not
+            // capture the left assignments' free names
+            // substituted under them.
+            let leftNames = left.assignments.values.reduce(
+                into: Set<String>()
+            ) { $0.formUnion(namesAppearing(in: $1)) }
+            var taken = leftNames.union(
+                namesAppearing(in: definition.body))
+            var counter = 0
+            let renamed = alphaRenamingBinders(
+                definition.body, avoiding: leftNames
+            ) { binder in
+                var candidate: String
+                repeat {
+                    counter += 1
+                    candidate = "\(binder)__compose\(counter)"
+                } while taken.contains(candidate)
+                taken.insert(candidate)
+                return candidate
+            }
+            return recurse(
+                renamed, visited: visited.union([name]))
+        case .functionCall(let name, let arguments):
+            var substitutedArguments: [CallArgument] = []
+            for argument in arguments {
+                guard let substituted = recurse(argument.value)
+                else { return nil }
+                substitutedArguments.append(CallArgument(
+                    label: argument.label, value: substituted))
+            }
+            let rebuilt = Expr(
+                .functionCall(name: name, arguments: substitutedArguments),
+                line: expr.line, column: expr.column)
+            guard !bound.contains(name),
+                  let definition = definitions[name],
+                  definition.parameters.count == arguments.count
+            else { return rebuilt }
+            let reads = unprimedVariablesRead(
+                in: definition.body, operators: operators,
+                variables: module.variables
+            ).subtracting(definition.parameters)
+            guard !reads.isEmpty else { return rebuilt }
+            guard !containsPrime(definition.body),
+                  !visited.contains(name) else { return nil }
+            let argumentNames = substitutedArguments.reduce(
+                into: Set<String>()
+            ) { $0.formUnion(namesAppearing(in: $1.value)) }
+            // Also avoid capturing the left assignments'
+            // free names, substituted into the expanded
+            // body under its binders.
+            let leftNames = left.assignments.values.reduce(
+                into: Set<String>()
+            ) { $0.formUnion(namesAppearing(in: $1)) }
+            var taken = argumentNames.union(leftNames)
+                .union(namesAppearing(in: definition.body))
+            var counter = 0
+            let renamed = alphaRenamingBinders(
+                definition.body,
+                avoiding: argumentNames.union(leftNames)
+            ) { binder in
+                var candidate: String
+                repeat {
+                    counter += 1
+                    candidate = "\(binder)__compose\(counter)"
+                } while taken.contains(candidate)
+                taken.insert(candidate)
+                return candidate
+            }
+            let expanded = substituting(
+                renamed,
+                assignments: zip(
+                    definition.parameters, substitutedArguments
+                ).map { parameter, argument in
+                    (name: parameter, value: argument.value)
+                })
+            return recurse(
+                expanded, visited: visited.union([name]))
+        case .quantified(let isUniversal, let binders, let body):
+            guard let (newBinders, newBody) = substitutedBinders(
+                binders, body: body, bound: bound, visited: visited,
+                recurse: recurse)
+            else { return nil }
+            return Expr(
+                .quantified(
+                    isUniversal: isUniversal, binders: newBinders,
+                    body: newBody),
+                line: expr.line, column: expr.column)
+        case .functionConstructor(let binders, let body):
+            guard let (newBinders, newBody) = substitutedBinders(
+                binders, body: body, bound: bound, visited: visited,
+                recurse: recurse)
+            else { return nil }
+            return Expr(
+                .functionConstructor(
+                    binders: newBinders, body: newBody),
+                line: expr.line, column: expr.column)
+        case .setBuilder(let element, let binders, let predicate):
+            var inner = bound
+            var newBinders: [TLABinder] = []
+            for binder in binders {
+                guard let domain = recurse(binder.domain, bound: inner)
+                else { return nil }
+                newBinders.append(TLABinder(
+                    name: binder.name, domain: domain,
+                    tupleNames: binder.tupleNames))
+                inner.formUnion(binder.boundNames)
+            }
+            guard let newElement = recurse(element, bound: inner)
+            else { return nil }
+            var newPredicate: Expr?
+            if let predicate {
+                guard let substituted = recurse(predicate, bound: inner)
+                else { return nil }
+                newPredicate = substituted
+            }
+            return Expr(
+                .setBuilder(
+                    element: newElement, binders: newBinders,
+                    predicate: newPredicate),
+                line: expr.line, column: expr.column)
+        case .choose(let binder, let body):
+            guard let domain = recurse(binder.domain),
+                  let newBody = recurse(
+                    body, bound: bound.union(binder.boundNames))
+            else { return nil }
+            return Expr(
+                .choose(
+                    binder: TLABinder(
+                        name: binder.name, domain: domain,
+                        tupleNames: binder.tupleNames),
+                    body: newBody),
+                line: expr.line, column: expr.column)
+        case .letIn(let bindings, let body):
+            var names = bound
+            var newBindings: [TLALetBinding] = []
+            for binding in bindings {
+                guard let value = recurse(
+                    binding.value,
+                    bound: names.union(binding.parameters))
+                else { return nil }
+                var copy = TLALetBinding(
+                    name: binding.name,
+                    parameters: binding.parameters, value: value)
+                copy.operatorParameters = binding.operatorParameters
+                newBindings.append(copy)
+                names.insert(binding.name)
+            }
+            guard let newBody = recurse(body, bound: names) else {
+                return nil
+            }
+            return Expr(
+                .letIn(bindings: newBindings, body: newBody),
+                line: expr.line, column: expr.column)
+        case .lambda(let parameters, let body):
+            guard let newBody = recurse(
+                body, bound: bound.union(parameters)) else { return nil }
+            return Expr(
+                .lambda(parameters: parameters, body: newBody),
+                line: expr.line, column: expr.column)
+        default:
+            var failed = false
+            let rebuilt = rebuildingExpression(expr) { child in
+                guard let substituted = recurse(child) else {
+                    failed = true
+                    return child
+                }
+                return substituted
+            }
+            return failed ? nil : rebuilt
         }
     }
 
@@ -4484,10 +5399,27 @@ struct TLALowering {
         }
     }
 
+    /// The definition an identifier/call references, for
+    /// the expansion walks below: a recursive definition
+    /// (NanoBlockchain's BalanceAt/ValueOfSendBlock pair)
+    /// is expanded once along a path, not once per
+    /// recursive call -- the second expansion's body is
+    /// the same, and exploring both branches of every
+    /// recursive call is exponential in the depth cap.
+    func referencedDefinitionName(of expression: Expr) -> String? {
+        switch expression.kind {
+        case .identifier(let name), .functionCall(let name, _):
+            return definitions[name] != nil ? name : nil
+        default:
+            return nil
+        }
+    }
+
     /// Primed variables an expression mentions, expanding
     /// definitions. Primes inside ENABLED are bound there.
     func primedVariablesMentioned(
-        in expression: Expr, depth: Int = 0
+        in expression: Expr, depth: Int = 0,
+        visitedDefinitions: Set<String> = []
     ) -> Set<String> {
         guard depth < 100 else { return [] }
         if case .enabled = expression.kind { return [] }
@@ -4512,12 +5444,35 @@ struct TLALowering {
             collectNames(in: inner, calls: &calls, identifiers: &identifiers)
             return identifiers.intersection(variableNames)
         }
-        if let expanded = try? expanded(expression),
+        if case .actionCompose(_, let right) = expression.kind {
+            // Only the right action's primes are the
+            // final state; the left action's are the
+            // intermediate state.
+            return primedVariablesMentioned(
+                in: right, depth: depth + 1,
+                visitedDefinitions: visitedDefinitions)
+        }
+        if let name = referencedDefinitionName(of: expression),
+           !visitedDefinitions.contains(name),
+           let expanded = try? expanded(expression),
            expanded != expression {
-            return primedVariablesMentioned(in: expanded, depth: depth + 1)
+            return primedVariablesMentioned(
+                in: expanded, depth: depth + 1,
+                visitedDefinitions: visitedDefinitions.union([name]))
+        }
+        if referencedDefinitionName(of: expression) == nil,
+           let expanded = try? expanded(expression),
+           expanded != expression {
+            // A LET/label/subexpression expansion: no
+            // definition name to mark visited.
+            return primedVariablesMentioned(
+                in: expanded, depth: depth + 1,
+                visitedDefinitions: visitedDefinitions)
         }
         return children(of: expression).reduce(into: Set<String>()) {
-            $0.formUnion(primedVariablesMentioned(in: $1, depth: depth + 1))
+            $0.formUnion(primedVariablesMentioned(
+                in: $1, depth: depth + 1,
+                visitedDefinitions: visitedDefinitions))
         }
     }
 
@@ -4536,17 +5491,36 @@ struct TLALowering {
                   variableNames.contains(name) else { return nil }
             return name
         }
-        func walk(_ expr: Expr, spine: Bool, depth: Int) {
+        func walk(
+            _ expr: Expr, spine: Bool, depth: Int,
+            visitedDefinitions: Set<String> = []
+        ) {
             guard depth < 100 else { return }
             if case .enabled = expr.kind { return }
-            let expanded = (try? expanded(expr)) ?? expr
-            switch expanded.kind {
+            let definitionName = referencedDefinitionName(of: expr)
+            let expandedExpr: Expr
+            var visited = visitedDefinitions
+            if let definitionName,
+               visitedDefinitions.contains(definitionName) {
+                expandedExpr = expr
+            } else {
+                expandedExpr = (try? expanded(expr)) ?? expr
+                if let definitionName {
+                    visited.insert(definitionName)
+                }
+            }
+            func recurse(_ child: Expr, spine: Bool) {
+                walk(
+                    child, spine: spine, depth: depth + 1,
+                    visitedDefinitions: visited)
+            }
+            switch expandedExpr.kind {
             case .binary(.and, let left, let right):
-                walk(left, spine: spine, depth: depth + 1)
-                walk(right, spine: spine, depth: depth + 1)
+                recurse(left, spine: spine)
+                recurse(right, spine: spine)
             case .binary(.or, let left, let right):
-                walk(left, spine: false, depth: depth + 1)
-                walk(right, spine: false, depth: depth + 1)
+                recurse(left, spine: false)
+                recurse(right, spine: false)
             case .binary(.equal, let left, let right):
                 if let name = primeTarget(left) { determined.insert(name) }
                 if let name = primeTarget(right) { determined.insert(name) }
@@ -4599,17 +5573,22 @@ struct TLALowering {
                         identifiers.intersection(variableNames))
                 }
             case .quantified(_, _, let body):
-                walk(body, spine: false, depth: depth + 1)
+                recurse(body, spine: false)
             case .conditional(_, let thenExpr, let elseExpr):
-                walk(thenExpr, spine: false, depth: depth + 1)
-                walk(elseExpr, spine: false, depth: depth + 1)
+                recurse(thenExpr, spine: false)
+                recurse(elseExpr, spine: false)
             case .actionDiamond(let body, _), .actionBox(let body, _, _):
-                walk(body, spine: spine, depth: depth + 1)
+                recurse(body, spine: spine)
+            case .actionCompose(_, let right):
+                // The final state's determined variables
+                // are the right action's; the left
+                // action determines the intermediate state.
+                recurse(right, spine: spine)
             case .unary(.not, _):
                 return
             default:
-                for child in children(of: expanded) {
-                    walk(child, spine: false, depth: depth + 1)
+                for child in children(of: expandedExpr) {
+                    recurse(child, spine: false)
                 }
             }
         }
@@ -4624,12 +5603,26 @@ struct TLALowering {
     func checkFiniteDomains(
         in constraints: [Expr], assigned: Set<String> = []
     ) throws(TLAError) {
-        func walk(_ expr: Expr, depth: Int) throws(TLAError) {
+        func walk(
+            _ expr: Expr, depth: Int,
+            visitedDefinitions: Set<String> = []
+        ) throws(TLAError) {
             guard depth < 100 else { return }
             if case .enabled = expr.kind { return }
-            let expanded = (try? expanded(expr)) ?? expr
+            let definitionName = referencedDefinitionName(of: expr)
+            let expandedExpr: Expr
+            var visited = visitedDefinitions
+            if let definitionName,
+               visitedDefinitions.contains(definitionName) {
+                expandedExpr = expr
+            } else {
+                expandedExpr = (try? expanded(expr)) ?? expr
+                if let definitionName {
+                    visited.insert(definitionName)
+                }
+            }
             if case .binary(.membership, let left, let right)
-                = expanded.kind,
+                = expandedExpr.kind,
                case .prime(let inner) = left.kind,
                case .identifier(let name) = inner.kind,
                variableNames.contains(name),
@@ -4655,8 +5648,10 @@ struct TLALowering {
                     )
                 }
             }
-            for child in children(of: expanded) {
-                try walk(child, depth: depth + 1)
+            for child in children(of: expandedExpr) {
+                try walk(
+                    child, depth: depth + 1,
+                    visitedDefinitions: visited)
             }
         }
         for constraint in constraints {
@@ -4844,6 +5839,27 @@ struct TLALowering {
         case .functionCall(let name, let arguments):
             guard let action = actions.first(
                 where: { $0.name == name }) else {
+                // A parameterized definition naming a
+                // disjunction of actions (EWD998ChanID's
+                // WF_vars(System(n)), System(n) ==
+                // InitiateProbe(n) \/ PassToken(n)):
+                // expand it and read the disjuncts.
+                if let definition = definitions[name],
+                   definition.parameters.count
+                       == arguments.count,
+                   definition.operatorParameters.isEmpty,
+                   !visited.contains(name) {
+                    let body = substituting(
+                        definition.body,
+                        assignments: zip(
+                            definition.parameters, arguments
+                        ).map {
+                            (name: $0.0, value: $0.1.value)
+                        })
+                    return try fairnessDisjuncts(
+                        body, actions: actions,
+                        visited: visited.union([name]))
+                }
                 throw semanticError(
                     "fairness names '\(name)', which is not "
                         + "an action in Next",
@@ -5121,6 +6137,237 @@ struct TLALowering {
         }
     }
 
+    /// Expands definition references throughout an
+    /// expression (for the refinement-fairness enabled
+    /// form, where primed mapped expressions hide inside
+    /// the abstract Next's disjunct definitions).
+    /// Recursive definitions stay as calls. Nil when the
+    /// expansion grows past a node budget, in which case
+    /// the caller keeps the original form.
+    func expandDefinitionsForFairness(
+        _ expression: Expr, forceTopLevel: Bool = false
+    ) -> Expr? {
+        var budget = 200_000
+        // Only definitions that (transitively) contain a
+        // prime or UNCHANGED can hide a primed mapped
+        // expression; expanding the rest (SuccessorsOf,
+        // SeqToSet, Initiator) only bloats the enabled
+        // formula the solver walks per state.
+        func containsPrimeOrUnchanged(
+            _ expr: Expr, visited: Set<String>
+        ) -> Bool {
+            switch expr.kind {
+            case .prime, .unchanged:
+                return true
+            case .identifier(let name),
+                 .functionCall(let name, _):
+                if !visited.contains(name),
+                   let definition = definitions[name],
+                   containsPrimeOrUnchanged(
+                       definition.body,
+                       visited: visited.union([name])) {
+                    return true
+                }
+                return expressionChildren(of: expr).contains {
+                    containsPrimeOrUnchanged($0, visited: visited)
+                }
+            default:
+                return expressionChildren(of: expr).contains {
+                    containsPrimeOrUnchanged($0, visited: visited)
+                }
+            }
+        }
+        func expand(
+            _ expr: Expr, bound: Set<String>,
+            visited: Set<String>, topLevel: Bool = false
+        ) -> Expr? {
+            budget -= 1
+            guard budget > 0 else { return nil }
+            switch expr.kind {
+            case .identifier(let name):
+                guard !bound.contains(name),
+                      !visited.contains(name),
+                      let definition = definitions[name],
+                      definition.parameters.isEmpty,
+                      topLevel || containsPrimeOrUnchanged(
+                          definition.body, visited: [name])
+                else { return expr }
+                return expand(
+                    definition.body, bound: bound,
+                    visited: visited.union([name]))
+            case .functionCall(let name, let arguments):
+                var expandedArguments: [CallArgument] = []
+                for argument in arguments {
+                    guard let expanded = expand(
+                        argument.value, bound: bound,
+                        visited: visited)
+                    else { return nil }
+                    expandedArguments.append(CallArgument(
+                        label: argument.label, value: expanded))
+                }
+                guard !bound.contains(name),
+                      !visited.contains(name),
+                      let definition = definitions[name],
+                      definition.parameters.count
+                          == arguments.count,
+                      definition.operatorParameters.isEmpty,
+                      topLevel || containsPrimeOrUnchanged(
+                          definition.body, visited: [name])
+                else {
+                    return Expr(
+                        .functionCall(
+                            name: name,
+                            arguments: expandedArguments),
+                        line: expr.line, column: expr.column)
+                }
+                let body = substituting(
+                    definition.body,
+                    assignments: zip(
+                        definition.parameters, expandedArguments
+                    ).map {
+                        (name: $0.0, value: $0.1.value)
+                    })
+                return expand(
+                    body, bound: bound,
+                    visited: visited.union([name]))
+            case .quantified(
+                let isUniversal, let binders, let body):
+                var newBinders: [TLABinder] = []
+                for binder in binders {
+                    guard let domain = expand(
+                        binder.domain, bound: bound,
+                        visited: visited)
+                    else { return nil }
+                    newBinders.append(TLABinder(
+                        name: binder.name, domain: domain,
+                        tupleNames: binder.tupleNames))
+                }
+                guard let newBody = expand(
+                    body,
+                    bound: bound.union(
+                        binders.flatMap(\.boundNames)),
+                    visited: visited)
+                else { return nil }
+                return Expr(
+                    .quantified(
+                        isUniversal: isUniversal,
+                        binders: newBinders, body: newBody),
+                    line: expr.line, column: expr.column)
+            case .functionConstructor(let binders, let body):
+                var newBinders: [TLABinder] = []
+                for binder in binders {
+                    guard let domain = expand(
+                        binder.domain, bound: bound,
+                        visited: visited)
+                    else { return nil }
+                    newBinders.append(TLABinder(
+                        name: binder.name, domain: domain,
+                        tupleNames: binder.tupleNames))
+                }
+                guard let newBody = expand(
+                    body,
+                    bound: bound.union(
+                        binders.flatMap(\.boundNames)),
+                    visited: visited)
+                else { return nil }
+                return Expr(
+                    .functionConstructor(
+                        binders: newBinders, body: newBody),
+                    line: expr.line, column: expr.column)
+            case .setBuilder(let element, let binders, let predicate):
+                let inner = bound.union(
+                    binders.flatMap(\.boundNames))
+                var newBinders: [TLABinder] = []
+                for binder in binders {
+                    guard let domain = expand(
+                        binder.domain, bound: bound,
+                        visited: visited)
+                    else { return nil }
+                    newBinders.append(TLABinder(
+                        name: binder.name, domain: domain,
+                        tupleNames: binder.tupleNames))
+                }
+                guard let newElement = expand(
+                    element, bound: inner, visited: visited)
+                else { return nil }
+                var newPredicate: Expr?
+                if let predicate {
+                    guard let expanded = expand(
+                        predicate, bound: inner,
+                        visited: visited)
+                    else { return nil }
+                    newPredicate = expanded
+                }
+                return Expr(
+                    .setBuilder(
+                        element: newElement, binders: newBinders,
+                        predicate: newPredicate),
+                    line: expr.line, column: expr.column)
+            case .choose(let binder, let body):
+                guard let domain = expand(
+                    binder.domain, bound: bound, visited: visited),
+                      let newBody = expand(
+                        body,
+                        bound: bound.union(binder.boundNames),
+                        visited: visited)
+                else { return nil }
+                return Expr(
+                    .choose(
+                        binder: TLABinder(
+                            name: binder.name, domain: domain,
+                            tupleNames: binder.tupleNames),
+                        body: newBody),
+                    line: expr.line, column: expr.column)
+            case .letIn(let bindings, let body):
+                let names = bound.union(bindings.map(\.name))
+                var newBindings: [TLALetBinding] = []
+                for binding in bindings {
+                    guard let value = expand(
+                        binding.value,
+                        bound: names.union(binding.parameters),
+                        visited: visited)
+                    else { return nil }
+                    var copy = TLALetBinding(
+                        name: binding.name,
+                        parameters: binding.parameters,
+                        value: value)
+                    copy.operatorParameters =
+                        binding.operatorParameters
+                    newBindings.append(copy)
+                }
+                guard let newBody = expand(
+                    body, bound: names, visited: visited)
+                else { return nil }
+                return Expr(
+                    .letIn(bindings: newBindings, body: newBody),
+                    line: expr.line, column: expr.column)
+            case .lambda(let parameters, let body):
+                guard let newBody = expand(
+                    body, bound: bound.union(parameters),
+                    visited: visited)
+                else { return nil }
+                return Expr(
+                    .lambda(parameters: parameters, body: newBody),
+                    line: expr.line, column: expr.column)
+            default:
+                var failed = false
+                let rebuilt = rebuildingExpression(expr) { child in
+                    guard let expanded = expand(
+                        child, bound: bound, visited: visited)
+                    else {
+                        failed = true
+                        return child
+                    }
+                    return expanded
+                }
+                return failed ? nil : rebuilt
+            }
+        }
+        return expand(
+            expression, bound: [], visited: [],
+            topLevel: forceTopLevel)
+    }
+
     /// Records one fairness entry as formula fairness: one
     /// instance per quantified binder combination, the action
     /// formula kept in primed form (enabled, via the solver)
@@ -5148,12 +6395,452 @@ struct TLALowering {
             }
             let action = substituting(
                 entry.action, assignments: assignments)
-            return FormulaFairness.Instance(
+            let subscriptExpression = substituting(
+                entry.subscriptExpression, assignments: assignments)
+            var instance = FormulaFairness.Instance(
                 arguments: combination.map(\.value),
                 action: action,
                 step: stepPredicate(action),
-                subscriptExpression: substituting(
-                    entry.subscriptExpression, assignments: assignments))
+                subscriptExpression: subscriptExpression)
+            // A refinement's abstract fairness (TestGraphs'
+            // MCR!Spec, S <- SeqToSet(S)): the action's
+            // primed mapped expressions `(SeqToSet(S))'`
+            // are abstract next values. Solving them by
+            // distributing the prime onto the concrete S'
+            // asks for a finite domain for S' that the
+            // abstract action does not determine; instead
+            // each distinct mapped expression becomes a
+            // fresh primed unknown, as TLC reads the
+            // abstract action's enabledness over the
+            // mapped state. Taken steps still read the
+            // original action and subscript.
+            if let expandedAction = expandDefinitionsForFairness(
+                   action),
+               let expandedSubscript =
+                   expandDefinitionsForFairness(
+                       subscriptExpression, forceTopLevel: true) {
+                var mapped: [(expr: Expr, name: String)] = []
+                let taken = namesAppearing(in: expandedAction)
+                    .union(namesAppearing(in: expandedSubscript))
+                    .union(variableNames)
+                // Mapped identity ignores source position:
+                // `(clock[Initiator])'` written at two
+                // lines is one abstract value, not two
+                // unknowns (EWD998's System fairness).
+                func normalized(_ expr: Expr) -> Expr {
+                    switch expr.kind {
+                    case .quantified(
+                        let isUniversal, let binders, let body):
+                        return Expr(
+                            .quantified(
+                                isUniversal: isUniversal,
+                                binders: binders.map { binder in
+                                    TLABinder(
+                                        name: binder.name,
+                                        domain: normalized(
+                                            binder.domain),
+                                        tupleNames:
+                                            binder.tupleNames)
+                                },
+                                body: normalized(body)),
+                            line: 0)
+                    case .functionConstructor(
+                        let binders, let body):
+                        return Expr(
+                            .functionConstructor(
+                                binders: binders.map { binder in
+                                    TLABinder(
+                                        name: binder.name,
+                                        domain: normalized(
+                                            binder.domain),
+                                        tupleNames:
+                                            binder.tupleNames)
+                                },
+                                body: normalized(body)),
+                            line: 0)
+                    case .setBuilder(
+                        let element, let binders, let predicate):
+                        return Expr(
+                            .setBuilder(
+                                element: normalized(element),
+                                binders: binders.map { binder in
+                                    TLABinder(
+                                        name: binder.name,
+                                        domain: normalized(
+                                            binder.domain),
+                                        tupleNames:
+                                            binder.tupleNames)
+                                },
+                                predicate: predicate.map(
+                                    normalized)),
+                            line: 0)
+                    case .choose(let binder, let body):
+                        return Expr(
+                            .choose(
+                                binder: TLABinder(
+                                    name: binder.name,
+                                    domain: normalized(
+                                        binder.domain),
+                                    tupleNames: binder.tupleNames),
+                                body: normalized(body)),
+                            line: 0)
+                    case .letIn(let bindings, let body):
+                        return Expr(
+                            .letIn(
+                                bindings: bindings.map { binding in
+                                    var copy = TLALetBinding(
+                                        name: binding.name,
+                                        parameters:
+                                            binding.parameters,
+                                        value: normalized(
+                                            binding.value))
+                                    copy.operatorParameters =
+                                        binding.operatorParameters
+                                    return copy
+                                },
+                                body: normalized(body)),
+                            line: 0)
+                    case .lambda(let parameters, let body):
+                        return Expr(
+                            .lambda(
+                                parameters: parameters,
+                                body: normalized(body)),
+                            line: 0)
+                    default:
+                        return Expr(
+                            rebuildingExpression(expr) {
+                                normalized($0)
+                            }.kind,
+                            line: 0)
+                    }
+                }
+                func freshName(for expr: Expr) -> String {
+                    let key = normalized(expr)
+                    if let existing = mapped.first(where: {
+                        $0.expr == key
+                    }) {
+                        return existing.name
+                    }
+                    var candidate = "__mapped\(mapped.count)"
+                    while taken.contains(candidate)
+                        || mapped.contains(where: {
+                            $0.name == candidate
+                        }) {
+                        candidate += "_"
+                    }
+                    mapped.append((key, candidate))
+                    return candidate
+                }
+                func isMapped(_ expr: Expr, bound: Set<String>)
+                    -> Bool
+                {
+                    if case .identifier(let name) = expr.kind {
+                        return !variableNames.contains(name)
+                            && !bound.contains(name)
+                            && definitions[name] == nil
+                            && !module.constants.contains(name)
+                    }
+                    return namesAppearing(in: expr)
+                        .intersection(bound).isEmpty
+                        && !namesAppearing(in: expr)
+                            .intersection(variableNames).isEmpty
+                }
+                // Only a primed mapped expression in a
+                // direct position -- an assignment or
+                // membership side, a conjunct -- is an
+                // abstract unknown. Nested inside a larger
+                // expression (`vc |-> clock[n]'` in an
+                // assignment's right-hand side) it reads
+                // the concrete next state, and the solver's
+                // prime distribution decides it.
+                func transform(
+                    _ expr: Expr, bound: Set<String>,
+                    direct: Bool = false
+                ) -> Expr {
+                    switch expr.kind {
+                    case .prime(let inner):
+                        if direct, isMapped(inner, bound: bound) {
+                            return Expr(
+                                .prime(Expr(
+                                    .identifier(
+                                        freshName(for: inner)),
+                                    line: expr.line)),
+                                line: expr.line,
+                                column: expr.column)
+                        }
+                        return expr
+                    case .unchanged(let inner):
+                        // UNCHANGED of a mapped expression
+                        // (or tuple of them) assigns the
+                        // abstract next value its current
+                        // mapped value. The tuple may hide
+                        // behind a definition (UNCHANGED vars,
+                        // where vars is the mapped tuple).
+                        var expandedInner = inner
+                        if case .identifier(let name) = inner.kind,
+                           !bound.contains(name),
+                           let definition = definitions[name],
+                           definition.parameters.isEmpty {
+                            expandedInner = definition.body
+                        } else if case .functionCall(
+                            let name, let arguments) = inner.kind,
+                            !bound.contains(name),
+                            let definition = definitions[name],
+                            definition.parameters.count
+                                == arguments.count {
+                            expandedInner = substituting(
+                                definition.body,
+                                assignments: zip(
+                                    definition.parameters,
+                                    arguments
+                                ).map {
+                                    (name: $0.0, value: $0.1.value)
+                                })
+                        }
+                        let components: [Expr] =
+                            if case .arrayLiteral(let elements)
+                                = expandedInner.kind {
+                                elements
+                            } else if case .tupleLiteral(
+                                let elements) = expandedInner.kind {
+                                elements.map(\.value)
+                            } else {
+                                [expandedInner]
+                            }
+                        guard components.contains(where: {
+                            isMapped($0, bound: bound)
+                        }) else { return expr }
+                        let conjuncts = components.map {
+                            component -> Expr in
+                            if isMapped(component, bound: bound) {
+                                return Expr(
+                                    .binary(
+                                        .equal,
+                                        Expr(
+                                            .prime(Expr(
+                                                .identifier(
+                                                    freshName(
+                                                        for:
+                                                            component)),
+                                                line: expr.line)),
+                                            line: expr.line),
+                                        component),
+                                    line: expr.line)
+                            }
+                            return Expr(
+                                .unchanged(component),
+                                line: expr.line)
+                        }
+                        return conjuncts.dropFirst().reduce(
+                            conjuncts[0]
+                        ) {
+                            Expr(
+                                .binary(.and, $0, $1),
+                                line: expr.line)
+                        }
+                    case .binary(let binaryOperator, let left, let right):
+                        // Assignment/membership sides and
+                        // boolean connectives keep their
+                        // operands direct; other operators'
+                        // operands are nested values.
+                        let sideDirect = [
+                            BinaryOperator.and, .or, .implies,
+                            .iff, .equal, .notEqual, .membership,
+                            .notMembership, .subsetEq, .less,
+                            .lessOrEqual,
+                            .greater, .greaterOrEqual,
+                        ].contains(binaryOperator)
+                        return Expr(
+                            .binary(
+                                binaryOperator,
+                                transform(
+                                    left, bound: bound,
+                                    direct: sideDirect),
+                                transform(
+                                    right, bound: bound,
+                                    direct: sideDirect)),
+                            line: expr.line, column: expr.column)
+                    case .unary(let unaryOperator, let inner):
+                        return Expr(
+                            .unary(
+                                unaryOperator,
+                                transform(
+                                    inner, bound: bound,
+                                    direct: unaryOperator == .not)),
+                            line: expr.line, column: expr.column)
+                    case .conditional(
+                        let condition, let thenExpr, let elseExpr):
+                        return Expr(
+                            .conditional(
+                                condition: transform(
+                                    condition, bound: bound,
+                                    direct: true),
+                                then: transform(
+                                    thenExpr, bound: bound,
+                                    direct: direct),
+                                else: transform(
+                                    elseExpr, bound: bound,
+                                    direct: direct)),
+                            line: expr.line, column: expr.column)
+                    case .quantified(
+                        let isUniversal, let binders, let body):
+                        return Expr(
+                            .quantified(
+                                isUniversal: isUniversal,
+                                binders: binders.map { binder in
+                                    TLABinder(
+                                        name: binder.name,
+                                        domain: transform(
+                                            binder.domain,
+                                            bound: bound),
+                                        tupleNames:
+                                            binder.tupleNames)
+                                },
+                                body: transform(
+                                    body,
+                                    bound: bound.union(
+                                        binders.flatMap(
+                                            \.boundNames)),
+                                    direct: direct)),
+                            line: expr.line, column: expr.column)
+                    case .functionConstructor(
+                        let binders, let body):
+                        return Expr(
+                            .functionConstructor(
+                                binders: binders.map { binder in
+                                    TLABinder(
+                                        name: binder.name,
+                                        domain: transform(
+                                            binder.domain,
+                                            bound: bound),
+                                        tupleNames:
+                                            binder.tupleNames)
+                                },
+                                body: transform(
+                                    body,
+                                    bound: bound.union(
+                                        binders.flatMap(
+                                            \.boundNames)))),
+                            line: expr.line, column: expr.column)
+                    case .setBuilder(
+                        let element, let binders, let predicate):
+                        let inner = bound.union(
+                            binders.flatMap(\.boundNames))
+                        return Expr(
+                            .setBuilder(
+                                element: transform(
+                                    element, bound: inner),
+                                binders: binders.map { binder in
+                                    TLABinder(
+                                        name: binder.name,
+                                        domain: transform(
+                                            binder.domain,
+                                            bound: bound),
+                                        tupleNames:
+                                            binder.tupleNames)
+                                },
+                                predicate: predicate.map {
+                                    transform($0, bound: inner)
+                                }),
+                            line: expr.line, column: expr.column)
+                    case .choose(let binder, let body):
+                        return Expr(
+                            .choose(
+                                binder: TLABinder(
+                                    name: binder.name,
+                                    domain: transform(
+                                        binder.domain, bound: bound),
+                                    tupleNames: binder.tupleNames),
+                                body: transform(
+                                    body,
+                                    bound: bound.union(
+                                        binder.boundNames))),
+                            line: expr.line, column: expr.column)
+                    case .letIn(let bindings, let body):
+                        let names = bound.union(
+                            bindings.map(\.name))
+                        return Expr(
+                            .letIn(
+                                bindings: bindings.map { binding in
+                                    var copy = TLALetBinding(
+                                        name: binding.name,
+                                        parameters:
+                                            binding.parameters,
+                                        value: transform(
+                                            binding.value,
+                                            bound: names.union(
+                                                binding
+                                                    .parameters)))
+                                    copy.operatorParameters =
+                                        binding.operatorParameters
+                                    return copy
+                                },
+                                body: transform(body, bound: names)),
+                            line: expr.line, column: expr.column)
+                    case .lambda(let parameters, let body):
+                        return Expr(
+                            .lambda(
+                                parameters: parameters,
+                                body: transform(
+                                    body,
+                                    bound: bound.union(parameters))),
+                            line: expr.line, column: expr.column)
+                    default:
+                        return rebuildingExpression(expr) {
+                            transform($0, bound: bound)
+                        }
+                    }
+                }
+                let enabledAction = transform(
+                    expandedAction, bound: [], direct: true)
+                // The subscript's mapped components become
+                // the same fresh names; plain variables
+                // stay themselves.
+                func subscriptForm(_ expr: Expr) -> Expr {
+                    switch expr.kind {
+                    case .arrayLiteral(let elements):
+                        return Expr(
+                            .arrayLiteral(elements.map {
+                                isMapped($0, bound: [])
+                                    ? Expr(
+                                        .identifier(
+                                            freshName(for: $0)),
+                                        line: $0.line)
+                                    : $0
+                            }),
+                            line: expr.line, column: expr.column)
+                    case .tupleLiteral(let elements):
+                        return Expr(
+                            .tupleLiteral(elements.map {
+                                CallArgument(
+                                    label: $0.label,
+                                    value: isMapped(
+                                        $0.value, bound: [])
+                                        ? Expr(
+                                            .identifier(
+                                                freshName(
+                                                    for: $0.value)),
+                                            line: $0.value.line)
+                                        : $0.value)
+                            }),
+                            line: expr.line, column: expr.column)
+                    default:
+                        return isMapped(expr, bound: [])
+                            ? Expr(
+                                .identifier(freshName(for: expr)),
+                                line: expr.line)
+                            : expr
+                    }
+                }
+                let enabledSubscript = subscriptForm(
+                    expandedSubscript)
+                if !mapped.isEmpty {
+                    instance.enabledAction = enabledAction
+                    instance.enabledSubscript = enabledSubscript
+                    instance.mappedNames = mapped.map(\.name)
+                }
+            }
+            return instance
         }
         let name: String = switch entry.action.kind {
         case .identifier(let name), .functionCall(let name, _):
@@ -5469,6 +7156,25 @@ struct TLALowering {
         }
     }
 
+    /// Whether a parameterless definition is a closed
+    /// constant (RingOfNodes, Initiator, nat2node):
+    /// step-predicate rewriting keeps the name instead
+    /// of inlining the body, so evaluation memoises it
+    /// in its OperatorBox instead of re-running its
+    /// CHOOSE on every edge.
+    func isClosedConstantDefinition(_ name: String) -> Bool {
+        guard let definition = definitions[name],
+              definition.parameters.isEmpty,
+              definition.operatorParameters.isEmpty
+        else { return false }
+        return isClosedConstantExpression(
+            definition.body, bound: [],
+            operators: definitionOperators(),
+            constantNames: Set(constantValues.keys),
+            variables: Array(variableNames),
+            visited: [name])
+    }
+
     /// A step predicate as the checker reads it: plain names are the
     /// after state, `before.<variable>` is the before state. TLA+
     /// spells the after state primed and the before state plain.
@@ -5501,7 +7207,8 @@ struct TLALowering {
             // as a name, its body would evaluate with primes
             // intact and crash. The bound set guards recursion.
             if let definition = definitions[name],
-               definition.parameters.isEmpty {
+               definition.parameters.isEmpty,
+               !isClosedConstantDefinition(name) {
                 return stepPredicate(
                     definition.body, bound: bound.union([name]))
             }
@@ -5793,10 +7500,14 @@ struct TLALowering {
         where definitions[name] != nil && !bound.contains(name)
             && !variableNames.contains(name):
             // A definition reference under a prime reads the
-            // after state through its body.
+            // after state through its body. The name joins
+            // the bound set so a recursive reference is
+            // left as a name instead of expanding forever.
             if let definition = definitions[name],
-               definition.parameters.isEmpty {
-                return afterPredicate(definition.body, bound: bound)
+               definition.parameters.isEmpty,
+               !isClosedConstantDefinition(name) {
+                return afterPredicate(
+                    definition.body, bound: bound.union([name]))
             }
             return expression
         case .binary(let binaryOperator, let left, let right):

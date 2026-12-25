@@ -1013,6 +1013,17 @@ private func print(
     case .subexpression(let base, let selector):
         return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + "!" + selector
+    case .subexpressionApply(let base, let arguments):
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + "!(" + arguments.map {
+                print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            }.joined(separator: ", ") + ")"
+    case .actionCompose(let left, let right):
+        return "("
+            + print(left, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + " \\cdot "
+            + print(right, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + ")"
     case .enabled(let inner):
         return "ENABLED ("
             + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
@@ -1507,6 +1518,12 @@ private func modelUsesNull(_ model: AnalyzedModel) -> Bool {
         case .lambda(_, let body), .label(_, let body),
              .subexpression(let body, _):
             return expressionUsesNull(body)
+        case .subexpressionApply(let base, let arguments):
+            return expressionUsesNull(base)
+                || arguments.contains { expressionUsesNull($0) }
+        case .actionCompose(let left, let right):
+            return expressionUsesNull(left)
+                || expressionUsesNull(right)
         case .enumCase(_, _, let arguments):
             return arguments.contains { expressionUsesNull($0.value) }
         case .enumPayload(let base, _, _),
@@ -1652,7 +1669,7 @@ private func primed(
         case .quantified, .setBuilder, .functionConstructor, .functionSet,
              .recordSet, .except, .tlaIndex, .choose, .letIn, .prime,
              .unchanged, .always, .eventually, .leadsTo, .actionBox,
-             .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression:
+             .actionDiamond, .fairness, .trap, .lambda, .enabled, .label, .subexpression, .subexpressionApply, .actionCompose:
             // TLA+ frontend constructs never reach a Swift step
             // predicate; leave them as written.
             return inner

@@ -4753,3 +4753,34 @@ then implement smallest-first:
       TransitiveClosure), timeout performance
       (GameOfLife, SlidingPuzzles, SimplifiedFastPaxos),
       Isabelle/Zenon backends proper
+
+## Slice 115: Examples residual clusters (112/120)
+
+- [x] Parse gaps: \cdot action composition,
+      subexpression !(args) instantiation
+      (MCQuicksort, byzpaxos match), cfg = [Module]
+      scoped override (NanoBlockchain matches)
+- [x] Unknown names: nested INSTANCE chains
+      (EWD998ChanID 14 states), operator-constant
+      INSTANCE substitution (TestGraphs runs, 60s
+      timeout in fairness-enabled exploration)
+- [x] Lazy function-set enumeration (MCBinarySearch
+      matches)
+- [x] Regressions found and fixed test-first:
+      constant folding must not fold expressions
+      reading binder-bound names free (Paxos false
+      safety violations, four segfaults); predicate
+      solver must not truncate partial assignments
+      mid-search (ACP fairness-enabled misjudged)
+- [x] Slice115Tests, 26 tests written first. VM full
+      suite 1160 tests pass (1134 + 26); corpus 900
+      batch 895/900 (99.4%) unchanged; Examples
+      112/120, remaining 8 all 60s timeouts; site
+      generation succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-115 pending)
+- [ ] Next candidates: timeout performance
+      (GameOfLife, SlidingPuzzles,
+      SimplifiedFastPaxos, TransitiveClosure,
+      YoYoAllGraphs, MCCRDT, TestGraphs fairness,
+      EWD998ChanTrace), Isabelle/Zenon backends proper

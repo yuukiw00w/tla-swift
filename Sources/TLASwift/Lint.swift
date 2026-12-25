@@ -510,6 +510,14 @@ private func collectReads(
         collectReads(body, into: &reads, calls: &calls)
     case .subexpression(let base, _):
         collectReads(base, into: &reads, calls: &calls)
+    case .subexpressionApply(let base, let arguments):
+        collectReads(base, into: &reads, calls: &calls)
+        for argument in arguments {
+            collectReads(argument, into: &reads, calls: &calls)
+        }
+    case .actionCompose(let left, let right):
+        collectReads(left, into: &reads, calls: &calls)
+        collectReads(right, into: &reads, calls: &calls)
     case .enumCase(_, _, let arguments):
         for argument in arguments {
             collectReads(argument.value, into: &reads, calls: &calls)
@@ -577,6 +585,14 @@ private func collectPrimed(
         for element in elements { collectPrimed(element.value, into: &assigned) }
     case .member(let base, _), .subexpression(let base, _):
         collectPrimed(base, into: &assigned)
+    case .subexpressionApply(let base, let arguments):
+        collectPrimed(base, into: &assigned)
+        for argument in arguments {
+            collectPrimed(argument, into: &assigned)
+        }
+    case .actionCompose(let left, let right):
+        collectPrimed(left, into: &assigned)
+        collectPrimed(right, into: &assigned)
     case .allSatisfy(let base, let predicate):
         collectPrimed(base, into: &assigned)
         collectPrimed(predicate, into: &assigned)
@@ -843,6 +859,15 @@ private func structuralHash(_ expression: Expr, into hasher: inout Hasher) {
         hasher.combine(44)
         hash(base)
         hasher.combine(selector)
+    case .subexpressionApply(let base, let arguments):
+        hasher.combine(48)
+        hash(base)
+        hasher.combine(arguments.count)
+        for argument in arguments { hash(argument) }
+    case .actionCompose(let left, let right):
+        hasher.combine(49)
+        hash(left)
+        hash(right)
     case .enumCase(let typeName, let caseName, let arguments):
         hasher.combine(45)
         hasher.combine(typeName)

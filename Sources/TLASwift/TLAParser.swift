@@ -6,7 +6,7 @@
 /// typical hand-written specs. Constructs outside that scope are a
 /// parse or semantic error with a line number, never a guess.
 struct TLAModule {
-    struct Definition {
+    struct Definition: Equatable {
         let name: String
         let parameters: [String]
         let body: Expr
@@ -1059,6 +1059,21 @@ struct TLAParser {
             if symbol == "<", isProofStepStart(at: 0) {
                 break
             }
+            // Action composition `A \cdot B`
+            // (FiniteMonotonic). It binds tighter than
+            // `/\` and `\/` (precedence 3) and looser
+            // than comparisons, so a composed action can
+            // sit as one conjunct/disjunct of Next.
+            if symbol == "\\cdot", 4 >= minPrecedence {
+                let line = current.line
+                advance()
+                let right = try parseExpr(
+                    minPrecedence: 5, bullet: bullet)
+                left = Expr(
+                    .actionCompose(left: left, right: right),
+                    line: line)
+                continue
+            }
             // A definable symbol reads as a user infix operator
             // even when its definition lives in an EXTENDed
             // module this parser has not seen (Hanoi uses Bits'
@@ -1538,6 +1553,30 @@ struct TLAParser {
                 )
                 continue
             }
+            if isSymbol("!"), isSymbol("(", at: 1) {
+                // `SafeAtProp!(b, v)` / `a!2!2!1!(I)`:
+                // subexpression instantiation, replacing
+                // the quantified formula's bound variables
+                // with the arguments.
+                let line = current.line
+                advance()
+                advance()
+                var arguments: [Expr] = []
+                if !isSymbol(")") {
+                    while true {
+                        arguments.append(try parseExpr(
+                            minPrecedence: 0, bullet: nil))
+                        guard isSymbol(",") else { break }
+                        advance()
+                    }
+                }
+                try expectSymbol(")")
+                expression = Expr(
+                    .subexpressionApply(
+                        base: expression, arguments: arguments),
+                    line: line)
+                continue
+            }
             if isSymbol("!"), isSymbol(":", at: 1) {
                 // `Name!:`: the whole statement of a theorem
                 // (or definition body), as Paxos's MCVoting
@@ -1748,6 +1787,28 @@ struct TLAParser {
         case .symbol("@"):
             advance()
             return Expr(.identifier("@"), line: token.line)
+        case .symbol("<")
+            where (peek(1).isNumberOrIdentifier
+                   || isSymbol("*", at: 1))
+                && isSymbol(">", at: 2)
+                && peek(3).isNumberOrIdentifier
+                && !isSymbol(".", at: 4):
+            // A proof step reference used as an expression
+            // operand (VoteProof's `SafeAt(e, w)' <=>
+            // <4>4`): the statement established by that
+            // step. Kept as the identifier "<4>4"; outside
+            // a proof it is an unknown name, as it should
+            // be, and inside a proof the prover resolves
+            // it against the step's statement.
+            let level = peek(1).text
+            let label = peek(3).text
+            advance()
+            advance()
+            advance()
+            advance()
+            return Expr(
+                .identifier("<\(level)>\(label)"),
+                line: token.line)
         case .symbol("("):
             advance()
             let inner = try parseExpr(minPrecedence: 0, bullet: nil)

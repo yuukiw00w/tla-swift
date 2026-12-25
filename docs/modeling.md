@@ -5669,3 +5669,15 @@ the function-set cap instead. Remaining: 13 mismatches
 set, five 60 s timeouts), recorded in
 Conformance/README.md. Corpus 900 batch 895/900
 unchanged. Pinned by Slice114Tests (15 tests).
+
+Slice 115 closed the Examples parse/unknown-name
+clusters (\cdot composition, subexpression !(args),
+cfg = [Module] override, nested INSTANCE chains,
+operator-constant substitution, lazy function-set
+enumeration), taking the <=5 s batch from 107/120 to
+112/120; the remaining 8 are 60 s timeouts. Constant
+folding no longer folds expressions reading
+binder-bound names free, and the predicate solver no
+longer truncates partial assignments mid-search.
+Corpus 900 batch 895/900 unchanged. Pinned by
+Slice115Tests (26 tests).

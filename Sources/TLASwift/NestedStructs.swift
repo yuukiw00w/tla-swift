@@ -755,7 +755,7 @@ func expandingNestedStructs(_ model: Model) throws(TLAError) -> Model {
              .choose, .letIn, .prime, .unchanged, .always,
              .eventually, .leadsTo, .actionBox, .actionDiamond,
              .fairness, .trap, .lambda, .enabled, .label,
-             .subexpression:
+             .subexpression, .subexpressionApply, .actionCompose:
             return expr
         }
     }

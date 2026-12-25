@@ -22,9 +22,20 @@
 /// - A set literal folds only when its elements are literals of
 ///   one scalar kind: membership in `{"a", 1}` searches in source
 ///   order in TLC, and a canonical set value would compare the
-///   probe against `1` first. Function/record sets, set builders,
-///   function constructors, and `\cap` / `\` never fold to a set
-///   value, for the same membership-semantics reason.
+///   probe against `1` first. Function/record sets, function
+///   constructors, and `\cap` / `\` never fold to a set value,
+///   for the same membership-semantics reason. A set builder
+///   folds only when it is closed over constants (below) and
+///   its value's elements pairwise compare.
+/// - Closedness is modulo the binder/parameter names in scope,
+///   so a quantified formula or set builder over constants is
+///   closed as a whole. A subexpression under a binder is
+///   never folded by evaluating it in the constant
+///   environment: a binder may shadow a constant of the same
+///   name (Paxos' `\A v1, v2 \in Value : ... => v1 = v2`,
+///   where v1 and v2 are also model values), and the constant
+///   environment would read the model values, not the
+///   binder's.
 /// - A small scalar operator inlines only at literal arguments
 ///   or identifiers that are plain environment reads (a binder,
 ///   parameter, state variable, or constant), with no capture
@@ -153,10 +164,15 @@ private final class ModelRewriter {
         case .literal, .nilLiteral, .memberAccess:
             return true
         case .identifier(let name):
-            if bound.contains(name) { return false }
+            // A binder/parameter read is closed modulo
+            // that binding: the enclosing quantified /
+            // set-builder / operator form decides.
+            if bound.contains(name) { return true }
+            // A LET binding shadows a constant or a folded
+            // operator of the same name.
+            if operatorShadow.contains(name) { return false }
             if model.constantValues[name] != nil { return true }
-            if constantOperatorValues[name] != nil,
-               !operatorShadow.contains(name) {
+            if constantOperatorValues[name] != nil {
                 return true
             }
             return ["Nat", "Int", "STRING", "Any", "ANY", "EmptyBag"]
@@ -167,6 +183,9 @@ private final class ModelRewriter {
             if preparationImpureNames.contains(plain) { return false }
             if plain == "Seq" { return false }
             if operatorShadow.contains(name) { return false }
+            // A call of a binder/parameter-bound name is
+            // not a definition call.
+            if bound.contains(name) { return false }
             if operatorsByName[name] != nil,
                !closedOperators.contains(name) {
                 return false
@@ -234,7 +253,8 @@ private final class ModelRewriter {
                 }
         case .lambda, .enabled, .prime, .unchanged, .always,
              .eventually, .leadsTo, .actionBox, .actionDiamond,
-             .fairness, .subexpression, .trap:
+             .fairness, .subexpression, .subexpressionApply,
+             .actionCompose, .trap:
             return false
         default:
             return expressionChildren(of: expression).allSatisfy {
@@ -369,15 +389,20 @@ private final class ModelRewriter {
             return (expression, true)
         case .trap, .lambda, .enabled, .prime, .unchanged,
              .always, .eventually, .leadsTo, .actionBox,
-             .actionDiamond, .fairness, .subexpression:
+             .actionDiamond, .fairness, .subexpression,
+             .subexpressionApply, .actionCompose:
             return (expression, false)
         case .identifier(let name):
-            if bound.contains(name) { return (expression, false) }
+            if bound.contains(name) { return (expression, true) }
+            // A LET binding shadows a constant or a folded
+            // operator of the same name.
+            if operatorShadow.contains(name) {
+                return (expression, false)
+            }
             if let value = model.constantValues[name] {
                 return (Expr(.literal(value), line: expression.line, column: expression.column), true)
             }
-            if !operatorShadow.contains(name),
-               let value = constantOperatorValues[name] {
+            if let value = constantOperatorValues[name] {
                 return (Expr(.literal(value), line: expression.line, column: expression.column), true)
             }
             return (
@@ -478,15 +503,20 @@ private final class ModelRewriter {
                     operatorShadow: operatorShadow,
                     inlineStack: inlineStack)
             }
+            let setBuilderClosed = rewrittenBinders.closed
+                && rewrittenElement.closed
+                && (rewrittenPredicate?.closed ?? true)
+            let setBuilderExpr = Expr(
+                .setBuilder(
+                    element: rewrittenElement.expr,
+                    binders: rewrittenBinders.binders,
+                    predicate: rewrittenPredicate?.expr),
+                line: expression.line, column: expression.column)
             return (
-                Expr(
-                    .setBuilder(
-                        element: rewrittenElement.expr,
-                        binders: rewrittenBinders.binders,
-                        predicate: rewrittenPredicate?.expr),
-                    line: expression.line, column: expression.column),
-                rewrittenBinders.closed && rewrittenElement.closed
-                    && (rewrittenPredicate?.closed ?? true))
+                foldAttempt(
+                    setBuilderExpr, closed: setBuilderClosed,
+                    bound: bound, operatorShadow: operatorShadow),
+                setBuilderClosed)
         case .functionConstructor(let binders, let body):
             let rewrittenBinders = rewriteBindersClosed(
                 binders, bound: bound,
@@ -810,10 +840,11 @@ private final class ModelRewriter {
         operatorShadow: Set<String>
     ) -> Expr {
         switch expression.kind {
-        case .literal, .setBuilder, .functionConstructor,
+        case .literal, .functionConstructor,
              .functionSet, .recordSet, .letIn, .lambda, .enabled,
              .prime, .unchanged, .always, .eventually, .leadsTo,
              .actionBox, .actionDiamond, .fairness, .subexpression,
+             .subexpressionApply, .actionCompose,
              .trap, .binary(.intersect, _, _),
              .binary(.setMinus, _, _), .binary(.product, _, _):
             return expression
@@ -824,7 +855,20 @@ private final class ModelRewriter {
         default:
             break
         }
+        // Closed is modulo the bound names in scope, but
+        // evaluating in the constant environment is only
+        // sound when the expression does not read any of
+        // them free: a binder may shadow a constant of
+        // the same name, and the constant environment
+        // would read the constant's value instead of the
+        // binder's (Paxos' `v1 = v2` under binders v1, v2
+        // folded to FALSE). A whole quantified formula /
+        // set builder whose binders are internal reads
+        // none of the outer bound names and still folds.
         guard closed,
+            !readsNameFree(
+                expression,
+                names: bound.union(operatorShadow)),
             let value = try? evaluate(
                 expression, environment: Environment(model.constantValues),
                 operators: operatorsByName, variables: variableNames),
@@ -832,6 +876,79 @@ private final class ModelRewriter {
             foldPreservesMembership(value)
         else { return expression }
         return Expr(.literal(value), line: expression.line, column: expression.column)
+    }
+
+    /// Whether the expression reads one of `names` free
+    /// (not shadowed by a binder inside the expression).
+    /// Binder domains are sequential: a later domain may
+    /// read an earlier binder.
+    private func readsNameFree(
+        _ expression: Expr, names: Set<String>,
+        shadowed: Set<String> = []
+    ) -> Bool {
+        func reads(_ expr: Expr, _ shadowed: Set<String>) -> Bool {
+            readsNameFree(expr, names: names, shadowed: shadowed)
+        }
+        switch expression.kind {
+        case .identifier(let name):
+            return names.contains(name)
+                && !shadowed.contains(name)
+        case .functionCall(let name, let arguments):
+            if names.contains(name),
+               !shadowed.contains(name) {
+                return true
+            }
+            return arguments.contains {
+                reads($0.value, shadowed)
+            }
+        case .quantified(_, let binders, let body),
+             .functionConstructor(let binders, let body):
+            var inner = shadowed
+            for binder in binders {
+                if reads(binder.domain, inner) { return true }
+                inner.formUnion(binder.boundNames)
+            }
+            return reads(body, inner)
+        case .setBuilder(let element, let binders, let predicate):
+            var inner = shadowed
+            for binder in binders {
+                if reads(binder.domain, inner) { return true }
+                inner.formUnion(binder.boundNames)
+            }
+            return reads(element, inner)
+                || (predicate.map { reads($0, inner) } ?? false)
+        case .choose(let binder, let body):
+            return reads(binder.domain, shadowed)
+                || reads(
+                    body,
+                    shadowed.union(binder.boundNames))
+        case .letIn(let bindings, let body):
+            let inner = shadowed.union(bindings.map(\.name))
+            return bindings.contains { binding in
+                reads(
+                    binding.value,
+                    inner.union(binding.parameters))
+            } || reads(body, inner)
+        case .lambda(let parameters, let body):
+            return reads(body, shadowed.union(parameters))
+        case .except(let base, let updates):
+            if reads(base, shadowed) { return true }
+            return updates.contains { update in
+                update.path.contains { component in
+                    if case .key(let key) = component {
+                        return reads(key, shadowed)
+                    }
+                    return false
+                } || reads(
+                    update.value, shadowed.union(["@"]))
+            }
+        case .allSatisfy(let base, let predicate):
+            return reads(base, shadowed)
+                || reads(predicate, shadowed.union(["$0"]))
+        default:
+            return expressionChildren(of: expression)
+                .contains { reads($0, shadowed) }
+        }
     }
 
     // MARK: Inlining
@@ -904,7 +1021,8 @@ private final class ModelRewriter {
             switch expression.kind {
             case .letIn, .lambda, .enabled, .prime, .unchanged,
                  .always, .eventually, .leadsTo, .actionBox,
-                 .actionDiamond, .fairness, .subexpression, .trap,
+                 .actionDiamond, .fairness, .subexpression,
+                 .subexpressionApply, .actionCompose, .trap,
                  .functionConstructor:
                 acceptable = false
                 return

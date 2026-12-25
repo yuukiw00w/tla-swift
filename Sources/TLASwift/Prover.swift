@@ -4474,6 +4474,21 @@ func substituting(
                     .subexpression(base: $0, selector: selector),
                     line: expr.line, column: expr.column)
             }
+        case .subexpressionApply(let base, let arguments):
+            guard let newBase = rebuild(base, bound),
+                  let newArguments = rebuildAll(arguments, bound)
+            else { return nil }
+            return Expr(
+                .subexpressionApply(
+                    base: newBase, arguments: newArguments),
+                line: expr.line, column: expr.column)
+        case .actionCompose(let left, let right):
+            guard let newLeft = rebuild(left, bound),
+                  let newRight = rebuild(right, bound)
+            else { return nil }
+            return Expr(
+                .actionCompose(left: newLeft, right: newRight),
+                line: expr.line, column: expr.column)
         }
     }
     func rebuildAll(_ exprs: [Expr], _ bound: Set<String>) -> [Expr]? {

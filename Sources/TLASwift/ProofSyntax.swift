@@ -345,7 +345,14 @@ extension TLAParser {
             // `<1>1.` and sums_even's dotless `<1>1 \A ...`
             // and `<1>1 n + n >= 0`: a label followed by a
             // statement start. (A BY fact `<1>1` is followed
-            // by a comma or DEF, never a statement.)
+            // by a comma or DEF, never a statement; and a
+            // step reference used as an expression operand,
+            // VoteProof's `SafeAt(e, w)' <=> <4>4` followed
+            // by BY, is not a step start either.)
+            if ["BY", "OBVIOUS", "OMITTED", "PROOF", "DEF"]
+                .contains(peek(index + 1).text) {
+                return false
+            }
             return isSymbol(".", at: index + 1)
                 || isSymbol("\\A", at: index + 1)
                 || isSymbol("\\E", at: index + 1)
@@ -358,7 +365,15 @@ extension TLAParser {
         case .identifier(let name):
             // `<1>a.`, `<1> USE ...`, and sums_even's
             // `<1>a TAKE x \in Nat` (a lettered label with
-            // no dot, before a step-form keyword).
+            // no dot, before a step-form keyword). A
+            // lettered reference followed by BY/OBVIOUS/
+            // OMITTED/PROOF/DEF is an expression operand,
+            // not a step start, as for numbered labels.
+            if ["BY", "OBVIOUS", "OMITTED", "PROOF", "DEF"]
+                .contains(peek(index + 1).text),
+               !Self.unnamedStepKeywords.contains(name) {
+                return false
+            }
             if isSymbol(".", at: index + 1)
                 || Self.unnamedStepKeywords.contains(name)
                 || Self.unnamedStepKeywords.contains(
@@ -371,7 +386,7 @@ extension TLAParser {
             // bcastByz's `<4>1 FCConstraints'`.
             switch peek(index + 1).kind {
             case .symbol(let symbol):
-                return ["=", "#", "'", "(", "\\in", "\\subseteq",
+                return ["=", "#", "'", "(", "==", "\\in", "\\subseteq",
                         "<", ">", "<=", ">=", "=>", "<=>",
                         "/\\", "\\/"].contains(symbol)
             default:
@@ -553,58 +568,103 @@ extension TLAParser {
         if isKeyword("DEFINE") {
             try requireStepForm("DEFINE")
             advance()
-            var definitions: [(String, [String], Expr)] = []
-            while true {
-                let name = try expectIdentifier().name
-                var parameters: [String] = []
-                var functionBinders: [TLABinder]?
-                if isSymbol("(") {
-                    advance()
-                    while !isSymbol(")") {
-                        parameters.append(
-                            try expectIdentifier().name)
-                        if isSymbol(",") { advance() }
-                    }
-                    advance()
-                } else if isSymbol("[") {
-                    // A recursive function definition:
-                    // locks' `R[n \in Nat] == ...`.
-                    advance()
-                    functionBinders = try parseBinders()
-                    try expectSymbol("]")
-                }
-                try expectSymbol("==")
-                var body = try parseExpr(minPrecedence: 0, bullet: nil)
-                if let functionBinders {
-                    body = Expr(
-                        .functionConstructor(
-                            binders: functionBinders, body: body),
-                        line: line)
-                }
-                definitions.append((name, parameters, body))
-                if isSymbol(",") {
-                    advance()
-                    continue
-                }
-                // Comma-less multiple definitions, one per
-                // line (byzpaxos' `DEFINE P == ... Q == ...`):
-                // another definition follows when a name is
-                // followed by `==`, `(params) ==`, or
-                // `[binders] ==`.
-                guard case .identifier = current.kind,
-                      !tlaKeywords.contains(current.text),
-                      isSymbol("==", at: 1) || isSymbol("(", at: 1)
-                        || isSymbol("[", at: 1)
-                else { break }
-            }
             return TLAProofStatement(
-                form: .define(definitions), assumptions: [],
-                newNames: [], goal: nil, line: line)
+                form: .define(try parseProofDefinitions()),
+                assumptions: [], newNames: [], goal: nil,
+                line: line)
+        }
+        if allowStepForms, isProofDefinitionStart() {
+            // A bare definition step, without the DEFINE
+            // keyword (byzpaxos' `<1> P(b) == ...`): the
+            // same local definition DEFINE introduces.
+            return TLAProofStatement(
+                form: .define(try parseProofDefinitions()),
+                assumptions: [], newNames: [], goal: nil,
+                line: line)
         }
         let goal = try parseExpr(minPrecedence: 0, bullet: nil)
         return TLAProofStatement(
             form: .plain, assumptions: [], newNames: [],
             goal: goal, line: line)
+    }
+
+    /// Whether the cursor starts a proof-local
+    /// definition: `P == ...`, `P(b) == ...`, or
+    /// `R[n \in Nat] == ...`. `==` is definition, never
+    /// equality, so this cannot be a plain assertion.
+    func isProofDefinitionStart() -> Bool {
+        guard case .identifier(let name) = current.kind,
+              !tlaKeywords.contains(name) else { return false }
+        if isSymbol("==", at: 1) { return true }
+        guard isSymbol("(", at: 1) || isSymbol("[", at: 1)
+        else { return false }
+        // Scan to the matching close bracket; a
+        // definition has `==` right after it, a call or
+        // index assertion does not.
+        var depth = 0
+        var index = 1
+        while index < 200 {
+            let text = peek(index).text
+            if text == "(" || text == "[" || text == "{"
+                || text == "<<" {
+                depth += 1
+            } else if text == ")" || text == "]" || text == "}"
+                || text == ">>" {
+                depth -= 1
+                if depth == 0 {
+                    return isSymbol("==", at: index + 1)
+                }
+            } else if peek(index).kind == .end {
+                return false
+            }
+            index += 1
+        }
+        return false
+    }
+
+    /// The definitions of a DEFINE step (or a bare
+    /// definition step): comma-separated, or comma-less
+    /// one per line (byzpaxos' `DEFINE P == ... Q == ...`).
+    mutating func parseProofDefinitions()
+        throws(TLAError) -> [(String, [String], Expr)]
+    {
+        let line = current.line
+        var definitions: [(String, [String], Expr)] = []
+        while true {
+            let name = try expectIdentifier().name
+            var parameters: [String] = []
+            var functionBinders: [TLABinder]?
+            if isSymbol("(") {
+                advance()
+                while !isSymbol(")") {
+                    parameters.append(
+                        try expectIdentifier().name)
+                    if isSymbol(",") { advance() }
+                }
+                advance()
+            } else if isSymbol("[") {
+                // A recursive function definition:
+                // locks' `R[n \in Nat] == ...`.
+                advance()
+                functionBinders = try parseBinders()
+                try expectSymbol("]")
+            }
+            try expectSymbol("==")
+            var body = try parseExpr(minPrecedence: 0, bullet: nil)
+            if let functionBinders {
+                body = Expr(
+                    .functionConstructor(
+                        binders: functionBinders, body: body),
+                    line: line)
+            }
+            definitions.append((name, parameters, body))
+            if isSymbol(",") {
+                advance()
+                continue
+            }
+            guard isProofDefinitionStart() else { break }
+        }
+        return definitions
     }
 
     /// One item of an ASSUME list: a plain assumption
@@ -1114,7 +1174,7 @@ extension TLAParser {
                 || isSymbol("[") || isSymbol("{")
                 || isSymbol("~")
                 || (current.isIdentifierToken
-                    && ["=", "#", "'", "(", "\\in",
+                    && ["=", "#", "'", "(", "==", "\\in",
                         "\\subseteq", "<", ">", "<=", ">=",
                         "=>", "<=>", "/\\", "\\/"]
                         .contains(peek(1).text)) {
@@ -3565,6 +3625,10 @@ private struct TheoremEngine {
             return expressionHeadKey(body)
         case .subexpression(_, let selector):
             return "subexpression:\(selector)"
+        case .subexpressionApply:
+            return "subexpressionApply"
+        case .actionCompose:
+            return "actionCompose"
         }
     }
 
@@ -4950,6 +5014,13 @@ private struct TheoremEngine {
         case (.subexpression(let x, let a),
               .subexpression(let y, let b)):
             return a == b && exprsEqual(x, y)
+        case (.subexpressionApply(let x, let xs),
+              .subexpressionApply(let y, let ys)):
+            return xs.count == ys.count && exprsEqual(x, y)
+                && zip(xs, ys).allSatisfy { exprsEqual($0, $1) }
+        case (.actionCompose(let x, let xRight),
+              .actionCompose(let y, let yRight)):
+            return exprsEqual(x, y) && exprsEqual(xRight, yRight)
         case (.label(_, let x), _):
             return exprsEqual(x, right)
         case (_, .label(_, let y)):

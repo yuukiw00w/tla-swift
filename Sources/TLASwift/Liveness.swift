@@ -31,8 +31,25 @@ func checkTemporalProperties(
     model: AnalyzedModel, graph: StateGraph,
     refinements: [RefinementContext] = []
 ) -> CheckResult? {
+    // `<>[][A]_e` Spec assumptions: fair cycles may
+    // only traverse steps satisfying every assumption.
+    var cycleExcludedEdges: Set<EdgeKey> = []
+    if !model.specStepAssumptions.isEmpty {
+        // Decided per edge when it was generated, with
+        // before/after bodies in hand.
+        for from in 0..<graph.count {
+            for edge in graph.edges[from]
+            where edge.to != from
+                && !edge.satisfiesSpecAssumptions {
+                cycleExcludedEdges.insert(EdgeKey(
+                    from: from, to: edge.to, call: edge.call))
+            }
+        }
+    }
     for property in model.temporalProperties {
-        switch checkTemporalProperty(property, model: model, graph: graph) {
+        switch checkTemporalProperty(
+            property, model: model, graph: graph,
+            cycleExcludedEdges: cycleExcludedEdges) {
         case .holds:
             continue
         case .violated(let violation):
@@ -82,11 +99,12 @@ func checkTemporalProperties(
                 }
                 targetValues = target.values
             }
-            let check = TemporalCheck(
+            var check = TemporalCheck(
                 name: context.refinement.name,
                 kind: property.kind, values: values,
                 targetName: property.targetName,
                 targetValues: targetValues)
+            check.cycleExcludedEdges = cycleExcludedEdges
             switch checkTemporal(check, model: model, graph: graph) {
             case .holds:
                 continue
@@ -115,6 +133,11 @@ struct TemporalCheck {
     /// A-steps of a `[]<><<A>>_e` property, whose absence
     /// from a fair cycle is the violation.
     var excludedEdges: Set<EdgeKey> = []
+    /// Edges the violating cycle may not traverse
+    /// because a `<>[][A]_e` Spec assumption excludes
+    /// them from every fair cycle. The prefix may still
+    /// traverse them.
+    var cycleExcludedEdges: Set<EdgeKey> = []
     /// The predicate is TRUE everywhere and the step edges
     /// carry the property, so the allowed subgraph is every
     /// state, not the (empty) ¬P states.
@@ -139,7 +162,8 @@ private enum TemporalOutcome {
 private func checkTemporalProperty(
     _ property: AnalyzedTemporalProperty,
     model: AnalyzedModel,
-    graph: StateGraph
+    graph: StateGraph,
+    cycleExcludedEdges: Set<EdgeKey> = []
 ) -> TemporalOutcome {
     func predicateValues(named name: String) -> (values: [Bool]?, crash: Crash?) {
         // In a pure model the values were evaluated at
@@ -213,6 +237,7 @@ private func checkTemporalProperty(
     var check = TemporalCheck(
         name: property.name, kind: property.kind, values: values,
         targetName: property.targetName, targetValues: targetValues)
+    check.cycleExcludedEdges = cycleExcludedEdges
     if let initialName = property.initialPredicateName {
         let initial = predicateValues(named: initialName)
         if let crash = initial.crash { return .crashed(crash) }
@@ -372,6 +397,7 @@ private func checkTemporal(
     guard let cycle = fairCycle(
         within: allowed, designated: designated, graph: graph,
         excludedEdges: check.excludedEdges
+            .union(check.cycleExcludedEdges)
     ) else {
         return .holds
     }

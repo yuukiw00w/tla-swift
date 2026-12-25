@@ -624,6 +624,19 @@ struct Expr: Equatable, Hashable, Sendable {
         /// definition's body (1-based conjunct/disjunct index, or
         /// a label name).
         indirect case subexpression(base: Expr, selector: String)
+        /// `A!(args)`: subexpression instantiation. The base
+        /// resolves to a quantified formula (a theorem
+        /// statement, a definition body, or a selected
+        /// subexpression of one), and the arguments replace
+        /// its bound variables: `SafeAtProp!(b, v)`,
+        /// `a!2!2!1!(I)`.
+        indirect case subexpressionApply(base: Expr, arguments: [Expr])
+        /// `A \cdot B`: action composition (TLC's
+        /// experimental FiniteMonotonic operator). Some
+        /// intermediate state satisfies A from the current
+        /// state and B from the intermediate state to the
+        /// next state.
+        indirect case actionCompose(left: Expr, right: Expr)
     }
 
     let kind: Kind
@@ -1295,7 +1308,7 @@ func setElementSortKey(_ value: Value) -> String {
 /// Appending UTF-8 bytes into a reserved array and
 /// decoding once keeps the key bytes exactly what the
 /// joined construction produced.
-private func appendSortKey(_ value: Value, into key: inout [UInt8]) {
+func appendSortKey(_ value: Value, into key: inout [UInt8]) {
     switch value {
     case .bool(let bool):
         key.append(UInt8(ascii: "0"))
