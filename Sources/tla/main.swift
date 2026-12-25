@@ -8,12 +8,16 @@ import Darwin
 #endif
 
 let usage = """
-usage: tla [--max-states N] [-checkDeadlock] [TLC flags] <file.swift...|file.tla>
-       tla lint [-config FILE] <file.swift...|file.tla>
-       tla prove [-config FILE] [--invariant NAME] [--lemma NAME] [--variant EXPR]
+usage: tla [--format human|json] [--max-states N] [-checkDeadlock]
+           [TLC flags] <file.swift...|file.tla>
+       tla lint [--format human|json] [-config FILE]
+                <file.swift...|file.tla>
+       tla prove [--format human|json] [-config FILE]
+                 [--invariant NAME] [--lemma NAME] [--variant EXPR]
                  [--via EXPR] [--smt[=PATH]] [--smt-timeout SECONDS]
                  <file.swift...|file.tla>
-       tla tlapm [-config FILE] [--variant EXPR] [--via EXPR]
+       tla tlapm [--format human|json] [-config FILE]
+                 [--variant EXPR] [--via EXPR]
                  [--smt[=PATH]] [--smt-timeout SECONDS] <file.tla>
 
 Transpiles a Swift model to TLA+ and model checks its invariants and
@@ -29,6 +33,14 @@ A .tla file is checked directly, reading the .cfg beside it
 sibling .tla modules named by EXTENDS or INSTANCE.
 
 options:
+  --format FORMAT  human (default) or json: one JSON object on
+                   stdout and nothing else, carrying the
+                   command, status, exitCode, and the
+                   structured detail (verdict, explored
+                   states, counterexample trace, lint
+                   diagnostics, proof obligations, or the
+                   diagnostic error). --json is the same as
+                   --format json
   --max-states N   explore at most N distinct states (default 10000)
   -checkDeadlock   also report a state where no action can run
                    (off by default, as in tla-ts: a model that is
@@ -56,15 +68,23 @@ options:
                    choices do not change the verdict
   -h, --help       show this help
 
-exit codes:
-  0  no violation (state space exhausted, or none within the bound;
-     a temporal property left undecided by the bound also exits 0
-     and says so); for lint, no warnings
-  1  an invariant or temporal property is violated, a deadlock is
-     reached (with -checkDeadlock), or the model crashes (a trap
-     such as an out-of-bounds subscript); a trace is printed.
-     For lint, at least one warning was printed
-  2  usage, file, parse, or semantic error
+exit codes (every command; --format json carries the same
+code in its exitCode field):
+  0  check: no violation (state space exhausted, or none
+     within the bound; a temporal property left undecided
+     by the bound also exits 0 and says so).
+     lint: no warnings. prove/tlapm: proved (every
+     obligation discharged)
+  1  check: an invariant or temporal property is violated,
+     a deadlock is reached (with -checkDeadlock), the
+     model crashes (a trap such as an out-of-bounds
+     subscript), or a postcondition fails; a trace is
+     printed. lint: at least one warning was printed.
+     prove/tlapm: refuted by a counterexample
+  2  usage, file, parse, or semantic error (every command)
+  3  prove: undecided (outside the fragment, or a temporal
+     property unproven). tlapm: some obligation unproven,
+     including a module with no theorems
 
 prove --smt enables an external SMT solver (z3/cvc5, discovered
 from $TLA_SMT_SOLVER or PATH, or --smt=PATH) as the fallback for
@@ -128,9 +148,52 @@ that only stutters or can never be enabled, very wide parameter
 bounds, duplicate action paths, a literally true invariant.
 """
 
+/// Whether `--format json` (or `--json`) was given, and
+/// the command it belongs to. Detected by an early scan
+/// so that even a usage error after the flag is reported
+/// as one JSON object; the flag itself is validated
+/// again during each command's own parsing.
+let jsonOutput: Bool = {
+    let arguments = CommandLine.arguments
+    var json = false
+    for (index, argument) in arguments.enumerated() {
+        if argument == "--json" {
+            json = true
+        } else if argument.hasPrefix("--format=") {
+            json = argument == "--format=json"
+        } else if argument == "--format",
+                  index + 1 < arguments.count {
+            json = arguments[index + 1] == "json"
+        }
+    }
+    return json
+}()
+
+let currentCommand: String = {
+    switch CommandLine.arguments.dropFirst().first {
+    case "lint": return "lint"
+    case "prove": return "prove"
+    case "tlapm": return "tlapm"
+    default: return "check"
+    }
+}()
+
 func fail(_ message: String) -> Never {
+    if jsonOutput {
+        print(renderMessageErrorJSON(
+            message, command: currentCommand).text)
+        exit(2)
+    }
     FileHandle.standardError.write(Data("error: \(message)\n".utf8))
     exit(2)
+}
+
+/// Validates a `--format` value; json mode itself was
+/// detected by the early scan above.
+func validateFormat(_ value: String) {
+    guard value == "human" || value == "json" else {
+        fail("--format requires human or json, got '\(value)'")
+    }
 }
 
 /// Sibling `.tla` / `.cfg` / `.swift` files beside a model,
@@ -167,6 +230,12 @@ func siblingFiles(beside path: String) -> [String: String] {
 /// first path as its prefix, as before.
 func failDiagnostic(_ error: TLAError, paths: [String]) -> Never {
     let rendered = error.rendered(sources: swiftSources(paths))
+    if jsonOutput {
+        print(renderErrorJSON(
+            error, command: currentCommand,
+            rendered: rendered).text)
+        exit(2)
+    }
     if rendered == error.description,
        !rendered.hasPrefix(paths[0]) {
         fail("\(paths[0]): \(rendered)")
@@ -207,6 +276,9 @@ func siblingFiles(besideAny paths: [String]) -> [String: String] {
 /// .tla file, never a mix.
 func validateFileList(_ paths: [String], command: String) {
     guard !paths.isEmpty else {
+        if jsonOutput {
+            fail("no input file")
+        }
         FileHandle.standardError.write(Data("\(usage)\n".utf8))
         exit(2)
     }
@@ -243,9 +315,23 @@ if CommandLine.arguments.dropFirst().first == "lint" {
             }
             lintArguments.removeFirst()
             lintConfigPath = value
+        case "--format":
+            guard let value = lintArguments.first else {
+                fail("--format requires a value")
+            }
+            lintArguments.removeFirst()
+            validateFormat(value)
+        case "--json":
+            break
         default:
-            if argument.hasPrefix("-") {
-                FileHandle.standardError.write(Data("\(usage)\n".utf8))
+            if argument.hasPrefix("--format=") {
+                validateFormat(
+                    String(argument.dropFirst("--format=".count)))
+            } else if argument.hasPrefix("-") {
+                if !jsonOutput {
+                    FileHandle.standardError.write(
+                        Data("\(usage)\n".utf8))
+                }
                 fail("unknown lint option '\(argument)'")
             } else {
                 lintFilePaths.append(argument)
@@ -283,6 +369,12 @@ if CommandLine.arguments.dropFirst().first == "lint" {
         failDiagnostic(error, paths: lintFilePaths)
     } catch {
         fail("\(lintFilePath): \(error)")
+    }
+    if jsonOutput {
+        let rendered = renderLintDiagnosticsJSON(
+            diagnostics, defaultFile: lintFilePath)
+        print(rendered.text)
+        exit(rendered.exitCode)
     }
     if diagnostics.isEmpty {
         print("\(lintFilePaths.joined(separator: " ")): "
@@ -336,6 +428,10 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
             proveInvariants.append(nextProveValue("--invariant"))
         case "--lemma":
             proveLemmas.append(nextProveValue("--lemma"))
+        case "--format":
+            validateFormat(nextProveValue("--format"))
+        case "--json":
+            break
         case "--variant":
             proveVariant = nextProveValue("--variant")
         case "--via":
@@ -352,7 +448,10 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                 executablePath: proveSMT?.executablePath,
                 timeoutSeconds: seconds)
         default:
-            if argument.hasPrefix("--invariant=") {
+            if argument.hasPrefix("--format=") {
+                validateFormat(
+                    String(argument.dropFirst("--format=".count)))
+            } else if argument.hasPrefix("--invariant=") {
                 proveInvariants.append(
                     String(argument.dropFirst("--invariant=".count)))
             } else if argument.hasPrefix("--lemma=") {
@@ -371,7 +470,10 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                     timeoutSeconds:
                         proveSMT?.timeoutSeconds ?? 10)
             } else if argument.hasPrefix("-") {
-                FileHandle.standardError.write(Data("\(usage)\n".utf8))
+                if !jsonOutput {
+                    FileHandle.standardError.write(
+                        Data("\(usage)\n".utf8))
+                }
                 fail("unknown \(proveCommand ?? "prove") "
                     + "option '\(argument)'")
             } else {
@@ -423,6 +525,13 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                     via: proveVia,
                     smt: proveSMT)
                 if !theorems.isEmpty {
+                    if jsonOutput {
+                        let rendered = renderTheoremProofsJSON(
+                            theorems,
+                            command: isTLAPM ? "tlapm" : "prove")
+                        print(rendered.text)
+                        exit(rendered.exitCode)
+                    }
                     var exitCode: Int32 = 0
                     for theorem in theorems {
                         print("Prove: \(theorem.kind) "
@@ -459,6 +568,12 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                 }
             }
             if isTLAPM {
+                if jsonOutput {
+                    let rendered = renderTheoremProofsJSON(
+                        [], command: "tlapm")
+                    print(rendered.text)
+                    exit(rendered.exitCode)
+                }
                 // Reaching here means the module declared
                 // no theorems (a non-empty list exits
                 // above): nothing was discharged, so this
@@ -511,6 +626,12 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
         failDiagnostic(error, paths: proveFilePaths)
     } catch {
         fail("\(proveFilePath): \(error)")
+    }
+    if jsonOutput {
+        let rendered = renderProofAttemptJSON(
+            attempt, temporal: temporalResults)
+        print(rendered.text)
+        exit(rendered.exitCode)
     }
     func printState(_ state: [VariableValue]) -> String {
         state.isEmpty
@@ -715,6 +836,10 @@ while !arguments.isEmpty {
     case "-view", "-difftrace", "-terse", "-nowarning",
          "-noGenerateSpecTE", "-generateSpecTE":
         break
+    case "--format":
+        validateFormat(nextValue("--format"))
+    case "--json":
+        break
     case "--max-states":
         let parsed = nextInteger("--max-states")
         guard parsed > 0 else {
@@ -722,7 +847,10 @@ while !arguments.isEmpty {
         }
         maxStates = parsed
     default:
-        if argument.hasPrefix("--max-states=") {
+        if argument.hasPrefix("--format=") {
+            validateFormat(
+                String(argument.dropFirst("--format=".count)))
+        } else if argument.hasPrefix("--max-states=") {
             let value = String(argument.dropFirst("--max-states=".count))
             guard let parsed = Int(value), parsed > 0 else {
                 fail("--max-states requires a positive integer")
@@ -737,7 +865,10 @@ while !arguments.isEmpty {
                 options.defines[body] = ""
             }
         } else if argument.hasPrefix("-") {
-            FileHandle.standardError.write(Data("\(usage)\n".utf8))
+            if !jsonOutput {
+                FileHandle.standardError.write(
+                    Data("\(usage)\n".utf8))
+            }
             fail("unknown option '\(argument)'")
         } else {
             filePaths.append(argument)
@@ -763,9 +894,11 @@ do {
         if let effectiveConfig {
             config = try String(
                 contentsOfFile: effectiveConfig, encoding: .utf8)
-            print("Checking \(fileName) with "
-                + "\((effectiveConfig as NSString).lastPathComponent)")
-        } else {
+            if !jsonOutput {
+                print("Checking \(fileName) with "
+                    + "\((effectiveConfig as NSString).lastPathComponent)")
+            }
+        } else if !jsonOutput {
             print("Checking \(fileName) (no .cfg; invariants and properties inferred)")
         }
         // Sibling .tla modules, loaded on demand by EXTENDS /
@@ -784,7 +917,9 @@ do {
         let sources = swiftSources(filePaths)
         let tla = try compile(
             sources: sources, moduleName: module, files: files)
-        print(tla, terminator: "")
+        if !jsonOutput {
+            print(tla, terminator: "")
+        }
         result = try check(
             sources: sources, moduleName: module,
             maxStates: maxStates, checkDeadlock: checkDeadlock,
@@ -823,6 +958,8 @@ if options.simulation?.statistics == true {
 
 // The verdict block and its exit code are the library's
 // rendering, shared with the Wasm playground executable.
-let rendered = renderCheckResult(result)
+let rendered = jsonOutput
+    ? renderCheckResultJSON(result)
+    : renderCheckResult(result)
 print(rendered.text)
 exit(rendered.exitCode)
