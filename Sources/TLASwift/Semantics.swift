@@ -2609,14 +2609,27 @@ private func analyzePureBody(
 
     func checkValueType(
         _ resolved: Expr, expected: ValueType, env: Env, line: Int,
+        nilMessage: String? = nil,
         describe: (ValueType) -> String
     ) throws(TLAError) {
+        // A bare nil infers as unknown; without its own
+        // check it passed every expected type.
+        if case .nilLiteral = resolved.kind, !isOptional(expected),
+           let nilMessage {
+            throw TLAError.semantic(
+                line: resolved.line,
+                column: resolved.column > 0 ? resolved.column : nil,
+                message: nilMessage)
+        }
         let inferred = try inferType(
             of: resolved, types: currentTypes(env), enums: enums,
             operators: signatures
         )
         if let inferred, !assignmentCompatible(expected: expected, actual: inferred) {
-            throw TLAError.semantic(line: line, message: describe(inferred))
+            throw TLAError.semantic(
+                line: line,
+                column: resolved.column > 0 ? resolved.column : nil,
+                message: describe(inferred))
         }
     }
 
@@ -2648,9 +2661,17 @@ private func analyzePureBody(
             of: resolved, types: currentTypes(env), enums: enums,
             operators: signatures
         )
+        if case .nilLiteral = resolved.kind {
+            throw TLAError.semantic(
+                line: value.line,
+                column: value.column > 0 ? value.column : nil,
+                message: "'\(keyword)' condition must be Bool, found nil"
+            )
+        }
         if let type, type != .bool {
             throw TLAError.semantic(
                 line: value.line,
+                column: value.column > 0 ? value.column : nil,
                 message: "'\(keyword)' condition must be Bool, found \(type.swiftName)"
             )
         }
@@ -2813,7 +2834,9 @@ private func analyzePureBody(
             }
             let resolved = try resolve(value, expected: localType, env: env)
             try checkValueType(
-                resolved, expected: localType, env: env, line: statement.line
+                resolved, expected: localType, env: env, line: statement.line,
+                nilMessage: "cannot assign nil to '\(name)' "
+                    + "of type \(localType.swiftName)"
             ) { inferred in
                 "cannot assign \(inferred.swiftName) to '\(name)' "
                     + "of type \(localType.swiftName)"
@@ -2894,7 +2917,9 @@ private func analyzePureBody(
             }
             let resolvedValue = try resolve(value, expected: valueType, env: env)
             try checkValueType(
-                resolvedValue, expected: valueType, env: env, line: statement.line
+                resolvedValue, expected: valueType, env: env, line: statement.line,
+                nilMessage: "cannot assign nil to '\(name)[...]' "
+                    + "of type \(valueType.swiftName)"
             ) { inferred in
                 "cannot assign \(inferred.swiftName) to '\(name)[...]' "
                     + "of type \(valueType.swiftName)"
@@ -2966,7 +2991,9 @@ private func analyzePureBody(
             if let argument = arguments.first {
                 let resolved = try resolve(argument, expected: elementType, env: env)
                 try checkValueType(
-                    resolved, expected: elementType, env: env, line: statement.line
+                    resolved, expected: elementType, env: env, line: statement.line,
+                    nilMessage: "'\(method)' argument cannot be nil; "
+                        + "'\(name)' holds \(elementType.swiftName)"
                 ) { inferred in
                     "'\(method)' argument is \(inferred.swiftName) "
                         + "but '\(name)' holds \(elementType.swiftName)"
@@ -4405,10 +4432,22 @@ private func expand(
             let type = try inferType(
                 of: substituted, types: types, enums: enums, operators: context.operators
             )
+            if case .nilLiteral = substituted.kind,
+               let expected = types[name], !isOptional(expected) {
+                throw TLAError.semantic(
+                    line: statement.line,
+                    column: substituted.column > 0
+                        ? substituted.column : nil,
+                    message: "cannot assign nil to '\(name)' "
+                        + "of type \(expected.swiftName)"
+                )
+            }
             if let type, let expected = types[name],
                !assignmentCompatible(expected: expected, actual: type) {
                 throw TLAError.semantic(
                     line: statement.line,
+                    column: substituted.column > 0
+                        ? substituted.column : nil,
                     message: "cannot assign \(type.swiftName) to '\(name)' "
                         + "of type \(expected.swiftName)"
                 )
@@ -4449,6 +4488,7 @@ private func expand(
         if let type, let expected = types[name], !assignmentCompatible(expected: expected, actual: type) {
             throw TLAError.semantic(
                 line: statement.line,
+                column: substituted.column > 0 ? substituted.column : nil,
                 message: "cannot assign \(type.swiftName) to '\(name)' of type \(expected.swiftName)"
             )
         }
@@ -4456,6 +4496,7 @@ private func expand(
            !isOptional(expected) {
             throw TLAError.semantic(
                 line: statement.line,
+                column: substituted.column > 0 ? substituted.column : nil,
                 message: "cannot assign nil to '\(name)' of type \(expected.swiftName)"
             )
         }
@@ -4552,9 +4593,21 @@ private func expand(
             expected: valueType, types: types, enums: enums, operators: context.operators
         )
         let valueInferred = try inferType(of: substitutedValue, types: types, enums: enums, operators: context.operators)
+        if case .nilLiteral = substitutedValue.kind,
+           !isOptional(valueType) {
+            throw TLAError.semantic(
+                line: statement.line,
+                column: substitutedValue.column > 0
+                    ? substitutedValue.column : nil,
+                message: "cannot assign nil to '\(name)[...]' "
+                    + "of type \(valueType.swiftName)"
+            )
+        }
         if let valueInferred, !assignmentCompatible(expected: valueType, actual: valueInferred) {
             throw TLAError.semantic(
                 line: statement.line,
+                column: substitutedValue.column > 0
+                    ? substitutedValue.column : nil,
                 message: "cannot assign \(valueInferred.swiftName) to '\(name)[...]' "
                     + "of type \(valueType.swiftName)"
             )
@@ -4596,6 +4649,12 @@ private func expand(
             expected: .bool, types: types, enums: enums, operators: context.operators
         )
         let type = try inferType(of: substituted, types: types, enums: enums, operators: context.operators)
+        if case .nilLiteral = substituted.kind {
+            throw TLAError.semantic(
+                line: condition.line, column: condition.column > 0 ? condition.column : nil,
+                message: "'if' condition must be Bool, found nil"
+            )
+        }
         if let type, type != .bool {
             throw TLAError.semantic(
                 line: condition.line, column: condition.column > 0 ? condition.column : nil,
@@ -4689,6 +4748,12 @@ private func expand(
                 expected: .bool, types: types, enums: enums, operators: context.operators
             )
             let type = try inferType(of: substituted, types: types, enums: enums, operators: context.operators)
+            if case .nilLiteral = substituted.kind {
+                throw TLAError.semantic(
+                    line: condition.line, column: condition.column > 0 ? condition.column : nil,
+                    message: "'guard' condition must be Bool, found nil"
+                )
+            }
             if let type, type != .bool {
                 throw TLAError.semantic(
                     line: condition.line, column: condition.column > 0 ? condition.column : nil,
@@ -4878,10 +4943,22 @@ private func expandMutatingCall(
             substituting(argument, assignments: path.substitutions),
             expected: elementType, types: types, enums: context.enums
         )
+        if case .nilLiteral = substituted.kind,
+           !isOptional(elementType) {
+            throw TLAError.semantic(
+                line: line,
+                column: substituted.column > 0
+                    ? substituted.column : nil,
+                message: "'\(method)' argument cannot be nil; "
+                    + "'\(name)' holds \(elementType.swiftName)"
+            )
+        }
         let argumentType = try inferType(of: substituted, types: types, enums: context.enums, operators: context.operators)
         if let argumentType, !assignmentCompatible(expected: elementType, actual: argumentType) {
             throw TLAError.semantic(
                 line: line,
+                column: substituted.column > 0
+                    ? substituted.column : nil,
                 message: "'\(method)' argument is \(argumentType.swiftName) "
                     + "but '\(name)' holds \(elementType.swiftName)"
             )
@@ -5481,6 +5558,12 @@ private func branchWhileClauses(
             let type = try inferType(
                 of: substituted, types: types, enums: context.enums,
                 operators: context.operators)
+            if case .nilLiteral = substituted.kind {
+                throw TLAError.semantic(
+                    line: condition.line, column: condition.column > 0 ? condition.column : nil,
+                    message: "'while' condition must be Bool, found nil"
+                )
+            }
             if let type, type != .bool {
                 throw TLAError.semantic(
                     line: condition.line, column: condition.column > 0 ? condition.column : nil,
@@ -5831,6 +5914,11 @@ private func switchCaseGuards(
                         typeName: subjectEnum, caseName: caseName,
                         arguments: resolvedArguments),
                     line: pattern.expr.line)
+                // Inference checks each literal payload
+                // against the payload's type.
+                _ = try inferType(
+                    of: resolved, types: types, enums: enums,
+                    operators: context.operators)
                 let value = try patternValue(resolved, context: context)
                 covered.append(value)
                 if subjectCase.payloads.isEmpty {
@@ -5921,6 +6009,33 @@ private func switchCaseGuards(
                     argument.value, expected: payload.type,
                     types: types, enums: enums,
                     operators: context.operators)
+                if case .nilLiteral = resolved.kind,
+                   !isOptional(payload.type) {
+                    throw TLAError.semantic(
+                        line: argument.value.line,
+                        column: argument.value.column > 0
+                            ? argument.value.column : nil,
+                        message: "argument "
+                            + "\(payload.label.map { "'\($0)'" } ?? "\(index + 1)")"
+                            + " of '.\(caseName)' cannot be nil; "
+                            + "its type is \(payload.type.swiftName)")
+                }
+                let literalType = try inferType(
+                    of: resolved, types: types, enums: enums,
+                    operators: context.operators)
+                if let literalType,
+                   !assignmentCompatible(
+                       expected: payload.type, actual: literalType) {
+                    throw TLAError.semantic(
+                        line: argument.value.line,
+                        column: argument.value.column > 0
+                            ? argument.value.column : nil,
+                        message: "argument "
+                            + "\(payload.label.map { "'\($0)'" } ?? "\(index + 1)")"
+                            + " of '.\(caseName)' is "
+                            + "\(literalType.swiftName), expected "
+                            + "\(payload.type.swiftName)")
+                }
                 _ = try patternValue(resolved, context: context)
                 conjuncts.append(Expr(
                     .binary(
@@ -7540,9 +7655,21 @@ func resolveEnumLiterals(
         }
         var resolvedEntries: [DictionaryLiteralEntry] = []
         for entry in entries {
+            let resolvedValue = try resolve(entry.value, valueExpected)
+            if let valueExpected,
+               case .nilLiteral = resolvedValue.kind,
+               !isOptional(valueExpected) {
+                throw TLAError.semantic(
+                    line: entry.value.line,
+                    column: entry.value.column > 0
+                        ? entry.value.column : nil,
+                    message: "dictionary value cannot be nil; "
+                        + "the value type is "
+                        + "\(valueExpected.swiftName)")
+            }
             resolvedEntries.append(DictionaryLiteralEntry(
                 key: try resolve(entry.key, keyExpected),
-                value: try resolve(entry.value, valueExpected)
+                value: resolvedValue
             ))
         }
         return Expr(.dictionaryLiteral(resolvedEntries), line: expression.line, column: expression.column)
@@ -7596,7 +7723,22 @@ func resolveEnumLiterals(
         }
         var resolved: [Expr] = []
         for element in elements {
-            resolved.append(try resolve(element, elementExpected))
+            let resolvedElement = try resolve(element, elementExpected)
+            // Against a known element type a nil element
+            // is an error here (inference alone widens
+            // `[1, nil]` to `[Int?]`, and an all-nil
+            // literal infers nothing at all).
+            if let elementExpected,
+               case .nilLiteral = resolvedElement.kind,
+               !isOptional(elementExpected) {
+                throw TLAError.semantic(
+                    line: element.line,
+                    column: element.column > 0 ? element.column : nil,
+                    message: "collection element cannot be nil; "
+                        + "the element type is "
+                        + "\(elementExpected.swiftName)")
+            }
+            resolved.append(resolvedElement)
         }
         return Expr(
             isSet ? .setLiteral(resolved) : .arrayLiteral(resolved),
@@ -7640,11 +7782,24 @@ func resolveEnumLiterals(
         }
         var resolvedElements: [CallArgument] = []
         for (index, element) in elements.enumerated() {
+            let resolvedElement = try resolve(
+                element.value, expectedFields?[index].type)
+            // A nil element infers as unknown, so the
+            // whole-tuple check cannot see it; check it
+            // against the expected field here.
+            if let fieldType = expectedFields?[index].type,
+               case .nilLiteral = resolvedElement.kind,
+               !isOptional(fieldType) {
+                throw TLAError.semantic(
+                    line: element.value.line,
+                    column: element.value.column > 0
+                        ? element.value.column : nil,
+                    message: "tuple element \(index + 1) cannot "
+                        + "be nil; its type is "
+                        + "\(fieldType.swiftName)")
+            }
             resolvedElements.append(CallArgument(
-                label: element.label,
-                value: try resolve(
-                    element.value,
-                    expectedFields?[index].type)))
+                label: element.label, value: resolvedElement))
         }
         return Expr(
             .tupleLiteral(resolvedElements), line: expression.line, column: expression.column)
@@ -8298,11 +8453,52 @@ func inferType(
                 element: try enumValueType(enumDecl, enums: enums))
         }
         return try enumValueType(enumDecl, enums: enums)
-    case .enumCase(let typeName, _, _):
+    case .enumCase(let typeName, let caseName, let arguments):
         guard let typeName, let enumDecl = enums[typeName] else {
             return nil
         }
-        return try enumValueType(enumDecl, enums: enums)
+        let enumType = try enumValueType(enumDecl, enums: enums)
+        // A payload argument is checked against the
+        // payload's type here, where every construction
+        // is inferred: assignment, an initial value, a
+        // helper result, a collection element. Without
+        // this, `.failed(code: true)` reached the
+        // checker with a Bool where the domain says Int.
+        if case .enumeration(_, let cases) = enumType,
+           let enumCase = cases.first(where: { $0.name == caseName }),
+           arguments.count == enumCase.payloads.count {
+            for (index, pair) in zip(arguments, enumCase.payloads)
+                .enumerated() {
+                let (argument, payload) = pair
+                let name = payload.label.map { "'\($0)'" }
+                    ?? "\(index + 1)"
+                if case .nilLiteral = argument.value.kind,
+                   !isOptional(payload.type) {
+                    throw TLAError.semantic(
+                        line: argument.value.line,
+                        column: argument.value.column > 0
+                            ? argument.value.column : nil,
+                        message: "argument \(name) of '.\(caseName)' "
+                            + "cannot be nil; its type is "
+                            + "\(payload.type.swiftName)")
+                }
+                let argumentType = try inferType(
+                    of: argument.value, types: types, enums: enums,
+                    operators: operators)
+                if let argumentType,
+                   !assignmentCompatible(
+                       expected: payload.type, actual: argumentType) {
+                    throw TLAError.semantic(
+                        line: argument.value.line,
+                        column: argument.value.column > 0
+                            ? argument.value.column : nil,
+                        message: "argument \(name) of '.\(caseName)' "
+                            + "is \(argumentType.swiftName), expected "
+                            + "\(payload.type.swiftName)")
+                }
+            }
+        }
+        return enumType
     case .enumPayload(let base, let caseName, let index):
         guard let baseType = try inferType(
             of: base, types: types, enums: enums, operators: operators),
@@ -8332,6 +8528,7 @@ func inferType(
         guard !entries.isEmpty else { return nil }
         var inferredKeyType: ValueType?
         var accumulatedValueType: ValueType?
+        var sawNilValue = false
         var keys: [Value] = []
         for entry in entries {
             let entryKeyType = try inferType(of: entry.key, types: types, enums: enums, operators: operators)
@@ -8354,6 +8551,9 @@ func inferType(
             inferredKeyType = inferredKeyType ?? entryKeyType
             // A nil value makes the value type optional once a wrapped
             // value is seen; all-nil needs an annotation.
+            if case .nilLiteral = entry.value.kind {
+                sawNilValue = true
+            }
             if let entryValueType {
                 if let accumulatedValueType,
                    assignmentCompatible(expected: accumulatedValueType, actual: entryValueType) {
@@ -8399,9 +8599,13 @@ func inferType(
                 line: expression.line, message: "nested dictionaries are not supported yet"
             )
         }
+        let valueType = accumulatedValueType.map { accumulated in
+            sawNilValue && !isOptional(accumulated)
+                ? ValueType.optional(accumulated) : accumulated
+        }
         return .dictionary(
             key: inferredKeyType,
-            value: accumulatedValueType ?? .optional(.int),
+            value: valueType ?? .optional(.int),
             keys: canonicalKeys(keys, keyType: inferredKeyType)
         )
     case .index(let base, let key):
@@ -8430,6 +8634,13 @@ func inferType(
             return found.type
         }
         if case .array(let element) = baseType {
+            if case .nilLiteral = key.kind {
+                throw TLAError.semantic(
+                    line: key.line,
+                    column: key.column > 0 ? key.column : nil,
+                    message: "array index cannot be nil; "
+                        + "an index is an Int")
+            }
             let indexType = try inferType(of: key, types: types, enums: enums, operators: operators)
             if let indexType, indexType != .int {
                 throw TLAError.semantic(
@@ -8445,6 +8656,14 @@ func inferType(
                 message: "subscript requires a dictionary or array, found "
                     + (baseType?.swiftName ?? "an unknown type")
             )
+        }
+        if case .nilLiteral = key.kind {
+            throw TLAError.semantic(
+                line: key.line,
+                column: key.column > 0 ? key.column : nil,
+                message: "dictionary key cannot be nil; "
+                    + "the dictionary is keyed by "
+                    + "\(keyType.swiftName)")
         }
         let actualKeyType = try inferType(of: key, types: types, enums: enums, operators: operators)
         if let actualKeyType, actualKeyType != keyType {
@@ -8487,7 +8706,11 @@ func inferType(
     case .arrayLiteral(let elements), .setLiteral(let elements):
         guard !elements.isEmpty else { return nil }
         var accumulated: ValueType?
+        var sawNilElement = false
         for element in elements {
+            if case .nilLiteral = element.kind {
+                sawNilElement = true
+            }
             let elementType = try inferType(of: element, types: types, enums: enums, operators: operators)
             // Enum literals inferred without the declaration
             // carry only their own case (`allCases` resolves
@@ -8521,7 +8744,13 @@ func inferType(
                 }
             }
         }
-        guard let accumulated else { return nil }
+        guard var accumulated else { return nil }
+        // `[1, nil]` is `[Int?]`, as in Swift: the nil
+        // widens the element type instead of vanishing
+        // from inference (which let it fit `[Int]`).
+        if sawNilElement, !isOptional(accumulated) {
+            accumulated = .optional(accumulated)
+        }
         switch accumulated {
         case .dictionary, .array, .set:
             throw TLAError.semantic(
@@ -8794,6 +9023,14 @@ func inferType(
                         message: "'\(method)' takes 1 argument, "
                             + "found \(arguments.count)")
                 }
+                if case .nilLiteral = arguments[0].kind {
+                    throw TLAError.semantic(
+                        line: arguments[0].line,
+                        column: arguments[0].column > 0
+                            ? arguments[0].column : nil,
+                        message: "'\(method)' argument cannot "
+                            + "be nil; it is a String")
+                }
                 let argumentType = try inferType(
                     of: arguments[0], types: types, enums: enums,
                     operators: operators)
@@ -8810,6 +9047,14 @@ func inferType(
                         line: expression.line, column: expression.column > 0 ? expression.column : nil,
                         message: "'\(method)' takes 1 argument, "
                             + "found \(arguments.count)")
+                }
+                if case .nilLiteral = arguments[0].kind {
+                    throw TLAError.semantic(
+                        line: arguments[0].line,
+                        column: arguments[0].column > 0
+                            ? arguments[0].column : nil,
+                        message: "'\(method)' argument cannot "
+                            + "be nil; it is an Int")
                 }
                 let argumentType = try inferType(
                     of: arguments[0], types: types, enums: enums,
@@ -8869,10 +9114,27 @@ func inferType(
                     message: "'contains' takes 1 argument, found \(arguments.count)"
                 )
             }
-            let argumentType = try inferType(of: arguments[0], types: types, enums: enums, operators: operators)
-            if let argumentType, !equalityCompatible(elementType, argumentType) {
+            if case .nilLiteral = arguments[0].kind,
+               !isOptional(elementType) {
                 throw TLAError.semantic(
                     line: arguments[0].line,
+                    column: arguments[0].column > 0
+                        ? arguments[0].column : nil,
+                    message: "'contains' argument cannot be nil; "
+                        + "the collection holds "
+                        + "\(elementType.swiftName)")
+            }
+            let argumentType = try inferType(of: arguments[0], types: types, enums: enums, operators: operators)
+            // Assignment compatibility, not equality: an
+            // `Int?` does not fit `[Int].contains`, while
+            // the wrapped `Int` fits `[Int?].contains`.
+            if let argumentType,
+               !assignmentCompatible(
+                   expected: elementType, actual: argumentType) {
+                throw TLAError.semantic(
+                    line: arguments[0].line,
+                    column: arguments[0].column > 0
+                        ? arguments[0].column : nil,
                     message: "'contains' argument is \(argumentType.swiftName) "
                         + "but the collection holds \(elementType.swiftName)"
                 )
@@ -8939,6 +9201,10 @@ func inferType(
                         + "but the optional wraps \(wrapped.swiftName)"
                 )
             }
+            if case .nilLiteral = right.kind {
+                // `maybe ?? nil` is still optional.
+                return .optional(wrapped)
+            }
             return rightType.flatMap { assignmentCompatible(expected: .optional(wrapped), actual: $0) && $0 != wrapped ? $0 : wrapped } ?? wrapped
         }
         return rightType
@@ -8952,6 +9218,12 @@ func inferType(
         let conditionType = try inferType(
             of: condition, types: types, enums: enums, operators: operators
         )
+        if case .nilLiteral = condition.kind {
+            throw TLAError.semantic(
+                line: condition.line, column: condition.column > 0 ? condition.column : nil,
+                message: "ternary condition must be Bool, found nil"
+            )
+        }
         if let conditionType, conditionType != .bool {
             throw TLAError.semantic(
                 line: condition.line, column: condition.column > 0 ? condition.column : nil,
@@ -8960,6 +9232,14 @@ func inferType(
         }
         let thenType = try inferType(of: thenExpr, types: types, enums: enums, operators: operators)
         let elseType = try inferType(of: elseExpr, types: types, enums: enums, operators: operators)
+        // A nil branch makes the result optional, as in
+        // Swift, instead of vanishing from inference.
+        if case .nilLiteral = thenExpr.kind, let elseType {
+            return isOptional(elseType) ? elseType : .optional(elseType)
+        }
+        if case .nilLiteral = elseExpr.kind, let thenType {
+            return isOptional(thenType) ? thenType : .optional(thenType)
+        }
         if let thenType, let elseType {
             if assignmentCompatible(expected: thenType, actual: elseType) { return thenType }
             if assignmentCompatible(expected: elseType, actual: thenType) { return elseType }
@@ -9036,6 +9316,12 @@ func inferType(
         }
         return signature.returnType
     case .unary(.not, let inner):
+        if case .nilLiteral = inner.kind {
+            throw TLAError.semantic(
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
+                message: "'!' requires Bool, found nil"
+            )
+        }
         let innerType = try inferType(of: inner, types: types, enums: enums, operators: operators)
         if let innerType, innerType != .bool {
             throw TLAError.semantic(
@@ -9045,6 +9331,12 @@ func inferType(
         }
         return .bool
     case .unary(.negate, let inner):
+        if case .nilLiteral = inner.kind {
+            throw TLAError.semantic(
+                line: expression.line, column: expression.column > 0 ? expression.column : nil,
+                message: "unary '-' requires Int, found nil"
+            )
+        }
         let innerType = try inferType(of: inner, types: types, enums: enums, operators: operators)
         if let innerType, innerType != .int {
             throw TLAError.semantic(
@@ -9057,6 +9349,20 @@ func inferType(
         let leftType = try inferType(of: left, types: types, enums: enums, operators: operators)
         let rightType = try inferType(of: right, types: types, enums: enums, operators: operators)
         func require(_ expected: ValueType, _ symbol: String) throws(TLAError) {
+            // A bare nil infers as unknown, so it needs
+            // its own check: `count + nil` is a type
+            // error, not a crash at check time.
+            for operand in [left, right] {
+                if case .nilLiteral = operand.kind {
+                    throw TLAError.semantic(
+                        line: operand.line,
+                        column: operand.column > 0
+                            ? operand.column : nil,
+                        message: "'\(symbol)' requires "
+                            + "\(expected.swiftName), found nil"
+                    )
+                }
+            }
             for type in [leftType, rightType] {
                 if let type, type != expected {
                     throw TLAError.semantic(
@@ -9096,6 +9402,32 @@ func inferType(
             try require(.int, "comparison")
             return .bool
         case .equal, .notEqual:
+            // A set variable does not compare with an
+            // array variable; only the literal spelling
+            // (`seen == [.a, .b]`) is a set comparison,
+            // as Swift spells set literals as array
+            // literals.
+            func isLiteral(_ expr: Expr) -> Bool {
+                switch expr.kind {
+                case .arrayLiteral, .setLiteral: return true
+                default: return false
+                }
+            }
+            let setArrayMix: Bool = {
+                switch (leftType, rightType) {
+                case (.set, .array), (.array, .set):
+                    return true
+                default:
+                    return false
+                }
+            }()
+            if setArrayMix, !isLiteral(left), !isLiteral(right),
+               let leftType, let rightType {
+                throw TLAError.semantic(
+                    line: expression.line, column: expression.column > 0 ? expression.column : nil,
+                    message: "cannot compare \(leftType.swiftName) with \(rightType.swiftName)"
+                )
+            }
             if let leftType, let rightType, !equalityCompatible(leftType, rightType) {
                 throw TLAError.semantic(
                     line: expression.line, column: expression.column > 0 ? expression.column : nil,
