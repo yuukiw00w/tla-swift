@@ -59,9 +59,11 @@ func permuted(_ value: Value, by permutation: Permutation) -> Value {
                 value: permuted($0.value, by: permutation)
             )
         }
-        return .dictionary(mapped.sorted {
-            valueOrderKey($0.key) < valueOrderKey($1.key)
-        })
+        // Scalar keys sort by the scalar itself, as in
+        // `sortedDictionaryEntries`; building a valueOrderKey
+        // string per comparison dominated SimplifiedFastPaxos
+        // canonicalisation (144 permutations per successor).
+        return .dictionary(sortedDictionaryEntries(mapped))
     case .optional(let wrapped):
         return .optional(wrapped.map { permuted($0, by: permutation) })
     case .array(let elements):
@@ -124,6 +126,160 @@ func valueOrderKey(_ value: Value) -> String {
     }
 }
 
+/// A permutation with its lookup table built once, so
+/// canonicalising every successor does not rebuild it (or
+/// scan the entry list per leaf value).
+struct PreparedPermutation {
+    let entries: Permutation
+    let lookup: [Value: Value]
+    /// Kinds of the lookup keys, so a node whose kind no
+    /// key has skips the dictionary probe (hashing every
+    /// node of every candidate dominated the profile;
+    /// symmetry keys are usually model values only).
+    let keyKinds: Set<Int>
+
+    init(_ entries: Permutation) {
+        self.entries = entries
+        var lookup: [Value: Value] = [:]
+        var keyKinds: Set<Int> = []
+        for entry in entries {
+            keyKinds.insert(valueKindTag(entry.key))
+            if lookup[entry.key] == nil {
+                lookup[entry.key] = entry.value
+            }
+        }
+        self.lookup = lookup
+        self.keyKinds = keyKinds
+    }
+}
+
+func valueKindTag(_ value: Value) -> Int {
+    switch value {
+    case .bool: return 0
+    case .int: return 1
+    case .string: return 2
+    case .enumeration: return 3
+    case .optional: return 4
+    case .modelValue: return 5
+    case .infiniteSet: return 6
+    case .set: return 7
+    case .array: return 8
+    case .dictionary: return 9
+    }
+}
+
+/// The sort key of `permuted(value, by:)` without building
+/// the permuted value: canonicalisation compares every
+/// permutation's key but keeps only the least candidate, so
+/// building 143 of 144 candidates (SimplifiedFastPaxos'
+/// group) was pure waste. Mirrors `appendSortKey` over the
+/// permuted form, including dictionary entries re-sorted by
+/// permuted key and set elements re-canonicalised (sorted
+/// by key, duplicates dropped).
+func appendPermutedSortKey(
+    _ value: Value, by permutation: PreparedPermutation,
+    into key: inout [UInt8]
+) {
+    if permutation.keyKinds.contains(valueKindTag(value)),
+       let mapped = permutation.lookup[value] {
+        appendSortKey(mapped, into: &key)
+        return
+    }
+    switch value {
+    case .dictionary(let entries):
+        key.append(UInt8(ascii: "7"))
+        appendPaddedCountForSymmetry(entries.count, into: &key)
+        var keyed: [(key: [UInt8], value: [UInt8])] = []
+        keyed.reserveCapacity(entries.count)
+        for entry in entries {
+            var entryKey: [UInt8] = []
+            entryKey.reserveCapacity(64)
+            appendPermutedSortKey(
+                entry.key, by: permutation, into: &entryKey)
+            var entryValue: [UInt8] = []
+            entryValue.reserveCapacity(128)
+            appendPermutedSortKey(
+                entry.value, by: permutation, into: &entryValue)
+            keyed.append((entryKey, entryValue))
+        }
+        keyed.sort { $0.key.lexicographicallyPrecedes($1.key) }
+        for (index, entry) in keyed.enumerated() {
+            if index > 0 { key.append(UInt8(ascii: ",")) }
+            key.append(contentsOf: entry.key)
+            key.append(UInt8(ascii: ":"))
+            key.append(contentsOf: entry.value)
+        }
+    case .set(let elements):
+        var elementKeys: [[UInt8]] = []
+        elementKeys.reserveCapacity(elements.count)
+        for element in elements {
+            var elementKey: [UInt8] = []
+            elementKey.reserveCapacity(128)
+            appendPermutedSortKey(
+                element, by: permutation, into: &elementKey)
+            elementKeys.append(elementKey)
+        }
+        elementKeys.sort { $0.lexicographicallyPrecedes($1) }
+        var unique: [[UInt8]] = []
+        for elementKey in elementKeys where unique.last != elementKey {
+            unique.append(elementKey)
+        }
+        key.append(UInt8(ascii: "5"))
+        appendPaddedCountForSymmetry(unique.count, into: &key)
+        for (index, elementKey) in unique.enumerated() {
+            if index > 0 { key.append(UInt8(ascii: ",")) }
+            key.append(contentsOf: elementKey)
+        }
+    case .array(let elements):
+        key.append(UInt8(ascii: "6"))
+        appendPaddedCountForSymmetry(elements.count, into: &key)
+        for (index, element) in elements.enumerated() {
+            if index > 0 { key.append(UInt8(ascii: ",")) }
+            appendPermutedSortKey(
+                element, by: permutation, into: &key)
+        }
+    case .optional(let wrapped):
+        key.append(UInt8(ascii: "4"))
+        if let wrapped {
+            appendPermutedSortKey(
+                wrapped, by: permutation, into: &key)
+        }
+    case .enumeration(let typeName, let caseName, let payloads):
+        key.append(UInt8(ascii: "3"))
+        key.append(contentsOf: typeName.utf8)
+        key.append(UInt8(ascii: "."))
+        key.append(contentsOf: caseName.utf8)
+        key.append(UInt8(ascii: "("))
+        for (index, payload) in payloads.enumerated() {
+            if index > 0 { key.append(UInt8(ascii: ",")) }
+            appendPermutedSortKey(
+                payload.value, by: permutation, into: &key)
+        }
+        key.append(UInt8(ascii: ")"))
+    case .int, .bool, .string, .modelValue, .infiniteSet:
+        appendSortKey(value, into: &key)
+    }
+}
+
+/// `appendSortKey`'s padded count, mirrored here because
+/// that helper is private to AST.swift.
+private func appendPaddedCountForSymmetry(
+    _ count: Int, into key: inout [UInt8]
+) {
+    var digits: [UInt8] = []
+    var remaining = count
+    repeat {
+        digits.append(UInt8(remaining % 10))
+        remaining /= 10
+    } while remaining > 0
+    for _ in digits.count..<10 {
+        key.append(UInt8(ascii: "0"))
+    }
+    for digit in digits.reversed() {
+        key.append(UInt8(ascii: "0") + digit)
+    }
+}
+
 /// The identity a state is deduplicated by: the least permuted
 /// form of `base` (the state, or its view value as a one-element
 /// list) over the symmetry permutations. With no permutations the
@@ -131,21 +287,46 @@ func valueOrderKey(_ value: Value) -> String {
 func canonicalIdentity(
     of base: [Value], permutations: [Permutation]
 ) -> [Value] {
+    canonicalIdentity(
+        of: base,
+        permutations: permutations.map(PreparedPermutation.init))
+}
+
+func canonicalIdentity(
+    of base: [Value], permutations: [PreparedPermutation]
+) -> [Value] {
     guard !permutations.isEmpty else { return base }
     var best: [Value]?
     var bestKey: [UInt8] = []
+    var key: [UInt8] = []
+    key.reserveCapacity(2048)
     for permutation in permutations {
-        let candidate = base.map { permuted($0, by: permutation) }
-        // Byte sort keys, not interpolated strings:
-        // SimplifiedFastPaxos canonicalises every
-        // successor over its symmetry group.
-        var key: [UInt8] = []
-        for value in candidate {
-            appendSortKey(value, into: &key)
+        // Compare the candidate's key without building the
+        // candidate; abandon it as soon as a prefix is
+        // already greater than the best key's.
+        key.removeAll(keepingCapacity: true)
+        var abandoned = false
+        for value in base {
+            appendPermutedSortKey(
+                value, by: permutation, into: &key)
             key.append(UInt8(ascii: ";"))
+            if best != nil {
+                // Abandon once a prefix byte is already
+                // greater than the best key's at the first
+                // differing position.
+                for index in 0..<min(key.count, bestKey.count)
+                where key[index] != bestKey[index] {
+                    if key[index] > bestKey[index] {
+                        abandoned = true
+                    }
+                    break
+                }
+                if abandoned { break }
+            }
         }
+        if abandoned { continue }
         if best == nil || key.lexicographicallyPrecedes(bestKey) {
-            best = candidate
+            best = base.map { permuted($0, by: permutation.entries) }
             bestKey = key
         }
     }

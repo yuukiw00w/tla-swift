@@ -1136,6 +1136,10 @@ private func runCheckSearch(
     // dominated the conformance benchmarks.
     var operators = model.operatorTable
     let variableNames = model.variables.map(\.name)
+    // Permutation lookup tables, built once for the whole
+    // search (canonicalisation runs per successor).
+    let preparedPermutations = model.symmetryPermutations
+        .map(PreparedPermutation.init)
     let refinements = refinementContexts(for: model)
     let hasTemporal = !model.temporalProperties.isEmpty
         || refinements.contains { $0.hasTemporalProperties }
@@ -1307,7 +1311,7 @@ private func runCheckSearch(
             }
         }
         return (canonicalIdentity(
-            of: base, permutations: model.symmetryPermutations
+            of: base, permutations: preparedPermutations
         ), nil)
     }
 

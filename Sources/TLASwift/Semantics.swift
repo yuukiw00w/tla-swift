@@ -10041,7 +10041,8 @@ func isClosedConstantExpression(
         if bound.contains(name) { return true }
         if constantNames.contains(name) { return true }
         if variables.contains(name) { return false }
-        if ["Nat", "Int", "STRING", "Any", "ANY", "EmptyBag"]
+        if ["Nat", "Int", "STRING", "Any", "ANY", "EmptyBag",
+            "IOEnv"]
             .contains(name),
            operators[name] == nil {
             return true
@@ -10208,14 +10209,12 @@ private func evaluatePrimary(
             case "IOEnv":
                 // IOUtils: the process environment as a
                 // record, as TLC's override returns it.
-                return .dictionary(
-                    processEnvironment()
-                        .sorted { $0.key < $1.key }
-                        .map {
-                            DictionaryEntry(
-                                key: .string($0.key),
-                                value: .string($0.value))
-                        })
+                // Cached: the environment is fixed for the
+                // process, and rebuilding the record (every
+                // variable, sorted) per evaluation dominated
+                // TestGraphs' Workers reads and
+                // EWD998ChanTrace's trace-path argument.
+                return ioEnvRecord()
             case "_Counts":
                 return TLCRuntime.shared.counts()
             case "_PrintCounts":
@@ -15692,19 +15691,63 @@ private enum CausalOrderCache {
     }
 }
 
+/// The IOEnv record, built once per process.
+private enum IOEnvCache {
+    private final class Table: @unchecked Sendable {
+        let lock = CoreLock()
+        var record: Value?
+    }
+
+    private static let table = Table()
+
+    static func record() -> Value {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        if let record = table.record { return record }
+        let record = Value.dictionary(
+            processEnvironment()
+                .sorted { $0.key < $1.key }
+                .map {
+                    DictionaryEntry(
+                        key: .string($0.key),
+                        value: .string($0.value))
+                })
+        table.record = record
+        return record
+    }
+}
+
+func ioEnvRecord() -> Value {
+    IOEnvCache.record()
+}
+
 /// Memo for JsonDeserialize / ndJsonDeserialize: a trace
 /// model's TraceLog definition re-reads and re-parses the
 /// whole trace file on every action-constraint evaluation
 /// (EWD998ChanTrace: 654 lines, once per generated
-/// successor). Keyed by path and the file's exact text, so
-/// an edited file is re-parsed; bounded to a few files.
+/// successor). Keyed by path, validated by the file's
+/// size+mtime stamp when stat works (so the common case
+/// does not even re-read the file) and by its exact text
+/// otherwise, so an edited file is re-parsed; bounded to
+/// a few files.
 private enum DeserializeCache {
     private final class Table: @unchecked Sendable {
         let lock = CoreLock()
-        var entries: [String: (text: String, value: Value)] = [:]
+        var entries: [
+            String: (stamp: FileStamp?, text: String, value: Value)
+        ] = [:]
     }
 
     private static let table = Table()
+
+    static func value(path: String, stamp: FileStamp?) -> Value? {
+        guard let stamp else { return nil }
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        guard let entry = table.entries[path],
+              entry.stamp == stamp else { return nil }
+        return entry.value
+    }
 
     static func value(path: String, text: String) -> Value? {
         table.lock.lock()
@@ -15714,13 +15757,15 @@ private enum DeserializeCache {
         return entry.value
     }
 
-    static func store(path: String, text: String, value: Value) {
+    static func store(
+        path: String, stamp: FileStamp?, text: String, value: Value
+    ) {
         table.lock.lock()
         defer { table.lock.unlock() }
         if table.entries.count >= 8, table.entries[path] == nil {
             table.entries.removeAll()
         }
-        table.entries[path] = (text, value)
+        table.entries[path] = (stamp, text, value)
     }
 }
 
@@ -16420,21 +16465,38 @@ private func evaluateBuiltin(
         return .bool(true)
     case "JsonDeserialize":
         let path = try jsonPath(of: argument(0), operatorName: name)
+        let stamp = fileStamp(atPath: path)
+        if let cached = DeserializeCache.value(
+            path: "json:" + path, stamp: stamp) {
+            return cached
+        }
         let text = try readJSONFile(path: path)
         if let cached = DeserializeCache.value(
             path: "json:" + path, text: text) {
+            DeserializeCache.store(
+                path: "json:" + path, stamp: stamp,
+                text: text, value: cached)
             return cached
         }
         var reader = JSONReader(text)
         let value = try reader.read()
         DeserializeCache.store(
-            path: "json:" + path, text: text, value: value)
+            path: "json:" + path, stamp: stamp,
+            text: text, value: value)
         return value
     case "ndJsonDeserialize":
         let path = try jsonPath(of: argument(0), operatorName: name)
+        let stamp = fileStamp(atPath: path)
+        if let cached = DeserializeCache.value(
+            path: "ndjson:" + path, stamp: stamp) {
+            return cached
+        }
         let text = try readJSONFile(path: path)
         if let cached = DeserializeCache.value(
             path: "ndjson:" + path, text: text) {
+            DeserializeCache.store(
+                path: "ndjson:" + path, stamp: stamp,
+                text: text, value: cached)
             return cached
         }
         var elements: [Value] = []
@@ -16446,7 +16508,8 @@ private func evaluateBuiltin(
         }
         let value = Value.array(elements)
         DeserializeCache.store(
-            path: "ndjson:" + path, text: text, value: value)
+            path: "ndjson:" + path, stamp: stamp,
+            text: text, value: value)
         return value
     case "IsABag":
         return .bool(isABag(try argument(0)))

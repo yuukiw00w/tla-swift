@@ -1251,9 +1251,14 @@ struct PredicateSolver {
         line: Int, column: Int = 0
     ) throws(TLAError) -> [[String: Value]] {
         var assignments = [assignment]
+        // Index map built once: the comparator's linear
+        // firstIndex scans showed in TestGraphs' fairness
+        // profile.
+        let variableOrder = Dictionary(
+            variables.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first })
         for name in names.sorted(by: {
-            (variables.firstIndex(of: $0) ?? 0)
-                < (variables.firstIndex(of: $1) ?? 0)
+            (variableOrder[$0] ?? 0) < (variableOrder[$1] ?? 0)
         }) {
             guard let domain = domains[name] else {
                 throw TLAError.evaluation(

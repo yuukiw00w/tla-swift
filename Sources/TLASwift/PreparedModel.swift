@@ -175,7 +175,8 @@ private final class ModelRewriter {
             if constantOperatorValues[name] != nil {
                 return true
             }
-            return ["Nat", "Int", "STRING", "Any", "ANY", "EmptyBag"]
+            return ["Nat", "Int", "STRING", "Any", "ANY", "EmptyBag",
+                "IOEnv"]
                 .contains(name)
                 && operatorsByName[name] == nil
         case .functionCall(let name, let arguments):

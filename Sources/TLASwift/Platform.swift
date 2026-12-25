@@ -216,6 +216,34 @@ func isExecutableFile(atPath path: String) -> Bool {
     access(path, X_OK) == 0
 }
 
+/// A file's size and modification time, for cache
+/// invalidation without re-reading it. Nil when the file
+/// cannot be stat'ed (or on WASI, where callers fall back
+/// to reading).
+struct FileStamp: Equatable {
+    let size: Int64
+    let modifiedSeconds: Int64
+    let modifiedNanoseconds: Int64
+}
+
+func fileStamp(atPath path: String) -> FileStamp? {
+    #if os(WASI)
+    return nil
+    #else
+    var info = stat()
+    guard stat(path, &info) == 0 else { return nil }
+    #if canImport(Darwin)
+    let modified = info.st_mtimespec
+    #else
+    let modified = info.st_mtim
+    #endif
+    return FileStamp(
+        size: Int64(info.st_size),
+        modifiedSeconds: Int64(modified.tv_sec),
+        modifiedNanoseconds: Int64(modified.tv_nsec))
+    #endif
+}
+
 /// The first `count` bytes of the file at `path`, or nil
 /// when it cannot be opened (the solver shebang sniff).
 func readFileHead(atPath path: String, count: Int) -> [UInt8]? {
