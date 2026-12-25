@@ -5080,3 +5080,46 @@ then implement smallest-first:
       (evaluator retain/release, mentionsTargets
       definition expansion), real modern Isabelle
       verification, LS4/PTL backend proper
+
+## Slice 123: remaining timeout performance (116/120)
+
+- [x] Profiled all four remaining 60 s timeouts
+      (gprofng, release): retain/release everywhere,
+      `substituting` ~33% inclusive on YoYoAllGraphs,
+      `mentionsTargets` re-expanding definitions and
+      `expandCallsMentioningTargets` asking it up to
+      four times per layer, every identifier/call
+      construction hashing its name again for the bloom
+      summary, `operators[name]` interning (lock +
+      SipHash) per node in the solver, and
+      `internAwareSortKey` rebuilding dictionary key
+      sort keys per comparison
+- [x] Bloom bit derived from the interned name id
+      (splitmix), so construction hashes no string for
+      the summary; solver operator/environment lookups
+      by expression name id; mentions computed once per
+      side in `expandCallsMentioningTargets`;
+      `mentionsTargets` walk uses the child visitor and
+      insert/remove expanding set instead of child
+      arrays and union copies; substitution entry scan
+      tracks a remaining count instead of `allSatisfy`
+      per node; dictionary sort key decorates once
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      5.58/5.82 s -> 5.14/5.21 s, MCCRDT 2,000 states
+      4.20/4.52 s -> 4.09/3.91 s, SlidingPuzzles 1,000
+      states 3.63/3.52 s -> 3.35/3.46 s, GameOfLife
+      8,000 states unchanged within noise. Verdicts and
+      state counts unchanged; none of the four reaches
+      the 60 s cap yet
+- [x] Slice123Tests, 5 tests. VM full suite 1220 tests
+      pass (1215 + 5); corpus 900 batch 895/900
+      (99.4%) unchanged; Examples 116/120, remaining 4
+      the same 60 s timeouts (MCCRDT, GameOfLife,
+      SlidingPuzzles, YoYoAllGraphs)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-123 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release, mentionsTargets
+      definition expansion), real modern Isabelle
+      verification, LS4/PTL backend proper

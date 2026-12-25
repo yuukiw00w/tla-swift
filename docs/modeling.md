@@ -5857,3 +5857,30 @@ philosophers (128,889 states) and queue (44,044)
 unchanged. Verdicts and state counts unchanged. The
 batch stays 116/120: the same four models still exceed
 the 60 s cap, honestly recorded rather than claimed.
+
+## Slice 123: remaining timeout performance (116/120)
+
+Profiling all four remaining timeouts showed
+retain/release everywhere, `substituting` at about a
+third of YoYoAllGraphs inclusive, `mentionsTargets`
+re-expanding definitions (and
+`expandCallsMentioningTargets` asking it up to four
+times per layer), every identifier/call construction
+hashing its name again for the bloom summary, solver
+`operators[name]` lookups interning per node, and
+`internAwareSortKey` rebuilding dictionary key sort
+keys per comparison. The bloom bit now derives from
+the interned name id, solver lookups go by expression
+name id, mentions are computed once per side, the
+mentions walk uses the child visitor with an
+insert/remove expanding set, the substitution entry
+scan tracks a remaining count, and the dictionary
+sort key decorates once. Same-session interleaved
+A/B (release, bounded runs, two pairs): YoYoAllGraphs
+1,000 states 5.58/5.82 s to 5.14/5.21 s, MCCRDT 2,000
+states 4.20/4.52 s to 4.09/3.91 s, SlidingPuzzles
+1,000 states 3.63/3.52 s to 3.35/3.46 s, GameOfLife
+8,000 states unchanged within noise. Verdicts and
+state counts unchanged. The batch stays 116/120: the
+same four models still exceed the 60 s cap, honestly
+recorded rather than claimed.

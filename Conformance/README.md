@@ -1551,3 +1551,29 @@ stays **116/120**: MCCRDT (25,000 states), GameOfLife
 (65,536), SlidingPuzzles, and YoYoAllGraphs (26,731)
 still exceed the 60 s per-model cap. No new intentional
 deviation; the corpus 900 batch stays 895/900 (99.4%).
+
+Slice 123 (2026-12-26) profiled all four remaining
+timeouts: retain/release everywhere, `substituting`
+about a third of YoYoAllGraphs inclusive,
+`mentionsTargets` re-expanding definitions (asked up
+to four times per layer by
+`expandCallsMentioningTargets`), identifier/call
+construction hashing its name again for the bloom
+summary, solver `operators[name]` interning per node,
+and `internAwareSortKey` rebuilding dictionary key
+sort keys per comparison. The bloom bit now derives
+from the interned name id, solver lookups go by name
+id, mentions are computed once per side, the mentions
+walk is allocation-light, the substitution scan
+tracks a remaining count, and the dictionary sort
+key decorates once. Same-session interleaved A/B
+(release, bounded runs, two pairs): YoYoAllGraphs
+1,000 states 5.58/5.82 s to 5.14/5.21 s, MCCRDT 2,000
+states 4.20/4.52 s to 4.09/3.91 s, SlidingPuzzles
+1,000 states 3.63/3.52 s to 3.35/3.46 s, GameOfLife
+8,000 states unchanged within noise. The batch stays
+**116/120**: MCCRDT (25,000 states), GameOfLife
+(65,536), SlidingPuzzles, and YoYoAllGraphs (26,731)
+still exceed the 60 s per-model cap. No new
+intentional deviation; the corpus 900 batch stays
+895/900 (99.4%).
