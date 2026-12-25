@@ -1129,7 +1129,12 @@ then implement smallest-first:
 
 ## Types and bounds
 
-- [ ] Full type checking of the subset (today: lightweight inference only)
+- [ ] Full type checking of the subset (today: lightweight
+      inference; deepened in the 110th slice below -- payload
+      arguments, bare `nil` in element/operand/argument/key
+      positions, set/array variable equality, and columns on
+      mismatch diagnostics -- but still not the Swift type
+      checker)
 - [x] Narrowing a parameter domain: an enum parameter ranges over exactly
       its cases, the Swift analogue of a tla-ts literal union (third
       slice), and an explicit domain is spelled in every frontend
@@ -4510,6 +4515,56 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (next build-Mac
       permission; 2026-12-24 covered slices 41-90, slice
       91 docs only, slices 92-109 pending)
+- [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      tlaplus/Examples batch (runtime <= 5s; approval
+      pending), Isabelle/Zenon backends proper
+
+## Slice 110: deeper type checking
+
+- [x] Enum payload arguments are checked against the
+      payload's type wherever a case is constructed
+      (assignment, initial value, helper result,
+      collection element) and in literal switch
+      patterns, labelled and unlabelled; previously
+      `.failed(code: true)` reached the checker with a
+      Bool where the domain says Int
+- [x] A bare `nil` no longer infers as "unknown" and
+      slips past every expected-type check: it widens
+      a collection literal to optional elements
+      (`[1, nil]` is `[Int?]`, likewise set literals
+      and dictionary values), makes a ternary or `??`
+      result optional, and is refused with a column
+      where a non-optional value is required -- a
+      collection element or dictionary value against a
+      known type, a tuple element, an append/insert/
+      remove/contains argument, a subscript key or
+      assigned value, an operator operand, a
+      condition, a string-method argument. Optional
+      positions still take nil, and `contains` now
+      requires assignment compatibility (an `Int?`
+      does not fit `[Int].contains`; the wrapped
+      `Int` fits `[Int?].contains`)
+- [x] A set variable no longer compares equal to an
+      array variable; only the literal spelling
+      (`seen == [.a, .b]`) is a set comparison, as
+      Swift spells set literals as array literals
+- [x] Mismatch diagnostics name the column of the
+      offending value (assignment, subscript
+      assignment, append/insert/remove argument,
+      contains argument, payload argument), so the
+      snippet caret lands on the value
+- [x] Slice110Tests, 9 tests written first (red
+      confirmed). VM full suite 1106 tests pass
+      (1097 + 9); corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). CLI checked by hand: a
+      payload mismatch is exit 2 with the caret under
+      the argument; the counter example still exits 1
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-110 pending)
 - [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
       CausalOrder function-set enumeration, wider
       tlaplus/Examples batch (runtime <= 5s; approval

@@ -5465,3 +5465,48 @@ banners on stderr. macOS verification of this slice
 is pending the next build-Mac permission (2026-12-24
 covered slices 41-90; slice 91 was docs only; slices
 92-109 pending).
+
+Slice 110 deepens type checking in the source frontend.
+The lightweight inference already caught most
+mismatches; three shapes slipped through to the
+checker (or silently into the state). An enum payload
+argument was never checked against the payload's
+type, so `.failed(code: true)` reached the checker
+with a Bool where the domain says Int; payload
+arguments are now checked wherever a case is
+constructed (assignment, initial value, helper
+result, collection element) and in literal switch
+patterns. A bare `nil` inferred as "unknown" and so
+passed every expected-type check; it now widens a
+collection literal to optional elements (`[1, nil]`
+is `[Int?]`, likewise set literals and dictionary
+values), makes a ternary or `??` result optional,
+and is refused where a non-optional value is
+required: a collection element or dictionary value
+against a known type, a tuple element, an
+append/insert/remove/contains argument, a subscript
+key or assigned value, an operator operand, a
+condition, a string-method argument. Optional
+positions still take nil, and `contains` requires
+assignment compatibility rather than equality
+compatibility, so an `Int?` does not fit
+`[Int].contains` while the wrapped `Int` fits
+`[Int?].contains`. A set variable no longer compares
+equal to an array variable; only the literal spelling
+(`seen == [.a, .b]`) is a set comparison. Mismatch
+diagnostics name the column of the offending value,
+so the snippet caret lands on it. What cannot be
+decided soundly still falls to the checker, and no
+well-typed shape is newly refused: the full suite is
+the regression net.
+
+Pinned by Slice110Tests (9 tests, written first). VM
+full suite 1106 tests pass (1097 + 9); corpus 900
+batch 895/900 (99.4%) unchanged; site generation
+succeeds (9 pages + llms.txt). CLI checked by hand: a
+payload mismatch is exit 2 with the caret under the
+argument, and the counter example still exits 1.
+macOS verification of this slice is pending the next
+build-Mac permission (2026-12-24 covered slices
+41-90; slice 91 was docs only; slices 92-110
+pending).

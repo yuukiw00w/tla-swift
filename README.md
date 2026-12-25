@@ -970,7 +970,18 @@ imports, floating point,
 checking real app code in place. Type
 checking in the source frontend is lightweight inference over the
 subset, not the Swift type checker; the DSL frontend below is checked
-by the Swift type checker.
+by the Swift type checker. The inference does check the shapes it
+can decide soundly, at analysis time and with the column of the
+offending expression: assignments, arguments (including enum
+payload arguments, in construction and in literal switch patterns),
+operators, conditions, returns, and collection elements. A bare
+`nil` is checked rather than treated as unknown -- it widens a
+collection literal to optional elements (`[1, nil]` is `[Int?]`),
+makes a ternary or `??` result optional, and is refused where a
+non-optional value is required (an element, an operand, an
+argument, a subscript key). A set variable does not compare with
+an array variable; only the literal spelling (`seen == [.a, .b]`)
+is a set comparison.
 
 ## The result-builder DSL frontend
 
