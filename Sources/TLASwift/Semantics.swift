@@ -13554,6 +13554,47 @@ private func evaluateSequenceBuiltin(
 /// is higher-order and unsupported), FiniteSets (`Cardinality`,
 /// `IsFiniteSet`), TLC (`PrintT` is a no-op returning TRUE, as in
 /// TLC; `Assert` fails the check when its condition is false).
+/// One-entry memo for CausalOrder: a trace model's
+/// TraceLog is re-evaluated for every VIEW and Next
+/// reference, over the same log and clock each time.
+/// Keyed by the log value and the clock operator's
+/// captured environment, so a clock that reads changing
+/// state cannot hit a stale entry.
+private enum CausalOrderCache {
+    private final class Table: @unchecked Sendable {
+        let lock = CoreLock()
+        var log: [Value]?
+        var captured: [String: Value] = [:]
+        var body: Expr?
+        var result: Value?
+    }
+
+    private static let table = Table()
+
+    static func result(
+        log: [Value], clock: AnalyzedOperator
+    ) -> Value? {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        guard table.log == log, table.body == clock.expression,
+              table.captured == clock.capturedEnvironment else {
+            return nil
+        }
+        return table.result
+    }
+
+    static func store(
+        _ result: Value, log: [Value], clock: AnalyzedOperator
+    ) {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        table.log = log
+        table.captured = clock.capturedEnvironment
+        table.body = clock.expression
+        table.result = result
+    }
+}
+
 private func evaluateBuiltin(
     name: String,
     arguments: [Expr],
@@ -13819,6 +13860,113 @@ private func evaluateBuiltin(
             sorted.insert(element, at: index)
         }
         return .array(sorted)
+    case "CausalOrder":
+        // VectorClocks' CausalOrder, natively: upstream
+        // chooses a permutation out of the whole function
+        // set [1..Len(log) -> Range(log)], which this
+        // checker caps enumeration of (EWD998ChanTrace
+        // crashed in its postcondition), and the bundled
+        // topological formulation in TLA+ was quadratic
+        // interpreter work per TraceLog reference. A causal
+        // order is a topological order of the
+        // happened-before relation, so build one directly:
+        // repeatedly take the smallest remaining entry
+        // (in TLC's value order, as CHOOSE's enumeration
+        // of the function set would encounter it first)
+        // that no remaining entry happened before.
+        // The result is a permutation satisfying
+        // IsCausalOrder whenever one exists; it need not
+        // be the permutation CHOOSE would have picked. If
+        // none exists (equal or cyclic clocks), remaining
+        // entries append in index order, where upstream's
+        // CHOOSE over the empty set is arbitrary. The
+        // node/domain operator arguments are unused
+        // upstream and stay unevaluated here. A user
+        // definition of CausalOrder still wins: operator
+        // table lookup precedes builtin dispatch.
+        guard arguments.count == 4,
+              let log = sequenceElements(of: try argument(0)) else {
+            throw TLAError.evaluation(
+                message: "CausalOrder requires a log sequence "
+                    + "and three operator arguments")
+        }
+        let clock = try operatorArgument(
+            arguments[1], arity: 1, environment: environment,
+            operators: &operators, line: 0
+        )
+        if let cached = CausalOrderCache.result(
+            log: log, clock: clock) {
+            return cached
+        }
+        var clocks: [[Value: Int]] = []
+        for entry in log {
+            let value = try applyOperatorArgument(
+                clock, arguments: [entry],
+                environment: &environment, operators: &operators,
+                depth: depth + 1, variables: variables
+            )
+            // A clock is a function; a sequence clock
+            // (<<1, 0>>) is that function on 1..Len.
+            let entries: [DictionaryEntry]
+            switch value {
+            case .dictionary(let pairs):
+                entries = pairs
+            case .array(let elements):
+                entries = elements.enumerated().map {
+                    DictionaryEntry(
+                        key: .int($0.offset + 1), value: $0.element)
+                }
+            default:
+                throw TLAError.evaluation(
+                    message: "CausalOrder clock is not a function")
+            }
+            var clockValues: [Value: Int] = [:]
+            for pair in entries {
+                guard case .int(let count) = pair.value else {
+                    throw TLAError.evaluation(
+                        message: "CausalOrder clock value "
+                            + "is not an integer")
+                }
+                clockValues[pair.key] = count
+            }
+            clocks.append(clockValues)
+        }
+        func happenedBefore(_ i: Int, _ j: Int) -> Bool {
+            var strict = false
+            for (node, count) in clocks[i] {
+                let other = clocks[j][node] ?? 0
+                if count > other { return false }
+                if count < other { strict = true }
+            }
+            for (node, other) in clocks[j]
+            where clocks[i][node] == nil {
+                if other < 0 { return false }
+                if other > 0 { strict = true }
+            }
+            return strict
+        }
+        let predecessors: [Set<Int>] = clocks.indices.map { i in
+            Set(clocks.indices.filter {
+                $0 != i && happenedBefore($0, i)
+            })
+        }
+        var remaining = Set(clocks.indices)
+        var ordered: [Value] = []
+        while !remaining.isEmpty {
+            let ready = remaining.filter {
+                predecessors[$0].isDisjoint(with: remaining)
+            }
+            let candidates = ready.isEmpty ? remaining : ready
+            let pick = candidates.min {
+                setElementSortKey(log[$0])
+                    < setElementSortKey(log[$1])
+            }!
+            ordered.append(log[pick])
+            remaining.remove(pick)
+        }
+        let result = Value.array(ordered)
+        CausalOrderCache.store(result, log: log, clock: clock)
+        return result
     case "ToString":
         // An interval keeps its .. form, but only when written
         // as one: ToString(1..3) is "1..3".

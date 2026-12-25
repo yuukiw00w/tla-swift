@@ -1232,100 +1232,153 @@ private func isKeyFaithful(_ value: Value) -> Bool {
     }
 }
 
-func setElementSortKey(_ value: Value) -> String {
-    var key = ""
-    appendSortKey(value, into: &key)
-    return key
+/// Sort keys of dictionary/array values, memoised: the
+/// same message records recur across states and invariant
+/// evaluations, and rebuilding their keys was the largest
+/// single cost in the PaxosHowToWinATuringAward profile
+/// even after the byte-buffer construction. Bounded by
+/// clearing at a fixed size; keys are pure functions of
+/// the value, so clearing only costs recomputation.
+private enum SortKeyCache {
+    private final class Table: @unchecked Sendable {
+        let lock = CoreLock()
+        var keys: [Value: String] = [:]
+    }
+
+    private static let table = Table()
+
+    static func key(for value: Value) -> String? {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        return table.keys[value]
+    }
+
+    static func store(_ key: String, for value: Value) {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        if table.keys.count >= 100_000 {
+            table.keys.removeAll(keepingCapacity: true)
+        }
+        table.keys[value] = key
+    }
 }
 
-/// The sort key built by appending into one string: the
-/// mapped-and-joined construction allocated an intermediate
-/// string per component, and building keys for a set of
-/// records (the commit benchmark's `messages` union, per
-/// successor) showed in the profile. The key bytes are
-/// exactly what the joined construction produced.
-private func appendSortKey(_ value: Value, into key: inout String) {
+func setElementSortKey(_ value: Value) -> String {
+    switch value {
+    case .dictionary, .array:
+        if let cached = SortKeyCache.key(for: value) {
+            return cached
+        }
+        var key: [UInt8] = []
+        key.reserveCapacity(128)
+        appendSortKey(value, into: &key)
+        let built = String(decoding: key, as: UTF8.self)
+        SortKeyCache.store(built, for: value)
+        return built
+    default:
+        var key: [UInt8] = []
+        key.reserveCapacity(64)
+        appendSortKey(value, into: &key)
+        return String(decoding: key, as: UTF8.self)
+    }
+}
+
+/// The sort key built by appending into one byte buffer:
+/// the mapped-and-joined construction allocated an
+/// intermediate string per component, and building keys
+/// for a set of records (the commit benchmark's `messages`
+/// union, per successor; PaxosHowToWinATuringAward's
+/// message sets, per invariant evaluation) showed in the
+/// profile -- first as intermediate strings, then, after
+/// slice 112 moved to appending into one string, as
+/// `String` append and capacity traffic per component.
+/// Appending UTF-8 bytes into a reserved array and
+/// decoding once keeps the key bytes exactly what the
+/// joined construction produced.
+private func appendSortKey(_ value: Value, into key: inout [UInt8]) {
     switch value {
     case .bool(let bool):
-        key += bool ? "01" : "00"
+        key.append(UInt8(ascii: "0"))
+        key.append(bool ? UInt8(ascii: "1") : UInt8(ascii: "0"))
     case .int(let int):
         // Sign bucket plus zero-padded magnitude, so numeric
         // order survives string comparison; a negative's
         // digits are complemented so larger magnitudes sort
         // first.
-        key += int < 0 ? "10" : "11"
+        key.append(UInt8(ascii: "1"))
+        key.append(int < 0 ? UInt8(ascii: "0") : UInt8(ascii: "1"))
         var magnitude = int.magnitude
         var digits: [UInt8] = []
         repeat {
             digits.append(UInt8(magnitude % 10))
             magnitude /= 10
         } while magnitude > 0
+        let pad = int < 0 ? UInt8(ascii: "9") : UInt8(ascii: "0")
         for _ in digits.count..<20 {
-            key.append(int < 0 ? "9" : "0")
+            key.append(pad)
         }
         for digit in digits.reversed() {
             let shown = int < 0 ? 9 - digit : digit
-            key.unicodeScalars.append(
-                UnicodeScalar(UInt8(ascii: "0") + shown))
+            key.append(UInt8(ascii: "0") + shown)
         }
     case .string(let string):
-        key.append("2")
-        key += string
+        key.append(UInt8(ascii: "2"))
+        key.append(contentsOf: string.utf8)
     case .enumeration(let typeName, let caseName, let payloads):
-        key.append("3")
-        key += typeName
-        key.append(".")
-        key += caseName
-        key.append("(")
+        key.append(UInt8(ascii: "3"))
+        key.append(contentsOf: typeName.utf8)
+        key.append(UInt8(ascii: "."))
+        key.append(contentsOf: caseName.utf8)
+        key.append(UInt8(ascii: "("))
         for (index, payload) in payloads.enumerated() {
-            if index > 0 { key.append(",") }
+            if index > 0 { key.append(UInt8(ascii: ",")) }
             appendSortKey(payload.value, into: &key)
         }
-        key.append(")")
+        key.append(UInt8(ascii: ")"))
     case .optional(let wrapped):
-        key.append("4")
+        key.append(UInt8(ascii: "4"))
         if let wrapped { appendSortKey(wrapped, into: &key) }
     case .modelValue(let name):
-        key += "45"
-        key += name
+        key.append(contentsOf: "45".utf8)
+        key.append(contentsOf: name.utf8)
     case .infiniteSet(let set):
         // TLC's value order puts Nat before Int.
         switch set {
-        case .nat: key += "460"
-        case .int: key += "461"
-        case .string: key += "462"
-        default: key += "463\(set)"
+        case .nat: key.append(contentsOf: "460".utf8)
+        case .int: key.append(contentsOf: "461".utf8)
+        case .string: key.append(contentsOf: "462".utf8)
+        default: key.append(contentsOf: "463\(set)".utf8)
         }
     case .set(let elements):
         // TLC's normalized order compares sets by size first.
-        key.append("5")
+        key.append(UInt8(ascii: "5"))
         appendPaddedCount(elements.count, into: &key)
         for (index, element) in elements.enumerated() {
-            if index > 0 { key.append(",") }
+            if index > 0 { key.append(UInt8(ascii: ",")) }
             appendSortKey(element, into: &key)
         }
     case .array(let elements):
         // TLC's normalized order compares tuples by length first.
-        key.append("6")
+        key.append(UInt8(ascii: "6"))
         appendPaddedCount(elements.count, into: &key)
         for (index, element) in elements.enumerated() {
-            if index > 0 { key.append(",") }
+            if index > 0 { key.append(UInt8(ascii: ",")) }
             appendSortKey(element, into: &key)
         }
     case .dictionary(let entries):
-        key.append("7")
+        key.append(UInt8(ascii: "7"))
         appendPaddedCount(entries.count, into: &key)
         for (index, entry) in sortedDictionaryEntries(entries)
             .enumerated() {
-            if index > 0 { key.append(",") }
+            if index > 0 { key.append(UInt8(ascii: ",")) }
             appendSortKey(entry.key, into: &key)
-            key.append(":")
+            key.append(UInt8(ascii: ":"))
             appendSortKey(entry.value, into: &key)
         }
     }
 }
 
-private func appendPaddedCount(_ count: Int, into key: inout String) {
+private func appendPaddedCount(_ count: Int, into key: inout [UInt8]) {
     var digits: [UInt8] = []
     var remaining = count
     repeat {
@@ -1333,11 +1386,10 @@ private func appendPaddedCount(_ count: Int, into key: inout String) {
         remaining /= 10
     } while remaining > 0
     for _ in digits.count..<10 {
-        key.append("0")
+        key.append(UInt8(ascii: "0"))
     }
     for digit in digits.reversed() {
-        key.unicodeScalars.append(
-            UnicodeScalar(UInt8(ascii: "0") + digit))
+        key.append(UInt8(ascii: "0") + digit)
     }
 }
 

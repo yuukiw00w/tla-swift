@@ -616,11 +616,10 @@ private let tlaBundledModules: [String: String] = [
                         vcj == Fill(clock(log[j]), D)
                     IN  VectorClocksHappenedBefore(vcj, vci)
                             \/ VectorClocksConcurrent(vcj, vci)
-        CausalOrder(log, clock(_), node(_), domain(_)) ==
-            CHOOSE newlog \in
-                {f \in [1..Len(log) -> Range(log)] :
-                    Range(f) = Range(log)} :
-                IsCausalOrder(newlog, clock)
+        \* CausalOrder(log, clock, node, domain) is a
+        \* native builtin (Semantics.swift): upstream
+        \* chooses a permutation out of the whole function
+        \* set, which this checker caps enumeration of.
         ====
         """#,
     // SVG element constructors build records, as upstream.
@@ -726,7 +725,7 @@ private let tlaBuiltinOperators: [String: ClosedRange<Int>] = [
     "TestRandomSetOfSubsets": 3...3,
     "RandomElement": 1...1, "RandomSubsetSet": 3...3,
     // TransitiveClosure / IOUtils overrides.
-    "Warshall": 1...1, "Serialize": 3...3, "Deserialize": 2...2,
+    "Warshall": 1...1, "CausalOrder": 4...4, "Serialize": 3...3, "Deserialize": 2...2,
     // _Possible / _JsonTrace.
     "_Track": 2...2, "_CheckName": 1...1, "_JsonTrace": 0...0,
 ]
