@@ -122,7 +122,16 @@ external backends (discovered from $TLA_ISABELLE / $TLA_ZENON
 or PATH, or --isabelle=PATH / --zenon=PATH): the obligation is
 translated to an Isabelle/HOL theory or a TPTP problem, only
 the backend's success response proves, and failure, absence,
-timeout, or an untranslatable goal stays unproven.
+timeout, or an untranslatable goal stays unproven. Likewise
+BY LS4 / BY PTL steps request the LS4 propositional temporal
+logic backend (discovered from $TLA_LS4 or PATH, or
+--ls4=PATH): the negated temporal obligation is translated
+to LS4's TRP clause form over atoms for the state
+predicates, and only its UNSAT response proves; SAT,
+absence, timeout, or an untranslatable goal stays
+unproven. A bare BY LS4 asks that backend alone; beside
+cited facts, and for BY PTL, the built-in prover remains
+the fallback.
 
 prove discharges the induction obligations Init => Inv and
 Inv /\\ Next => Inv' for the invariants (their conjunction is
@@ -159,14 +168,12 @@ THEOREM/PROOF declarations of one .tla module into
 obligations and discharges what the built-in prover
 can (induction, the linear fragment, WF1/SF1/variant
 temporal rules, the SMT backend when requested by
---smt or a BY SMTT step, and the Isabelle/Zenon
-backends when a BY step names them). BY ONLY / USE
+--smt or a BY SMTT step, and the Isabelle/Zenon/LS4
+backends when a BY step names them; BY PTL names the
+LS4 backend, as in TLAPM, and keeps the built-in
+temporal rules as a fallback). BY ONLY / USE
 ONLY restrict an obligation to the cited facts and
-definitions, as in TLAPM. A BY naming LS4 stays
-unproven with the reason -- that backend is not
-available and is never substituted silently; a bare
-BY PTL on a temporal goal is attempted by the
-built-in temporal rules. Exit 0 when every obligation
+definitions, as in TLAPM. Exit 0 when every obligation
 is proved, 1 when one is refuted, 3 when some stay
 unproven (including a module with no theorems: nothing
 was discharged), 2 on a usage or parse error.
@@ -660,6 +667,7 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
     var proveSMT: SMTBackendOptions?
     var proveIsabelle: IsabelleBackendOptions?
     var proveZenon: ZenonBackendOptions?
+    var proveLS4: LS4BackendOptions?
     while !proveArguments.isEmpty {
         let argument = proveArguments.removeFirst()
         func nextProveValue(_ flag: String) -> String {
@@ -694,6 +702,17 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                 ?? IsabelleBackendOptions()
         case "--zenon":
             proveZenon = proveZenon ?? ZenonBackendOptions()
+        case "--ls4":
+            proveLS4 = proveLS4 ?? LS4BackendOptions()
+        case "--ls4-timeout":
+            let value = nextProveValue("--ls4-timeout")
+            guard let seconds = Double(value), seconds > 0 else {
+                fail("--ls4-timeout requires a positive number, "
+                    + "got '\(value)'")
+            }
+            proveLS4 = LS4BackendOptions(
+                executablePath: proveLS4?.executablePath,
+                timeoutSeconds: seconds)
         case "--smt-timeout":
             let value = nextProveValue("--smt-timeout")
             guard let seconds = Double(value), seconds > 0 else {
@@ -738,6 +757,12 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                         argument.dropFirst("--zenon=".count)),
                     timeoutSeconds:
                         proveZenon?.timeoutSeconds ?? 10)
+            } else if argument.hasPrefix("--ls4=") {
+                proveLS4 = LS4BackendOptions(
+                    executablePath: String(
+                        argument.dropFirst("--ls4=".count)),
+                    timeoutSeconds:
+                        proveLS4?.timeoutSeconds ?? 10)
             } else if argument.hasPrefix("-") {
                 if !jsonOutput {
                     FileHandle.standardError.write(
@@ -795,7 +820,8 @@ if proveCommand == "prove" || proveCommand == "tlapm" {
                     via: proveVia,
                     smt: proveSMT,
                     isabelle: proveIsabelle,
-                    zenon: proveZenon)
+                    zenon: proveZenon,
+                    ls4: proveLS4)
                 if !theorems.isEmpty {
                     if jsonOutput {
                         let rendered = renderTheoremProofsJSON(

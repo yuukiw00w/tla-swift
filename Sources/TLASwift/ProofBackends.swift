@@ -2,18 +2,22 @@
 import Foundation
 #endif
 
-/// External Isabelle and Zenon proof backends for
-/// `BY Isabelle` / `BY Isa("blast")` / `BY Zenon` proof
-/// steps, under the same soundness contract as the SMT
-/// backend (SMTBackend.swift):
+/// External Isabelle, Zenon, and LS4 proof backends for
+/// `BY Isabelle` / `BY Isa("blast")` / `BY Zenon` /
+/// `BY LS4` / `BY PTL` proof steps, under the same
+/// soundness contract as the SMT backend
+/// (SMTBackend.swift):
 ///
 /// - the obligation (the context/cited facts plus the
 ///   goal) is translated to the backend's input format --
-///   an Isabelle/HOL theory, or a TPTP first-order problem
-///   for Zenon -- and handed to the external process;
+///   an Isabelle/HOL theory, a TPTP first-order problem
+///   for Zenon, or LS4's TRP clause form for the negated
+///   temporal obligation -- and handed to the external
+///   process;
 /// - only the backend's success response proves the
 ///   obligation (Isabelle exits 0 building the theory
-///   session; Zenon prints `PROOF-FOUND`);
+///   session; Zenon prints `PROOF-FOUND`; LS4 prints
+///   `UNSAT` for the negated obligation);
 /// - failure, a missing executable, a timeout, and a
 ///   goal outside the translatable fragment stay
 ///   unproven, with the reason named. A backend never
@@ -30,20 +34,42 @@ import Foundation
 /// only makes the goal harder to prove; a goal outside
 /// the fragment is never sent to the backend at all, so
 /// nothing is proved by mistranslation. Temporal goals
-/// are outside the fragment (that is PTL/LS4 territory,
-/// still unimplemented). This is deliberately not
+/// are outside that fragment; they are LS4/PTL territory
+/// (below). This is deliberately not
 /// TLAPM's Isabelle/TLA+ object logic or its extended
 /// Zenon: the obligation is encoded directly in
 /// Isabelle/HOL and in first-order logic with ordered
 /// -ring axioms for the arithmetic symbols, so set
 /// theory beyond the fragment above stays unproven.
 ///
-/// No backend is bundled. Install Isabelle or Zenon and
-/// either pass the executable path, set `$TLA_ISABELLE`
-/// / `$TLA_ZENON`, or put `isabelle` / `zenon` on `PATH`
-/// for discovery. A `BY Isabelle` / `BY Zenon` step
-/// requests the backend explicitly and discovers an
+/// No backend is bundled. Install Isabelle, Zenon, or
+/// LS4 and either pass the executable path, set
+/// `$TLA_ISABELLE` / `$TLA_ZENON` / `$TLA_LS4`, or put
+/// `isabelle` / `zenon` / `ls4` on `PATH` for discovery.
+/// A `BY Isabelle` / `BY Zenon` / `BY LS4` / `BY PTL`
+/// step requests the backend explicitly and discovers an
 /// executable when no option was given.
+///
+/// LS4 is TLAPM's propositional temporal logic backend:
+/// `PTL` and `LS4` (and `LS4T(seconds)`) name the same
+/// decision procedure there, and here. The obligation is
+/// negated and put in separated normal form over atoms
+/// for the state predicates: boolean and temporal
+/// structure (`[]`, `<>`, `~>`, primed predicates,
+/// `[A]_e`, `<<A>>_e`, `WF_e(A)` / `SF_e(A)` through
+/// `ENABLED <<A>>_e`) is translated, and everything
+/// below that structure is an atom, identified by its
+/// syntactic shape. Abstracting a subformula as an atom
+/// only weakens the negated obligation, so an UNSAT
+/// answer still proves the obligation; a SAT answer is
+/// a model of the abstraction, not a counterexample,
+/// and stays unproven. Context facts are asserted at
+/// the first state (a state assumption holds there, not
+/// always); cited proved steps/theorems/library lemmas
+/// are asserted at every state, but only when the proof
+/// stands under no ASSUME assumption -- a step proved
+/// under `ASSUME x = 1` must not be always-lifted into
+/// a proof of `[](x = 1)`.
 
 /// Options for the Isabelle backend.
 public struct IsabelleBackendOptions: Equatable, Sendable {
@@ -110,6 +136,40 @@ public struct ZenonBackendOptions: Equatable, Sendable {
     }
 }
 
+
+/// Options for the LS4 backend (`BY LS4` / `BY PTL`).
+public struct LS4BackendOptions: Equatable, Sendable {
+    /// The `ls4` executable; nil discovers one from
+    /// `$TLA_LS4`, then `ls4` on `PATH`.
+    public var executablePath: String?
+    /// Per-obligation timeout, in seconds. A
+    /// `BY LS4T(seconds)` step overrides it.
+    public var timeoutSeconds: Double
+
+    public init(
+        executablePath: String? = nil,
+        timeoutSeconds: Double = 10
+    ) {
+        self.executablePath = executablePath
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    public static func discoverExecutable(
+        environment providedEnvironment: [String: String]? = nil,
+        isExecutable providedIsExecutable: ((String) -> Bool)? = nil
+    ) -> String? {
+        discoverBackendExecutable(
+            environmentVariable: "TLA_LS4",
+            names: ["ls4"],
+            environment: providedEnvironment,
+            isExecutable: providedIsExecutable)
+    }
+
+    func resolvedExecutable() -> String? {
+        executablePath ?? Self.discoverExecutable()
+    }
+}
+
 private func discoverBackendExecutable(
     environmentVariable: String,
     names: [String],
@@ -143,12 +203,29 @@ enum RequestedProofBackend: Equatable {
     case isabelle(tactic: String?)
     /// `BY Zenon`.
     case zenon
+    /// `BY LS4` / `BY LS4T(seconds)` / `BY PTL`: TLAPM's
+    /// propositional temporal logic backend. The display
+    /// name is the spelling the proof script used, so a
+    /// reason names what was asked for; the timeout is
+    /// the parenthesised seconds when given.
+    case ls4(displayName: String, timeoutSeconds: Double?)
 
     var displayName: String {
         switch self {
         case .isabelle: return "Isabelle"
         case .zenon: return "Zenon"
+        case .ls4(let displayName, _): return displayName
         }
+    }
+
+    /// Whether this request is the `PTL` spelling, whose
+    /// bare form keeps the built-in temporal rules as a
+    /// fallback (slice 107) beside the LS4 attempt.
+    var isPTL: Bool {
+        if case .ls4(let displayName, _) = self {
+            return displayName == "PTL"
+        }
+        return false
     }
 
     /// Parses a BY fact name as a backend request, or nil
@@ -158,6 +235,19 @@ enum RequestedProofBackend: Equatable {
         switch name {
         case "Zenon":
             return .zenon
+        case "LS4", "LS4T", "PTL":
+            var timeout: Double?
+            if let open = factName.firstIndex(of: "("),
+               factName.hasSuffix(")") {
+                let inner = trimmingWhitespace(String(
+                    factName[factName.index(after: open)
+                        ..< factName.index(
+                            before: factName.endIndex)]))
+                timeout = Double(inner)
+            }
+            return .ls4(
+                displayName: name == "PTL" ? "PTL" : "LS4",
+                timeoutSeconds: timeout)
         case "Isabelle", "Isa":
             var tactic: String?
             if let open = factName.firstIndex(of: "("),
@@ -203,10 +293,13 @@ func proofBackendAttempt(
     _ backend: RequestedProofBackend,
     goal: Expr,
     facts: [Expr],
+    alwaysFacts: [Expr] = [],
     model: AnalyzedModel,
     extraIntegerNames: Set<String>,
+    operators: [String: AnalyzedOperator] = [:],
     isabelle: IsabelleBackendOptions?,
-    zenon: ZenonBackendOptions?
+    zenon: ZenonBackendOptions?,
+    ls4: LS4BackendOptions? = nil
 ) -> ProofBackendOutcome {
     #if os(WASI)
     return .unproven(
@@ -215,7 +308,90 @@ func proofBackendAttempt(
             + "in the Wasm build (no process can be spawned); "
             + "the obligation stays unproven")
     #else
+    // The Isabelle/Zenon fragment reads every fact as a
+    // hypothesis of the (state) obligation; the LS4
+    // fragment below keeps the initial/always split.
+    let facts = facts + alwaysFacts.filter { alwaysFact in
+        !facts.contains { $0.kind == alwaysFact.kind }
+    }
     switch backend {
+    case .ls4(let displayName, let timeoutOverride):
+        let options = ls4 ?? LS4BackendOptions()
+        guard let executable = options.resolvedExecutable()
+        else {
+            return .unproven(
+                reason: "BY \(displayName): no ls4 executable "
+                    + "was found (set $TLA_LS4 or put ls4 on "
+                    + "PATH); the obligation stays unproven")
+        }
+        var translator = LS4Translator(
+            model: model, operators: operators)
+        guard let problem = translator.problem(
+            goal: goal, initialFacts: facts,
+            alwaysFacts: alwaysFacts)
+        else {
+            return .unproven(
+                reason: "BY \(displayName): translation gave "
+                    + "up -- "
+                    + (translator.failure
+                        ?? "the goal is outside the "
+                        + "translatable fragment")
+                    + "; the obligation stays unproven")
+        }
+        // LS4 reads its TRP clause form from a file
+        // argument; UNSAT of the negated obligation is
+        // the success response, SAT a model of the
+        // abstraction (unproven, never a refutation).
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "tla-ls4-\(UUID().uuidString)")
+        let problemPath = directory
+            .appendingPathComponent("obligation.trp").path
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            try problem.write(
+                toFile: problemPath, atomically: true,
+                encoding: .utf8)
+        } catch {
+            return .unproven(
+                reason: "BY \(displayName): could not write "
+                    + "the obligation problem: "
+                    + error.localizedDescription)
+        }
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        switch runExternalProcess(
+            executable: executable,
+            arguments: [problemPath],
+            input: "",
+            timeoutSeconds: timeoutOverride
+                ?? options.timeoutSeconds,
+            label: "LS4")
+        {
+        case .failed(let reason):
+            return .unproven(
+                reason: "BY \(displayName): " + reason)
+        case .output(let output, let status):
+            if output.contains("UNSAT") {
+                return .proved
+            }
+            if output.contains("SAT:") {
+                return .unproven(
+                    reason: "BY \(displayName): LS4 found "
+                        + "the negated obligation "
+                        + "satisfiable (a model of the "
+                        + "propositional abstraction); it "
+                        + "stays unproven")
+            }
+            let excerpt = backendExcerpt(output)
+            return .unproven(
+                reason: "BY \(displayName): LS4 output was "
+                    + "not understood (exit \(status))"
+                    + (excerpt.isEmpty
+                        ? "" : ": \(excerpt)"))
+        }
     case .zenon:
         let options = zenon ?? ZenonBackendOptions()
         guard let executable = options.resolvedExecutable()
@@ -1288,5 +1464,720 @@ private struct BackendTranslator {
             }
         }
         return terms
+    }
+}
+
+// MARK: - LS4 translation
+
+/// A propositional temporal formula over atoms for the
+/// state predicates, the LS4 translator's intermediate
+/// form. `next` is the primed reading of a state
+/// predicate; everything below the boolean/temporal
+/// structure is an atom.
+private indirect enum LS4Formula {
+    case literal(Bool)
+    case atom(key: String, expr: Expr)
+    case not(LS4Formula)
+    case and(LS4Formula, LS4Formula)
+    case or(LS4Formula, LS4Formula)
+    case implies(LS4Formula, LS4Formula)
+    case iff(LS4Formula, LS4Formula)
+    case always(LS4Formula)
+    case eventually(LS4Formula)
+    case next(LS4Formula)
+
+    /// A structural key, for Tseitin sharing: the same
+    /// subformula gets the same definition atom.
+    var key: String {
+        switch self {
+        case .literal(let value):
+            return value ? "true" : "false"
+        case .atom(let key, _):
+            return "atom(\(key))"
+        case .not(let inner):
+            return "not(\(inner.key))"
+        case .and(let left, let right):
+            return "and(\(left.key),\(right.key))"
+        case .or(let left, let right):
+            return "or(\(left.key),\(right.key))"
+        case .implies(let left, let right):
+            return "implies(\(left.key),\(right.key))"
+        case .iff(let left, let right):
+            return "iff(\(left.key),\(right.key))"
+        case .always(let inner):
+            return "always(\(inner.key))"
+        case .eventually(let inner):
+            return "eventually(\(inner.key))"
+        case .next(let inner):
+            return "next(\(inner.key))"
+        }
+    }
+}
+
+/// One TRP literal: an atom, possibly negated, possibly
+/// under `next(...)` (a step clause) or `sometime(...)`
+/// (an eventuality clause).
+private struct LS4Literal: Equatable, Hashable {
+    enum Modifier: Equatable, Hashable {
+        case none, next, sometime
+    }
+    let atom: String
+    let positive: Bool
+    let modifier: Modifier
+
+    var negated: LS4Literal {
+        LS4Literal(
+            atom: atom, positive: !positive,
+            modifier: modifier)
+    }
+
+    var rendered: String {
+        let core = positive ? atom : "not(\(atom))"
+        switch modifier {
+        case .none: return core
+        case .next: return "next(\(core))"
+        case .sometime: return "sometime(\(core))"
+        }
+    }
+}
+
+/// Translates a temporal obligation to LS4's TRP clause
+/// form: the negated obligation (initial facts, always
+/// facts, and the negated goal) in separated normal
+/// form. Boolean/temporal structure is translated;
+/// state predicates below it are atoms identified by
+/// syntactic shape, which only weakens the negated
+/// obligation, so LS4's UNSAT still proves the goal and
+/// its SAT proves nothing. A goal that cannot be read
+/// this way at all (a trap, a lambda) is never sent.
+private struct LS4Translator {
+    let model: AnalyzedModel
+    let operators: [String: AnalyzedOperator]
+    private(set) var failure: String?
+    private var atomNames: [String: String] = [:]
+    private var atomExprs: [String: Expr] = [:]
+    private var unchangedAtoms:
+        [(atom: String, covered: Set<String>)] = []
+    private var definitions: [String: LS4Literal] = [:]
+    private var initialClauses: [[LS4Literal]] = []
+    private var universalClauses: [[LS4Literal]] = []
+    private var counter = 0
+
+    init(
+        model: AnalyzedModel,
+        operators: [String: AnalyzedOperator]
+    ) {
+        self.model = model
+        self.operators = operators
+    }
+
+    mutating func problem(
+        goal: Expr, initialFacts: [Expr],
+        alwaysFacts: [Expr]
+    ) -> String? {
+        guard let goalFormula = translate(goal),
+              failure == nil
+        else {
+            if failure == nil {
+                failure = "the goal is outside the "
+                    + "translatable fragment (propositional "
+                    + "temporal structure over state "
+                    + "predicates)"
+            }
+            return nil
+        }
+        for fact in initialFacts {
+            guard let formula = translate(fact),
+                  failure == nil
+            else { return nil }
+            assertInitial(formula)
+        }
+        for fact in alwaysFacts {
+            guard let formula = translate(fact),
+                  failure == nil
+            else { return nil }
+            assertAlways(formula)
+        }
+        assertInitial(.not(goalFormula))
+        addUnchangedRelations()
+        guard failure == nil else { return nil }
+        let clauses = initialClauses.map {
+            "or([\(render($0))])"
+        } + universalClauses.map {
+            "always(or([\(render($0))]))"
+        }
+        return "and([\n"
+            + clauses.joined(separator: ",\n")
+            + "\n]).\n"
+    }
+
+    private func render(_ clause: [LS4Literal]) -> String {
+        clause.map(\.rendered).joined(separator: ", ")
+    }
+
+    // MARK: Atoms and clauses
+
+    private mutating func freshAtom() -> String {
+        counter += 1
+        return "a\(counter)"
+    }
+
+    private mutating func atom(
+        for expr: Expr
+    ) -> LS4Formula {
+        let key = Self.structuralKey(expr)
+        if atomNames[key] == nil {
+            atomNames[key] = freshAtom()
+            atomExprs[key] = expr
+        }
+        return .atom(key: key, expr: expr)
+    }
+
+    private mutating func addUniversal(
+        _ clause: [LS4Literal]
+    ) {
+        var seen: Set<LS4Literal> = []
+        var literals: [LS4Literal] = []
+        for literal in clause where seen.insert(literal).inserted {
+            literals.append(literal)
+        }
+        // A tautology constrains nothing.
+        for literal in literals
+        where literal.modifier == .none
+            && literals.contains(literal.negated) {
+            return
+        }
+        if universalClauses.count > 20_000 {
+            failure = "the obligation translates to more "
+                + "than 20000 clauses"
+            return
+        }
+        universalClauses.append(literals)
+    }
+
+    private mutating func assertInitial(
+        _ formula: LS4Formula
+    ) {
+        initialClauses.append([literalize(formula)])
+    }
+
+    private mutating func assertAlways(
+        _ formula: LS4Formula
+    ) {
+        addUniversal([literalize(formula)])
+    }
+
+    /// The literal standing for a formula, adding the
+    /// Tseitin definition clauses (universal) for a
+    /// compound one. The definitions are equivalences,
+    /// so they hold in every model of the original
+    /// obligation under the atom assignment that reads
+    /// each definition atom as its subformula's truth.
+    private mutating func literalize(
+        _ formula: LS4Formula
+    ) -> LS4Literal {
+        switch formula {
+        case .atom(let key, _):
+            return LS4Literal(
+                atom: atomNames[key]!, positive: true,
+                modifier: .none)
+        case .not(let inner):
+            return literalize(inner).negated
+        case .literal(let value):
+            let name = freshAtom()
+            addUniversal([LS4Literal(
+                atom: name, positive: value, modifier: .none)])
+            return LS4Literal(
+                atom: name, positive: true, modifier: .none)
+        default:
+            break
+        }
+        if let existing = definitions[formula.key] {
+            return existing
+        }
+        let name = freshAtom()
+        let literal = LS4Literal(
+            atom: name, positive: true, modifier: .none)
+        definitions[formula.key] = literal
+        let notLiteral = literal.negated
+        switch formula {
+        case .and(let left, let right):
+            let l = literalize(left)
+            let r = literalize(right)
+            addUniversal([notLiteral, l])
+            addUniversal([notLiteral, r])
+            addUniversal([literal, l.negated, r.negated])
+        case .or(let left, let right):
+            let l = literalize(left)
+            let r = literalize(right)
+            addUniversal([notLiteral, l, r])
+            addUniversal([literal, l.negated])
+            addUniversal([literal, r.negated])
+        case .implies(let left, let right):
+            let l = literalize(left)
+            let r = literalize(right)
+            addUniversal([notLiteral, l.negated, r])
+            addUniversal([literal, l])
+            addUniversal([literal, r.negated])
+        case .iff(let left, let right):
+            let l = literalize(left)
+            let r = literalize(right)
+            addUniversal([notLiteral, l.negated, r])
+            addUniversal([notLiteral, l, r.negated])
+            addUniversal([literal, l.negated, r.negated])
+            addUniversal([literal, l, r])
+        case .always(let inner):
+            // p <-> []a: p persists and implies a; where
+            // p fails, a fails sometime.
+            let a = literalize(inner)
+            addUniversal([notLiteral, a])
+            addUniversal([notLiteral, LS4Literal(
+                atom: name, positive: true, modifier: .next)])
+            addUniversal([literal, LS4Literal(
+                atom: a.atom, positive: !a.positive,
+                modifier: .sometime)])
+        case .eventually(let inner):
+            // p <-> <>a: p implies a sometime; a implies
+            // p, and p propagates backwards.
+            let a = literalize(inner)
+            addUniversal([notLiteral, LS4Literal(
+                atom: a.atom, positive: a.positive,
+                modifier: .sometime)])
+            addUniversal([a.negated, literal])
+            addUniversal([literal, LS4Literal(
+                atom: name, positive: false, modifier: .next)])
+        case .next(let inner):
+            let a = literalize(inner)
+            addUniversal([notLiteral, LS4Literal(
+                atom: a.atom, positive: a.positive,
+                modifier: .next)])
+            addUniversal([literal, LS4Literal(
+                atom: a.atom, positive: !a.positive,
+                modifier: .next)])
+        case .literal, .atom, .not:
+            break
+        }
+        return literal
+    }
+
+    /// `UNCHANGED e` preserves every state predicate
+    /// reading only variables `e` covers: without this,
+    /// `Inv /\ UNCHANGED vars => Inv'` is invisible to
+    /// the propositional abstraction.
+    private mutating func addUnchangedRelations() {
+        for unchanged in unchangedAtoms {
+            for (key, expr) in atomExprs {
+                guard let name = atomNames[key],
+                      name != unchanged.atom,
+                      !expr.containsPrime,
+                      !Self.mentionsTemporal(expr),
+                      freeIdentifiers(expr)
+                        .isSubset(of: unchanged.covered)
+                else { continue }
+                let u = LS4Literal(
+                    atom: unchanged.atom, positive: false,
+                    modifier: .none)
+                let q = LS4Literal(
+                    atom: name, positive: true, modifier: .none)
+                addUniversal([u, q.negated, LS4Literal(
+                    atom: name, positive: true,
+                    modifier: .next)])
+                addUniversal([u, q, LS4Literal(
+                    atom: name, positive: false,
+                    modifier: .next)])
+            }
+        }
+    }
+
+    // MARK: Expression translation
+
+    private static func mentionsTemporal(
+        _ expr: Expr
+    ) -> Bool {
+        switch expr.kind {
+        case .always, .eventually, .leadsTo, .fairness:
+            return true
+        case .actionBox(_, _, let isAlways):
+            return isAlways
+        default:
+            return expressionChildren(of: expr)
+                .contains { mentionsTemporal($0) }
+        }
+    }
+
+    /// Whether an expression reads as a boolean formula
+    /// whose structure is worth translating, rather than
+    /// an atom: connectives, comparisons, temporal
+    /// forms, and Bool variables/constants.
+    private func isBooleanShaped(_ expr: Expr) -> Bool {
+        switch expr.kind {
+        case .literal(.bool), .unary(.not, _),
+             .always, .eventually, .leadsTo, .fairness,
+             .actionBox, .actionDiamond, .enabled,
+             .unchanged, .quantified:
+            return true
+        case .binary(let op, _, _):
+            switch op {
+            case .and, .or, .implies, .iff, .less,
+                 .lessOrEqual, .greater, .greaterOrEqual,
+                 .membership, .notMembership, .subsetEq:
+                return true
+            default:
+                return false
+            }
+        case .identifier(let name):
+            if model.variableTypes[name] == .bool {
+                return true
+            }
+            if case .bool = model.constantValues[name] {
+                return true
+            }
+            return operators[name] != nil
+        case .conditional(_, let thenExpr, let elseExpr):
+            return isBooleanShaped(thenExpr)
+                && isBooleanShaped(elseExpr)
+        case .label(_, let body), .prime(let body):
+            return isBooleanShaped(body)
+        default:
+            return false
+        }
+    }
+
+    private mutating func translate(
+        _ expr: Expr, depth: Int = 0
+    ) -> LS4Formula? {
+        guard depth < 64 else {
+            failure = "the obligation is nested too deeply"
+            return nil
+        }
+        // Unfold usable definitions wherever they stand,
+        // including under temporal operators, where the
+        // shared expansion does not reach. Hidden
+        // definitions are absent from `operators` and
+        // stay folded atoms.
+        switch expr.kind {
+        case .identifier(let name), .functionCall(let name, _):
+            if operators[name] != nil {
+                let expanded = expandOperators(
+                    expr, operators: operators)
+                if expanded.kind != expr.kind {
+                    return translate(expanded, depth: depth + 1)
+                }
+            }
+        default:
+            break
+        }
+        switch expr.kind {
+        case .literal(.bool(let value)):
+            return .literal(value)
+        case .unary(.not, let inner):
+            guard let formula = translate(
+                inner, depth: depth + 1)
+            else { return nil }
+            return .not(formula)
+        case .binary(.and, let left, let right):
+            return binary(left, right, depth) {
+                .and($0, $1)
+            }
+        case .binary(.or, let left, let right):
+            return binary(left, right, depth) {
+                .or($0, $1)
+            }
+        case .binary(.implies, let left, let right):
+            return binary(left, right, depth) {
+                .implies($0, $1)
+            }
+        case .binary(.iff, let left, let right):
+            return binary(left, right, depth) {
+                .iff($0, $1)
+            }
+        case .binary(.equal, let left, let right)
+            where isBooleanShaped(left)
+                && isBooleanShaped(right):
+            return binary(left, right, depth) {
+                .iff($0, $1)
+            }
+        case .binary(.notEqual, let left, let right)
+            where isBooleanShaped(left)
+                && isBooleanShaped(right):
+            return binary(left, right, depth) {
+                .not(.iff($0, $1))
+            }
+        case .conditional(let condition, let thenExpr, let elseExpr)
+            where isBooleanShaped(thenExpr)
+                && isBooleanShaped(elseExpr):
+            guard let c = translate(condition, depth: depth + 1),
+                  let t = translate(thenExpr, depth: depth + 1),
+                  let e = translate(elseExpr, depth: depth + 1)
+            else { return nil }
+            return .or(.and(c, t), .and(.not(c), e))
+        case .always(let inner):
+            guard let formula = translate(
+                inner, depth: depth + 1)
+            else { return nil }
+            return .always(formula)
+        case .eventually(let inner):
+            guard let formula = translate(
+                inner, depth: depth + 1)
+            else { return nil }
+            return .eventually(formula)
+        case .leadsTo(let left, let right):
+            return binary(left, right, depth) {
+                .always(.implies($0, .eventually($1)))
+            }
+        case .actionBox(let body, let subscriptExpr, let isAlways):
+            guard let action = translate(body, depth: depth + 1),
+                  let unchanged = unchangedFormula(
+                      subscriptExpr, depth: depth + 1)
+            else { return nil }
+            let box = LS4Formula.or(action, unchanged)
+            return isAlways ? .always(box) : box
+        case .actionDiamond(let body, let subscriptExpr):
+            return diamondFormula(
+                body: body, subscriptExpr: subscriptExpr,
+                depth: depth)
+        case .fairness(let isStrong, let subscriptExpr, let action):
+            guard let diamond = diamondFormula(
+                body: action, subscriptExpr: subscriptExpr,
+                depth: depth)
+            else { return nil }
+            let enabled = atom(for: Expr(
+                .enabled(Expr(
+                    .actionDiamond(
+                        body: action,
+                        subscript: subscriptExpr),
+                    line: expr.line)),
+                line: expr.line))
+            let antecedent: LS4Formula = isStrong
+                ? .always(.eventually(enabled))
+                : .eventually(.always(enabled))
+            return .implies(
+                antecedent, .always(.eventually(diamond)))
+        case .prime(let inner):
+            guard !Self.mentionsTemporal(inner) else {
+                failure = "a primed temporal formula is "
+                    + "outside the translatable fragment"
+                return nil
+            }
+            guard let formula = translate(
+                inner, depth: depth + 1)
+            else { return nil }
+            return .next(formula)
+        case .unchanged(let inner):
+            return unchangedFormula(inner, depth: depth)
+        case .label(_, let body):
+            return translate(body, depth: depth + 1)
+        case .quantified(let isUniversal, let binders, let body):
+            if let expanded = expandQuantified(
+                isUniversal: isUniversal, binders: binders,
+                body: body, depth: depth) {
+                return expanded
+            }
+            return atom(for: expr)
+        case .letIn(let bindings, let body):
+            var definitions: [String: Expr] = [:]
+            for binding in bindings
+            where binding.parameters.isEmpty
+                && binding.operatorParameters.isEmpty {
+                definitions[binding.name] = binding.value
+            }
+            if definitions.count == bindings.count,
+               let substituted = substituting(
+                   body,
+                   replacementFreeNames: Set(
+                       definitions.values.flatMap {
+                           freeIdentifiers($0)
+                       }),
+                   replace: { definitions[$0] }) {
+                return translate(substituted, depth: depth + 1)
+            }
+            return atom(for: expr)
+        case .trap, .lambda:
+            failure = "the goal contains a trap or lambda, "
+                + "which has no propositional reading"
+            return nil
+        default:
+            return atom(for: expr)
+        }
+    }
+
+    private mutating func binary(
+        _ left: Expr, _ right: Expr, _ depth: Int,
+        _ combine: (LS4Formula, LS4Formula) -> LS4Formula
+    ) -> LS4Formula? {
+        guard let l = translate(left, depth: depth + 1),
+              let r = translate(right, depth: depth + 1)
+        else { return nil }
+        return combine(l, r)
+    }
+
+    private mutating func diamondFormula(
+        body: Expr, subscriptExpr: Expr, depth: Int
+    ) -> LS4Formula? {
+        guard let action = translate(body, depth: depth + 1),
+              let unchanged = unchangedFormula(
+                  subscriptExpr, depth: depth + 1)
+        else { return nil }
+        return .and(action, .not(unchanged))
+    }
+
+    /// `UNCHANGED e`: a tuple subscript decomposes into
+    /// its components; anything else is an atom recording
+    /// the variables it covers, for the preservation
+    /// relations.
+    private mutating func unchangedFormula(
+        _ subscriptExpr: Expr, depth: Int
+    ) -> LS4Formula? {
+        let expanded = expandOperators(
+            subscriptExpr, operators: operators)
+        if case .arrayLiteral(let elements) = expanded.kind,
+           elements.count > 1 {
+            var formula: LS4Formula?
+            for element in elements {
+                guard let part = unchangedFormula(
+                    element, depth: depth + 1)
+                else { return nil }
+                formula = formula.map { .and($0, part) } ?? part
+            }
+            return formula
+        }
+        let expr = Expr(
+            .unchanged(expanded), line: subscriptExpr.line)
+        let formula = atom(for: expr)
+        if case .atom(let key, _) = formula,
+           let name = atomNames[key],
+           !unchangedAtoms.contains(where: {
+               $0.atom == name
+           }) {
+            let variableNames = Set(model.variables.map(\.name))
+            unchangedAtoms.append((
+                atom: name,
+                covered: freeIdentifiers(expanded)
+                    .intersection(variableNames)))
+        }
+        return formula
+    }
+
+    /// A quantified formula over a finite literal domain
+    /// expands to its instances; anything else stays an
+    /// atom (the caller falls back), which only weakens
+    /// the negated obligation.
+    private mutating func expandQuantified(
+        isUniversal: Bool, binders: [TLABinder],
+        body: Expr, depth: Int
+    ) -> LS4Formula? {
+        guard let binder = binders.first,
+              binder.tupleNames == nil,
+              let values = finiteDomainValues(binder.domain),
+              values.count <= 64
+        else { return nil }
+        var formulas: [LS4Formula] = []
+        for value in values {
+            let replacement = Expr(
+                .literal(value), line: body.line)
+            guard let substituted = substituting(
+                body, replacementFreeNames: [],
+                replace: {
+                    $0 == binder.name ? replacement : nil
+                })
+            else { return nil }
+            let instance: Expr
+            if binders.count > 1 {
+                instance = Expr(
+                    .quantified(
+                        isUniversal: isUniversal,
+                        binders: Array(binders.dropFirst()),
+                        body: substituted),
+                    line: body.line)
+            } else {
+                instance = substituted
+            }
+            guard let formula = translate(
+                instance, depth: depth + 1)
+            else { return nil }
+            formulas.append(formula)
+        }
+        if formulas.isEmpty {
+            return .literal(isUniversal)
+        }
+        return formulas.dropFirst().reduce(formulas[0]) {
+            isUniversal ? .and($0, $1) : .or($0, $1)
+        }
+    }
+
+    private func finiteDomainValues(
+        _ domain: Expr
+    ) -> [Value]? {
+        switch domain.kind {
+        case .setLiteral(let elements):
+            var values: [Value] = []
+            for element in elements {
+                guard case .literal(let value) = element.kind
+                else { return nil }
+                values.append(value)
+            }
+            return values
+        case .identifier("BOOLEAN"):
+            return [.bool(true), .bool(false)]
+        case .identifier(let name):
+            if let constant = model.constantValues[name],
+               case .set(let elements) = constant {
+                return elements
+            }
+            return nil
+        case .binary(.range, let low, let high):
+            guard case .literal(.int(let lowValue)) = low.kind,
+                  case .literal(.int(let highValue)) = high.kind,
+                  highValue - lowValue < 64,
+                  lowValue <= highValue
+            else { return nil }
+            return (lowValue...highValue).map { .int($0) }
+        default:
+            return nil
+        }
+    }
+
+    /// A structural key for an expression, ignoring line
+    /// and column: the same state predicate written on
+    /// two proof lines is the same atom, and a differently
+    /// written one (`x = 1` vs `1 = x`) is a different
+    /// atom, as in TLAPM's PTL encoding.
+    private static func structuralKey(_ expr: Expr) -> String {
+        var key = ""
+        appendKey(expr, into: &key)
+        return key
+    }
+
+    private static func appendKey(
+        _ expr: Expr, into key: inout String
+    ) {
+        appendValueKey(expr.kind, into: &key)
+    }
+
+    private static func appendValueKey(
+        _ value: Any, into key: inout String
+    ) {
+        if let expr = value as? Expr {
+            appendKey(expr, into: &key)
+            return
+        }
+        let mirror = Mirror(reflecting: value)
+        let typeName = String(describing: mirror.subjectType)
+        if mirror.children.isEmpty {
+            key += "\(typeName):\(value);"
+            return
+        }
+        key += "\(typeName)("
+        for child in mirror.children {
+            if let label = child.label {
+                if label == "line" || label == "column"
+                    || label == "nameID" || label == "nameBloom" {
+                    continue
+                }
+                key += "\(label)="
+            }
+            appendValueKey(child.value, into: &key)
+        }
+        key += ");"
     }
 }

@@ -59,8 +59,9 @@
 /// requests the SMT
 /// backend (SMTBackend.swift), discovering a solver when
 /// none was configured, and `BY Isabelle` / `BY Isa("blast")`
-/// / `BY Zenon` request those external backends
-/// (ProofBackends.swift) the same way. A `BY`/`USE`/`HIDE`
+/// / `BY Zenon` / `BY LS4` / `BY PTL` request those
+/// external backends (ProofBackends.swift) the same way.
+/// A `BY`/`USE`/`HIDE`
 /// name may also
 /// cite a library lemma of an `EXTENDS`-ed standard
 /// module (LibraryLemmas.swift): its statement is
@@ -71,19 +72,20 @@
 /// goal is attempted by the built-in temporal rules
 /// (WF1/SF1/variant obligations and leads-to chains
 /// through discharged steps), which is the part of PTL
-/// implemented here. Everything else -- `OMITTED`, a
-/// `BY` naming another backend (Isabelle/Zenon/LS4,
-/// reported unproven with the built-in attempt's
-/// reason appended, never substituted silently) or an
-/// unknown fact, a step form outside the fragment --
-/// is reported as an unproven obligation with a
-/// reason, never as proved. This is deliberately far
-/// from TLAPM: the Isabelle/Zenon backends encode the
-/// obligation directly (no Isabelle/TLA+ object logic,
-/// no extended Zenon), there is no general PTL
-/// calculus, and no proof checking of the step
-/// structure beyond the obligations each step
-/// generates.
+/// implemented here; `BY LS4` / `BY PTL` also attempt
+/// the external LS4 backend (ProofBackends.swift),
+/// which decides the propositional temporal structure
+/// over atoms for the state predicates. Everything else
+/// -- `OMITTED`, an unknown fact, a step form outside
+/// the fragment -- is reported as an unproven
+/// obligation with a reason, never as proved. This is
+/// deliberately far from TLAPM: the Isabelle/Zenon
+/// backends encode the obligation directly (no
+/// Isabelle/TLA+ object logic, no extended Zenon), the
+/// LS4 encoding abstracts state predicates as atoms
+/// rather than running TLAPM's preprocessing, and
+/// there is no proof checking of the step structure
+/// beyond the obligations each step generates.
 
 /// One obligation generated from a theorem proof.
 public struct TheoremObligation: Equatable, Sendable {
@@ -172,7 +174,8 @@ public func proveTheoremsTLA(
     via: [String] = [],
     smt: SMTBackendOptions? = nil,
     isabelle: IsabelleBackendOptions? = nil,
-    zenon: ZenonBackendOptions? = nil
+    zenon: ZenonBackendOptions? = nil,
+    ls4: LS4BackendOptions? = nil
 ) throws(TLAError) -> [TheoremProofResult] {
     try runWithLargeStack { () throws(TLAError) -> [TheoremProofResult] in
         TLCRuntime.shared.runLock.lock()
@@ -188,7 +191,7 @@ public func proveTheoremsTLA(
             source: source, config: parsedConfig, modules: modules)
         var engine = TheoremEngine(
             model: model, smt: smt,
-            isabelle: isabelle, zenon: zenon)
+            isabelle: isabelle, zenon: zenon, ls4: ls4)
         engine.namedAssumptions = Dictionary(
             module.namedAssumptions.map { ($0.name, $0.body) },
             uniquingKeysWith: { first, _ in first })
@@ -941,13 +944,14 @@ extension TLAParser {
 
     /// Backend names a BY fact may invoke. `SMTT`/`SMT`
     /// request the SMT backend, `Isabelle`/`Isa`/`Zenon`
-    /// those external backends, and `PTL` the built-in
-    /// temporal rules; `LS4` is reported unproven. An
+    /// those external backends, and `LS4`/`LS4T`/`PTL`
+    /// the LS4 temporal backend (a bare `PTL` also keeps
+    /// the built-in temporal rules as a fallback). An
     /// operator application with any other name is an
     /// expression fact, not a backend invocation.
     static let proofBackendNames: Set<String> = [
         "SMTT", "SMT", "Isa", "Isabelle", "Zenon", "PTL",
-        "LS4",
+        "LS4", "LS4T",
     ]
 
     /// Whether the tokens at `offset` end a BY fact list
@@ -1275,6 +1279,11 @@ extension TLAParser {
 /// local DEFINEs. Obligations are discharged against it.
 private struct ProofContext {
     var facts: [Expr] = []
+    /// The ASSUME/CASE assumptions among `facts`: they
+    /// hold at the first state, not always, so a cited
+    /// step proved under them is not always-lifted for
+    /// the LS4 backend (ProofBackends.swift).
+    var assumptionFacts: [Expr] = []
     var extraNames: Set<String> = []
     /// Step references (`<1>1`) to the statement they
     /// established, for BY facts and QED recognition.
@@ -1333,11 +1342,13 @@ private struct TheoremEngine {
     /// step requests the backend explicitly and discovers
     /// a solver even when this is nil.
     let smt: SMTBackendOptions?
-    /// The Isabelle/Zenon backends a `BY Isabelle` /
-    /// `BY Zenon` step requests, when configured; a step
-    /// discovers an executable when these are nil.
+    /// The Isabelle/Zenon/LS4 backends a `BY Isabelle` /
+    /// `BY Zenon` / `BY LS4` / `BY PTL` step requests,
+    /// when configured; a step discovers an executable
+    /// when these are nil.
     let isabelle: IsabelleBackendOptions?
     let zenon: ZenonBackendOptions?
+    let ls4: LS4BackendOptions?
     /// Statements of theorems proved earlier in the module,
     /// by name, usable as BY facts.
     var provedTheorems: [String: Expr] = [:]
@@ -1372,6 +1383,7 @@ private struct TheoremEngine {
         var context = ProofContext()
         context.extraNames.formUnion(theorem.statement.newNames)
         context.facts += theorem.statement.assumptions
+        context.assumptionFacts += theorem.statement.assumptions
         context.variantHint = theorem.variantHint
         context.viaHints = theorem.viaHints
         let goal = theorem.statement.goal
@@ -1524,6 +1536,8 @@ private struct TheoremEngine {
                     }
                 }
                 context.facts += step.statement.assumptions
+                context.assumptionFacts
+                    += step.statement.assumptions
                 context.extraNames.formUnion(
                     step.statement.newNames)
                 currentGoal = step.statement.goal
@@ -1541,6 +1555,7 @@ private struct TheoremEngine {
                 var caseContext = context
                 if let assumption = step.statement.goal {
                     caseContext.facts.append(assumption)
+                    caseContext.assumptionFacts.append(assumption)
                     // sums_even's `<2> USE <1>2` inside the
                     // CASE step <1>2 itself: within the case
                     // proof the step reference names the case
@@ -1646,6 +1661,8 @@ private struct TheoremEngine {
                 stepContext.extraNames.formUnion(
                     step.statement.newNames)
                 stepContext.facts += step.statement.assumptions
+                stepContext.assumptionFacts
+                    += step.statement.assumptions
                 let before = obligations.count
                 discharge(
                     goal: step.statement.goal, proof: step.proof,
@@ -2518,26 +2535,6 @@ private struct TheoremEngine {
             .union(context.definitions.keys)
     }
 
-    /// Whether a BY name invokes the PTL backend.
-    func isPTLInvocation(_ factName: String) -> Bool {
-        factName == "PTL" || factName.hasPrefix("PTL(")
-    }
-
-    /// Whether an expression mentions a temporal
-    /// operator anywhere (leads-to, eventually, always),
-    /// so a bare `BY PTL` is attempted by the built-in
-    /// temporal rules rather than reported unavailable
-    /// outright.
-    func mentionsTemporal(_ expression: Expr) -> Bool {
-        switch expression.kind {
-        case .leadsTo, .eventually, .always:
-            return true
-        default:
-            return expressionChildren(of: expression)
-                .contains { mentionsTemporal($0) }
-        }
-    }
-
     /// Definition names cited bare in a fact list.
     func citedDefinitionNames(
         _ facts: [TLAProofFact], context: ProofContext
@@ -2724,7 +2721,7 @@ private struct TheoremEngine {
                         return unproven(
                             "USE \(factName): USE does not "
                                 + "invoke a proof backend "
-                                + "(BY SMTT does)")
+                                + "(BY does)")
                     } else {
                         return unproven(
                             "USE \(factName): unknown fact "
@@ -2950,14 +2947,23 @@ private struct TheoremEngine {
             }
         }
         var facts = only ? [] : context.facts
+        // Cited proved steps/theorems/library lemmas, for
+        // the LS4 backend's always-lift: a theorem holds
+        // at every state, where a context assumption
+        // holds at the first. The lift is withheld when
+        // the proof stands under an ASSUME/CASE
+        // assumption, under which the cited step may have
+        // been proved (ASSUME x = 1 must not always-lift
+        // a cited x = 1 into [](x = 1)).
+        var citedAlwaysFacts: [Expr] = []
+        let mayAlwaysLift = context.assumptionFacts.isEmpty
         var backendSMT: SMTBackendOptions?
         var requestedBackends: [RequestedProofBackend] = []
-        var unavailableBackend: String?
         if let byFacts {
             // A SMTT fact anywhere in the list requests the
             // backend for the expression facts too, wherever
-            // in the list it stands. Isabelle/Zenon facts
-            // request their backends the same way.
+            // in the list it stands. Isabelle/Zenon/LS4/PTL
+            // facts request their backends the same way.
             for fact in byFacts.facts {
                 if case .name(let factName) = fact {
                     if factName == "SMTT"
@@ -2996,6 +3002,9 @@ private struct TheoremEngine {
                                 + "fact they leave, or DEF "
                                 + "for a definition)")
                     }
+                    if mayAlwaysLift {
+                        citedAlwaysFacts.append(established)
+                    }
                     if !facts.contains(where: {
                         factsMatch(
                             $0, established, context: context)
@@ -3010,6 +3019,13 @@ private struct TheoremEngine {
                 case .name(let factName):
                     if let statement = provedTheorems[factName]
                         ?? namedAssumptions[factName] {
+                        // A proved theorem always-lifts for
+                        // LS4; a named ASSUME is an
+                        // assumption and does not.
+                        if mayAlwaysLift,
+                           provedTheorems[factName] != nil {
+                            citedAlwaysFacts.append(statement)
+                        }
                         facts.append(statement)
                         effectiveContext.hiddenFacts.removeAll {
                             factsMatch(
@@ -3032,6 +3048,9 @@ private struct TheoremEngine {
                             return unproven(failure)
                         }
                         if let fact = lemma.fact {
+                            if mayAlwaysLift {
+                                citedAlwaysFacts.append(fact)
+                            }
                             facts.append(fact)
                             effectiveContext.hiddenFacts
                                 .removeAll {
@@ -3053,55 +3072,13 @@ private struct TheoremEngine {
                     } else if RequestedProofBackend
                         .parse(factName) != nil
                     {
-                        // The Isabelle/Zenon backend,
-                        // requested explicitly: attempted
-                        // below once every cited fact is
-                        // collected (and for expression
-                        // facts, wherever in the list the
-                        // request stands). It asserts
-                        // nothing by itself.
-                        continue
-                    } else if TLAParser.proofBackendNames
-                        .contains(
-                            String(
-                                factName.prefix(
-                                    while: { $0 != "(" })))
-                    {
-                        // No LS4 backend: when
-                        // other facts are cited beside it, they
-                        // are still collected and the built-in
-                        // prover attempts the obligation
-                        // (LearnProofs' QED cites PTL beside
-                        // its discharged steps, which close
-                        // the goal by induction here). A bare
-                        // `BY LS4` asks that backend alone
-                        // and stays unproven, as does an
-                        // obligation the built-in prover
-                        // cannot discharge from the cited
-                        // facts.
-                        if byFacts.facts.count == 1,
-                           byFacts.defs.isEmpty,
-                           !isPTLInvocation(factName)
-                            || !mentionsTemporal(goal) {
-                            return unproven(
-                                "BY \(factName): that proof "
-                                    + "backend is not available "
-                                    + "(SMTT, Isabelle, and Zenon "
-                                    + "are); the obligation was "
-                                    + "attempted with the built-in "
-                                    + "prover only")
-                        }
-                        // A bare BY PTL on a temporal goal
-                        // is attempted by the built-in
-                        // temporal rules (WF1/SF1/variant
-                        // obligations and leads-to chains
-                        // through discharged steps in
-                        // context): that is the part of
-                        // PTL this prover implements. If
-                        // they cannot discharge it, the
-                        // obligation stays unproven naming
-                        // PTL, never proved by fiat.
-                        unavailableBackend = factName
+                        // The Isabelle/Zenon/LS4/PTL
+                        // backend, requested explicitly:
+                        // attempted below once every cited
+                        // fact is collected (and for
+                        // expression facts, wherever in
+                        // the list the request stands). It
+                        // asserts nothing by itself.
                         continue
                     } else {
                         return unproven(
@@ -3121,16 +3098,20 @@ private struct TheoremEngine {
                         substitutingDefinitions(
                             $0, definitions: definitions)
                     }
-                    // A requested Isabelle/Zenon backend
-                    // attempts the expression fact too,
-                    // wherever in the list it stands; the
-                    // built-in prover is the fallback.
+                    // A requested backend attempts the
+                    // expression fact too, wherever in
+                    // the list it stands; the built-in
+                    // prover is the fallback.
                     var backendReasons: [String] = []
                     if !requestedBackends.isEmpty {
                         let attempt = attemptRequestedBackends(
                             requestedBackends,
                             goal: substituted,
                             facts: substitutedFacts,
+                            alwaysFacts: citedAlwaysFacts.map {
+                                substitutingDefinitions(
+                                    $0, definitions: definitions)
+                            },
                             context: effectiveContext)
                         if attempt.proved {
                             facts.append(expression)
@@ -3178,25 +3159,33 @@ private struct TheoremEngine {
         let substitutedFacts = facts.map {
             substitutingDefinitions($0, definitions: definitions)
         }
-        // A requested Isabelle/Zenon backend attempts the
-        // goal from the collected facts. A bare backend
-        // request asks that backend alone (a trivial goal
-        // is not silently substituted); beside cited
-        // facts the built-in prover remains the fallback,
-        // as with PTL.
+        // A requested backend attempts the goal from the
+        // collected facts. A bare backend request asks
+        // that backend alone (a trivial goal is not
+        // silently substituted); beside cited facts the
+        // built-in prover remains the fallback. A bare
+        // `BY PTL` is the exception: it also keeps the
+        // built-in temporal rules as a fallback, as
+        // before the LS4 backend existed (slice 107).
         var backendReasons: [String] = []
         if !requestedBackends.isEmpty {
             let attempt = attemptRequestedBackends(
                 requestedBackends, goal: substitutedGoal,
                 facts: substitutedFacts,
+                alwaysFacts: citedAlwaysFacts.map {
+                    substitutingDefinitions(
+                        $0, definitions: definitions)
+                },
                 context: effectiveContext)
             if attempt.proved {
                 return TheoremObligation(
                     name: name, line: line, status: .proved)
             }
             backendReasons = attempt.reasons
+            // DEF citations do not defeat bareness: they
+            // unfold definitions, they cite no fact.
             let bareBackend = byFacts.map { byFacts in
-                byFacts.defs.isEmpty && byFacts.facts.allSatisfy {
+                byFacts.facts.allSatisfy {
                     if case .name(let factName) = $0 {
                         return RequestedProofBackend
                             .parse(factName) != nil
@@ -3204,7 +3193,8 @@ private struct TheoremEngine {
                     return false
                 }
             } ?? false
-            if bareBackend {
+            if bareBackend,
+               !requestedBackends.contains(where: \.isPTL) {
                 return unproven(
                     backendReasons.joined(separator: "; ")
                         + "; the obligation was attempted "
@@ -3285,23 +3275,6 @@ private struct TheoremEngine {
                         + "with the built-in prover only "
                         + "(\(reason))")
             }
-            if let unavailableBackend {
-                if isPTLInvocation(unavailableBackend) {
-                    return unproven(
-                        "BY \(unavailableBackend): no "
-                            + "PTL backend; the built-in "
-                            + "temporal rules attempted "
-                            + "the obligation and could "
-                            + "not discharge it (\(reason))")
-                }
-                return unproven(
-                    "BY \(unavailableBackend): that proof "
-                        + "backend is not available "
-                        + "(SMTT, Isabelle, and Zenon are); "
-                        + "the obligation was attempted with "
-                        + "the built-in prover only "
-                        + "(\(reason))")
-            }
             if restricted {
                 return unproven(
                     "not discharged from the BY ONLY / "
@@ -3312,8 +3285,8 @@ private struct TheoremEngine {
         }
     }
 
-    /// Attempts the requested Isabelle/Zenon backends on
-    /// one obligation, in citation order. Definitions
+    /// Attempts the requested backends on one
+    /// obligation, in citation order. Definitions
     /// the context leaves usable are expanded first, so
     /// the backend sees state variables directly; hidden
     /// definitions stay folded and reach the backend as
@@ -3323,6 +3296,7 @@ private struct TheoremEngine {
         _ backends: [RequestedProofBackend],
         goal: Expr,
         facts: [Expr],
+        alwaysFacts: [Expr] = [],
         context: ProofContext
     ) -> (proved: Bool, reasons: [String]) {
         let operators = usableOperators(context)
@@ -3331,13 +3305,19 @@ private struct TheoremEngine {
         let expandedFacts = facts.map {
             expandOperators($0, operators: operators)
         }
+        let expandedAlwaysFacts = alwaysFacts.map {
+            expandOperators($0, operators: operators)
+        }
         var reasons: [String] = []
         for backend in backends {
             switch proofBackendAttempt(
                 backend, goal: expandedGoal,
-                facts: expandedFacts, model: model,
+                facts: expandedFacts,
+                alwaysFacts: expandedAlwaysFacts,
+                model: model,
                 extraIntegerNames: context.extraNames,
-                isabelle: isabelle, zenon: zenon)
+                operators: operators,
+                isabelle: isabelle, zenon: zenon, ls4: ls4)
             {
             case .proved:
                 return (true, reasons)
