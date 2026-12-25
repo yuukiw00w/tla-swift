@@ -19,6 +19,11 @@ func sequenceDictionaryElements(
     _ entries: [DictionaryEntry]
 ) -> [Value]? {
     if entries.isEmpty { return [] }
+    // A sequence's keys are all ints; a record or
+    // tuple-keyed function (GameOfLife's grid) fails on
+    // the first key without allocating the element array
+    // this check used to build per hash.
+    guard case .int = entries[0].key else { return nil }
     var elements: [Value?] = Array(repeating: nil, count: entries.count)
     for entry in entries {
         guard case .int(let position) = entry.key,

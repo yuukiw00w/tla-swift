@@ -1092,7 +1092,103 @@ private enum CanonicalSetCache {
     }
 }
 
+/// Order of two tuples of int/bool scalars, exactly the
+/// sort-key order: the key is the padded length then the
+/// element keys joined by commas, a bool key is two bytes
+/// starting '0' and an int key a fixed-width 22 bytes
+/// starting '1', so length, then elementwise type rank,
+/// then element value decides the key comparison too.
+/// Nil when either side is not such a tuple. Tuple sets
+/// (GameOfLife's positions, SlidingPuzzles' pieces,
+/// YoYo's edges as tuples) canonicalise per successor;
+/// building a sort key per element to discover the input
+/// was already canonical dominated those profiles.
+func scalarTupleOrder(
+    _ left: borrowing Value, _ right: borrowing Value
+) -> Int? {
+    let leftElements: [Value]
+    let rightElements: [Value]
+    switch left {
+    case .array(let elements): leftElements = elements
+    default: return nil
+    }
+    switch right {
+    case .array(let elements): rightElements = elements
+    default: return nil
+    }
+    for elements in [leftElements, rightElements] {
+        for element in elements {
+            switch element {
+            case .int, .bool:
+                break
+            default:
+                return nil
+            }
+        }
+    }
+    if leftElements.count != rightElements.count {
+        return leftElements.count < rightElements.count
+            ? -1 : 1
+    }
+    for (leftElement, rightElement)
+        in zip(leftElements, rightElements) {
+        switch (leftElement, rightElement) {
+        case (.bool(let a), .bool(let b)):
+            if a != b {
+                return a ? 1 : -1
+            }
+        case (.int(let a), .int(let b)):
+            if a != b {
+                return a < b
+                    ? -1 : 1
+            }
+        case (.bool, .int):
+            return -1
+        case (.int, .bool):
+            return 1
+        default:
+            return nil
+        }
+    }
+    return 0
+}
+
+/// Whether every element is a scalar tuple and the list
+/// is already strictly increasing in canonical order, so
+/// it is its own canonical form (no duplicates: distinct
+/// tuples are not `valuesEqual`, the cross-representation
+/// duplicate being a function, not a tuple).
+func isCanonicalScalarTupleSet(_ elements: [Value]) -> Bool {
+    guard elements.count > 1 else { return false }
+    for (left, right) in zip(elements, elements.dropFirst()) {
+        guard scalarTupleOrder(left, right)
+            == -1 else { return false }
+    }
+    return true
+}
+
 func canonicalSetElements(_ elements: [Value]) -> [Value] {
+    if isCanonicalScalarTupleSet(elements) {
+        return elements
+    }
+    // A disordered scalar-tuple set canonicalises by the
+    // structural order alone: no sort keys, no cache
+    // hashing of the input. Adjacent duplicates after the
+    // sort are the only duplicates, as distinct tuples are
+    // not `valuesEqual`.
+    if elements.count > 1,
+       elements.allSatisfy({ scalarTupleOrder($0, $0) != nil }) {
+        var unique: [Value] = []
+        unique.reserveCapacity(elements.count)
+        for element in elements.sorted(by: {
+            scalarTupleOrder($0, $1) == -1
+        }) where unique.last.map({
+            scalarTupleOrder($0, element) != 0
+        }) ?? true {
+            unique.append(element)
+        }
+        return unique
+    }
     // Scalar sets take the fast paths below without hashing
     // the input into the cache; structured elements (the
     // expensive canonicalisations) consult it first.
@@ -1610,6 +1706,29 @@ func sortedDictionaryEntries(
         }
     default:
         break
+    }
+    // Tuple keys (a function's position domain): the
+    // structural order is the sort-key order (see
+    // `scalarTupleOrder`), so no key strings are built
+    // and an already sorted domain returns as-is.
+    // Building a sort key per tuple key per dictionary
+    // comparison was GameOfLife's largest single cost.
+    if entries.allSatisfy({
+        scalarTupleOrder($0.key, $0.key) != nil
+    }) {
+        var sorted = true
+        for (left, right) in zip(entries, entries.dropFirst()) {
+            if scalarTupleOrder(left.key, right.key)
+                == 1 {
+                sorted = false
+                break
+            }
+        }
+        if sorted { return entries }
+        return entries.sorted {
+            scalarTupleOrder($0.key, $1.key)
+                == -1
+        }
     }
     return entries
         .map { (key: setElementSortKey($0.key), entry: $0) }

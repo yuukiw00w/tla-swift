@@ -139,6 +139,22 @@ extension InfiniteSet: CustomStringConvertible {
 }
 
 extension Value {
+    /// Structural hashing through the evaluator's fast
+    /// mix (FastHash.swift) instead of the synthesised
+    /// SipHash walk: profiles of the timeout models and
+    /// the benchmarks put `Hasher` seeding, combining, and
+    /// finalising among the top costs wherever values hash
+    /// into a `Set` or dictionary (set canonicalisation,
+    /// sort-key and canonical-form caches, call caches).
+    /// The mix agrees with `==` (equal values hash equal;
+    /// dictionary entry order is not part of the mix, so
+    /// reorderings collide but stay distinct entries, as
+    /// the synthesised hash also allowed collisions), so
+    /// set and dictionary semantics are unchanged.
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fastValueHash(self))
+    }
+
     /// A set value printed as a set (`{1, 2}`), for infinite-set
     /// descriptions; other values use their plain description.
     var setDescription: String {

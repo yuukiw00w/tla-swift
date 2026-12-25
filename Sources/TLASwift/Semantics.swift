@@ -178,6 +178,24 @@ struct AnalyzedInvariant: Equatable, Sendable {
     var isProperty = false
 }
 
+/// One captured environment binding, keyed by interned
+/// name id: installation on each invocation used to
+/// re-intern every captured name through the interner lock
+/// and hash it into string dictionaries, which the
+/// timeout-model profiles showed per LET / LAMBDA call.
+/// Captures are collected once, by id, and installed by id.
+struct CapturedValue: Equatable, Sendable {
+    let id: Int
+    let value: Value
+}
+
+/// One captured operator binding, by interned name id
+/// (see `CapturedValue`).
+struct CapturedOperator: Equatable, Sendable {
+    let id: Int
+    let binding: AnalyzedOperator
+}
+
 /// A pure helper, a computed property, or an invariant, analysed to a
 /// single expression and emitted as a TLA+ operator. Helpers take
 /// parameters and read no state; computed properties and invariants
@@ -231,7 +249,7 @@ struct AnalyzedOperator: Equatable, Sendable {
     /// parameter is also named `op` rebinds the body's `op`
     /// to the LAMBDA itself and recurses forever. Empty for
     /// operators that were never passed as arguments.
-    var capturedOperators: [String: AnalyzedOperator] = [:]
+    var capturedOperators: [CapturedOperator] = []
     /// Environment values captured where a LAMBDA or a lazy
     /// function-constructor argument was written, for the
     /// names its body references, rebound for the duration of
@@ -243,7 +261,7 @@ struct AnalyzedOperator: Equatable, Sendable {
     /// not the callee's same-named lazy parameter, which
     /// would otherwise evaluate the constructor in terms of
     /// itself forever.
-    var capturedEnvironment: [String: Value] = [:]
+    var capturedEnvironment: [CapturedValue] = []
     /// A parameterless LET binding: its first successful
     /// evaluation within the LET's scope is memoised in
     /// the OperatorBox, as a lexical binding's value is
@@ -2349,6 +2367,156 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
         collectNames(in: base, calls: &calls, identifiers: &identifiers)
     }
 }
+
+/// The interned-id form of `collectNames`, for the
+/// evaluator's capture paths: a LET evaluation or
+/// operator argument used to collect the body's names
+/// into string sets (hashing every name, per successor)
+/// and then re-intern each captured name through the
+/// interner lock to install it. Identifiers and calls
+/// already carry their ids, so collection and
+/// installation never touch a string. The walk mirrors
+/// `collectNames` case for case.
+private let dollarZeroNameID = NameInterner.id(for: "$0")
+
+func collectNameIDs(in expression: borrowing Expr, calls: inout Set<Int>, identifiers: inout Set<Int>) {
+    switch expression.kind {
+    case .literal, .memberAccess, .nilLiteral:
+        break
+    case .identifier:
+        identifiers.insert(expression.nameID)
+    case .functionCall(_, let arguments):
+        calls.insert(expression.nameID)
+        for argument in arguments {
+            collectNameIDs(in: argument.value, calls: &calls, identifiers: &identifiers)
+        }
+    case .conditional(let condition, let thenExpr, let elseExpr):
+        collectNameIDs(in: condition, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: thenExpr, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: elseExpr, calls: &calls, identifiers: &identifiers)
+    case .unary(_, let inner), .unwrap(let inner), .tail(let inner):
+        collectNameIDs(in: inner, calls: &calls, identifiers: &identifiers)
+    case .binary(_, let left, let right), .coalesce(let left, let right):
+        collectNameIDs(in: left, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: right, calls: &calls, identifiers: &identifiers)
+    case .index(let base, let key), .append(let base, let key),
+         .setInsert(let base, let key), .setRemove(let base, let key):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: key, calls: &calls, identifiers: &identifiers)
+    case .dictionaryLiteral(let entries):
+        for entry in entries {
+            collectNameIDs(in: entry.key, calls: &calls, identifiers: &identifiers)
+            collectNameIDs(in: entry.value, calls: &calls, identifiers: &identifiers)
+        }
+    case .arrayLiteral(let elements), .setLiteral(let elements):
+        for element in elements {
+            collectNameIDs(in: element, calls: &calls, identifiers: &identifiers)
+        }
+    case .tupleLiteral(let elements):
+        for element in elements {
+            collectNameIDs(in: element.value, calls: &calls, identifiers: &identifiers)
+        }
+    case .member(let base, _):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+    case .call(let base, _, let arguments):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        for argument in arguments {
+            collectNameIDs(in: argument, calls: &calls, identifiers: &identifiers)
+        }
+    case .allSatisfy(let base, let predicate):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        // The element `$0` is bound by the closure, not a
+        // name the model declares.
+        var predicateIdentifiers: Set<Int> = []
+        collectNameIDs(
+            in: predicate, calls: &calls,
+            identifiers: &predicateIdentifiers)
+        identifiers.formUnion(
+            predicateIdentifiers.subtracting([dollarZeroNameID]))
+    case .dictionaryUpdate(let base, let key, let value),
+         .arrayUpdate(let base, let key, let value):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: key, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: value, calls: &calls, identifiers: &identifiers)
+    case .quantified(_, let binders, let body),
+         .functionConstructor(let binders, let body):
+        for binder in binders {
+            collectNameIDs(in: binder.domain, calls: &calls, identifiers: &identifiers)
+        }
+        collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    case .setBuilder(let element, let binders, let predicate):
+        collectNameIDs(in: element, calls: &calls, identifiers: &identifiers)
+        for binder in binders {
+            collectNameIDs(in: binder.domain, calls: &calls, identifiers: &identifiers)
+        }
+        if let predicate {
+            collectNameIDs(in: predicate, calls: &calls, identifiers: &identifiers)
+        }
+    case .functionSet(let domain, let codomain), .leadsTo(let domain, let codomain):
+        collectNameIDs(in: domain, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: codomain, calls: &calls, identifiers: &identifiers)
+    case .recordSet(let fields):
+        for field in fields {
+            collectNameIDs(in: field.domain, calls: &calls, identifiers: &identifiers)
+        }
+    case .except(let base, let updates):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        for update in updates {
+            for component in update.path {
+                if case .key(let key) = component {
+                    collectNameIDs(in: key, calls: &calls, identifiers: &identifiers)
+                }
+            }
+            collectNameIDs(in: update.value, calls: &calls, identifiers: &identifiers)
+        }
+    case .tlaIndex(let base, let key):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: key, calls: &calls, identifiers: &identifiers)
+    case .choose(let binder, let body):
+        collectNameIDs(in: binder.domain, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    case .letIn(let bindings, let body):
+        for binding in bindings {
+            collectNameIDs(in: binding.value, calls: &calls, identifiers: &identifiers)
+        }
+        collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    case .prime(let inner), .unchanged(let inner), .always(let inner),
+         .eventually(let inner):
+        collectNameIDs(in: inner, calls: &calls, identifiers: &identifiers)
+    case .actionBox(let body, let subscriptExpression, _),
+         .actionDiamond(let body, let subscriptExpression):
+        collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: subscriptExpression, calls: &calls, identifiers: &identifiers)
+    case .fairness(_, let subscriptExpression, let action):
+        collectNameIDs(in: subscriptExpression, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: action, calls: &calls, identifiers: &identifiers)
+    case .trap:
+        break
+    case .lambda(_, let body), .label(_, let body),
+         .subexpression(let body, _):
+        collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    case .subexpressionApply(let base, let arguments):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+        for argument in arguments {
+            collectNameIDs(in: argument, calls: &calls, identifiers: &identifiers)
+        }
+    case .actionCompose(let left, let right):
+        collectNameIDs(in: left, calls: &calls, identifiers: &identifiers)
+        collectNameIDs(in: right, calls: &calls, identifiers: &identifiers)
+    case .enabled(let inner):
+        collectNameIDs(in: inner, calls: &calls, identifiers: &identifiers)
+    case .enumCase(_, _, let arguments):
+        for argument in arguments {
+            collectNameIDs(
+                in: argument.value, calls: &calls,
+                identifiers: &identifiers)
+        }
+    case .enumPayload(let base, _, _),
+         .enumCaseMatch(let base, _, _):
+        collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
+    }
+}
+
 
 private func collectNames(
     in body: [Stmt], calls: inout Set<String>, identifiers: inout Set<String>
@@ -9818,22 +9986,18 @@ private func evaluateCaptured(
             operators: &operators, depth: depth, variables: variables)
     }
     let savedEnvironment = environment.savedValues(
-        forIDs: analyzedOperator.capturedEnvironment.keys.map {
-            NameInterner.id(for: $0)
-        })
+        forIDs: analyzedOperator.capturedEnvironment.map(\.id))
     let savedOperators = operators.savedOperators(
-        forIDs: analyzedOperator.capturedOperators.keys.map {
-            NameInterner.id(for: $0)
-        })
+        forIDs: analyzedOperator.capturedOperators.map(\.id))
     defer {
         environment.restore(savedEnvironment)
         operators.restore(savedOperators)
     }
-    for (name, value) in analyzedOperator.capturedEnvironment {
-        environment[name] = value
+    for captured in analyzedOperator.capturedEnvironment {
+        environment.set(captured.value, forID: captured.id)
     }
-    for (name, binding) in analyzedOperator.capturedOperators {
-        operators[name] = binding
+    for captured in analyzedOperator.capturedOperators {
+        operators[captured.id] = captured.binding
     }
     return try evaluate(
         analyzedOperator.expression, environment: &environment,
@@ -10858,11 +11022,11 @@ private func evaluateCallAndSet(
         // override them where names coincide.
         var environmentBindings: [(id: Int, value: Value)] =
             box.value.capturedEnvironment.map {
-                (NameInterner.id(for: $0.key), $0.value)
+                ($0.id, $0.value)
             }
         var operatorBindings: [(id: Int, value: AnalyzedOperator)] =
             box.value.capturedOperators.map {
-                (NameInterner.id(for: $0.key), $0.value)
+                ($0.id, $0.binding)
             }
         // Pure operator calls memoise by argument values
         // (TransitiveClosure's TC1(R) per relation).
@@ -11903,22 +12067,21 @@ private func evaluateExceptAndControl(
                         variables: variables)
                 }
                 let savedEnvironment = environment.savedValues(
-                    forIDs: box.value.capturedEnvironment.keys
-                        .map { NameInterner.id(for: $0) })
+                    forIDs: box.value.capturedEnvironment
+                        .map(\.id))
                 let savedOperators = operators.savedOperators(
-                    forIDs: box.value.capturedOperators.keys
-                        .map { NameInterner.id(for: $0) })
+                    forIDs: box.value.capturedOperators
+                        .map(\.id))
                 defer {
                     environment.restore(savedEnvironment)
                     operators.restore(savedOperators)
                 }
-                for (name, value)
-                in box.value.capturedEnvironment {
-                    environment[name] = value
+                for captured in box.value.capturedEnvironment {
+                    environment.set(
+                        captured.value, forID: captured.id)
                 }
-                for (name, binding)
-                in box.value.capturedOperators {
-                    operators[name] = binding
+                for captured in box.value.capturedOperators {
+                    operators[captured.id] = captured.binding
                 }
                 return try evaluate(
                     applied, environment: &environment,
@@ -14454,28 +14617,25 @@ func applyOperatorArgument(
     variables: borrowing [String]
 ) throws(TLAError) -> Value {
     let savedEnvironment = environment.savedValues(
-        forIDs: analyzedOperator.capturedEnvironment.keys.map {
-            NameInterner.id(for: $0)
-        } + analyzedOperator.parameters.map(\.nameID))
-    let capturedIDs = analyzedOperator.capturedOperators.keys.map {
-        NameInterner.id(for: $0)
-    }
+        forIDs: analyzedOperator.capturedEnvironment.map(\.id)
+            + analyzedOperator.parameters.map(\.nameID))
     let savedOperators = operators.savedOperators(
-        forIDs: capturedIDs + [analyzedOperator.nameID])
+        forIDs: analyzedOperator.capturedOperators.map(\.id)
+            + [analyzedOperator.nameID])
     defer {
         environment.restore(savedEnvironment)
         operators.restore(savedOperators)
     }
-    for (name, value) in analyzedOperator.capturedEnvironment {
-        environment[name] = value
+    for captured in analyzedOperator.capturedEnvironment {
+        environment.set(captured.value, forID: captured.id)
     }
     for (parameter, value) in zip(
         analyzedOperator.parameters, arguments
     ) {
         environment.set(value, forID: parameter.nameID)
     }
-    for (name, binding) in analyzedOperator.capturedOperators {
-        operators[name] = binding
+    for captured in analyzedOperator.capturedOperators {
+        operators[captured.id] = captured.binding
     }
     operators[analyzedOperator.nameID] = analyzedOperator
     return try evaluate(
@@ -14491,17 +14651,23 @@ func applyOperatorArgument(
 private func capturedOperators(
     forBody body: Expr, excluding excluded: Set<String>,
     operators: borrowing OperatorTable
-) -> [String: AnalyzedOperator] {
-    var calls: Set<String> = []
-    var identifiers: Set<String> = []
-    collectNames(in: body, calls: &calls, identifiers: &identifiers)
-    var captured: [String: AnalyzedOperator] = [:]
-    for name in calls.union(identifiers) where !excluded.contains(name) {
-        if let binding = operators[name] {
-            captured[name] = binding
+) -> [CapturedOperator] {
+    var calls: Set<Int> = []
+    var identifiers: Set<Int> = []
+    collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    let excludedIDs = Set(excluded.map { NameInterner.id(for: $0) })
+    var captured: [CapturedOperator] = []
+    for id in calls.union(identifiers)
+    where !excludedIDs.contains(id) {
+        if let box = operators.box(id: id) {
+            captured.append(
+                CapturedOperator(id: id, binding: box.value))
         }
     }
-    return captured
+    // Sorted by id: capture order is not semantic, and
+    // deterministic order keeps operator equality and
+    // cache keys stable across captures of the same names.
+    return captured.sorted { $0.id < $1.id }
 }
 
 /// Both capture sets in one name-collection pass: a LET
@@ -14511,25 +14677,30 @@ private func capturedBindings(
     forBody body: Expr, excluding excluded: Set<String>,
     environment: borrowing Environment,
     operators: borrowing OperatorTable
-) -> (environment: [String: Value],
-      operators: [String: AnalyzedOperator]) {
-    var calls: Set<String> = []
-    var identifiers: Set<String> = []
-    collectNames(in: body, calls: &calls, identifiers: &identifiers)
-    var capturedEnvironment: [String: Value] = [:]
-    for name in identifiers where !excluded.contains(name) {
-        if let value = environment[name] {
-            capturedEnvironment[name] = value
+) -> (environment: [CapturedValue],
+      operators: [CapturedOperator]) {
+    var calls: Set<Int> = []
+    var identifiers: Set<Int> = []
+    collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    let excludedIDs = Set(excluded.map { NameInterner.id(for: $0) })
+    var capturedEnvironment: [CapturedValue] = []
+    for id in identifiers where !excludedIDs.contains(id) {
+        if let value = environment.value(forID: id) {
+            capturedEnvironment.append(
+                CapturedValue(id: id, value: value))
         }
     }
-    var capturedOperators: [String: AnalyzedOperator] = [:]
-    for name in calls.union(identifiers)
-    where !excluded.contains(name) {
-        if let binding = operators[name] {
-            capturedOperators[name] = binding
+    var capturedOperators: [CapturedOperator] = []
+    for id in calls.union(identifiers)
+    where !excludedIDs.contains(id) {
+        if let box = operators.box(id: id) {
+            capturedOperators.append(
+                CapturedOperator(id: id, binding: box.value))
         }
     }
-    return (capturedEnvironment, capturedOperators)
+    return (
+        capturedEnvironment.sorted { $0.id < $1.id },
+        capturedOperators.sorted { $0.id < $1.id })
 }
 
 func operatorArgument(
@@ -14576,13 +14747,18 @@ func operatorArgument(
         // (it was itself passed as an argument earlier): the
         // bindings in scope here are the ones its body was
         // written against when it is a LET definition.
-        for (capturedName, binding) in capturedOperators(
+        for captured in capturedOperators(
             forBody: referenced.expression,
             excluding: Set(referenced.parameters.map(\.name))
                 .union([name]),
             operators: operators
         ) {
-            referenced.capturedOperators[capturedName] = binding
+            if let index = referenced.capturedOperators
+                .firstIndex(where: { $0.id == captured.id }) {
+                referenced.capturedOperators[index] = captured
+            } else {
+                referenced.capturedOperators.append(captured)
+            }
         }
         return referenced
     default:
@@ -15755,7 +15931,7 @@ private enum CausalOrderCache {
     private final class Table: @unchecked Sendable {
         let lock = CoreLock()
         var log: [Value]?
-        var captured: [String: Value] = [:]
+        var captured: [CapturedValue] = []
         var body: Expr?
         var result: Value?
     }
