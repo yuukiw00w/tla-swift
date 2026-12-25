@@ -1217,7 +1217,8 @@ then implement smallest-first:
       in slice 108), config file discovery and watch mode
       (slice 109, below; `-workers` landed in the
       twenty-eighth slice)
-- [ ] Error taxonomy parity with tla-ts `errors.ts`, documented per class
+- [x] Error taxonomy parity with tla-ts `errors.ts`, documented
+      per class (slice 111, below)
 - [x] Exit code table documented and tested end to end
       (slice 108, below)
 
@@ -4565,6 +4566,47 @@ then implement smallest-first:
 - [ ] macOS verification of this slice (next build-Mac
       permission; 2026-12-24 covered slices 41-90, slice
       91 docs only, slices 92-110 pending)
+- [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      tlaplus/Examples batch (runtime <= 5s; approval
+      pending), Isabelle/Zenon backends proper
+
+## Slice 111: error taxonomy
+
+- [x] Every diagnostic carries a stable classification
+      code -- `TLAError.code` in the library, `error.code`
+      in JSON output -- mirroring tla-ts's named errors
+      in `errors.ts` where tla-swift has the same
+      boundary: `parse`, `semantic`, `config`,
+      `missingModule`, `evaluation`, `usage`, plus
+      CLI-only `file`. The per-class mapping, including
+      tla-ts classes with no counterpart here (its
+      TypeScript frontend, PlusCal, Zenon/Isabelle and
+      SMT internals, V8 resource limits, engine-internal
+      consistency classes), is the table in
+      docs/modeling.md, "Error taxonomy"
+- [x] Two classes that folded into their neighbours are
+      now their own, as in tla-ts: a malformed `.cfg` is
+      `TLAError.config` (was a plain parse error), and an
+      EXTENDS / INSTANCE / import naming a module that
+      is not there is `TLAError.missingModule` (was a
+      generic semantic error). A crash carries
+      `code: "evaluation"` in JSON, an undecided proof
+      `code: "undecided"`, and a CLI file error
+      `code: "file"` (other bare CLI messages are
+      `usage`). Exit codes unchanged
+- [x] Slice111Tests, 5 tests written first (red
+      confirmed). VM full suite 1111 tests pass
+      (1106 + 5); corpus 900 batch 895/900 (99.4%)
+      unchanged, failures still the 5
+      verdict-differences; site generation succeeds
+      (9 pages + llms.txt). CLI checked by hand: unknown
+      import is `missingModule` exit 2, a missing model
+      file is `file` exit 2, a malformed discovered
+      `.cfg` is `config` exit 2 with the `.cfg`'s line
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-111 pending)
 - [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
       CausalOrder function-set enumeration, wider
       tlaplus/Examples batch (runtime <= 5s; approval

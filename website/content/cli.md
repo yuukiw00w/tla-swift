@@ -28,6 +28,12 @@ no generated TLA+, no `Checking ...` line — carrying `command`,
 detail: verdict and explored states, the counterexample trace
 (each step's action and state), lint diagnostics, proof
 obligations, or the diagnostic error with file/line/column.
+A diagnostic error also carries `error.code`, its stable
+classification (`parse`, `semantic`, `config`,
+`missingModule`, `evaluation`, `usage`, or `file` for a
+file the CLI could not read), mirroring tla-ts's named
+error classes; the per-class mapping is in
+the modeling notes, "Error taxonomy".
 Values keep their types: integers, booleans, strings, and arrays
 are native JSON; enum cases, dictionaries, optionals, sets, and
 model values are tagged objects (`{"type":"enum",...}`), so

@@ -5510,3 +5510,46 @@ macOS verification of this slice is pending the next
 build-Mac permission (2026-12-24 covered slices
 41-90; slice 91 was docs only; slices 92-110
 pending).
+
+## Error taxonomy
+
+Slice 111 maps tla-ts's error classes (`errors.ts` in
+the original) onto tla-swift's diagnostics, per class.
+Every thrown diagnostic carries a stable classification
+code -- `TLAError.code` in the library, `error.code` in
+JSON output -- so a consumer branches on the class
+without matching message text. Two classes that used
+to fold into their neighbours are now their own, as in
+tla-ts: a malformed `.cfg` is `config`, not a spec
+parse error, and an EXTENDS / INSTANCE / import naming
+a module that is not there is `missingModule`, not a
+generic semantic error. A crash carries
+`code: "evaluation"` in JSON and an undecided proof
+`code: "undecided"`; a CLI file error (a model or
+config that cannot be read, a `.cfg` with no sibling
+model) is `code: "file"`, and any other bare CLI
+message is `code: "usage"`. Exit codes are unchanged
+(the table in the README and on the website CLI page):
+every class below that is thrown exits 2, a crash or
+violation exits 1, undecided/unproven exits 3.
+
+| Code / outcome | tla-ts class(es) | tla-swift |
+|---|---|---|
+| `parse` | `TlaSyntaxError`, `TlaSanyFatalError` | `TLAError.parse` with line/column and snippet, for both the Swift subset and TLA+ input |
+| `semantic` | SANY semantic errors (`createSemanticError`) | `TLAError.semantic`: unknown name (with did-you-mean), type mismatch, assignment to a constant, unsupported construct, ... |
+| `config` | `TlaConfigError` | `TLAError.config`: a malformed `.cfg`, with the `.cfg`'s own line. A `.cfg` entry naming something the module does not declare stays `semantic`, where the lowering reports it |
+| `missingModule` | `TlaMissingModuleError` | `TLAError.missingModule`: EXTENDS / INSTANCE with no sibling `.tla`, or an import of an unknown module |
+| `evaluation` | `TlaEvaluationError` and its subclasses (`TlaUncodedError`, `TlaHeadedError`, `TlaBoundValueError`, `TlaIncompleteSuccessorError`, `TlaUnassignedError`, `TlaModuleError`, `TlaAssertionError`, `TlaSetBoundError`, `TlaTooManyStatesError`, `TlaWarningAsError`, `TlaIllegalStateError`, `TlaAliasFormatError`, `TlaEndOfInputError`, `TlaCorruptTraceError`, `TlaMissingCheckpointError`, `TlaFeatureUnsupportedError`, `TlaEvalSourceError`) | One class, not twenty: evaluation failure during checking is a crash result with a trace (exit 1), or `TLAError.evaluation` where it is thrown (initial-state and constant evaluation). The message names the construct (overflow, division by zero, unassigned variable, assertion, ...); the subclasses' extra payloads (partial state, variable name) are in the trace instead |
+| `file` | `TlaFileError` | CLI only: `code: "file"` in JSON, exit 2. The library takes source text, so no file error reaches it |
+| `usage` | (CLI argument errors) | `TLAError.invalidModuleName` / `.invalidBound`, and bare CLI messages, exit 2 |
+| `undecided` / unproven | `TlaProofError`, `TlapmBugError`, `TlaProverError`, `TlaMethodError` | Not thrown: `ProofResult.undecided` / an unproven obligation with a reason, exit 3. A refuted obligation exits 1. Nothing is reported proved that was not discharged |
+| (no counterpart) | `TlaZenonError`, `TlaIsabelleError`, the SMT family (`SmtUnsupportedError`, `SmtCanceledError`, `SmtMemoryOutError`, `SmtRewriterCanceledError`, `SmtSatCanceledError`, `SmtTacticError`, `SmtDefaultError`, `SmtInvariantError`, `NlsatUnsupportedError`, `PddMemoryOutError`, `SmtParseError`) | No Zenon/Isabelle backend: a `BY` naming one stays unproven with the reason. The SMT backend shells out to an external solver; solver absence, timeout, `unknown`, and untranslatable obligations are undecided with a reason, never a guessed verdict |
+| (no counterpart) | `TlaUnsupportedError`, `TlaJavaException` | An unsupported construct is a `semantic` diagnostic naming it; there is no Java layer to leak exceptions from |
+| (no counterpart) | Resource limits: `TlaOutOfMemoryError`, `TlaStackOverflowError`, `TlaStackLimitError`, `TlaHeapLimitError`, `TlaHeapBudgetError`, `TlaStoreLimitError`, `TlaDumpLimitError`, `TlaStoppedAttemptError` | No V8 heap/stack budgets. Search is bounded by `--max-states` and says so ("no violation within bound ... not a proof"); prover search budgets report undecided with the budget named. Entry points run on a 512 MiB-stack worker thread |
+| (no counterpart) | Internal-consistency classes: `TlaNativeDifferenceError`, `TlaStepEngineFallback`, `TlaStepEngineDifferenceError`, `TlaWithheldValueError`, `TlaGraphError`, `TlaInvariantError` | tla-ts engine internals (native/step-engine cross-checks, worker value withholding) with no analogue in this implementation |
+| (no counterpart) | `PcalError`, `PcalRuntimeError`, `PcalBugError` | No PlusCal frontend |
+| (no counterpart) | `TlaTypeScriptError`, `TlaStrippingError`, `TlaLinkError`, `TlaCommonJsLoadError` | No TypeScript frontend; the Swift frontend's diagnostics are `parse` / `semantic` / `missingModule` above |
+| (base) | `TlaError` | `TLAError` itself; the `inFile` wrapper is transparent, so `code` is always the inner error's class |
+
+Pinned by Slice111Tests (5 tests, written first). The
+slice record with test counts is in TODO.md.
