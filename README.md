@@ -460,15 +460,17 @@ exactly the cited facts and definitions, as in TLAPM:
 context facts do not carry in, CASE implications close the
 goal only when cited, and uncited definitions stay folded
 (an expression fact under ONLY is still discharged from
-the full context before it may be cited). A bare `BY PTL`
-on a temporal goal is attempted by the built-in temporal
-rules -- WF1/SF1/variant obligations and leads-to chains
-through discharged steps, including legs whose first
-source Init implies for an eventually goal. A `BY`
-naming Isabelle or Zenon requests that external backend
-(see below); a `BY` naming LS4 stays unproven with the
-built-in attempt's reason appended -- that backend is
-not available and is never substituted silently. A proved ASSUME/PROVE lemma
+the full context before it may be cited). A `BY` naming
+`PTL` (bare or beside cited facts) requests the external
+LS4 temporal backend (see below) and keeps the built-in
+temporal rules -- WF1/SF1/variant obligations and
+leads-to chains through discharged steps, including legs
+whose first source Init implies for an eventually goal --
+as a fallback; a bare `BY LS4` (or `LS4T(seconds)`)
+requests that backend alone, never substituted silently,
+while `BY <facts>, LS4` also falls back to the built-in
+prover. A `BY` naming Isabelle or Zenon requests that
+external backend (see below). A proved ASSUME/PROVE lemma
 or step establishes the implication, not the bare goal.
 The step structure is checked against the goal and
 context each step stands in: `TAKE` introduces only
@@ -516,7 +518,34 @@ The Isabelle tactic is checked against an allowlist
 (auto, blast, force, simp, arith, metis, ...), so a
 proof script cannot smuggle `sorry` into the generated
 theory. This is deliberately not TLAPM's Isabelle/TLA+
-object logic or its extended Zenon. A temporal
+object logic or its extended Zenon. `BY LS4`, `BY
+LS4T(seconds)`, and `BY PTL` likewise request the LS4
+propositional-temporal-logic decision procedure (in
+TLAPM, `PTL` and `LS4` name the same backend),
+discovered from `$TLA_LS4` or `PATH` (or `--ls4=PATH`,
+with `--ls4-timeout SECONDS`): the negated obligation --
+initial facts, cited proved steps/theorems/library
+lemmas held always (never under an ASSUME/CASE
+hypothesis, which would be unsound to lift), and the
+negated goal -- is translated to separated normal form
+(TRP clauses: initial, always, next, and sometime
+clauses) and only LS4's `UNSAT` proves. State
+predicates below the Boolean/temporal structure are
+abstracted as atoms by syntactic shape, `WF`/`SF`
+expand to their definitions with `ENABLED` atomic, and
+preservation clauses are added for atoms reading only
+variables an `UNCHANGED` covers, so an induction QED
+(`BY <1>1, <1>2, LS4 DEF Spec`) and a fairness goal
+close when the cited steps supply the state facts. A
+`SAT` answer is a model of the abstraction, not a
+counterexample: failure, absence, timeout, and an
+untranslatable goal stay unproven with the reason named
+(under the spelling the script used, `LS4` or `PTL`),
+and the backend never refutes. Building LS4 itself is
+external: clone https://github.com/ianhomer/ls4, and on
+Linux recompile the bundled `core/aiger.o` (it ships as
+a Mach-O object) before `make r`, then put
+`core/ls4_release` on `PATH` as `ls4`. A temporal
 obligation takes the same supplied ranking and
 intermediates as a PROPERTY obligation: a `\* @variant
 EXPR` or repeatable `\* @via EXPR` annotation in the
@@ -596,12 +625,13 @@ citable in a context full of other names. The registry
 `Examples/prove-seq-closure.tla`, and
 `Examples/prove-seq-elements.tla` are the shapes. The
 library entry point is
-`proveTheoremsTLA(source:config:modules:variant:via:smt:isabelle:zenon:)`,
+`proveTheoremsTLA(source:config:modules:variant:via:smt:isabelle:zenon:ls4:)`,
 returning `[TheoremProofResult]` with per-obligation
 statuses. TLAPM
-proper — the Isabelle/TLA+ object logic, the extended
-Zenon, and a general PTL calculus — remains out of
-scope.
+proper — the Isabelle/TLA+ object logic and the
+extended Zenon — remains out of scope; the PTL/LS4
+backend above is the real LS4 decision procedure over
+an atom abstraction, not TLAPM's full PTL encoding.
 
 ## Temporal properties
 

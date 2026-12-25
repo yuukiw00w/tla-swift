@@ -5884,3 +5884,46 @@ states 4.20/4.52 s to 4.09/3.91 s, SlidingPuzzles
 state counts unchanged. The batch stays 116/120: the
 same four models still exceed the 60 s cap, honestly
 recorded rather than claimed.
+
+## Slice 124: LS4/PTL backend
+
+`BY LS4`, `BY LS4T(seconds)`, and `BY PTL` -- bare or
+beside cited facts -- now request the external LS4
+propositional-temporal-logic decision procedure, the
+same backend TLAPM names by both spellings, under the
+Isabelle/Zenon soundness contract: the negated
+obligation is translated to separated normal form (TRP
+initial, always, next, and sometime clauses) and only
+LS4's UNSAT proves. State predicates below the
+Boolean/temporal structure are abstracted as atoms by
+syntactic shape (so `x = 1` and `1 = x` are distinct,
+as in TLAPM's PTL encoding), WF/SF expand to their
+definitions with ENABLED atomic, finite quantification
+expands to instances, and preservation clauses are
+added for atoms reading only variables an UNCHANGED
+covers, without which `Inv /\ UNCHANGED vars => Inv'`
+is invisible to the abstraction. Cited proved steps,
+theorems, and library lemmas are held always; context
+facts stay initial; and always-lifting is withheld
+entirely under ASSUME/CASE hypotheses, since a step
+proved under `ASSUME x = 1` must not yield `[](x = 1)`
+-- pinned against the real backend. A bare `BY LS4`
+tries that backend alone and is never substituted
+silently; beside cited facts the built-in prover is
+the fallback; `BY PTL` keeps the built-in temporal
+rules as fallback in both forms, preserving the
+slice-107 contract. SAT is a model of the abstraction,
+not a counterexample: failure, absence, timeout, and
+untranslatable goals stay unproven with the reason
+named under the spelling the script used, and the
+backend never refutes. Discovery is `$TLA_LS4`, then
+PATH `ls4`, or explicit `LS4BackendOptions` /
+`--ls4[=PATH]` / `--ls4-timeout SECONDS`. The real
+LS4 was built on the VM from ianhomer/ls4 (the bundled
+`core/aiger.o` ships as a Mach-O object and must be
+recompiled on Linux before `make r`; steps in the
+README, binary not committed) and proves an induction
+QED and a fairness goal end to end. This is the real
+decision procedure over an atom abstraction, not
+TLAPM's full PTL encoding; the Isabelle/TLA+ object
+logic and extended Zenon remain out of scope.

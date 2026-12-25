@@ -5123,3 +5123,56 @@ then implement smallest-first:
       (evaluator retain/release, mentionsTargets
       definition expansion), real modern Isabelle
       verification, LS4/PTL backend proper
+
+## Slice 124: LS4/PTL backend
+
+- [x] `BY LS4` / `BY LS4T(seconds)` / `BY PTL` (bare and
+      beside cited facts) request the external LS4
+      propositional-temporal-logic decision procedure,
+      the same backend TLAPM names by both spellings;
+      discovery `$TLA_LS4` -> PATH `ls4`, explicit
+      `LS4BackendOptions` / `--ls4[=PATH]` /
+      `--ls4-timeout SECONDS`
+- [x] Same soundness contract as Isabelle/Zenon: the
+      negated obligation (initial facts, cited proved
+      steps/theorems/library lemmas held always, negated
+      goal) is translated to separated normal form (TRP
+      initial/always/next/sometime clauses, state
+      predicates abstracted as atoms by syntactic shape,
+      WF/SF expanded with ENABLED atomic, UNCHANGED
+      preservation clauses for atoms reading only covered
+      variables) and only LS4's UNSAT proves; SAT (a
+      model of the abstraction, not a counterexample),
+      absence, timeout, and untranslatable goals stay
+      unproven with the reason named under the spelling
+      the script used; the backend never refutes
+- [x] Bare `BY LS4` tries that backend alone (never
+      substituted silently); beside cited facts the
+      built-in prover is the fallback; `BY PTL` keeps
+      the built-in temporal rules as fallback in both
+      forms, preserving the slice-107 contract
+- [x] Always-lifting is withheld under ASSUME/CASE
+      hypotheses (a step proved under `ASSUME x = 1`
+      must not yield `[](x = 1)`); context facts stay
+      initial, named assumptions and expression facts
+      are never always-lifted
+- [x] Slice124Tests, 9 tests (fake backend: UNSAT
+      discharge with TRP shape pinned, PTL beside steps
+      attempts LS4, SAT/absent/timeout stay unproven,
+      beside-facts fallback, discovery order; real LS4
+      when discoverable: induction QED and fairness
+      goal prove, assumptions not always-lifted)
+- [x] VM full suite 1229 tests pass (1220 + 9); corpus
+      900 batch 895/900 (99.4%) unchanged, remaining 5
+      the intentional verdict-differences
+- [x] Real LS4 verified on the VM (built from
+      ianhomer/ls4 HEAD 530d67a after recompiling the
+      bundled Mach-O `core/aiger.o` for Linux; binary
+      not committed, build steps in README); CLI smoke:
+      `tla tlapm` induction QED proves with real ls4
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-124 pending)
+- [ ] Next candidates: remaining Examples timeout
+      performance (evaluator retain/release,
+      mentionsTargets definition expansion), real modern
+      Isabelle verification

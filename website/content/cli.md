@@ -150,17 +150,22 @@ narrowed obligation is unproven, never refuted, and a BY citation
 brings a hidden fact or definition back for that leaf).
 `BY ONLY`/`USE ONLY` restrict an obligation to exactly the
 cited facts and definitions, as in TLAPM (uncited definitions
-stay folded); a bare `BY PTL` on a temporal goal is attempted
-by the built-in temporal rules; `BY Isabelle` /
+stay folded); `BY PTL` (bare or beside cited facts) requests
+the external LS4 temporal backend with the built-in temporal
+rules as fallback, a bare `BY LS4` / `BY LS4T(seconds)`
+requests that backend alone, and `BY <facts>, LS4` also falls
+back to the built-in prover; `BY Isabelle` /
 `BY Isa("blast")` / `BY Zenon` request those external
-backends (discovered from `$TLA_ISABELLE` / `$TLA_ZENON`
-or PATH, or `--isabelle=PATH` / `--zenon=PATH`), with
-the obligation translated to an Isabelle/HOL theory
-session or a TPTP problem and only the backend's
-success response proving -- failure, absence, timeout,
-or an untranslatable goal stays unproven, and a backend
-never refutes. `BY LS4` stays unproven with the reason
-named. `tla tlapm <file.tla>`
+backends (discovered from `$TLA_ISABELLE` / `$TLA_ZENON` /
+`$TLA_LS4` or PATH, or `--isabelle=PATH` / `--zenon=PATH` /
+`--ls4=PATH` with `--ls4-timeout SECONDS`), with the
+obligation translated to an Isabelle/HOL theory session, a
+TPTP problem, or separated-normal-form TRP clauses for LS4
+(state predicates abstracted as atoms; only LS4's `UNSAT`
+proves, and `SAT` is a model of the abstraction, not a
+counterexample) and only the backend's success response
+proving -- failure, absence, timeout, or an untranslatable
+goal stays unproven, and a backend never refutes. `tla tlapm <file.tla>`
 is the same engine restricted to THEOREM/PROOF obligations.
 ASSUME/PROVE may nest as an assumption item or a
 `SUFFICES` step (and as a BY/USE/HIDE fact here), with
@@ -197,6 +202,8 @@ reach the goal (an antecedent the facts already
 establish, or a consequent the goal or facts already
 read), so irrelevant instances do not split the
 assumption branches. There is no
-Isabelle/TLA+ object logic, extended Zenon, or general
-PTL backend: this is the minimal TLAPM analogue, not a
+Isabelle/TLA+ object logic or extended Zenon, and the
+PTL/LS4 backend is the real LS4 decision procedure over
+an atom abstraction rather than TLAPM's full PTL
+encoding: this is the minimal TLAPM analogue, not a
 TLAPM reimplementation.
