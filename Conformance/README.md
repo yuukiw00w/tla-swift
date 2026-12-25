@@ -1212,3 +1212,50 @@ CausalOrder past the enumeration cap. No intentional
 deviation was added beyond the Bitwise negative-input one
 above; the corpus deviation is unchanged (900 batch still
 895/900).
+
+## Examples batch widened (slice 113)
+
+With the user's approval (2026-12-25) to process the
+tlaplus/Examples model files as checker input, the batch
+was widened to a recorded TLC runtime of at most 5
+seconds (same distinct-state cap, 60-second per-model
+timeout): 120 models selected, **99/120 match** before
+this slice's fixes, **100/120** after. The 1-second batch's
+two leftovers moved as follows.
+PaxosHowToWinATuringAward/MCPaxosTiny (3,921 states)
+timed out at 60 s; profiling showed set canonicalisation
+building sort-key strings by repeated `String` appends
+(62% inclusive). Sort keys now build into a reserved
+UTF-8 byte buffer decoded once, and dictionary/array
+keys are memoised in a bounded cache (the same message
+records recur across states): 46.3 s after the buffer,
+38.4 s after the cache, verdict and state count
+unchanged, so the model now matches within the timeout.
+EWD998ChanTrace no longer crashes enumerating
+CausalOrder's function set: `CausalOrder` is a native
+builtin building a topological order of the
+happened-before relation (smallest ready entry in TLC's
+value order; a permutation satisfying IsCausalOrder
+whenever one exists, not necessarily CHOOSE's pick --
+documented in Semantics.swift), with a one-entry memo
+keyed by log and clock. The model now runs to a
+postcondition verdict in about 31 s but still does not
+match: the trace search stops after 5 explored states
+and TraceAccepted is violated, where the manifest
+records success. That remaining gap is recorded, not
+papered over.
+
+The other 19 mismatches in the widened batch, by cluster:
+parse gaps (FiniteMonotonic `\cdot` identifier,
+MCQuicksort, NanoBlockchain `[expr]`, byzpaxos `!`,
+LeastCircularSubstring), unknown names (SimplifiedFastPaxos
+`messages`, allocator `unsat`, EWD998ChanID
+`EWD998Chan!EWD998`, TestGraphs `atoi`), temporal
+PROPERTY shapes (CoffeeCan IF-then-eventually,
+MCLiveWriteThroughCache, nbacg `P => []Q`), function-set
+enumeration (MCBinarySearch), an action-extraction shape
+(SDP_Attack_Spec), and timeouts at 60 s (GameOfLife
+65,536 states, SlidingPuzzles, TransitiveClosure,
+YoYoAllGraphs 26,731 states). No new intentional
+deviation beyond the CausalOrder pick above; the corpus
+900 batch stays 895/900.

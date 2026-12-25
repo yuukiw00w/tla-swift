@@ -5593,3 +5593,32 @@ overlap, no improvement claimed). Peak RSS unchanged,
 state counts unchanged, corpus 900 batch 895/900 (99.4%)
 unchanged. Details and run counts are in
 Conformance/README.md. Pinned by Slice112Tests (4 tests).
+
+## Hundred-and-thirteenth slice: Examples batch widened
+
+The tlaplus/Examples batch widened to a recorded TLC
+runtime of at most 5 seconds (120 models, user-approved
+input processing): 99/120 matched before this slice,
+100/120 after. PaxosHowToWinATuringAward/MCPaxosTiny
+(3,921 states) had timed out at 60 s with set
+canonicalisation building sort-key strings by repeated
+`String` appends (62% inclusive in `gprofng`); sort keys
+now build into a reserved UTF-8 byte buffer decoded
+once, and dictionary/array keys are memoised in a
+bounded cache, for 38.4 s with verdict and count
+unchanged. `CausalOrder` (VectorClocks) is now a native
+builtin: a topological order of the happened-before
+relation, smallest ready entry in TLC's value order,
+memoised on log and clock -- a permutation satisfying
+IsCausalOrder whenever one exists, not necessarily the
+permutation upstream's CHOOSE over the function set
+would pick. EWD998ChanTrace thereby loses its
+function-set enumeration crash and reaches a
+postcondition verdict in about 31 s, but the trace
+search still stops after 5 explored states with
+TraceAccepted violated against the manifest's success;
+that gap and the widened batch's remaining clusters
+(parse gaps, unknown names, temporal PROPERTY shapes,
+one function-set enumeration, four 60 s timeouts) are
+recorded in Conformance/README.md. Pinned by
+Slice113Tests (4 tests).

@@ -4656,3 +4656,43 @@ then implement smallest-first:
       CausalOrder function-set enumeration, wider
       tlaplus/Examples batch (runtime <= 5s; approval
       pending), Isabelle/Zenon backends proper
+
+## Slice 113: Examples batch widened, PaxosHow, CausalOrder
+
+- [x] User approved processing tlaplus/Examples model
+      files as checker input (2026-12-25; no checkout
+      code/scripts executed). Batch widened to recorded
+      runtime <= 5s, 60s per-model timeout: 120 models,
+      99/120 before fixes, 100/120 after
+- [x] PaxosHowToWinATuringAward/MCPaxosTiny: profiled
+      (set canonicalisation 62% inclusive building
+      sort-key strings by repeated String appends);
+      sort keys now build into a reserved UTF-8 byte
+      buffer decoded once, dictionary/array keys
+      memoised in a bounded cache. >60s timeout ->
+      46.3s -> 38.4s, 3,921 states, verdict unchanged;
+      model now matches
+- [x] EWD998ChanTrace: CausalOrder is a native builtin
+      (topological order of happened-before, smallest
+      ready entry in TLC value order, one-entry memo by
+      log+clock; sequence clocks handled). Function-set
+      enumeration crash gone; model reaches a
+      postcondition verdict in ~31s but trace search
+      stops at 5 explored states and TraceAccepted is
+      violated vs manifest success -- remaining gap
+      recorded in Conformance/README.md
+- [x] Slice113Tests (sort-key bytes pinned, CausalOrder
+      beyond the function-set cap, concurrent entries,
+      VIEW level characterisation), written first:
+      CausalOrder tests red (enumeration crash) before
+      the fix. Existing Slice102 vectorClocks test
+      caught sequence-clock handling, fixed in the
+      builtin, assertion unchanged
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-113 pending)
+- [ ] Next candidates: EWD998ChanTrace trace acceptance
+      (search stops at 5 states), widened-batch clusters
+      (parse gaps, unknown names, temporal PROPERTY
+      shapes, MCBinarySearch function set, 60s timeouts),
+      Isabelle/Zenon backends proper
