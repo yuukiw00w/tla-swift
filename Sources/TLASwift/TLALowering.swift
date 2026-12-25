@@ -329,10 +329,12 @@ private let tlaBundledModules: [String: String] = [
     // there), ReplaceAllSubSeqs scans left to right replacing
     // non-overlapping occurrences (upstream searches a
     // BoundedSeq space), and UndirectedGraphs'
-    // AreConnectedIn / ConnectedComponents bound path length
-    // by the node count (a simple path witnesses
-    // connectivity; upstream quantifies over Seq(node),
-    // which TLC cannot enumerate).
+    // AreConnectedIn / ConnectedComponents are reachability
+    // closures (upstream quantifies over Seq(node) paths and
+    // maximal connected subsets, which TLC cannot enumerate
+    // and which made YoYoAllGraphs' Init -- every connected
+    // graph on five nodes -- time out here; the closure
+    // gives the same components on finite graphs).
     // The CommunityModules Bitwise module: &, |, and ^^
     // over the naturals (SDP's Encrypt is `d ^^ k`), plus
     // the named forms. TLC overrides these with Java
@@ -608,25 +610,17 @@ private let tlaBundledModules: [String: String] = [
         SimplePath(G) ==
             {p \in Path(G) :
                 \A i, j \in 1..Len(p) : p[i] = p[j] => i = j}
+        RECURSIVE ConnectedReach(_, _)
+        ConnectedReach(G, T) ==
+            LET Next == T \cup {m \in G.node :
+                                    \E s \in T :
+                                        {s, m} \in G.edge}
+            IN  IF Next = T THEN T
+                ELSE ConnectedReach(G, Next)
         AreConnectedIn(m, n, G) ==
-            \E p \in UNION {[1..k -> G.node] :
-                                 k \in 1..Cardinality(G.node)} :
-                /\ p[1] = m /\ p[Len(p)] = n
-                /\ \A i \in 1..(Len(p) - 1) :
-                       {p[i], p[i + 1]} \in G.edge
+            m \in G.node /\ n \in ConnectedReach(G, {m})
         ConnectedComponents(G) ==
-            LET IsCC(S) ==
-                    /\ S # {}
-                    /\ \A m, n \in S :
-                           \E p \in UNION {[1..k -> S] :
-                                                k \in 1..Cardinality(S)} :
-                               /\ p[1] = m /\ p[Len(p)] = n
-                               /\ \A i \in 1..Len(p) - 1 :
-                                      {p[i], p[i + 1]} \in G.edge
-            IN  {S \in SUBSET G.node :
-                    /\ IsCC(S)
-                    /\ \A T \in SUBSET G.node :
-                           S \subseteq T /\ S # T => ~IsCC(T)}
+            {ConnectedReach(G, {n}) : n \in G.node}
         IsStronglyConnected(G) == ConnectedComponents(G) = {G.node}
         UndirectedGraphs(S) ==
             [node : {S},

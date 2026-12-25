@@ -6276,8 +6276,34 @@ func renamingCalls(
 func substituting(
     _ expression: Expr,
     assignments: [(name: String, value: Expr)],
-    renaming: (names: Set<String>, prefix: String)? = nil
+    renaming: (names: Set<String>, prefix: String)? = nil,
+    valueNames: [Set<String>]? = nil
 ) -> Expr {
+    // Entry point (valueNames nil): one name scan decides
+    // relevance. A substitution whose names never appear
+    // returns the expression untouched instead of rebuilding
+    // the whole tree, and each relevant assignment value's
+    // names are collected once here rather than re-scanned
+    // at every binder node below (YoYoAllGraphs' successor
+    // generation spent most of its time in that rebuild).
+    guard let valueNames else {
+        let appearing = namesAppearing(in: expression)
+        let relevant = assignments.filter {
+            appearing.contains($0.name)
+        }
+        let renamingRelevant = renaming.map {
+            !appearing.isDisjoint(with: $0.names)
+        } ?? false
+        if relevant.isEmpty, !renamingRelevant {
+            return expression
+        }
+        return substituting(
+            expression, assignments: relevant,
+            renaming: renaming,
+            valueNames: relevant.map {
+                namesAppearing(in: $0.value)
+            })
+    }
     // Capture avoidance: a binder whose name appears
     // free in an assignment value would capture that
     // value when it is inserted under the binder
@@ -6303,17 +6329,17 @@ func substituting(
         []
     }
     if !binderNames.isEmpty, !assignments.isEmpty {
-        let valueNames = assignments
-            .filter { !binderNames.contains($0.name) }
+        let capturedNames = zip(assignments, valueNames)
+            .filter { !binderNames.contains($0.0.name) }
             .reduce(into: Set<String>()) {
-                $0.formUnion(namesAppearing(in: $1.value))
+                $0.formUnion($1.1)
             }
-        if !binderNames.intersection(valueNames).isEmpty {
-            var taken = valueNames.union(
+        if !binderNames.intersection(capturedNames).isEmpty {
+            var taken = capturedNames.union(
                 namesAppearing(in: expression))
             var counter = 0
             let renamed = alphaRenamingBinders(
-                expression, avoiding: valueNames
+                expression, avoiding: capturedNames
             ) { binder in
                 var candidate: String
                 repeat {
@@ -6325,7 +6351,7 @@ func substituting(
             }
             return substituting(
                 renamed, assignments: assignments,
-                renaming: renaming)
+                renaming: renaming, valueNames: valueNames)
         }
     }
     switch expression.kind {
@@ -6355,29 +6381,29 @@ func substituting(
                         label: $0.label,
                         value: substituting(
                             $0.value, assignments: assignments,
-                            renaming: renaming))
+                            renaming: renaming, valueNames: valueNames))
                 }),
             line: expression.line, column: expression.column)
     case .enumPayload(let base, let caseName, let index):
         return Expr(
             .enumPayload(
                 base: substituting(
-                    base, assignments: assignments, renaming: renaming),
+                    base, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 caseName: caseName, index: index),
             line: expression.line, column: expression.column)
     case .enumCaseMatch(let subject, let typeName, let caseName):
         return Expr(
             .enumCaseMatch(
                 subject: substituting(
-                    subject, assignments: assignments, renaming: renaming),
+                    subject, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 typeName: typeName, caseName: caseName),
             line: expression.line, column: expression.column)
     case .dictionaryLiteral(let entries):
         return Expr(
             .dictionaryLiteral(entries.map {
                 DictionaryLiteralEntry(
-                    key: substituting($0.key, assignments: assignments, renaming: renaming),
-                    value: substituting($0.value, assignments: assignments, renaming: renaming)
+                    key: substituting($0.key, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                    value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames)
                 )
             }),
             line: expression.line, column: expression.column
@@ -6385,38 +6411,38 @@ func substituting(
     case .index(let base, let key):
         return Expr(
             .index(
-                base: substituting(base, assignments: assignments, renaming: renaming),
-                key: substituting(key, assignments: assignments, renaming: renaming)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .dictionaryUpdate(let base, let key, let value):
         return Expr(
             .dictionaryUpdate(
-                base: substituting(base, assignments: assignments, renaming: renaming),
-                key: substituting(key, assignments: assignments, renaming: renaming),
-                value: substituting(value, assignments: assignments, renaming: renaming)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .coalesce(let left, let right):
         return Expr(
             .coalesce(
-                substituting(left, assignments: assignments, renaming: renaming),
-                substituting(right, assignments: assignments, renaming: renaming)
+                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .unwrap(let inner):
-        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
+        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
     case .arrayLiteral(let elements):
         return Expr(
-            .arrayLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming) }),
+            .arrayLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames) }),
             line: expression.line, column: expression.column
         )
     case .setLiteral(let elements):
         return Expr(
-            .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming) }),
+            .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames) }),
             line: expression.line, column: expression.column
         )
     case .tupleLiteral(let elements):
@@ -6426,76 +6452,76 @@ func substituting(
                     label: $0.label,
                     value: substituting(
                         $0.value, assignments: assignments,
-                        renaming: renaming))
+                        renaming: renaming, valueNames: valueNames))
             }),
             line: expression.line, column: expression.column
         )
     case .member(let base, let name):
         return Expr(
-            .member(base: substituting(base, assignments: assignments, renaming: renaming), name: name),
+            .member(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames), name: name),
             line: expression.line, column: expression.column
         )
     case .call(let base, let method, let arguments):
         return Expr(
             .call(
-                base: substituting(base, assignments: assignments, renaming: renaming),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 method: method,
-                arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming) }
+                arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames) }
             ),
             line: expression.line, column: expression.column
         )
     case .allSatisfy(let base, let predicate):
         return Expr(
             .allSatisfy(
-                base: substituting(base, assignments: assignments, renaming: renaming),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 predicate: substituting(
                     predicate,
                     assignments: assignments.filter { $0.name != "$0" },
-                    renaming: renaming)
+                    renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .append(let base, let element):
         return Expr(
             .append(
-                base: substituting(base, assignments: assignments, renaming: renaming),
-                element: substituting(element, assignments: assignments, renaming: renaming)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .tail(let base):
-        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
+        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
     case .arrayUpdate(let base, let index, let value):
         return Expr(
             .arrayUpdate(
-                base: substituting(base, assignments: assignments, renaming: renaming),
-                index: substituting(index, assignments: assignments, renaming: renaming),
-                value: substituting(value, assignments: assignments, renaming: renaming)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                index: substituting(index, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .setInsert(let base, let element):
         return Expr(
             .setInsert(
-                base: substituting(base, assignments: assignments, renaming: renaming),
-                element: substituting(element, assignments: assignments, renaming: renaming)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .setRemove(let base, let element):
         return Expr(
             .setRemove(
-                base: substituting(base, assignments: assignments, renaming: renaming),
-                element: substituting(element, assignments: assignments, renaming: renaming)
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .conditional(let condition, let thenExpr, let elseExpr):
         return Expr(
             .conditional(
-                condition: substituting(condition, assignments: assignments, renaming: renaming),
-                then: substituting(thenExpr, assignments: assignments, renaming: renaming),
-                else: substituting(elseExpr, assignments: assignments, renaming: renaming)
+                condition: substituting(condition, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                then: substituting(thenExpr, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                else: substituting(elseExpr, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
@@ -6503,7 +6529,7 @@ func substituting(
         let substitutedArguments = arguments.map {
             CallArgument(
                 label: $0.label,
-                value: substituting($0.value, assignments: assignments, renaming: renaming)
+                value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames)
             )
         }
         // An operator constant substituted through
@@ -6555,28 +6581,31 @@ func substituting(
                 break
             }
         }
+        if let renaming, renaming.names.contains(name) {
+            return Expr(
+                .functionCall(
+                    name: renaming.prefix + name,
+                    arguments: substitutedArguments),
+                line: expression.line, column: expression.column)
+        }
         return Expr(
             .functionCall(
-                name: renaming.flatMap {
-                    $0.names.contains(name) ? $0.prefix + name : nil
-                } ?? name,
-                arguments: substitutedArguments
-            ),
-            line: expression.line, column: expression.column
-        )
+                name: name, arguments: substitutedArguments),
+            line: expression.line, column: expression.column,
+            nameID: expression.nameID)
     case .identifier(let name):
         if let assignment = assignments.first(where: { $0.name == name }) {
             return assignment.value
         }
         return expression
     case .unary(let unaryOperator, let inner):
-        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
+        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
     case .binary(let binaryOperator, let left, let right):
         return Expr(
             .binary(
                 binaryOperator,
-                substituting(left, assignments: assignments, renaming: renaming),
-                substituting(right, assignments: assignments, renaming: renaming)
+                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
@@ -6587,7 +6616,7 @@ func substituting(
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming),
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
                     tupleNames: $0.tupleNames
                 )
             },
@@ -6600,15 +6629,15 @@ func substituting(
         let shadowed = Set(binders.flatMap(\.boundNames))
         let inner = assignments.filter { !shadowed.contains($0.name) }
         return Expr(.setBuilder(
-            element: substituting(element, assignments: inner, renaming: renaming),
+            element: substituting(element, assignments: inner, renaming: renaming, valueNames: valueNames),
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming),
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
                     tupleNames: $0.tupleNames
                 )
             },
-            predicate: predicate.map { substituting($0, assignments: inner, renaming: renaming) }
+            predicate: predicate.map { substituting($0, assignments: inner, renaming: renaming, valueNames: valueNames) }
         ), line: expression.line, column: expression.column)
     case .functionConstructor(let binders, let body):
         let shadowed = Set(binders.flatMap(\.boundNames))
@@ -6616,7 +6645,7 @@ func substituting(
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming),
+                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
                     tupleNames: $0.tupleNames
                 )
             },
@@ -6627,45 +6656,45 @@ func substituting(
         ), line: expression.line, column: expression.column)
     case .functionSet(let domain, let codomain):
         return Expr(.functionSet(
-            domain: substituting(domain, assignments: assignments, renaming: renaming),
-            codomain: substituting(codomain, assignments: assignments, renaming: renaming)
+            domain: substituting(domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
+            codomain: substituting(codomain, assignments: assignments, renaming: renaming, valueNames: valueNames)
         ), line: expression.line, column: expression.column)
     case .recordSet(let fields):
         return Expr(.recordSet(fields: fields.map {
             TLARecordField(
                 name: $0.name,
-                domain: substituting($0.domain, assignments: assignments, renaming: renaming)
+                domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames)
             )
         }), line: expression.line, column: expression.column)
     case .except(let base, let updates):
         return Expr(.except(
-            base: substituting(base, assignments: assignments, renaming: renaming),
+            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
             updates: updates.map { update in
                 TLAExceptUpdate(
                     path: update.path.map { component in
                         switch component {
                         case .key(let key):
-                            return .key(substituting(key, assignments: assignments, renaming: renaming))
+                            return .key(substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames))
                         case .field:
                             return component
                         }
                     },
                     // `@` is not an assignable name; substitution of
                     // other names inside the value is still right.
-                    value: substituting(update.value, assignments: assignments, renaming: renaming)
+                    value: substituting(update.value, assignments: assignments, renaming: renaming, valueNames: valueNames)
                 )
             }
         ), line: expression.line, column: expression.column)
     case .tlaIndex(let base, let key):
         return Expr(.tlaIndex(
-            base: substituting(base, assignments: assignments, renaming: renaming),
-            key: substituting(key, assignments: assignments, renaming: renaming)
+            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
+            key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames)
         ), line: expression.line, column: expression.column)
     case .choose(let binder, let body):
         return Expr(.choose(
             binder: TLABinder(
                 name: binder.name,
-                domain: substituting(binder.domain, assignments: assignments, renaming: renaming),
+                domain: substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 tupleNames: binder.tupleNames
             ),
             body: substituting(
@@ -6695,44 +6724,44 @@ func substituting(
             )
         ), line: expression.line, column: expression.column)
     case .prime(let inner):
-        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
+        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
     case .unchanged(let inner):
         return Expr(
-            .unchanged(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column
+            .unchanged(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column
         )
     case .always(let inner):
-        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column)
+        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
     case .eventually(let inner):
         return Expr(
-            .eventually(substituting(inner, assignments: assignments, renaming: renaming)), line: expression.line, column: expression.column
+            .eventually(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column
         )
     case .leadsTo(let left, let right):
         return Expr(.leadsTo(
-            substituting(left, assignments: assignments, renaming: renaming),
-            substituting(right, assignments: assignments, renaming: renaming)
+            substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
+            substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
         ), line: expression.line, column: expression.column)
     case .actionBox(let body, let subscriptExpression, let isAlways):
         return Expr(.actionBox(
-            body: substituting(body, assignments: assignments, renaming: renaming),
+            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames),
             subscript: substituting(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming),
+                renaming: renaming, valueNames: valueNames),
             isAlways: isAlways
         ), line: expression.line, column: expression.column)
     case .actionDiamond(let body, let subscriptExpression):
         return Expr(.actionDiamond(
-            body: substituting(body, assignments: assignments, renaming: renaming),
+            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames),
             subscript: substituting(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming)
+                renaming: renaming, valueNames: valueNames)
         ), line: expression.line, column: expression.column)
     case .fairness(let isStrong, let subscriptExpression, let action):
         return Expr(.fairness(
             isStrong: isStrong,
             subscript: substituting(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming),
-            action: substituting(action, assignments: assignments, renaming: renaming)
+                renaming: renaming, valueNames: valueNames),
+            action: substituting(action, assignments: assignments, renaming: renaming, valueNames: valueNames)
         ), line: expression.line, column: expression.column)
     case .trap:
         return expression
@@ -6748,21 +6777,21 @@ func substituting(
         ), line: expression.line, column: expression.column)
     case .enabled(let inner):
         return Expr(
-            .enabled(substituting(inner, assignments: assignments, renaming: renaming)),
+            .enabled(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)),
             line: expression.line, column: expression.column
         )
     case .label(let name, let body):
         return Expr(
             .label(
                 name: name,
-                body: substituting(body, assignments: assignments, renaming: renaming)
+                body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
     case .subexpression(let base, let selector):
         return Expr(
             .subexpression(
-                base: substituting(base, assignments: assignments, renaming: renaming),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 selector: selector
             ),
             line: expression.line, column: expression.column
@@ -6770,9 +6799,9 @@ func substituting(
     case .subexpressionApply(let base, let arguments):
         return Expr(
             .subexpressionApply(
-                base: substituting(base, assignments: assignments, renaming: renaming),
+                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 arguments: arguments.map {
-                    substituting($0, assignments: assignments, renaming: renaming)
+                    substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames)
                 }
             ),
             line: expression.line, column: expression.column
@@ -6780,8 +6809,8 @@ func substituting(
     case .actionCompose(let left, let right):
         return Expr(
             .actionCompose(
-                left: substituting(left, assignments: assignments, renaming: renaming),
-                right: substituting(right, assignments: assignments, renaming: renaming)
+                left: substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames),
+                right: substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames)
             ),
             line: expression.line, column: expression.column
         )
@@ -6996,28 +7025,90 @@ func rebuildingExpression(
 /// Every name an expression mentions or binds: identifiers,
 /// call names, binder names, LET names, lambda parameters.
 func namesAppearing(in expression: Expr) -> Set<String> {
+    // Accumulate into one set: the recursive formUnion form
+    // copied the set at every node, which dominated
+    // substitution-heavy successor generation
+    // (SlidingPuzzles' LET expansion per state).
     var names: Set<String> = []
+    collectAppearingNames(in: expression, into: &names)
+    return names
+}
+
+private func collectAppearingNames(
+    in expression: Expr, into names: inout Set<String>
+) {
     switch expression.kind {
     case .identifier(let name), .functionCall(let name, _):
         names.insert(name)
+    case .memberAccess(let typeName, _):
+        // `local.0` / `local.ready`: the base is a name
+        // substitution can replace (see substituting's
+        // memberAccess case), so it counts as appearing.
+        if let typeName { names.insert(typeName) }
     case .quantified(_, let binders, _),
          .functionConstructor(let binders, _),
          .setBuilder(_, let binders, _):
-        names.formUnion(binders.flatMap(\.boundNames))
+        for binder in binders {
+            for name in binder.boundNames { names.insert(name) }
+        }
     case .choose(let binder, _):
-        names.formUnion(binder.boundNames)
+        for name in binder.boundNames { names.insert(name) }
     case .letIn(let bindings, _):
-        names.formUnion(bindings.map(\.name))
-        names.formUnion(bindings.flatMap(\.parameters))
+        for binding in bindings {
+            names.insert(binding.name)
+            for parameter in binding.parameters {
+                names.insert(parameter)
+            }
+        }
     case .lambda(let parameters, _):
-        names.formUnion(parameters)
+        for parameter in parameters { names.insert(parameter) }
     default:
         break
     }
     for child in expressionChildren(of: expression) {
-        names.formUnion(namesAppearing(in: child))
+        collectAppearingNames(in: child, into: &names)
     }
-    return names
+}
+
+/// Whether an expression mentions any of `names` in the
+/// `namesAppearing` sense, stopping at the first hit:
+/// substitution's capture check asks this at every binder
+/// node, and building the full name set of every assignment
+/// value there was the SlidingPuzzles profile's largest
+/// routine.
+func expressionMentionsAny(
+    of names: Set<String>, in expression: Expr
+) -> Bool {
+    switch expression.kind {
+    case .identifier(let name), .functionCall(let name, _):
+        if names.contains(name) { return true }
+    case .memberAccess(let typeName, _):
+        if let typeName, names.contains(typeName) { return true }
+    case .quantified(_, let binders, _),
+         .functionConstructor(let binders, _),
+         .setBuilder(_, let binders, _):
+        if binders.contains(where: {
+            $0.boundNames.contains(where: names.contains)
+        }) { return true }
+    case .choose(let binder, _):
+        if binder.boundNames.contains(where: names.contains) {
+            return true
+        }
+    case .letIn(let bindings, _):
+        if bindings.contains(where: {
+            names.contains($0.name)
+                || $0.parameters.contains(where: names.contains)
+        }) { return true }
+    case .lambda(let parameters, _):
+        if parameters.contains(where: names.contains) {
+            return true
+        }
+    default:
+        break
+    }
+    return expressionChildren(of: expression).contains {
+        expressionMentionsAny(of: names, in: $0)
+    }
 }
 
 /// Alpha-renames binders whose name is in `avoiding`, so a
@@ -10843,14 +10934,12 @@ private func evaluateCallAndSet(
                     name: parameter.name, kind: .helper, parameters: [],
                     returnType: .int, expression: lazyConstructor,
                     line: expression.line)
-                lazy.capturedEnvironment = capturedEnvironment(
+                let captured = capturedBindings(
                     forBody: lazyConstructor,
                     excluding: Set(binders.flatMap(\.boundNames)),
-                    environment: environment)
-                lazy.capturedOperators = capturedOperators(
-                    forBody: lazyConstructor,
-                    excluding: Set(binders.flatMap(\.boundNames)),
-                    operators: operators)
+                    environment: environment, operators: operators)
+                lazy.capturedEnvironment = captured.environment
+                lazy.capturedOperators = captured.operators
                 operatorBindings.append((parameter.nameID, lazy))
                 environmentBindings.append((
                     parameter.nameID,
@@ -12014,12 +12103,11 @@ private func evaluateExceptAndControl(
             // operators.
             let excluded = Set(binding.parameters)
                 .union(bindings.map(\.name))
-            analyzed.capturedEnvironment = capturedEnvironment(
+            let captured = capturedBindings(
                 forBody: binding.value, excluding: excluded,
-                environment: environment)
-            analyzed.capturedOperators = capturedOperators(
-                forBody: binding.value, excluding: excluded,
-                operators: operators)
+                environment: environment, operators: operators)
+            analyzed.capturedEnvironment = captured.environment
+            analyzed.capturedOperators = captured.operators
             // A parameterless LET value is fixed for the
             // LET's scope: memoise its first evaluation.
             // Function constructors stay lazy per index,
@@ -14416,24 +14504,32 @@ private func capturedOperators(
     return captured
 }
 
-/// The environment values in scope where a LAMBDA or a lazy
-/// function-constructor argument was written, for the names
-/// its body references (see
-/// `AnalyzedOperator.capturedEnvironment`).
-private func capturedEnvironment(
+/// Both capture sets in one name-collection pass: a LET
+/// evaluation or lazy-constructor argument capture used to
+/// walk the body twice (once per set) per successor.
+private func capturedBindings(
     forBody body: Expr, excluding excluded: Set<String>,
-    environment: borrowing Environment
-) -> [String: Value] {
+    environment: borrowing Environment,
+    operators: borrowing OperatorTable
+) -> (environment: [String: Value],
+      operators: [String: AnalyzedOperator]) {
     var calls: Set<String> = []
     var identifiers: Set<String> = []
     collectNames(in: body, calls: &calls, identifiers: &identifiers)
-    var captured: [String: Value] = [:]
+    var capturedEnvironment: [String: Value] = [:]
     for name in identifiers where !excluded.contains(name) {
         if let value = environment[name] {
-            captured[name] = value
+            capturedEnvironment[name] = value
         }
     }
-    return captured
+    var capturedOperators: [String: AnalyzedOperator] = [:]
+    for name in calls.union(identifiers)
+    where !excluded.contains(name) {
+        if let binding = operators[name] {
+            capturedOperators[name] = binding
+        }
+    }
+    return (capturedEnvironment, capturedOperators)
 }
 
 func operatorArgument(
@@ -14458,12 +14554,11 @@ func operatorArgument(
             },
             returnType: .int, expression: body, line: line
         )
-        lambda.capturedOperators = capturedOperators(
+        let captured = capturedBindings(
             forBody: body, excluding: Set(parameters),
-            operators: operators)
-        lambda.capturedEnvironment = capturedEnvironment(
-            forBody: body, excluding: Set(parameters),
-            environment: environment)
+            environment: environment, operators: operators)
+        lambda.capturedOperators = captured.operators
+        lambda.capturedEnvironment = captured.environment
         return lambda
     case .identifier(let name):
         guard var referenced = operators[name] else {
@@ -17297,6 +17392,51 @@ func areTriviallyComparable(_ left: Value, _ right: Value) -> Bool {
         // value; a typed one rejects non-model values, which
         // the full walk still decides.
         return !isTypedModelValue(name)
+    case (.optional(let wrapped), _):
+        // checkComparable unwraps; nil compares with
+        // anything.
+        return wrapped.map { areTriviallyComparable($0, right) }
+            ?? true
+    case (_, .optional(let wrapped)):
+        return wrapped.map { areTriviallyComparable(left, $0) }
+            ?? true
+    case (.array(let leftElements), .array(let rightElements)):
+        // Differing lengths decide without reaching the
+        // elements; equal lengths compare pairwise until a
+        // difference, so pairwise trivial comparability is
+        // sufficient.
+        return leftElements.count != rightElements.count
+            || zip(leftElements, rightElements).allSatisfy {
+                areTriviallyComparable($0, $1)
+            }
+    case (.dictionary(let leftEntries),
+          .dictionary(let rightEntries)):
+        if leftEntries.count != rightEntries.count {
+            return true
+        }
+        // Same keys in the same order (records built the
+        // same way): values decide. Otherwise the sorted
+        // walk in checkComparable still decides.
+        return zip(leftEntries, rightEntries).allSatisfy {
+            $0.key == $1.key
+                && areTriviallyComparable($0.value, $1.value)
+        }
+    case (.set(let leftElements), .set(let rightElements)):
+        // checkComparable validates each side's adjacent
+        // pairs, then compares the canonical forms pairwise.
+        // Adjacent and pairwise trivial comparability (the
+        // edge sets and message sets of the timeout models)
+        // is sufficient; anything else falls back.
+        func adjacentTrivial(_ elements: [Value]) -> Bool {
+            zip(elements, elements.dropFirst()).allSatisfy {
+                areTriviallyComparable($0, $1)
+            }
+        }
+        return adjacentTrivial(leftElements)
+            && adjacentTrivial(rightElements)
+            && zip(leftElements, rightElements).allSatisfy {
+                areTriviallyComparable($0, $1)
+            }
     default:
         return false
     }
@@ -17414,11 +17554,56 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
     }
 }
 
+/// Element lists already validated, memoised: binder
+/// domains and set comparisons revalidate the same domain
+/// per successor (YoYoAllGraphs' message and edge sets),
+/// and validation walks adjacent pairs recursively.
+/// Only successes are kept, so a failure throws the same
+/// error on every call. Bounded by clearing, as the
+/// sort-key cache is.
+private enum ValidatedElementsCache {
+    private final class Table: @unchecked Sendable {
+        let lock = CoreLock()
+        var validated: Set<[Value]> = []
+    }
+
+    private static let table = Table()
+
+    static func contains(_ elements: [Value]) -> Bool {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        return table.validated.contains(elements)
+    }
+
+    static func store(_ elements: [Value]) {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        if table.validated.count >= 100_000 {
+            table.validated.removeAll(keepingCapacity: true)
+        }
+        table.validated.insert(elements)
+    }
+}
+
 /// Normalizing a set (Cardinality, Permutations, ToString, set
 /// equality) compares its elements pairwise in TLC, so a set of
 /// incomparable values fails there even though constructing it
 /// did not.
 func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) {
+    // Scalar domains validate in one adjacent pass already;
+    // the cache is for structured elements, where the walk
+    // recurses. The copy is the cache key.
+    let cacheable = elements.count > 1 && elements.contains {
+        switch $0 {
+        case .dictionary, .array, .set, .optional, .enumeration:
+            return true
+        default:
+            return false
+        }
+    }
+    if cacheable, ValidatedElementsCache.contains(copy elements) {
+        return
+    }
     // An overridden value (Nat, Any, Seq(S)) does not order
     // against other set elements: {Nat, {1}} cannot normalize.
     if elements.count > 1,
@@ -17444,6 +17629,9 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
     // profiles (MCCRDT's Node binders per successor).
     for index in elements.indices.dropFirst() {
         try checkComparable(elements[index - 1], elements[index])
+    }
+    if cacheable {
+        ValidatedElementsCache.store(copy elements)
     }
 }
 

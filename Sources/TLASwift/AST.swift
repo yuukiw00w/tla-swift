@@ -664,6 +664,19 @@ struct Expr: Equatable, Hashable, Sendable {
             nameID = -1
         }
     }
+
+    /// Rebuilding an identifier/call expression whose name is
+    /// unchanged (substitution rebuilds whole trees per
+    /// successor): reuse the interned id instead of hashing
+    /// the name through the interner lock again. The caller
+    /// must pass the id of the kind's name, or -1 for other
+    /// kinds, exactly as the designated init derives it.
+    init(_ kind: Kind, line: Int, column: Int, nameID: Int) {
+        self.kind = kind
+        self.line = line
+        self.column = column
+        self.nameID = nameID
+    }
 }
 
 struct CallArgument: Equatable, Hashable, Sendable {
@@ -1048,13 +1061,108 @@ struct Model: Equatable, Sendable {
 
 /// A set's elements deduplicated and in canonical order, so two states
 /// that differ only in insertion order are the same state.
+/// Canonical forms memoised by input: the same domain or
+/// message set canonicalises per successor and per
+/// comparison (valuesEqual of sets canonicalises both
+/// sides), and the quadratic merge below re-canonicalises
+/// inner sets per pair. Bounded by clearing, as the
+/// sort-key cache is; canonicalisation is a pure function
+/// of the input, so clearing only costs recomputation.
+private enum CanonicalSetCache {
+    private final class Table: @unchecked Sendable {
+        let lock = CoreLock()
+        var forms: [[Value]: [Value]] = [:]
+    }
+
+    private static let table = Table()
+
+    static func form(for elements: [Value]) -> [Value]? {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        return table.forms[elements]
+    }
+
+    static func store(_ form: [Value], for elements: [Value]) {
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        if table.forms.count >= 100_000 {
+            table.forms.removeAll(keepingCapacity: true)
+        }
+        table.forms[elements] = form
+    }
+}
+
 func canonicalSetElements(_ elements: [Value]) -> [Value] {
+    // Scalar sets take the fast paths below without hashing
+    // the input into the cache; structured elements (the
+    // expensive canonicalisations) consult it first.
+    let cacheable = elements.count > 1 && elements.contains {
+        switch $0 {
+        case .dictionary, .array, .set, .optional, .enumeration:
+            return true
+        default:
+            return false
+        }
+    }
+    if cacheable, let cached = CanonicalSetCache.form(for: elements) {
+        return cached
+    }
+    let result = canonicalSetElementsUncached(elements)
+    if cacheable {
+        CanonicalSetCache.store(result, for: elements)
+    }
+    return result
+}
+
+private func canonicalSetElementsUncached(
+    _ elements: [Value]
+) -> [Value] {
     // Scalar fast path: a set of one scalar kind sorts by the
     // scalar itself, which is exactly the sort-key order, so no
     // key strings are built. This is the common state-value
     // shape (a set of model values, seats, or phase names), and
     // building padded sort keys for it dominated set union.
     if elements.count > 1, let first = elements.first {
+        // Already canonical scalar sets (binder domains,
+        // state values) return as-is: no sort, no rebuild.
+        switch first {
+        case .int:
+            var previous: Int?
+            var canonical = true
+            for element in elements {
+                guard case .int(let int) = element,
+                      previous.map({ $0 < int }) ?? true
+                else { canonical = false; break }
+                previous = int
+            }
+            if canonical { return elements }
+        case .string:
+            var previous: String?
+            var canonical = true
+            for element in elements {
+                guard case .string(let string) = element,
+                      previous.map({ $0 < string }) ?? true
+                else { canonical = false; break }
+                previous = string
+            }
+            if canonical { return elements }
+        case .modelValue:
+            var previous: String?
+            var canonical = true
+            for element in elements {
+                guard case .modelValue(let name) = element,
+                      previous.map({ $0 < name }) ?? true
+                else { canonical = false; break }
+                previous = name
+            }
+            if canonical { return elements }
+        case .bool:
+            if elements == [.bool(false), .bool(true)] {
+                return elements
+            }
+        default:
+            break
+        }
         switch first {
         case .int:
             var ints: [Int] = []
@@ -1278,7 +1386,7 @@ private enum SortKeyCache {
 
 func setElementSortKey(_ value: Value) -> String {
     switch value {
-    case .dictionary, .array:
+    case .dictionary, .array, .set:
         if let cached = SortKeyCache.key(for: value) {
             return cached
         }
@@ -1426,6 +1534,19 @@ func sortedDictionaryEntries(
             if case .string = $0.key { return true }
             return false
         }) {
+            // Records built in field order are already
+            // sorted; sorting them again per comparison
+            // (checkComparable over message sets) allocated
+            // a fresh array per pair.
+            var previous: String?
+            var sorted = true
+            for entry in entries {
+                guard case .string(let key) = entry.key,
+                      previous.map({ $0 <= key }) ?? true
+                else { sorted = false; break }
+                previous = key
+            }
+            if sorted { return entries }
             return entries.sorted {
                 guard case .string(let left) = $0.key,
                       case .string(let right) = $1.key
@@ -1438,6 +1559,15 @@ func sortedDictionaryEntries(
             if case .modelValue = $0.key { return true }
             return false
         }) {
+            var previous: String?
+            var sorted = true
+            for entry in entries {
+                guard case .modelValue(let key) = entry.key,
+                      previous.map({ $0 <= key }) ?? true
+                else { sorted = false; break }
+                previous = key
+            }
+            if sorted { return entries }
             return entries.sorted {
                 guard case .modelValue(let left) = $0.key,
                       case .modelValue(let right) = $1.key
@@ -1450,6 +1580,15 @@ func sortedDictionaryEntries(
             if case .int = $0.key { return true }
             return false
         }) {
+            var previous: Int?
+            var sorted = true
+            for entry in entries {
+                guard case .int(let key) = entry.key,
+                      previous.map({ $0 <= key }) ?? true
+                else { sorted = false; break }
+                previous = key
+            }
+            if sorted { return entries }
             return entries.sorted {
                 guard case .int(let left) = $0.key,
                       case .int(let right) = $1.key
