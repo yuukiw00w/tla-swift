@@ -4696,3 +4696,60 @@ then implement smallest-first:
       (parse gaps, unknown names, temporal PROPERTY
       shapes, MCBinarySearch function set, 60s timeouts),
       Isabelle/Zenon backends proper
+
+
+## Slice 114: Examples residual clusters
+
+- [x] Widened Examples batch (runtime <= 5s, 60s
+      per-model timeout): 100/120 -> 107/120 match
+- [x] EWD998ChanTrace trace accepted (661 states,
+      55.0s in batch): VIEW evaluated at the state's
+      own TLCGet("level") with the caller's level
+      restored for the action constraint; step
+      predicates convert <<A>>_e / [A]_e instead of
+      crashing; ndJsonDeserialize/JsonDeserialize
+      memoised by path + exact file text
+- [x] MCLiveWriteThroughCache matches (5,196 states):
+      []<>P \/ []<><<A>>_e classifies with P restricting
+      the violating cycle; quantified conjunction of
+      fairness keeps every instance (synthetic combined
+      actions reused only when identical)
+- [x] Temporal shapes: IF-then-else eventually
+      (CoffeeCan100Beans 5,150), P => []Q and
+      ([]P) => <>Q (nbacg 24,922), []<>P \/ []<>Q,
+      <>P \/ <>Q
+- [x] Action extraction: UNCHANGED of a tuple
+      definition expands (SDP both match); binder
+      domains collect state reads transitively through
+      definitions (AllocatorRefinement 1,690;
+      SimplifiedFastPaxos parses, 60s timeout)
+- [x] LeastCircularSubstring matches (8,554):
+      definable backslash infix from EXTENDed modules;
+      scoped standard-operator cfg override falls back
+      to unscoped when merged by EXTENDS (broader than
+      TLC scoping, recorded)
+- [x] atoi builtin, BY DEF operator symbol,
+      WellFoundedInduction bundle, incremental
+      conjunction-solver budget (TestGraphs /
+      MCQuicksort / byzpaxos / MCBinarySearch move to
+      their next gaps, recorded in Conformance/README)
+- [x] Slice114Tests, 15 tests written first (each red
+      before its fix; two temporal tests' models needed
+      WF added, assertion intent unchanged). VM full
+      suite 1134 tests pass (1119 + 15); corpus 900
+      batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences; site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-114 pending)
+- [ ] Next candidates: subexpression !(args)
+      (MCQuicksort, byzpaxos), nested INSTANCE chains
+      (EWD998ChanID), operator-constant INSTANCE
+      substitution (TestGraphs), cfg = [Module] scoped
+      override (NanoBlockchain), \cdot composition
+      (FiniteMonotonic), lazy binder/function-set
+      enumeration (MCBinarySearch, YoYo,
+      TransitiveClosure), timeout performance
+      (GameOfLife, SlidingPuzzles, SimplifiedFastPaxos),
+      Isabelle/Zenon backends proper

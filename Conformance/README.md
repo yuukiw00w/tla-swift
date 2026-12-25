@@ -1259,3 +1259,104 @@ enumeration (MCBinarySearch), an action-extraction shape
 YoYoAllGraphs 26,731 states). No new intentional
 deviation beyond the CausalOrder pick above; the corpus
 900 batch stays 895/900.
+
+
+## Examples residual clusters (slice 114)
+
+The widened batch (recorded runtime at most 5 seconds,
+120 models, 60-second per-model timeout) went from
+**100/120 match** to **107/120**. The seven models that
+moved, and the gaps behind them:
+
+- EWD998ChanTrace now matches (661 explored states,
+  55.0 s in the batch, inside the timeout but not by
+  much). Three stacked causes: the VIEW
+  `<<vars, TLCGet("level")>>` was evaluated at the wrong
+  runtime level (the first initial state saw level 0,
+  later initials level 1, a successor its source state's
+  level), so the matching initial's stuttering successor
+  merged with that initial and the trace search stopped
+  after 5 states; the VIEW is now evaluated at the
+  state's own level and the caller's level restored, so
+  an action constraint still reads the source level.
+  Then `TraceNextConstraint` crashed: its
+  `IsInitiateToken`-style disjuncts contain
+  `<<InitiateProbe>>_vars`, and a step predicate now
+  converts `<<A>>_e` to A with e changed (and `[A]_e`
+  to A or e unchanged) instead of leaving a temporal
+  formula to crash evaluation. Finally,
+  `ndJsonDeserialize` is memoised by path and exact file
+  text (as is `JsonDeserialize`): the trace definition
+  re-read and re-parsed all 654 lines on every
+  action-constraint evaluation.
+- MCLiveWriteThroughCache now matches (5,196 states).
+  Its liveness shape is the expansion of weak fairness,
+  `[]<>~Enabled \/ []<><<Do>>_vars`: the disjunction
+  now classifies, with the predicate restricting the
+  allowed states of the violating cycle. Behind it, a
+  quantified conjunction of fairness
+  (`\A p : /\ WF_vars(Rsp(p) \/ DoRd(p)) /\ SF_vars(...)`)
+  expands to one entry per processor, and each entry's
+  synthetic combined action was named after the same
+  disjuncts, so the second entry reused the first
+  entry's action and dropped its own instance's
+  fairness entirely. Only an identical combined action
+  (same parameters and paths) is reused now.
+- Temporal PROPERTY shapes: CoffeeCan's
+  `IF c THEN <>P ELSE <>Q` splits on the condition read
+  in the initial state (CoffeeCan100Beans, 5,150
+  states); nbacg's `P => []Q` (P initial only, not
+  `[](P => []Q)`) and `([]P) => <>Q` (rewritten
+  `<>(~P \/ Q)`) classify (nbacg_guer01, 24,922
+  states). `[]<>P \/ []<>Q` and `<>P \/ <>Q` classify
+  as the merged eventually forms along the way.
+- Action extraction: SDP_Attack_Spec's
+  `UNCHANGED user_vars` (a definition naming a tuple)
+  now expands in the relational-action extraction, as
+  it already did in `determinedVariables` (both SDP
+  models match). A binder domain that reads state
+  through a definition (`\E m \in p1aMessages`,
+  SimplifiedFastPaxos; `\E sq \in PermSeqs(...)`,
+  allocator) is collected transitively, so it is a
+  relational constraint instead of an unknown name
+  (AllocatorRefinement, 1,690 states; SimplifiedFastPaxos
+  now parses and checks but times out at 60 s).
+- LeastCircularSubstring matches (8,554 states):
+  definable backslash infix operators (`\preceq` and
+  kin) read as user operators even when the definition
+  lives in an EXTENDed module the parser has not seen
+  (lowering still rejects a use nothing defines), and
+  the cfg's scoped standard-operator override
+  `Nat <- [ZSequences]ZSeqNat` falls back to the
+  unscoped override when the scoped module was merged
+  by EXTENDS and no `!Nat` instantiation exists to
+  replace. That fallback is broader than TLC's
+  scoping; it is recorded here and in TLALowering.swift.
+- Smaller unblockings that moved the failure point
+  without yet matching: IOUtils' `atoi` is a builtin
+  (TestGraphs now stops at an operator constant
+  substituted through INSTANCE, `unknown operator
+  'Constraint'`); `BY DEF **` cites an infix definition
+  by symbol (MCQuicksort now stops at the subexpression
+  instantiation `a!2!2!1!(I)`); WellFoundedInduction is
+  bundled as a proof-only module (byzpaxos still stops
+  at a `!` parse gap). The conjunction solver charges
+  only the solutions each assignment added, not the
+  cumulative count, so MCBinarySearch's Init (2,500
+  initial states) no longer trips the candidate budget;
+  it still stops at the function-set enumeration cap.
+
+The remaining 13 mismatches: parse gaps (FiniteMonotonic
+`\cdot` action composition, two models; MCQuicksort and
+byzpaxos subexpression `!(args)`; NanoBlockchain's cfg
+`= [Module]` scoped override form), unknown names
+(EWD998ChanID's nested INSTANCE chain
+`EWD998Chan!EWD998!TD!Safe`; TestGraphs' operator-constant
+INSTANCE substitution), one function-set enumeration
+(MCBinarySearch), and five 60 s timeouts (GameOfLife
+65,536 states, SimplifiedFastPaxos, SlidingPuzzles,
+TransitiveClosure, YoYoAllGraphs 26,731 states). No new
+intentional deviation beyond the scoped-override
+fallback above and the earlier CausalOrder pick; the
+corpus 900 batch stays 895/900 (99.4%), failures still
+the 5 verdict-differences.

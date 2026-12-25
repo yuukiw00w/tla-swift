@@ -5622,3 +5622,50 @@ that gap and the widened batch's remaining clusters
 one function-set enumeration, four 60 s timeouts) are
 recorded in Conformance/README.md. Pinned by
 Slice113Tests (4 tests).
+
+
+## Hundred-and-fourteenth slice: Examples residual clusters
+
+The widened tlaplus/Examples batch (120 models) went
+from 100/120 to 107/120 matched against the manifest.
+EWD998ChanTrace's trace is accepted at last (661
+states): its VIEW reads `TLCGet("level")`, and the VIEW
+was evaluated at the wrong runtime level -- level 0 for
+the first initial state, 1 for later initials, the
+source state's level for a successor -- so the matching
+initial's successor merged with the initial itself and
+the search stopped after 5 states. The VIEW now reads
+the state's own level, with the caller's level restored
+for the action constraint. Behind that, a step
+predicate converts `<<A>>_e` / `[A]_e` (the trace
+constraint's `IsInitiateToken` disjuncts) instead of
+crashing on a temporal formula, and
+`ndJsonDeserialize` is memoised by path and file text
+instead of re-parsing 654 lines per successor.
+MCLiveWriteThroughCache matches too (5,196 states):
+`[]<>P \/ []<><<A>>_e`, the expansion of weak fairness,
+classifies with P restricting the violating cycle, and
+a quantified conjunction of fairness no longer drops
+every instance but the first -- each entry's synthetic
+combined action shared a name, and only an identical
+combined action is reused now. CoffeeCan's
+IF-then-eventually and nbacg's `P => []Q` / `([]P) =>
+<>Q` classify; `UNCHANGED` of a tuple definition
+expands in relational-action extraction (SDP); binder
+domains collect state reads transitively through
+definitions (allocator; SimplifiedFastPaxos now parses
+but times out); definable backslash infix operators
+read from EXTENDed modules and a scoped
+standard-operator cfg override falls back to unscoped
+when the scoped module was merged by EXTENDS
+(LeastCircularSubstring; broader than TLC's scoping,
+recorded in Conformance/README.md). `atoi`, `BY DEF **`,
+and a WellFoundedInduction bundle move TestGraphs,
+MCQuicksort, and byzpaxos to their next gaps, and the
+conjunction solver charges incremental solutions, so
+MCBinarySearch's Init passes its budget and stops at
+the function-set cap instead. Remaining: 13 mismatches
+(parse gaps, two unknown-name shapes, one function
+set, five 60 s timeouts), recorded in
+Conformance/README.md. Corpus 900 batch 895/900
+unchanged. Pinned by Slice114Tests (15 tests).
