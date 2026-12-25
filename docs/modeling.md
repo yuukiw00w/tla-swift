@@ -5830,3 +5830,30 @@ child array per node. Same-session interleaved A/B
 benchmarks unchanged. The batch stays 116/120: the
 same four models still exceed the 60 s cap, honestly
 recorded rather than claimed.
+
+## Slice 122: remaining timeout performance (116/120)
+
+Profiling YoYoAllGraphs again showed `substituting` at
+34% inclusive with retain/release dominating: every
+relevant substitution rebuilt the whole tree, including
+subtrees mentioning none of the substituted or renamed
+names, and target rewriting rebuilt definition bodies
+whole per expansion. Expressions now carry a summary
+computed at construction: a 56-bit bloom of the names
+read as an identifier, operator call, or member-access
+base (the three places substitution can replace or
+rename), plus prime/binder/ENABLED flags. Substitution
+prunes disjoint subtrees, its entry scan prunes the
+same way (binder presence comes from the flag), target
+rewriting prunes prime-free subtrees in actions and
+variable-free subtrees in Init, and `containsEnabled`
+is a flag read. A bloom false positive only costs the
+rebuild. Same-session interleaved A/B (release,
+bounded runs, two pairs): YoYoAllGraphs 1,000 states
+6.67/6.63 s to 6.25/5.78 s, SlidingPuzzles 1,000 states
+3.68/3.82 s to 3.33/3.49 s, MCCRDT 2,000 states and
+GameOfLife 8,000 states unchanged within noise,
+philosophers (128,889 states) and queue (44,044)
+unchanged. Verdicts and state counts unchanged. The
+batch stays 116/120: the same four models still exceed
+the 60 s cap, honestly recorded rather than claimed.

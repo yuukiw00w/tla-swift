@@ -5034,3 +5034,49 @@ then implement smallest-first:
       (evaluator retain/release, substitution tree
       rebuild per successor), real modern Isabelle
       verification, LS4/PTL backend proper
+
+## Slice 122: remaining timeout performance (116/120)
+
+- [x] Profiled YoYoAllGraphs (gprofng, release):
+      `substituting` 34% inclusive, retain/release
+      dominating; every relevant substitution rebuilt
+      the whole tree including subtrees mentioning none
+      of the substituted/renamed names, and target
+      rewriting rebuilt definition bodies whole per
+      expansion
+- [x] Expressions carry a construction-time summary:
+      56-bit bloom of names read as identifier, operator
+      call, or member-access base, plus prime/binder/
+      ENABLED flags. Substitution and its entry scan
+      prune disjoint subtrees (binder presence from the
+      flag; a candidate occurring only as a binder name
+      is not a read and drops out), target rewriting
+      prunes prime-free subtrees in actions and
+      variable-free subtrees in Init, `containsEnabled`
+      is a flag read. Bloom false positives only cost
+      the rebuild
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      6.67/6.63 s -> 6.25/5.78 s, SlidingPuzzles 1,000
+      states 3.68/3.82 s -> 3.33/3.49 s, MCCRDT 2,000
+      states and GameOfLife 8,000 states unchanged
+      within noise; philosophers 128,889 states and
+      queue 44,044 states unchanged. Verdicts and state
+      counts unchanged; none of the four reaches the
+      60 s cap yet
+- [x] Slice122Tests, 8 tests (written first; red on the
+      missing summary, semantics pinned for pruning:
+      member-access base, operator-call substitution,
+      shadowed-only occurrence, capture avoidance,
+      renaming, each binder shape). VM full suite 1215
+      tests pass (1207 + 8); corpus 900 batch 895/900
+      (99.4%) unchanged, failures still the 5
+      verdict-differences; Examples 116/120, remaining 4
+      the same 60 s timeouts (MCCRDT, GameOfLife,
+      SlidingPuzzles, YoYoAllGraphs)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-122 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release, mentionsTargets
+      definition expansion), real modern Isabelle
+      verification, LS4/PTL backend proper

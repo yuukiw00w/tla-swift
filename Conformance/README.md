@@ -1531,3 +1531,23 @@ MCCRDT (25,000 states), GameOfLife (65,536),
 SlidingPuzzles, and YoYoAllGraphs (26,731) still
 exceed the 60 s per-model cap. No new intentional
 deviation; the corpus 900 batch stays 895/900 (99.4%).
+Slice 122 (2026-12-26) profiled YoYoAllGraphs again:
+`substituting` 34% inclusive, retain/release dominating,
+because every relevant substitution rebuilt the whole
+tree and target rewriting rebuilt definition bodies
+whole per expansion. Expressions now carry a summary
+computed at construction (a 56-bit bloom of names read
+as identifier, operator call, or member-access base,
+plus prime/binder/ENABLED flags); substitution, its
+entry scan, and target rewriting prune subtrees the
+summary proves unchanged, and `containsEnabled` is a
+flag read. Same-session interleaved A/B (release,
+bounded runs, two pairs): YoYoAllGraphs 1,000 states
+6.67/6.63 s to 6.25/5.78 s, SlidingPuzzles 1,000 states
+3.68/3.82 s to 3.33/3.49 s, MCCRDT 2,000 states and
+GameOfLife 8,000 states unchanged within noise,
+philosophers and queue benchmarks unchanged. The batch
+stays **116/120**: MCCRDT (25,000 states), GameOfLife
+(65,536), SlidingPuzzles, and YoYoAllGraphs (26,731)
+still exceed the 60 s per-model cap. No new intentional
+deviation; the corpus 900 batch stays 895/900 (99.4%).
