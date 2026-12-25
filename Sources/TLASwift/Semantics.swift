@@ -10200,6 +10200,39 @@ private func memoisationRelevantNames(
 /// or parameter shadowing one of them makes the
 /// environment unclean, and the cache must neither be
 /// read nor stored there.
+/// Whether a parameterless LET binding may memoise its
+/// first evaluation for the LET's scope: the value is
+/// fixed there, so re-reading it must not re-evaluate.
+/// Function constructors stay lazy per index, and a
+/// binding that reads itself is left alone. The value's
+/// free names resolve in the caller's environment at
+/// each read, so caching is only sound when nothing in
+/// the body rebinds one of them (a binder shadowing a
+/// variable or constant the value reads) and the value
+/// observes nothing impure (letValueCacheSafe).
+func letValueCacheEligible(
+    _ binding: TLALetBinding,
+    body: Expr, operators: OperatorTable
+) -> Bool {
+    // Reading a sibling binding does not block caching:
+    // the sibling's value is fixed for the scope too
+    // (TC4's RR == TCR(T \\ {r}) reads its sibling r;
+    // refusing to cache RR re-evaluated TCR at every
+    // read in the comprehension predicate, branching
+    // exponentially down the recursion). Only a
+    // self-read stays uncached. The cache is stored
+    // after the first successful evaluation, so a
+    // mutually recursive pair that never produces a
+    // value caches nothing.
+    binding.parameters.isEmpty
+        && binding.operatorParameters.isEmpty
+        && !binding.value.kind.isLazyFunctionForm
+        && !letBindingIsRecursive(
+            binding, among: [binding.name])
+        && letValueCacheSafe(
+            binding.value, body: body, operators: operators)
+}
+
 /// Whether a parameterless LET value may memoise its
 /// first evaluation for the LET's scope (see the letIn
 /// case in the evaluator).
@@ -10279,15 +10312,17 @@ private let memoisationImpureNames: Set<String> = [
 func isClosedConstantExpression(
     _ expression: Expr, bound: Set<String>,
     operators: OperatorTable, constantNames: Set<String>,
-    variables: [String], visited: Set<String>
+    variables: [String], visited: Set<String>,
+    boundOperators: Set<String> = []
 ) -> Bool {
     func closed(
-        _ expr: Expr, bound: Set<String> = bound
+        _ expr: Expr, bound: Set<String> = bound,
+        boundOperators: Set<String> = boundOperators
     ) -> Bool {
         isClosedConstantExpression(
             expr, bound: bound, operators: operators,
             constantNames: constantNames, variables: variables,
-            visited: visited)
+            visited: visited, boundOperators: boundOperators)
     }
     switch expression.kind {
     case .literal, .nilLiteral, .memberAccess:
@@ -10316,11 +10351,18 @@ func isClosedConstantExpression(
             return false
         }
         if bound.contains(name) {
-            // An operator parameter or LET operator: its
-            // value comes from the caller, unless it is
-            // also a definition the binder shadows, in
-            // which case the binder wins.
-            return false
+            // A LET operator is not caller-supplied: its
+            // body was checked where the LET is written
+            // (the letIn case below, in definition scope,
+            // where its captured names resolve), so a
+            // call to it is pure exactly when that check
+            // passed. This is what lets TC1 memoise by
+            // argument despite calling its LET operator
+            // BoundedSeq. Any other bound name is an
+            // operator parameter: its operator comes
+            // from the caller and may read state or act.
+            return boundOperators.contains(name)
+                && arguments.allSatisfy { closed($0.value) }
         }
         if let referenced = operators.box(name: name) {
             // A parameterized definition is closed when
@@ -10344,29 +10386,57 @@ func isClosedConstantExpression(
         return arguments.allSatisfy { closed($0.value) }
     case .quantified(_, let binders, let body),
          .functionConstructor(let binders, let body):
+        // A binder shadows a LET operator of the same
+        // name for calls in the body.
         return binders.allSatisfy { closed($0.domain) }
             && closed(
                 body,
-                bound: bound.union(binders.flatMap(\.boundNames)))
+                bound: bound.union(binders.flatMap(\.boundNames)),
+                boundOperators: boundOperators.subtracting(
+                    binders.flatMap(\.boundNames)))
     case .setBuilder(let element, let binders, let predicate):
         let inner = bound.union(binders.flatMap(\.boundNames))
+        let innerOperators = boundOperators.subtracting(
+            binders.flatMap(\.boundNames))
         return binders.allSatisfy { closed($0.domain) }
-            && closed(element, bound: inner)
-            && (predicate.map { closed($0, bound: inner) }
-                ?? true)
+            && closed(
+                element, bound: inner,
+                boundOperators: innerOperators)
+            && (predicate.map {
+                closed(
+                    $0, bound: inner,
+                    boundOperators: innerOperators)
+            } ?? true)
     case .choose(let binder, let body):
         return closed(binder.domain)
-            && closed(body, bound: bound.union(binder.boundNames))
+            && closed(
+                body, bound: bound.union(binder.boundNames),
+                boundOperators: boundOperators.subtracting(
+                    binder.boundNames))
     case .letIn(let bindings, let body):
         let names = bound.union(bindings.map(\.name))
+        // The LET operators in scope in the body and in
+        // each binding: this LET's parameterised
+        // bindings (checked just below, in definition
+        // scope) over any outer ones they shadow. A
+        // binding's own parameters shadow LET operators
+        // of the same name inside its body, so an
+        // operator parameter is never read as the LET
+        // operator it shadows.
+        let letOperators = boundOperators.union(
+            bindings.filter { !$0.parameters.isEmpty }
+                .map(\.name))
         return bindings.allSatisfy { binding in
             isClosedConstantExpression(
                 binding.value,
                 bound: names.union(binding.parameters),
                 operators: operators,
                 constantNames: constantNames,
-                variables: variables, visited: visited)
-        } && closed(body, bound: names)
+                variables: variables, visited: visited,
+                boundOperators: letOperators.subtracting(
+                    binding.parameters))
+        } && closed(
+            body, bound: names, boundOperators: letOperators)
     case .prime, .unchanged, .enabled, .always, .eventually,
          .leadsTo, .actionBox, .actionDiamond, .fairness,
          .trap, .lambda, .subexpression, .subexpressionApply,
@@ -12271,24 +12341,8 @@ private func evaluateExceptAndControl(
                 environment: environment, operators: operators)
             analyzed.capturedEnvironment = captured.environment
             analyzed.capturedOperators = captured.operators
-            // A parameterless LET value is fixed for the
-            // LET's scope: memoise its first evaluation.
-            // Function constructors stay lazy per index,
-            // and a recursive binding reads itself. The
-            // value's free names resolve in the caller's
-            // environment at each read, so caching is
-            // only sound when nothing in the body rebinds
-            // one of them (a binder shadowing a variable
-            // or constant the value reads) and the value
-            // observes nothing impure.
-            if binding.parameters.isEmpty,
-               binding.operatorParameters.isEmpty,
-               !binding.value.kind.isLazyFunctionForm,
-               !letBindingIsRecursive(
-                   binding, among: Set(bindings.map(\.name))),
-               letValueCacheSafe(
-                   binding.value, body: body,
-                   operators: operators) {
+            if letValueCacheEligible(
+                binding, body: body, operators: operators) {
                 analyzed.cacheFirstValue = true
             }
             operators[binding.name] = analyzed
