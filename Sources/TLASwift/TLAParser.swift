@@ -66,6 +66,11 @@ struct TLAToken {
     let column: Int
     let isFirstOnLine: Bool
 
+    var isIdentifierToken: Bool {
+        if case .identifier = kind { return true }
+        return false
+    }
+
     var isNumberOrIdentifier: Bool {
         switch kind {
         case .number, .identifier: return true
@@ -359,7 +364,7 @@ private struct TLALexer {
                 "<=", ">=", "/=", ":>", "@@", "<-", "=<",
                 // Definable infix operator symbols (Bits' &,
                 // language concatenation **, bag cup ++, ...).
-                "&&", "||", "**", "++", "$$", "??"].contains(two) {
+                "&&", "||", "**", "++", "$$", "??", "^^"].contains(two) {
                 advance()
                 advance()
                 tokens.append(token(.symbol(two)))
@@ -975,6 +980,8 @@ struct TLAParser {
 
     static let definableInfixUseSymbols: Set<String> = [
         "&", "&&", "||", "**", "++", "$$", "??", "$", "?",
+        // The Bitwise module's operators (SDP's `d ^^ k`).
+        "^^", "|",
     ]
 
     mutating func parseExpr(
@@ -1007,6 +1014,15 @@ struct TLAParser {
             if (symbol == "/\\" || symbol == "\\/"),
                current.isFirstOnLine,
                let bullet, current.column <= bullet {
+                break
+            }
+            // A `=>` aligned with the enclosing bullet list
+            // takes the whole list as its antecedent
+            // (Paxos's Inv: `/\ mm.type = "2a" /\ mm.bal =
+            // m.bal => mm.val = m.val` with the `=>` under
+            // the bullets); the list parser consumes it.
+            if symbol == "=>", current.isFirstOnLine,
+               let bullet, current.column == bullet {
                 break
             }
             // A proof step `<1>2.` ends the preceding step's
@@ -1372,9 +1388,19 @@ struct TLAParser {
             items.append(try parseExpr(minPrecedence: 0, bullet: column))
         }
         let binaryOperator: BinaryOperator = symbol == "/\\" ? .and : .or
-        return items.dropFirst().reduce(items[0]) { result, next in
+        let list = items.dropFirst().reduce(items[0]) { result, next in
             Expr(.binary(binaryOperator, result, next), line: next.line)
         }
+        if isSymbol("=>"), current.isFirstOnLine,
+           current.column == column {
+            let line = current.line
+            advance()
+            let consequent = try parseExpr(
+                minPrecedence: 1, bullet: column)
+            return Expr(
+                .binary(.implies, list, consequent), line: line)
+        }
+        return list
     }
 
     /// `x \in S, y \in T`, the shared-domain form `x, y \in S`,
@@ -1405,20 +1431,26 @@ struct TLAParser {
             }
             var names = [try expectIdentifier().name]
             while isSymbol(","), case .identifier = peek(1).kind,
-                  isSymbol(",", at: 2) || isSymbol("\\in", at: 2) {
+                  isSymbol(",", at: 2) || isSymbol("\\in", at: 2)
+                    || isSymbol(":", at: 2) {
                 // `x, y \in S`: a comma followed by a name that is
                 // itself followed by `,` or `\in` shares the domain
                 // that comes after the last name.
                 advance()
                 names.append(try expectIdentifier().name)
             }
-            if isSymbol(":"), names.count == 1 {
-                // Unbounded binder `\E x : P`: domain Any, an
-                // evaluation failure only if actually evaluated.
-                binders.append(TLABinder(
-                    name: names[0],
-                    domain: Expr(.identifier("Any"), line: current.line)
-                ))
+            if isSymbol(":") {
+                // Unbounded binder `\E x : P`, and the shared
+                // form `\A X, Y, Z : P` (bcastByz): domain
+                // Any, an evaluation failure only if actually
+                // evaluated.
+                for name in names {
+                    binders.append(TLABinder(
+                        name: name,
+                        domain: Expr(
+                            .identifier("Any"), line: current.line)
+                    ))
+                }
                 break
             }
             guard isSymbol("\\in") else {
@@ -1477,6 +1509,20 @@ struct TLAParser {
                 )
                 continue
             }
+            if isSymbol("!"), isSymbol(":", at: 1) {
+                // `Name!:`: the whole statement of a theorem
+                // (or definition body), as Paxos's MCVoting
+                // reads `QuorumNonEmpty!:` in an ASSUME and an
+                // invariant. The empty selector marks it.
+                let line = current.line
+                advance()
+                advance()
+                expression = Expr(
+                    .subexpression(base: expression, selector: ""),
+                    line: line
+                )
+                continue
+            }
             if isSymbol("!"), peek(1).isNumberOrIdentifier {
                 let line = current.line
                 advance()
@@ -1486,6 +1532,45 @@ struct TLAParser {
                     advance()
                 } else {
                     selector = try expectIdentifier().name
+                }
+                // `V!ShowsSafeAt(Q, b, v)` where V is
+                // instantiated in an EXTENDed module (MCPaxos
+                // EXTENDS Paxos): the parser cannot know V is
+                // an instance, but a call after the selector
+                // makes it a qualified operator call.
+                if isSymbol("(") {
+                    func qualifiedName(of expr: Expr) -> String? {
+                        switch expr.kind {
+                        case .identifier(let name):
+                            return name
+                        case .subexpression(let base, let part):
+                            return qualifiedName(of: base)
+                                .map { "\($0)!\(part)" }
+                        default:
+                            return nil
+                        }
+                    }
+                    if let baseName = qualifiedName(of: expression) {
+                        advance()
+                        var arguments: [CallArgument] = []
+                        if !isSymbol(")") {
+                            while true {
+                                arguments.append(CallArgument(
+                                    label: nil,
+                                    value: try parseExpr(
+                                        minPrecedence: 0, bullet: nil)))
+                                guard isSymbol(",") else { break }
+                                advance()
+                            }
+                        }
+                        try expectSymbol(")")
+                        expression = Expr(
+                            .functionCall(
+                                name: "\(baseName)!\(selector)",
+                                arguments: arguments),
+                            line: line)
+                        continue
+                    }
                 }
                 expression = Expr(
                     .subexpression(base: expression, selector: selector),
@@ -1543,11 +1628,13 @@ struct TLAParser {
                     Expr(.literal(.bool(true)), line: token.line),
                     Expr(.literal(.bool(false)), line: token.line),
                 ]), line: token.line)
-            case _ where name.hasPrefix("WF_") || name.hasPrefix("SF_"):
+            case _ where (name.hasPrefix("WF_") || name.hasPrefix("SF_"))
+                && name.count > 3:
                 // WF_vars(A), and WF_x(A) when the subscript is a
-                // plain name the lexer glues to the prefix.
+                // plain name the lexer glues to the prefix. The
+                // bare WF_ (a tuple subscript follows, as in
+                // WF_<<x, y>>(A)) is the next case.
                 let suffix = String(name.dropFirst(3))
-                guard !suffix.isEmpty else { break }
                 advance()
                 try expectSymbol("(")
                 let action = try parseExpr(minPrecedence: 0, bullet: nil)

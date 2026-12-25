@@ -272,6 +272,10 @@ enum TemporalKind: Equatable, Sendable {
     case alwaysEventually
     case eventuallyAlways
     case leadsTo
+    /// `[](P => []Q)`: once P holds, Q holds forever after
+    /// (SyncTerminationDetection's Quiescence). The
+    /// predicate is P, the target is Q.
+    case alwaysImpliesAlways
 }
 
 /// A user-supplied intermediate predicate for a temporal
@@ -321,6 +325,8 @@ struct AnalyzedTemporalProperty: Equatable, Sendable {
         case .alwaysEventually: return "\(name)AlwaysEventuallyProperty"
         case .eventuallyAlways: return "\(name)EventuallyAlwaysProperty"
         case .leadsTo: return "\(name)LeadsTo\(targetName ?? "")Property"
+        case .alwaysImpliesAlways:
+            return "\(name)AlwaysImpliesAlwaysProperty"
         }
     }
 }
@@ -10001,7 +10007,7 @@ private func evaluateCallAndSet(
             domains.append(domain)
             if domain.isEmpty { sawEmptyDomain = true }
             combinationCount *= max(domain.count, 1)
-            guard sawEmptyDomain || combinationCount <= 1_000_000 else {
+            guard sawEmptyDomain || combinationCount <= 2_000_000 else {
                 throw TLAError.evaluation(
                     message: "binder domains are too large to enumerate")
             }
@@ -10061,6 +10067,40 @@ private func evaluateCallAndSet(
         }
         return .bool(isUniversal)
     case .setBuilder(let element, let binders, let predicate):
+        // SpanTreeTest's Init domain
+        // {E \in SUBSET (SUBSET Nodes) :
+        //    \A e \in E : Cardinality(e) = 2}
+        // is SUBSET {e \in SUBSET Nodes : Cardinality(e) = 2}:
+        // enumerating SUBSET (SUBSET Nodes) first is the
+        // blowup TLC's domain computation also avoids by
+        // construction. The pattern is exact: a universal
+        // predicate over the elements of the bound set.
+        if binders.count == 1, binders[0].tupleNames == nil,
+           case .identifier(let boundName) = element.kind,
+           boundName == binders[0].name,
+           case .unary(.subset, let subsetDomain) = binders[0].domain.kind,
+           let predicate,
+           case .quantified(true, let innerBinders, let innerBody)
+               = predicate.kind,
+           innerBinders.count == 1,
+           innerBinders[0].tupleNames == nil,
+           case .identifier(let innerDomain) = innerBinders[0].domain.kind,
+           innerDomain == boundName {
+            let filtered = Expr(
+                .setBuilder(
+                    element: Expr(
+                        .identifier(innerBinders[0].name),
+                        line: expression.line),
+                    binders: [TLABinder(
+                        name: innerBinders[0].name,
+                        domain: subsetDomain)],
+                    predicate: innerBody),
+                line: expression.line)
+            return try evaluate(
+                Expr(.unary(.subset, filtered), line: expression.line),
+                environment: &environment, operators: &operators,
+                depth: depth, variables: variables)
+        }
         var elements: [Value] = []
         let combinations = try binderCombinations(
             binders, environment: &environment, operators: &operators, depth: depth, variables: variables
@@ -10816,6 +10856,10 @@ func selectSubexpression(
         body = inner
     default:
         body = base
+    }
+    if selector.isEmpty {
+        // `Name!:`: the whole definition body.
+        return body
     }
     if let index = Int(selector) {
         // Flatten the top conjunction/disjunction spine.
@@ -12336,6 +12380,44 @@ func isMember(
                 operators: &operators, depth: depth, variables: variables)
             try checkComparable(candidate, element)
             if valuesEqual(candidate, element) { return true }
+        }
+        return false
+    }
+    if case .unary(.unionSet, let inner) = setExpression.kind,
+       case .setBuilder(let builderElement, let binders, let predicate)
+           = inner.kind {
+        // UNION {[1..n -> S] : n \in Nat} (the MCSeq shape):
+        // membership tries each binder value's set
+        // structurally instead of enumerating every member
+        // set (all the function sets) first.
+        let combinations = try binderCombinations(
+            binders, environment: &environment,
+            operators: &operators, depth: depth, variables: variables)
+        let saved = environment.savedValues(
+            forIDs: binders.flatMap(\.boundNameIDs))
+        defer { environment.restore(saved) }
+        for binding in combinations {
+            for entry in binding {
+                environment.set(entry.value, forID: entry.id)
+            }
+            if let predicate {
+                let value = try evaluate(
+                    predicate, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+                guard case .bool(let holds) = value else {
+                    throw TLAError.evaluation(
+                        message: "set-builder predicate did not "
+                            + "evaluate to Bool")
+                }
+                guard holds else { continue }
+            }
+            if try isMember(
+                element, ofSetExpression: builderElement,
+                environment: &environment, operators: &operators,
+                depth: depth, variables: variables) {
+                return true
+            }
         }
         return false
     }

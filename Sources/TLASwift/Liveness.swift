@@ -69,7 +69,8 @@ func checkTemporalProperties(
             }
             guard let values = predicate.values else { continue }
             var targetValues: [Bool]?
-            if property.kind == .leadsTo,
+            if property.kind == .leadsTo
+                || property.kind == .alwaysImpliesAlways,
                let targetName = property.targetName {
                 let target = context.predicateValues(
                     named: targetName, mappedStates: mappedStates)
@@ -202,7 +203,9 @@ private func checkTemporalProperty(
     if let crash = predicate.crash { return .crashed(crash) }
     guard let values = predicate.values else { return .holds }
     var targetValues: [Bool]?
-    if property.kind == .leadsTo, let targetName = property.targetName {
+    if property.kind == .leadsTo
+        || property.kind == .alwaysImpliesAlways,
+       let targetName = property.targetName {
         let target = predicateValues(named: targetName)
         if let crash = target.crash { return .crashed(crash) }
         targetValues = target.values
@@ -252,6 +255,48 @@ private func checkTemporal(
     let property = check
     guard check.initialHolds else { return .holds }
     let values = check.values
+    if property.kind == .alwaysImpliesAlways {
+        // `[](P => []Q)`: a finite-prefix safety property.
+        // Violated when a P state can reach a ¬Q state
+        // (itself included); fairness cannot rescue it.
+        guard let targetValues = check.targetValues else {
+            return .holds
+        }
+        // Breadth-first over (state, P seen on the path),
+        // so the counterexample trace shows the P state.
+        var steps: [String: [TraceStep]] = [:]
+        var queue: [(node: Int, seen: Bool)] = [(0, values[0])]
+        steps["0/\(values[0])"] = graph.traceSteps(to: 0, model: model)
+        var head = 0
+        while head < queue.count {
+            let (node, seen) = queue[head]
+            head += 1
+            if seen && !targetValues[node] {
+                var trace = steps["\(node)/\(seen)"]
+                    ?? graph.traceSteps(to: node, model: model)
+                trace.append(graph.traceStep(
+                    nodeIndex: node, action: "Stuttering",
+                    model: model))
+                return .violated(TemporalViolation(
+                    property: property.name, kind: .always,
+                    trace: trace, loopBackToState: nil,
+                    loopAction: nil, exploredStates: graph.count))
+            }
+            for edge in graph.edges[node] {
+                let nextSeen = seen || values[edge.to]
+                let key = "\(edge.to)/\(nextSeen)"
+                if steps[key] == nil {
+                    steps[key] = (steps["\(node)/\(seen)"] ?? []) + [
+                        graph.traceStep(
+                            nodeIndex: edge.to, action: edge.call,
+                            model: model)
+                    ]
+                    queue.append((edge.to, nextSeen))
+                }
+            }
+        }
+        return .holds
+    }
     let allNodes = Set(0..<graph.count)
 
     let allowed: Set<Int>
@@ -262,6 +307,9 @@ private func checkTemporal(
     let kind: TemporalPropertyKind
 
     switch property.kind {
+    case .alwaysImpliesAlways:
+        // Decided above; unreachable here.
+        return .holds
     case .eventually:
         kind = .eventually
         designated = nil

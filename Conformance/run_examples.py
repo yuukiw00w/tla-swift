@@ -73,6 +73,14 @@ def classify(exit_code, output):
         # refinement shape) as a temporal-property failure.
         return "liveness failure"
     if "temporal" in output.lower() or "liveness" in output.lower():
+        # A []P safety property (acp's AC1) is reported as a
+        # temporal-property violation with a finite trace and
+        # no loop; the manifest records it as a safety
+        # failure. A liveness violation loops back.
+        if "temporal property" in output.lower() \
+                and "violated" in output.lower() \
+                and "Back to state" not in output:
+            return "safety failure"
         return "liveness failure"
     if "deadlock" in output.lower():
         return "deadlock"
@@ -112,9 +120,13 @@ def main():
         command += ["-config", config, module]
         start = time.time()
         try:
+            # Run from the checkout root, as the manifest's
+            # TLC runs did: EWD998ChanTrace reads its trace
+            # by the root-relative path
+            # specifications/ewd998/EWD998ChanTrace.ndjson.
             process = subprocess.run(
                 command, capture_output=True, text=True,
-                timeout=args.timeout, cwd=os.path.dirname(module))
+                timeout=args.timeout, cwd=root)
             output = process.stdout + process.stderr
             exit_code = process.returncode
         except subprocess.TimeoutExpired as expired:

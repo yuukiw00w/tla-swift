@@ -1358,6 +1358,14 @@ struct TemporalProver {
                     reason: "the predicate is not a state "
                         + "predicate of the model")
             }
+        case .alwaysImpliesAlways:
+            // `[](P => []Q)` is a safety property over the
+            // graph; the temporal prover does not attempt
+            // it and says so (the checker decides it).
+            kind = .always
+            outcome = .unproven(
+                reason: "[](P => []Q) is not proved by the "
+                    + "temporal prover")
         }
         switch outcome {
         case .proved(let proof):

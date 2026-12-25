@@ -270,6 +270,8 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
             body = "<>[]\(property.name)"
         case .leadsTo:
             body = "\(property.name) ~> \(property.targetName ?? "")"
+        case .alwaysImpliesAlways:
+            body = "[](\(property.name) => []\(property.targetName ?? ""))"
         }
         lines.append("\(definitionName) == \(body)")
     }

@@ -2470,6 +2470,16 @@ private func simulationTemporalViolation(
                     predicate[index]
                         && !target[index...].contains(true)
                 }
+            case .alwaysImpliesAlways:
+                guard let targetName = property.targetName,
+                      let target = values(named: targetName) else {
+                    continue
+                }
+                var seenPredicate = false
+                violated = predicate.indices.contains { index in
+                    seenPredicate = seenPredicate || predicate[index]
+                    return seenPredicate && !target[index]
+                }
             }
         }
         if violated {
@@ -2478,6 +2488,7 @@ private func simulationTemporalViolation(
             case .alwaysEventually: .alwaysEventually
             case .eventuallyAlways: .eventuallyAlways
             case .leadsTo: .leadsTo(target: property.targetName ?? "")
+            case .alwaysImpliesAlways: .always
             }
             return .temporalViolated(TemporalViolation(
                 property: property.name, kind: kind,

@@ -233,6 +233,49 @@ struct PredicateSolver {
                 body, environment: environment, bound: bound,
                 assignment: assignment, domains: domains,
                 depth: depth + 1)
+        case .binary(.equal, let left, let right),
+             .binary(.notEqual, let left, let right):
+            // A boolean predicate equated to a literal
+            // (`terminationDetected' = TRUE`, where the
+            // mapped variable is a definition whose prime
+            // is a conjunction over concrete variables):
+            // solve the predicate itself (or its negation)
+            // structurally instead of enumerating every
+            // variable it mentions from context domains.
+            let boolLiteral: (Expr, Bool)?
+            if case .literal(.bool(let value)) = left.kind {
+                boolLiteral = (right, value)
+            } else if case .literal(.bool(let value)) = right.kind {
+                boolLiteral = (left, value)
+            } else {
+                boolLiteral = nil
+            }
+            if let (predicate, value) = boolLiteral,
+               targetVariable(predicate) == nil,
+               tupleTargets(predicate) == nil,
+               !mentionsTargets(predicate, bound: bound).isEmpty {
+                let isEqual = expanded.kind
+                    == .binary(.equal, left, right)
+                let wantTrue = value == isEqual
+                let goal = wantTrue
+                    ? predicate
+                    : Expr(.unary(.not, predicate),
+                           line: expanded.line)
+                return try solveRewritten(
+                    goal, environment: environment, bound: bound,
+                    assignment: assignment, domains: domains,
+                    depth: depth + 1)
+            }
+            if let generated = try solveGenerator(
+                expanded, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            ) {
+                return generated
+            }
+            return try solveLeaf(
+                expanded, environment: environment, bound: bound,
+                assignment: assignment, domains: domains, depth: depth
+            )
         case .always, .eventually, .leadsTo, .fairness:
             throw temporalError(expanded)
         case .enabled(let inner):
@@ -834,6 +877,67 @@ struct PredicateSolver {
                     assignment: assignment, domains: domains, depth: depth
                 )
             }
+            // `color'[0] = "white"` with color' otherwise
+            // unconstrained (the mapped-definition fairness
+            // shape): when no context domain can enumerate
+            // color', the current value updated at the index
+            // is a witness assignment. With a domain, the
+            // leaf solver enumerates it exactly instead.
+            for (indexed, valueExpression) in [(left, right), (right, left)] {
+                let target: (name: String, key: Expr)?
+                switch indexed.kind {
+                case .tlaIndex(let base, let key):
+                    target = targetVariable(base).map { ($0, key) }
+                case .member(let base, let field):
+                    target = targetVariable(base).map {
+                        ($0, Expr(.literal(.string(field)),
+                                  line: indexed.line))
+                    }
+                default:
+                    target = nil
+                }
+                guard let target, assignment[target.name] == nil,
+                      domains[target.name] == nil,
+                      mentionsTargets(target.key, bound: bound).isEmpty,
+                      mentionsTargets(valueExpression, bound: bound)
+                          .isSubset(of: Set(assignment.keys)),
+                      let current = environment[target.name]
+                else { continue }
+                let key = try evaluateLeaf(
+                    target.key, environment: environment, bound: bound,
+                    assignment: assignment, depth: depth)
+                let value = try evaluateLeaf(
+                    valueExpression, environment: environment,
+                    bound: bound, assignment: assignment, depth: depth)
+                let updated: Value?
+                switch current {
+                case .dictionary(var entries):
+                    if let index = entries.firstIndex(where: {
+                        valuesEqual($0.key, key)
+                    }) {
+                        entries[index] = DictionaryEntry(
+                            key: entries[index].key, value: value)
+                    } else {
+                        entries.append(DictionaryEntry(
+                            key: key, value: value))
+                    }
+                    updated = .dictionary(entries)
+                case .array(var elements):
+                    if case .int(let index) = key,
+                       elements.indices.contains(index - 1) {
+                        elements[index - 1] = value
+                        updated = .array(elements)
+                    } else {
+                        updated = nil
+                    }
+                default:
+                    updated = nil
+                }
+                guard let updated else { continue }
+                var extended = assignment
+                extended[target.name] = updated
+                return [extended]
+            }
             return nil
         case .membership, .subsetEq:
             guard let name = targetVariable(left) else { return nil }
@@ -1178,7 +1282,37 @@ struct PredicateSolver {
             return mentionsTargets(expanded, bound: bound, depth: depth + 1)
         }
         var result: Set<String> = []
-        func walk(_ expr: Expr, _ bound: Set<String>) {
+        func walk(
+            _ expr: Expr, _ bound: Set<String>, _ depth: Int = 0,
+            expanding: Set<String> = []
+        ) {
+            // A definition mentioned inside a larger
+            // expression (`{FALSE, terminated}` in
+            // SyncTerminationDetection's Init) may read
+            // targets its call site does not spell. A
+            // recursive definition is expanded once: the
+            // targets its body reads are already counted,
+            // and expanding the recursive call again would
+            // duplicate its arguments at every level
+            // (Sum(f, S) with S copied into the CHOOSE
+            // domain and the recursive call).
+            let definitionName: String?
+            switch expr.kind {
+            case .identifier(let name), .functionCall(let name, _):
+                definitionName = operators[name] != nil
+                    && !bound.contains(name) ? name : nil
+            default:
+                definitionName = nil
+            }
+            if depth < 100, let definitionName,
+               !expanding.contains(definitionName),
+               let expanded = try? expand(
+                   expr, environment: [:], bound: bound, depth: depth),
+               expanded != expr {
+                walk(expanded, bound, depth + 1,
+                     expanding: expanding.union([definitionName]))
+                return
+            }
             switch expr.kind {
             case .identifier(let key):
                 if let name = targetName(ofKey: key) { result.insert(name) }
@@ -1186,33 +1320,33 @@ struct PredicateSolver {
                 // Inner primes are bound by the inner ENABLED; in
                 // Init mode plain variables inside still read the
                 // initial state being solved for.
-                if !primed { walk(inner, bound) }
+                if !primed { walk(inner, bound, depth + 1, expanding: expanding) }
             case .quantified(_, let binders, let body),
                  .functionConstructor(let binders, let body):
-                for binder in binders { walk(binder.domain, bound) }
-                walk(body, bound.union(binders.flatMap(\.boundNames)))
+                for binder in binders { walk(binder.domain, bound, depth + 1, expanding: expanding) }
+                walk(body, bound.union(binders.flatMap(\.boundNames)), depth + 1, expanding: expanding)
             case .setBuilder(let element, let binders, let predicate):
-                for binder in binders { walk(binder.domain, bound) }
+                for binder in binders { walk(binder.domain, bound, depth + 1, expanding: expanding) }
                 let inner = bound.union(binders.flatMap(\.boundNames))
-                walk(element, inner)
-                if let predicate { walk(predicate, inner) }
+                walk(element, inner, depth + 1, expanding: expanding)
+                if let predicate { walk(predicate, inner, depth + 1, expanding: expanding) }
             case .choose(let binder, let body):
-                walk(binder.domain, bound)
-                walk(body, bound.union(binder.boundNames))
+                walk(binder.domain, bound, depth + 1, expanding: expanding)
+                walk(body, bound.union(binder.boundNames), depth + 1, expanding: expanding)
             case .letIn(let bindings, let body):
                 let names = bound.union(bindings.map(\.name))
                 for binding in bindings {
-                    walk(binding.value, names.union(binding.parameters))
+                    walk(binding.value, names.union(binding.parameters), depth + 1, expanding: expanding)
                 }
-                walk(body, names)
+                walk(body, names, depth + 1, expanding: expanding)
             case .lambda(let parameters, let body):
-                walk(body, bound.union(parameters))
+                walk(body, bound.union(parameters), depth + 1, expanding: expanding)
             case .actionBox(let body, _, _), .actionDiamond(let body, _):
-                walk(body, bound)
+                walk(body, bound, depth + 1, expanding: expanding)
             case .fairness(_, _, let action):
-                walk(action, bound)
+                walk(action, bound, depth + 1, expanding: expanding)
             default:
-                for child in children(of: expr) { walk(child, bound) }
+                for child in children(of: expr) { walk(child, bound, depth + 1, expanding: expanding) }
             }
         }
         walk(expression, bound)

@@ -319,10 +319,48 @@ extension TLAParser {
         }
         switch peek(index).kind {
         case .number:
+            // `<1>1.` and sums_even's dotless `<1>1 \A ...`
+            // and `<1>1 n + n >= 0`: a label followed by a
+            // statement start. (A BY fact `<1>1` is followed
+            // by a comma or DEF, never a statement.)
             return isSymbol(".", at: index + 1)
+                || isSymbol("\\A", at: index + 1)
+                || isSymbol("\\E", at: index + 1)
+                || isSymbol("(", at: index + 1)
+                || isSymbol("<<", at: index + 1)
+                || isSymbol("[", at: index + 1)
+                || isSymbol("{", at: index + 1)
+                || isSymbol("~", at: index + 1)
+                || peek(index + 1).isNumberOrIdentifier
         case .identifier(let name):
-            return isSymbol(".", at: index + 1)
+            // `<1>a.`, `<1> USE ...`, and sums_even's
+            // `<1>a TAKE x \in Nat` (a lettered label with
+            // no dot, before a step-form keyword).
+            if isSymbol(".", at: index + 1)
                 || Self.unnamedStepKeywords.contains(name)
+                || Self.unnamedStepKeywords.contains(
+                    peek(index + 1).text)
+                || peek(index + 1).isNumberOrIdentifier {
+                return true
+            }
+            // An anonymous step stating an assertion about a
+            // name: sums_even's `<2> A = 0 => ...`,
+            // bcastByz's `<4>1 FCConstraints'`.
+            switch peek(index + 1).kind {
+            case .symbol(let symbol):
+                return ["=", "#", "'", "(", "\\in", "\\subseteq",
+                        "<", ">", "<=", ">=", "=>", "<=>",
+                        "/\\", "\\/"].contains(symbol)
+            default:
+                return false
+            }
+        case .symbol(let symbol):
+            // An anonymous step stating a parenthesised or
+            // quantified assertion: sums_even's
+            // `<2> ((x % 2) + (x % 2)) % 2 = ...`.
+            return symbol == "(" || symbol == "\\A"
+                || symbol == "\\E" || symbol == "/\\"
+                || symbol == "\\/" || symbol == "<<"
         default:
             return false
         }
@@ -484,6 +522,7 @@ extension TLAParser {
             while true {
                 let name = try expectIdentifier().name
                 var parameters: [String] = []
+                var functionBinders: [TLABinder]?
                 if isSymbol("(") {
                     advance()
                     while !isSymbol(")") {
@@ -492,12 +531,36 @@ extension TLAParser {
                         if isSymbol(",") { advance() }
                     }
                     advance()
+                } else if isSymbol("[") {
+                    // A recursive function definition:
+                    // locks' `R[n \in Nat] == ...`.
+                    advance()
+                    functionBinders = try parseBinders()
+                    try expectSymbol("]")
                 }
                 try expectSymbol("==")
-                let body = try parseExpr(minPrecedence: 0, bullet: nil)
+                var body = try parseExpr(minPrecedence: 0, bullet: nil)
+                if let functionBinders {
+                    body = Expr(
+                        .functionConstructor(
+                            binders: functionBinders, body: body),
+                        line: line)
+                }
                 definitions.append((name, parameters, body))
-                guard isSymbol(",") else { break }
-                advance()
+                if isSymbol(",") {
+                    advance()
+                    continue
+                }
+                // Comma-less multiple definitions, one per
+                // line (byzpaxos' `DEFINE P == ... Q == ...`):
+                // another definition follows when a name is
+                // followed by `==`, `(params) ==`, or
+                // `[binders] ==`.
+                guard case .identifier = current.kind,
+                      !tlaKeywords.contains(current.text),
+                      isSymbol("==", at: 1) || isSymbol("(", at: 1)
+                        || isSymbol("[", at: 1)
+                else { break }
             }
             return TLAProofStatement(
                 form: .define(definitions), assumptions: [],
@@ -747,14 +810,16 @@ extension TLAParser {
     ) throws(TLAError) -> (facts: [TLAProofFact], defs: [String]) {
         var facts: [TLAProofFact] = []
         var defs: [String] = []
-        if !isKeyword("DEF") {
+        if !isKeyword("DEF") && !isKeyword("DEFS") {
             facts.append(try parseProofFact())
             while isSymbol(",") {
                 advance()
                 facts.append(try parseProofFact())
             }
         }
-        if isKeyword("DEF") {
+        // DEFS is TLAPS's spelling of DEF (LearnProofs'
+        // `BY DEFS Init, TypeOK`).
+        if isKeyword("DEF") || isKeyword("DEFS") {
             advance()
             defs.append(try parseProofNameFact())
             while isSymbol(",") {
@@ -795,7 +860,7 @@ extension TLAParser {
         // the proof (a definition, a declaration).
         if case .identifier = peek(offset).kind { return true }
         for keyword in [
-            "DEF", "THEOREM", "LEMMA", "PROPOSITION",
+            "DEF", "DEFS", "THEOREM", "LEMMA", "PROPOSITION",
             "COROLLARY", "ASSUME", "AXIOM", "CONSTANTS",
             "CONSTANT", "VARIABLES", "VARIABLE", "EXTENDS",
             "INSTANCE", "LOCAL", "RECURSIVE",
@@ -999,6 +1064,20 @@ extension TLAParser {
                       case .identifier = current.kind,
                       !isSymbol(".", at: 1) {
                 label = nil
+            } else if isSymbol("(") || isSymbol("\\A")
+                || isSymbol("\\E") || isSymbol("/\\")
+                || isSymbol("\\/") || isSymbol("<<")
+                || isSymbol("[") || isSymbol("{")
+                || isSymbol("~")
+                || (current.isIdentifierToken
+                    && ["=", "#", "'", "(", "\\in",
+                        "\\subseteq", "<", ">", "<=", ">=",
+                        "=>", "<=>", "/\\", "\\/"]
+                        .contains(peek(1).text)) {
+                // Anonymous assertion step (`<2> ((x % 2)...)`,
+                // `<2> A = 0 => ...`, `<6>2 <<i, "ECHO">> ...`
+                // is the numbered form below).
+                label = nil
             } else {
                 switch current.kind {
                 case .number(let value):
@@ -1013,14 +1092,10 @@ extension TLAParser {
                 }
                 if label == "QED" {
                     isQED = true
-                    if isSymbol(".") { advance() }
-                } else if isSymbol(".") {
-                    advance()
-                } else {
-                    throw error(
-                        "expected '.' after proof step label "
-                            + "'\(label ?? "")'")
                 }
+                // The dot after a label is optional in TLAPS
+                // style (`<1>a TAKE ...`, `<1>1 \A ...`).
+                if isSymbol(".") { advance() }
             }
             if let stepLevel {
                 if let level, level != stepLevel {
@@ -1340,6 +1415,17 @@ private struct TheoremEngine {
                 var caseContext = context
                 if let assumption = step.statement.goal {
                     caseContext.facts.append(assumption)
+                    // sums_even's `<2> USE <1>2` inside the
+                    // CASE step <1>2 itself: within the case
+                    // proof the step reference names the case
+                    // assumption, which holds there. The
+                    // outer context records only the
+                    // implication, after discharge.
+                    caseContext.stepStatements[step.reference] =
+                        step.statement
+                    caseContext.stepFacts[step.reference] =
+                        assumption
+                    caseContext.provedSteps.insert(step.reference)
                 }
                 let before = obligations.count
                 discharge(
@@ -2642,6 +2728,7 @@ private struct TheoremEngine {
         }
         var facts = context.facts
         var backendSMT: SMTBackendOptions?
+        var unavailableBackend: String?
         if let byFacts {
             // A SMTT fact anywhere in the list requests the
             // backend for the expression facts too, wherever
@@ -2738,12 +2825,29 @@ private struct TheoremEngine {
                                 factName.prefix(
                                     while: { $0 != "(" })))
                     {
-                        return unproven(
-                            "BY \(factName): that proof "
-                                + "backend is not available "
-                                + "(SMTT is); the obligation "
-                                + "was attempted with the "
-                                + "built-in prover only")
+                        // No Isabelle/Zenon/PTL backend: when
+                        // other facts are cited beside it, they
+                        // are still collected and the built-in
+                        // prover attempts the obligation
+                        // (LearnProofs' QED cites PTL beside
+                        // its discharged steps, which close
+                        // the goal by induction here). A bare
+                        // `BY Zenon` asks that backend alone
+                        // and stays unproven, as does an
+                        // obligation the built-in prover
+                        // cannot discharge from the cited
+                        // facts.
+                        if byFacts.facts.count == 1,
+                           byFacts.defs.isEmpty {
+                            return unproven(
+                                "BY \(factName): that proof "
+                                    + "backend is not available "
+                                    + "(SMTT is); the obligation "
+                                    + "was attempted with the "
+                                    + "built-in prover only")
+                        }
+                        unavailableBackend = factName
+                        continue
                     } else {
                         return unproven(
                             "BY \(factName): unknown fact "
@@ -2847,7 +2951,17 @@ private struct TheoremEngine {
                     + hidden.joined(separator: "; ")
                     + " -- the narrowed obligation is "
                     + "unproven, not refuted")
-        case .proved, .unproven:
+        case .proved:
+            return result
+        case .unproven:
+            if let unavailableBackend {
+                return unproven(
+                    "BY \(unavailableBackend): that proof "
+                        + "backend is not available "
+                        + "(SMTT is); the obligation "
+                        + "was attempted with the "
+                        + "built-in prover only")
+            }
             return result
         }
     }
@@ -3955,6 +4069,42 @@ private struct TheoremEngine {
             case .unproven(let reason):
                 return obligation(.unproven(reason: reason))
             }
+        }
+        // The stuttering step: `Inv /\ UNCHANGED vars => Inv'`
+        // (LearnProofs' <1>b). With every variable unchanged
+        // the primed invariant is the invariant itself.
+        if case .binary(.implies, let antecedent, let consequent)
+            = goal.kind,
+           case .prime(let invariant) = consequent.kind,
+           conjunctionParts(antecedent).contains(where: {
+               exprsEqual($0, invariant)
+           }),
+           conjunctionParts(antecedent).contains(where: { conjunct in
+               guard case .unchanged(let operand) = conjunct.kind
+               else { return false }
+               let expanded = expandOperators(
+                   operand, operators: usableOperators(context))
+               let names: [String]
+               switch expanded.kind {
+               case .arrayLiteral(let elements):
+                   names = elements.compactMap {
+                       if case .identifier(let name) = $0.kind {
+                           return name
+                       }
+                       return nil
+                   }
+                   guard names.count == elements.count else {
+                       return false
+                   }
+               case .identifier(let name):
+                   names = [name]
+               default:
+                   return false
+               }
+               return Set(model.variables.map(\.name))
+                   .isSubset(of: Set(names))
+           }) {
+            return obligation(.proved)
         }
         // `Inv /\ [Next]_vars => Inv'` (or `Inv /\ Next`):
         // the step half of induction.
