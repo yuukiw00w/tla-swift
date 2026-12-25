@@ -1090,3 +1090,64 @@ PaxosHowToWinATuringAward pair (one of each), and
 EWD998ChanTrace's trace path relative to the Examples
 root. No intentional deviation was added; the corpus
 deviation above is unchanged (900 batch still 895/900).
+
+Slice 104 (2026-12-25) worked the INSTANCE and Paxos-family
+clusters. INSTANCE expansion is now recursive: a module that
+instantiates another (glowingRaccoon's stages/clean,
+Voting's Consensus under Paxos's V) expands with WITH values
+composed through the outer substitution, unsubstituted
+parameters defaulting to the inner module's same-named
+symbol under that substitution, and substitution values
+read in the outer scope (LockHS's 3-argument pc_translation
+beside Peterson's 1-argument one; nested WITH values
+alpha-renamed against capture). The .cfg forms the cluster
+needed all read now: scoped definition overrides
+(`Ballot <-[Voting] MCBallot`), parameterized operator
+substitution (`Reply <- MCReply`), standard-operator
+overrides (`Nat <- MCNat`, `Seq <- MCSeq`), empty sections,
+and assignments to undeclared constants, which TLC ignores
+(acp's `timeout = timeout`). Parser gaps closed: tuple
+fairness/step subscripts (`WF_<<x, y>>(A)`), unbounded
+multi-binders (`\A X, Y, Z :`), `ENABLED <<Next>>_vars`,
+lettered and anonymous proof steps (`<1>a TAKE`,
+`<2> A = 0 => ...`, `<3>1 (sent ...) \subseteq ...`),
+`BY DEFS`, DEFINE with function definitions and no commas,
+theorem-statement references (`QuorumNonEmpty!:`), qualified
+calls through an EXTENDed instance (`V!ShowsSafeAt(...)`),
+a bullet list as an implication antecedent when the `=>`
+aligns with the bullets (Paxos's Inv), and the
+CommunityModules Bitwise module (`d ^^ k`, with a documented
+negative-input deviation from TLC's two's-complement
+override). Semantics gaps closed along the way: a universal
+guard whose domain reads state or an action parameter
+(VoteFor's `\A vt \in votes[a]`) is a guard, not a path
+expansion; Init domains that read another variable through
+a definition (`detected \in {FALSE, terminated}`) are not
+collected before that variable is assigned; quantified
+fairness whose formula binds the remaining argument
+(`\A i : WF_vars(\E j : parProgNB(i, j))`) is formula
+fairness; `[](P => []Q)` is a finite-prefix safety
+property; a mapped-definition fairness action
+(`terminationDetected' = TRUE`) is decided structurally;
+UNION-of-builder and SUBSET-builder membership/domains
+decide without enumerating the member sets; and a CASE
+step's own reference inside its proof names the case
+assumption (`USE <1>2`), with `BY <steps>, PTL` discharged
+by the built-in prover from the cited steps (a bare
+`BY Zenon` still stays unproven). The Examples harness now
+runs from the checkout root, as the manifest's TLC runs did
+(EWD998ChanTrace's root-relative trace path), and records a
+`[]P` safety violation (acp's AC1, finite trace, no loop)
+as the manifest's safety failure.
+
+After slice 104: **88/90 match** (67 -> 88; verdict and,
+where both exhaust, distinct-state count). The remaining
+two: PaxosHowToWinATuringAward/MCPaxosTiny, which now
+parses and checks but exceeds the harness's 25-second
+per-model timeout at 3,921 manifest states (a performance
+gap, not a verdict gap), and EWD998ChanTrace, whose
+postcondition evaluation enumerates a function set in
+CausalOrder past the enumeration cap. No intentional
+deviation was added beyond the Bitwise negative-input one
+above; the corpus deviation is unchanged (900 batch still
+895/900).

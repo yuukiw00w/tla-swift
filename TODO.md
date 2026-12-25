@@ -4315,3 +4315,45 @@ then implement smallest-first:
       shapes, wider Examples batch (runtime <= 5s),
       real TLC/SANY revalidation of post-slice-91
       examples
+
+## Slice 104: INSTANCE shapes and Paxos-family gaps
+- [x] Recursive INSTANCE expansion with composed WITH
+      values, default parameters through the outer
+      substitution, outer-scope substitution values
+      (glowingRaccoon, Paxos V/C, LockHS pc_translation)
+- [x] .cfg forms: scoped overrides
+      (`Ballot <-[Voting] MCBallot`), parameterized
+      operator substitution (`Reply <- MCReply`),
+      standard-operator overrides (`Nat`/`Seq`), empty
+      sections, undeclared-constant assignments ignored
+- [x] Parser: tuple subscripts, unbounded multi-binders,
+      `ENABLED <<Next>>_vars`, lettered/anonymous proof
+      steps, `BY DEFS`, DEFINE shapes, `Name!:`,
+      qualified calls through EXTENDed instances,
+      bullet-list implication antecedent, Bitwise bundle
+- [x] Semantics: universal guards over state-reading
+      domains, Init domains through definitions,
+      quantified existential fairness as formula fairness,
+      `[](P => []Q)` safety, mapped-definition fairness,
+      UNION/SUBSET builder membership without enumeration,
+      CASE self-reference, `BY <steps>, PTL` by built-in
+- [x] Examples conformance 67/90 -> 88/90 (remaining 2:
+      MCPaxosTiny over the 25s harness timeout at 3,921
+      states, EWD998ChanTrace postcondition function-set
+      enumeration; recorded in Conformance/README.md)
+- [x] Slice104Tests, 32 tests written first. VM full
+      suite 1072 tests pass (1040 + 32; run in chunks
+      after parallel runs OOM-killed workers on this VM,
+      Slice103's recursiveDeclarationThroughExtends
+      fixed by expanding recursive definitions once in
+      solver target-mention analysis); corpus 900 batch
+      895/900 (99.4%) unchanged; site generation succeeds
+      (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-104 pending)
+- [ ] Next candidates: PaxosHow performance (invariant /
+      guard evaluation at 3,921 states), EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      Examples batch (runtime <= 5s), real TLC/SANY
+      revalidation of post-slice-91 examples

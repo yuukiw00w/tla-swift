@@ -5257,3 +5257,53 @@ full suite 1040 tests pass (1027 + 13); corpus 900 batch
 pending the next build-Mac permission (2026-12-24 covered
 slices 41-90; slice 91 was docs only; slices 92-103
 pending).
+
+Slice 104 closes the INSTANCE and Paxos-family clusters
+from the Examples residual list. INSTANCE expansion is
+recursive, with WITH values composed through the outer
+substitution, unsubstituted parameters defaulting to the
+inner module's same-named symbol under that substitution,
+and substitution values read in the outer scope. The .cfg
+forms read scoped definition overrides, parameterized
+operator substitution, standard-operator overrides
+(`Nat <- MCNat`, `Seq <- MCSeq`), empty sections, and
+undeclared-constant assignments (ignored, as TLC does).
+The parser reads tuple fairness/step subscripts, unbounded
+multi-binders, `ENABLED <<Next>>_vars`, lettered and
+anonymous proof steps, `BY DEFS`, DEFINE function
+definitions, theorem-statement references (`Name!:`),
+qualified calls through an EXTENDed instance, and a bullet
+list as an implication antecedent when the `=>` aligns
+with the bullets; the CommunityModules Bitwise module is
+bundled (negative inputs fail evaluation where TLC's Java
+override wraps, a documented deviation). Semantics: a
+universal guard over a state-reading domain is a guard,
+not a path expansion; Init domains reading another
+variable through a definition are not collected early;
+quantified fairness binding its remaining argument in the
+formula is formula fairness; `[](P => []Q)` is
+finite-prefix safety; mapped-definition fairness actions
+decide structurally; UNION/SUBSET builder membership and
+domains decide without enumerating member sets; a CASE
+step's reference inside its own proof names the case
+assumption, and `BY <steps>, PTL` discharges from the
+cited steps with the built-in prover (a bare `BY Zenon`
+stays unproven).
+
+Examples conformance goes from 67/90 to 88/90. Remaining
+two: MCPaxosTiny exceeds the harness's 25-second timeout
+at 3,921 manifest states (performance, not verdict), and
+EWD998ChanTrace's postcondition enumerates a function set
+in CausalOrder past the cap.
+
+Pinned by Slice104Tests (32 tests, written first). VM full
+suite 1072 tests pass (1040 + 32, run in chunks after
+parallel runs OOM-killed workers on this VM; the one
+regression found that way, exponential expansion of a
+recursive definition in solver target-mention analysis,
+is fixed by expanding each definition once); corpus 900
+batch 895/900 (99.4%) unchanged; site generation succeeds
+(9 pages + llms.txt). macOS verification of this slice is
+pending the next build-Mac permission (2026-12-24 covered
+slices 41-90; slice 91 was docs only; slices 92-104
+pending).
