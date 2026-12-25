@@ -5176,3 +5176,48 @@ then implement smallest-first:
       performance (evaluator retain/release,
       mentionsTargets definition expansion), real modern
       Isabelle verification
+
+## Slice 125: real modern Isabelle verification
+
+- [x] Official Isabelle2026 Linux bundle downloaded to
+      temp (1.4 GB, sha256
+      858c995b32216b3876bf395c3be843147d1f1eee404bc6c958d7534ee335e48d,
+      not committed; acquisition steps in README) and
+      the generated theory checked against it: plain,
+      quantified, and div/mod obligations prove, a
+      nonlinear obligation the tactic cannot close
+      stays unproven with the reason named
+- [x] Defect found and fixed: cited facts were stated
+      as unnamed `assumes` and the tactic ran on the
+      goal alone, so a goal following from its facts
+      failed to finish -- Isar tactics do not use
+      unnamed assumptions. The generated proof now
+      supplies them (`using assms by <tactic>`) whenever
+      the obligation carries assumptions; `nlinarith`
+      added to the tactic allowlist
+- [x] Defect found and fixed: the external-process
+      runner spawned its child with the host thread's
+      signal mask, and under the Swift Testing runner
+      (which blocks most signals) real Isabelle hung
+      until the backend timeout while the same
+      obligation proved in ~20 s from the CLI. The
+      runner now spawns with a cleared mask and
+      restores the host mask immediately after launch
+- [x] Slice125Tests, 5 tests (fake backend: assumptions
+      supplied to the tactic, omitted when none,
+      child signal mask cleared; real Isabelle when
+      discoverable: cited-fact and quantified
+      obligations prove, ~20 s each serially; the
+      slice-119 real test given the same generous
+      timeout)
+- [x] VM full suite 1234 tests pass (1229 + 5); corpus
+      900 batch 895/900 (99.4%) unchanged, remaining 5
+      the intentional verdict-differences; site builds
+      (9 pages + llms.txt); CLI smoke with real
+      Isabelle2026: range/quantified/div-mod prove
+      (exit 0), nonlinear unproven (exit 3)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-125 pending)
+- [ ] Next candidates: remaining Examples timeout
+      performance (evaluator retain/release,
+      mentionsTargets definition expansion)

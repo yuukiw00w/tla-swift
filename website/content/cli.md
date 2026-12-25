@@ -165,7 +165,11 @@ TPTP problem, or separated-normal-form TRP clauses for LS4
 proves, and `SAT` is a model of the abstraction, not a
 counterexample) and only the backend's success response
 proving -- failure, absence, timeout, or an untranslatable
-goal stays unproven, and a backend never refutes. `tla tlapm <file.tla>`
+goal stays unproven, and a backend never refutes. The
+generated Isabelle theory is verified against the official
+Isabelle2026 bundle (download and unpack it outside the
+repository, then point `$TLA_ISABELLE` at its
+`bin/isabelle`; steps in the README). `tla tlapm <file.tla>`
 is the same engine restricted to THEOREM/PROOF obligations.
 ASSUME/PROVE may nest as an assumption item or a
 `SUFFICES` step (and as a BY/USE/HIDE fact here), with

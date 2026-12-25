@@ -515,7 +515,8 @@ temporal goals included) stay unproven with the reason
 named; a backend never refutes. Facts outside the
 fragment are dropped, which only makes the goal harder.
 The Isabelle tactic is checked against an allowlist
-(auto, blast, force, simp, arith, metis, ...), so a
+(auto, blast, force, simp, arith, nlinarith, metis,
+...), so a
 proof script cannot smuggle `sorry` into the generated
 theory. This is deliberately not TLAPM's Isabelle/TLA+
 object logic or its extended Zenon. `BY LS4`, `BY
@@ -545,7 +546,24 @@ and the backend never refutes. Building LS4 itself is
 external: clone https://github.com/ianhomer/ls4, and on
 Linux recompile the bundled `core/aiger.o` (it ships as
 a Mach-O object) before `make r`, then put
-`core/ls4_release` on `PATH` as `ls4`. A temporal
+`core/ls4_release` on `PATH` as `ls4`. Isabelle is
+likewise external: download the official Linux bundle
+(`Isabelle2026_linux.tar.gz`, about 1.4 GB) from
+https://isabelle.in.tum.de/installation.html (or a
+mirror such as https://mirror.clarkson.edu/isabelle/),
+unpack it outside the repository, and put its
+`bin/isabelle` on `PATH` or point `$TLA_ISABELLE` /
+`--isabelle=PATH` at it. The generated theory was
+verified against Isabelle2026 this way: a plain
+obligation, a quantified one, a div/mod identity, and
+a goal following from its cited range fact all build
+and prove (the generated proof supplies the cited
+facts to the tactic with `using assms`, without which
+Isar tactics never see them); a nonlinear obligation
+the tactic cannot close stays unproven with the
+reason named. One session build takes tens of
+seconds, so the per-obligation timeout defaults to
+60 s. A temporal
 obligation takes the same supplied ranking and
 intermediates as a PROPERTY obligation: a `\* @variant
 EXPR` or repeatable `\* @via EXPR` annotation in the

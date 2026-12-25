@@ -5927,3 +5927,35 @@ QED and a fairness goal end to end. This is the real
 decision procedure over an atom abstraction, not
 TLAPM's full PTL encoding; the Isabelle/TLA+ object
 logic and extended Zenon remain out of scope.
+
+## Slice 125: real modern Isabelle verification
+
+The `BY Isabelle` path is now verified against a real
+modern Isabelle: the official Isabelle2026 Linux bundle
+was downloaded to a temp directory (not committed;
+acquisition steps in the README) and the generated
+theory session built by it. Plain, quantified, and
+div/mod obligations prove; a nonlinear obligation the
+default tactic cannot close stays unproven with the
+reason named, as the soundness contract requires. Two
+defects surfaced only against the real backend. First,
+cited facts were stated as unnamed `assumes` and the
+tactic ran on the goal alone: Isar tactics do not use
+unnamed assumptions, so a goal identical to its cited
+range fact failed to finish under `by auto`. The
+generated proof now supplies the assumptions
+(`using assms by <tactic>`) whenever the obligation
+carries any, and `nlinarith` joined the tactic
+allowlist. Second, the shared external-process runner
+spawned its child with the host thread's signal mask;
+under the Swift Testing runner, which blocks most
+signals, Isabelle's build process never received the
+signals it waits on and hung until the backend
+timeout, while the same obligation proved in about
+20 seconds from the CLI. The runner now clears the
+mask for the spawn and restores the host mask
+immediately after launch, which also keeps every
+other backend (SMT, Zenon, LS4) from inheriting a
+host mask. This is still deliberately not TLAPM's
+Isabelle/TLA+ object logic: the obligation is encoded
+in Isabelle/HOL over the integer/Bool fragment.
