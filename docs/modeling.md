@@ -5781,3 +5781,27 @@ real-Isabelle path is unverified against a modern
 Isabelle (the official Linux archive download failed
 with an empty reply); the gated real-backend tests run
 wherever `isabelle`/`zenon` are on PATH.
+
+## Slice 120: remaining timeout performance (116/120)
+
+TransitiveClosure's ASSUME enumeration was dominated by
+TC3 = TC4 (74.5 s of the 76.5 s first ASSUME), through
+two memoisation refusals: a call to a LET operator
+read as a caller-supplied operator parameter, so
+TC1/TC4 could not memoise by argument, and a
+parameterless LET value referencing a sibling binding
+(TC4's `RR == TCR(T \ {r})` reads `r`) counted as
+recursive, so RR re-evaluated TCR at every read in the
+comprehension predicate, branching exponentially down
+the recursion. LET operator calls are pure exactly
+when the binding body, checked in definition scope,
+is (binder and parameter shadowing still refuse), and
+a LET value referencing a sibling may cache its first
+evaluation; only a self-read stays uncached, and the
+cache is stored after success. TransitiveClosure went
+from >70 s (96.1 s with the LET-operator fix alone) to
+9.5/9.4 s with the verdict unchanged, taking the
+Examples batch to 116/120. The remaining four 60 s
+timeouts (MCCRDT, GameOfLife, SlidingPuzzles,
+YoYoAllGraphs) are unchanged within noise on bounded
+1,000-state runs and still exceed the per-model cap.

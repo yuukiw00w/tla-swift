@@ -4946,3 +4946,43 @@ then implement smallest-first:
 - [ ] Next candidates: remaining timeout performance,
       real modern Isabelle verification, LS4/PTL
       backend proper
+
+## Slice 120: remaining timeout performance (116/120)
+
+- [x] Profiled TransitiveClosure's ASSUME enumeration:
+      TC3 = TC4 was 74.5 s of the 76.5 s first ASSUME
+      (TC1 = TC2 1.1 s, TC2 = TC3 0.3 s). Two memoisation
+      refusals caused it: a call to a LET operator read as
+      a caller-supplied operator parameter, so TC1/TC4
+      could not memoise by argument; and a parameterless
+      LET value referencing a sibling binding (TC4's
+      RR == TCR(T \ {r}) reads r) counted as recursive,
+      so RR re-evaluated TCR at every read in the
+      comprehension predicate, branching exponentially
+      down the recursion
+- [x] LET operator calls are pure exactly when the
+      binding body, checked in definition scope, is
+      (binder/parameter shadowing still refuses); a LET
+      value referencing a sibling may cache its first
+      evaluation, only a self-read stays uncached (the
+      cache is stored after success, so a mutually
+      recursive pair that never produces a value caches
+      nothing)
+- [x] Same-session interleaved A/B, release:
+      TransitiveClosure >70 s (timeout; 96.1 s with the
+      LET-operator fix alone) -> 9.5/9.4 s, verdict and
+      0 explored states unchanged. Bounded 1,000-state
+      runs of the other four timeouts unchanged within
+      noise (MCCRDT ~1.9 s, GameOfLife ~1.3 s,
+      SlidingPuzzles ~4.3 s, YoYoAllGraphs ~9.4 s);
+      none reaches the 60 s cap yet
+- [x] Slice120Tests, 10 tests. VM full suite 1200 tests
+      pass (1190 + 10); corpus 900 batch 895/900
+      (99.4%) unchanged; Examples 116/120, remaining 4
+      the same 60 s timeouts (MCCRDT, GameOfLife,
+      SlidingPuzzles, YoYoAllGraphs)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-120 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release), real modern Isabelle
+      verification, LS4/PTL backend proper

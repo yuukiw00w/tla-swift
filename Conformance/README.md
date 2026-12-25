@@ -1479,3 +1479,30 @@ batch stays **115/120**: the same five 60 s timeouts
 TransitiveClosure, YoYoAllGraphs) still exceed the
 per-model cap. No new intentional deviation; the
 corpus 900 batch stays 895/900 (99.4%).
+Slice 120 (2026-12-26) profiled TransitiveClosure's
+ASSUME enumeration and found the cost was not the
+relation enumeration but two memoisation refusals:
+TC3 = TC4 alone was 74.5 s of the 76.5 s first ASSUME.
+A call to a LET operator read as a caller-supplied
+operator parameter, so TC1/TC4 could not memoise by
+argument; and a parameterless LET value referencing a
+sibling binding (TC4's `RR == TCR(T \ {r})` reads `r`)
+counted as recursive, so RR re-evaluated TCR at every
+read in the comprehension predicate, branching
+exponentially down the recursion. LET operator calls
+are now pure exactly when the binding body, checked in
+definition scope, is (binder and parameter shadowing
+still refuse), and a LET value referencing a sibling
+may cache its first evaluation — only a self-read
+stays uncached, and the cache is stored after success,
+so a mutually recursive pair that never produces a
+value caches nothing. Same-session interleaved A/B
+(release): TransitiveClosure >70 s (timeout; 96.1 s
+with the LET-operator fix alone) to 9.5/9.4 s, verdict
+and 0 explored states unchanged; bounded 1,000-state
+runs of the other four timeouts unchanged within
+noise. The batch is now **116/120**: MCCRDT (25,000
+states), GameOfLife (65,536), SlidingPuzzles, and
+YoYoAllGraphs (26,731) still exceed the 60 s
+per-model cap. No new intentional deviation; the
+corpus 900 batch stays 895/900 (99.4%).
