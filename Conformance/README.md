@@ -1388,3 +1388,35 @@ in 55.0 s in slice 114 and now sits just over the
 timeout — performance, not verdict). No new intentional
 deviation; the corpus 900 batch stays 895/900 (99.4%),
 failures still the 5 verdict-differences.
+
+Slice 116 (2026-12-25) attacked the timeout cluster and
+took the batch from **112/120 to 115/120**. Three small
+models were slow for three different reasons, each
+profiled with gprofng and fixed without changing verdicts
+or state counts (same-session A/B against the previous
+binary, release, 65 s cap): SimplifiedFastPaxos (1,207
+states) canonicalised every successor over its
+144-permutation symmetry group by building each permuted
+candidate and sorting dictionary entries by valueOrderKey
+strings per comparison — now candidate sort keys are
+computed by a fused walk that never builds the candidate,
+abandons a candidate once its key prefix is already
+greater, probes a prepared lookup table only for node
+kinds a permutation key can have, and sorts entries by
+the scalar fast path (>65 s timeout to 46.4 s, 1,207
+states). TestGraphs (2,590 states) re-evaluated its
+IOEnv-derived Workers definition, rebuilding the whole
+environment record per read — IOEnv is now a closed
+constant for folding/memoisation and its record is built
+once per process (>65 s to 16.8 s). EWD998ChanTrace (661
+states) re-read its 654-line trace file per successor to
+validate the deserialize cache by exact text — the cache
+now validates by size+mtime stamp and only re-reads an
+edited file (60.7 s to 16.8 s). The predicate solver's
+enumeration also sorts by a precomputed variable index
+map instead of firstIndex scans. The remaining 5
+mismatches are all 60 s timeouts: FiniteMonotonic MCCRDT
+(25,000 states), GameOfLife (65,536), SlidingPuzzles,
+TransitiveClosure, and YoYoAllGraphs (26,731). No new
+intentional deviation; the corpus 900 batch stays 895/900
+(99.4%), failures still the 5 verdict-differences.

@@ -5681,3 +5681,19 @@ binder-bound names free, and the predicate solver no
 longer truncates partial assignments mid-search.
 Corpus 900 batch 895/900 unchanged. Pinned by
 Slice115Tests (26 tests).
+
+Slice 116 took the <=5 s Examples batch from 112/120 to
+115/120 by fixing three timeout causes profiled on small
+models: symmetry canonicalisation computes candidate sort
+keys without building permuted candidates (fused key
+walk, early prefix abandonment, prepared kind-gated
+lookup tables), IOEnv is a closed constant whose record
+is built once per process, and the deserialize cache
+validates by size+mtime stamp instead of re-reading the
+trace file per successor. SimplifiedFastPaxos >65 s to
+46.4 s (1,207 states), TestGraphs >65 s to 16.8 s (2,590),
+EWD998ChanTrace 60.7 s to 16.8 s (661); verdicts and
+state counts unchanged. Remaining 5 are 60 s timeouts
+(MCCRDT, GameOfLife, SlidingPuzzles, TransitiveClosure,
+YoYoAllGraphs). Corpus 900 batch 895/900 unchanged.
+Pinned by Slice116Tests (4 tests).

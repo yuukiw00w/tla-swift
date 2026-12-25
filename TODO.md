@@ -4784,3 +4784,38 @@ then implement smallest-first:
       SimplifiedFastPaxos, TransitiveClosure,
       YoYoAllGraphs, MCCRDT, TestGraphs fairness,
       EWD998ChanTrace), Isabelle/Zenon backends proper
+
+## Slice 116: timeout performance (115/120)
+
+- [x] Symmetry canonicalisation: candidate sort keys
+      computed without building the permuted candidate
+      (fused key walk, early prefix abandonment,
+      prepared lookup tables gated by key kind,
+      dictionary entries sorted by the scalar fast path
+      instead of valueOrderKey strings per comparison).
+      SimplifiedFastPaxos (1,207 states, 144-permutation
+      group) >65 s -> 46.4 s, verdict and state count
+      unchanged; canonical identity pinned against the
+      brute-force least-permuted form incl. orbit members
+- [x] IOEnv is a closed constant (constant folding and
+      operator memoisation treat it like Nat/STRING) and
+      its record is built once per process. TestGraphs
+      (2,590 states) >65 s -> 16.8 s
+- [x] Deserialize cache validated by size+mtime stamp,
+      so an unchanged trace file is not re-read per
+      successor; edited files still re-parse (pinned).
+      EWD998ChanTrace (661 states) 60.7 s -> 16.8 s
+- [x] Predicate-solver enumeration sorts by a precomputed
+      variable index map, not firstIndex scans
+- [x] Slice116Tests, 4 tests. VM full suite 1164 tests
+      pass (1160 + 4); corpus 900 batch 895/900 (99.4%)
+      unchanged; Examples 115/120, remaining 5 all 60 s
+      timeouts (MCCRDT, GameOfLife, SlidingPuzzles,
+      TransitiveClosure, YoYoAllGraphs); site generation
+      succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-116 pending)
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT, GameOfLife, SlidingPuzzles,
+      TransitiveClosure, YoYoAllGraphs),
+      Isabelle/Zenon backends proper
