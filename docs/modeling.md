@@ -5553,3 +5553,43 @@ violation exits 1, undecided/unproven exits 3.
 
 Pinned by Slice111Tests (5 tests, written first). The
 slice record with test counts is in TODO.md.
+
+## Hundred-and-twelfth slice: benchmark performance
+
+The three conformance benchmarks were remeasured in release
+at the pre-slice HEAD and profiled with `gprofng`. Commit
+(282,251 states) spent its time comparing message records:
+`checkComparable` sorted each record's entries by building
+a sort-key string per field name on every comparison
+(23.8% inclusive), set canonicalisation hashed every
+record into a `Set` and merged duplicates with a quadratic
+`valuesEqual` pass, and sort keys were built from
+mapped-and-joined intermediate strings. Philosophers was
+spread across the evaluator, EXCEPT path rebuilding, and
+retain/release; the queue was already fast and stayed flat
+within noise.
+
+The slice removes repeated work without changing any
+verdict, state count, trace, or canonical order (the
+sort-key order's prefix quirks are pinned by tests):
+dictionary entries whose keys are one scalar kind sort by
+the scalar itself, which is exactly their sort-key order;
+sort keys append into one string; a set of dictionaries (or
+arrays) with no optional/set/infinite part inside
+canonicalises by sorting keyed pairs and dropping adjacent
+duplicates, since key equality decides `valuesEqual` there;
+scalar equality skips the comparability checks it always
+passes (two model values still go through the
+typed-spelling rule); record equality tries the pairwise
+entry order before searching; EXCEPT walks its path by
+index; fingerprint strings mix eight bytes at a time (the
+128-bit fingerprint values change, which nothing persists;
+the hi half is still `fastStateHash`).
+
+Same-session interleaved release A/B on the VM, single
+worker, medians: commit 52.31 s -> 40.89 s, philosophers
+5.42 s -> 4.98 s, queue 0.45 s -> 0.46 s (flat; runs
+overlap, no improvement claimed). Peak RSS unchanged,
+state counts unchanged, corpus 900 batch 895/900 (99.4%)
+unchanged. Details and run counts are in
+Conformance/README.md. Pinned by Slice112Tests (4 tests).

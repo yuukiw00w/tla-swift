@@ -358,6 +358,40 @@ roughly 23% of CPU:
 | Dining philosophers | 6.89 s, ~41.1 MB | 4.70 s, ~41.3 MB |
 | Bounded queue | 0.53 s, ~32.4 MB | 0.46 s, ~32.3 MB |
 
+The hundred-and-twelfth slice (2026-12-25) remeasured at the
+pre-slice HEAD (`caac3e7`) and profiled commit and
+philosophers with `gprofng`. Commit was dominated by record
+comparison: `checkComparable` (23.8% inclusive) sorted each
+record's entries by building a sort-key string per field
+name on every comparison, set canonicalisation hashed every
+message record into a `Set` and merged duplicates with a
+quadratic `valuesEqual` pass, and `setElementSortKey`
+built keys from mapped-and-joined intermediate strings.
+Now entries whose keys are one scalar kind sort by the
+scalar itself (exactly the sort-key order), sort keys are
+appended into one string, a set of dictionaries (or arrays)
+with no optional/set/infinite part canonicalises by
+sorting keyed pairs and dropping adjacent duplicates, scalar
+equality skips the comparability checks it always passes,
+record equality tries the pairwise entry order first,
+EXCEPT walks its path by index instead of rebuilding the
+remaining path per level, and fingerprint strings mix eight
+bytes at a time. Same-session interleaved release A/B,
+single worker, wall time including startup (commit two
+pairs, philosophers three, queue seven; medians shown);
+state counts unchanged, peak RSS unchanged (commit
+~80 MB, philosophers ~43 MB, queue ~34 MB), the 900-test
+corpus batch stayed at 895/900 (99.4%), and `-workers 2`
+agrees with the serial result on queue and philosophers.
+The queue median is flat within run-to-run noise (the runs
+overlap); no queue improvement is claimed:
+
+| Model | Before (caac3e7) | After |
+| --- | ---: | ---: |
+| Two-phase commit | 52.31 s | 40.89 s |
+| Dining philosophers | 5.42 s | 4.98 s |
+| Bounded queue | 0.45 s | 0.46 s |
+
 Two things this reconciliation found and fixed, both of which the
 small variants exposed before the full models ran:
 

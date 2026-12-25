@@ -4611,3 +4611,48 @@ then implement smallest-first:
       CausalOrder function-set enumeration, wider
       tlaplus/Examples batch (runtime <= 5s; approval
       pending), Isabelle/Zenon backends proper
+
+## Slice 112: benchmark performance
+
+- [x] Remeasured the three benchmarks in release at
+      `caac3e7` and profiled commit/philosophers/queue
+      with `gprofng`: commit was dominated by record
+      comparison (`checkComparable` sorting entries by
+      built sort-key strings per comparison, 23.8%
+      inclusive), set canonicalisation hashing records
+      into a `Set` plus a quadratic duplicate merge, and
+      sort keys built from mapped-and-joined strings
+- [x] Removed the repeated work, semantics unchanged:
+      scalar-kind dictionary keys sort by the scalar
+      (exactly sort-key order), sort keys append into one
+      string, merge-safe sets of dictionaries/arrays
+      canonicalise by keyed sort plus adjacent dedup,
+      scalar equality skips checks it always passes (two
+      model values still checked), record equality tries
+      pairwise entry order first, EXCEPT walks its path
+      by index, fingerprint strings mix eight bytes at a
+      time (fingerprint values change; nothing persists
+      them, hi half is still `fastStateHash`)
+- [x] Same-session interleaved release A/B, single
+      worker, medians: commit 52.31 s -> 40.89 s (two
+      pairs), philosophers 5.42 s -> 4.98 s (three
+      pairs), queue 0.45 s -> 0.46 s (seven pairs, flat
+      within noise, no improvement claimed). Peak RSS
+      unchanged (~80/~43/~34 MB), state counts unchanged
+      (282,251 / 128,889 / 44,044), `-workers 2` agrees
+      on queue and philosophers
+- [x] Slice112Tests, 4 tests written first pinning the
+      semantics (sort-key prefix order, cross-representation
+      dedup keeping the first spelling, record comparison
+      failure order, small benchmark shapes, nested
+      EXCEPT). VM full suite 1115 tests pass (1111 + 4);
+      corpus 900 batch 895/900 (99.4%) unchanged,
+      failures still the 5 verdict-differences; site
+      generation succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-112 pending)
+- [ ] Next candidates: PaxosHow performance, EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      tlaplus/Examples batch (runtime <= 5s; approval
+      pending), Isabelle/Zenon backends proper

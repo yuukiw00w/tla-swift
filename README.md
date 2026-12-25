@@ -1204,7 +1204,10 @@ philosophers, bounded queue — are imported under
 [Conformance/](Conformance/README.md) and reproduce the recorded
 distinct-state counts exactly (282,251 / 128,889 / 44,044, no
 violations), at roughly one to two orders of magnitude more wall
-time than TLA-ts reports on its hardware. Small variants pin their
+time than TLA-ts reports on its hardware (release on the Linux
+development VM, single worker: commit ~41 s, philosophers ~5 s,
+queue ~0.5 s; the measured history is in
+[Conformance/README.md](Conformance/README.md)). Small variants pin their
 counts in the regular test run; the full models are opt-in
 (`TLA_CONFORMANCE_FULL=1 swift test --filter Conformance`). Against
 tla-ts's wider conformance corpus (not vendored; the harness in
