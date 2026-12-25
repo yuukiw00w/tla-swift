@@ -290,7 +290,11 @@ func realIsabelleProvesSimpleObligation() throws {
         PROOF BY Isabelle
         ====
         """
+    // A generous timeout: a real Isabelle session build
+    // takes tens of seconds on its own and longer when
+    // several run at once in a parallel test run.
     let results = try proveTheoremsTLA(
-        source: source, isabelle: IsabelleBackendOptions())
+        source: source,
+        isabelle: IsabelleBackendOptions(timeoutSeconds: 300))
     #expect(results.first?.isProved == true)
 }

@@ -434,12 +434,32 @@ func runExternalProcess(
     process.standardInput = stdin
     process.standardOutput = stdout
     process.standardError = stdout
+    // Spawn with a cleared signal mask, restoring this
+    // thread's mask immediately afterwards: the child
+    // inherits the spawning thread's mask, and a host
+    // that blocks most signals (the Swift Testing
+    // runner does) would otherwise hand the backend a
+    // mask under which it never receives the signals
+    // it waits on -- real Isabelle2026 hung until the
+    // backend timeout when spawned from the test
+    // runner, while the same obligation proved in
+    // seconds from the CLI (slice 125).
+    var emptyMask = sigset_t()
+    sigemptyset(&emptyMask)
+    var previousMask = sigset_t()
+    pthread_sigmask(SIG_SETMASK, &emptyMask, &previousMask)
+    let launchError: Error?
     do {
         try process.run()
+        launchError = nil
     } catch {
+        launchError = error
+    }
+    pthread_sigmask(SIG_SETMASK, &previousMask, nil)
+    if let launchError {
         return .failed(
             "\(label) could not be launched (\(executable)): "
-                + error.localizedDescription)
+                + launchError.localizedDescription)
     }
     let deadline = Date().addingTimeInterval(
         max(timeoutSeconds, 0.01))

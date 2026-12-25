@@ -282,7 +282,8 @@ enum ProofBackendOutcome {
 /// "prove" a false obligation.
 private let allowedIsabelleTactics: Set<String> = [
     "auto", "blast", "force", "fastforce", "simp",
-    "clarsimp", "arith", "linarith", "presburger",
+    "clarsimp", "arith", "linarith", "nlinarith",
+    "presburger",
     "metis", "meson", "blast+", "auto+",
 ]
 
@@ -677,7 +678,14 @@ private struct BackendTranslator {
                 + "\n"
         }
         theory += "  shows \"\(goalTerm)\"\n"
-        theory += "  by \(tactic)\n\nend\n"
+        // Isar tactics do not use unnamed assumptions
+        // unless they are supplied: verified against
+        // Isabelle2026, where a goal identical to its
+        // cited fact failed to finish under a bare
+        // `by auto` and builds with `using assms`.
+        theory += assumptions.isEmpty
+            ? "  by \(tactic)\n\nend\n"
+            : "  using assms by \(tactic)\n\nend\n"
         return theory
     }
 
