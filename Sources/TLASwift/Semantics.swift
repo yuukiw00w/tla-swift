@@ -6441,6 +6441,71 @@ func renamingCalls(
     substituting(expression, assignments: [], renaming: (names, prefix))
 }
 
+/// The substitution entry scan: which candidate names
+/// appear (in the `namesAppearing` sense), whether a
+/// renaming name appears, and whether any binder exists.
+/// Stops once all three are decided.
+private func substitutionScan(
+    in expression: Expr,
+    candidates: [String],
+    renamingNames: Set<String>?,
+    found: inout [Bool],
+    renamingFound: inout Bool,
+    hasBinder: inout Bool
+) {
+    func visit(_ name: String) {
+        for index in candidates.indices
+        where !found[index] && candidates[index] == name {
+            found[index] = true
+        }
+        if !renamingFound,
+           renamingNames?.contains(name) == true {
+            renamingFound = true
+        }
+    }
+    switch expression.kind {
+    case .identifier(let name), .functionCall(let name, _):
+        visit(name)
+    case .memberAccess(let typeName, _):
+        if let typeName { visit(typeName) }
+    case .quantified(_, let binders, _),
+         .functionConstructor(let binders, _),
+         .setBuilder(_, let binders, _):
+        hasBinder = true
+        for binder in binders {
+            for name in binder.boundNames { visit(name) }
+        }
+    case .choose(let binder, _):
+        hasBinder = true
+        for name in binder.boundNames { visit(name) }
+    case .letIn(let bindings, _):
+        hasBinder = true
+        for binding in bindings {
+            visit(binding.name)
+            for parameter in binding.parameters {
+                visit(parameter)
+            }
+        }
+    case .lambda(let parameters, _):
+        hasBinder = true
+        for parameter in parameters { visit(parameter) }
+    default:
+        break
+    }
+    if hasBinder, renamingFound, found.allSatisfy({ $0 }) {
+        return
+    }
+    forEachExpressionChild(of: expression) { child in
+        substitutionScan(
+            in: child, candidates: candidates,
+            renamingNames: renamingNames, found: &found,
+            renamingFound: &renamingFound,
+            hasBinder: &hasBinder)
+        return !(hasBinder && renamingFound
+            && found.allSatisfy({ $0 }))
+    }
+}
+
 func substituting(
     _ expression: Expr,
     assignments: [(name: String, value: Expr)],
@@ -6455,22 +6520,39 @@ func substituting(
     // at every binder node below (YoYoAllGraphs' successor
     // generation spent most of its time in that rebuild).
     guard let valueNames else {
-        let appearing = namesAppearing(in: expression)
-        let relevant = assignments.filter {
-            appearing.contains($0.name)
-        }
-        let renamingRelevant = renaming.map {
-            !appearing.isDisjoint(with: $0.names)
-        } ?? false
-        if relevant.isEmpty, !renamingRelevant {
+        // One scan, no name set built: which assignment
+        // names appear (linear compare against the few
+        // candidates, no SipHash per mentioned name),
+        // whether a renaming name appears, and whether
+        // any binder exists that could capture. Building
+        // the full appearing-name set here, plus a name
+        // set per assignment value even when no binder
+        // could capture, was the YoYoAllGraphs and
+        // SlidingPuzzles profile's dominant cost
+        // (slice 121).
+        var found = [Bool](
+            repeating: false, count: assignments.count)
+        var renamingFound = renaming == nil
+        var hasBinder = false
+        substitutionScan(
+            in: expression,
+            candidates: assignments.map(\.name),
+            renamingNames: renaming?.names,
+            found: &found, renamingFound: &renamingFound,
+            hasBinder: &hasBinder)
+        let relevant = zip(assignments, found)
+            .filter(\.1).map(\.0)
+        if relevant.isEmpty, renaming == nil || !renamingFound {
             return expression
         }
         return substituting(
             expression, assignments: relevant,
             renaming: renaming,
-            valueNames: relevant.map {
-                namesAppearing(in: $0.value)
-            })
+            valueNames: hasBinder
+                ? relevant.map { namesAppearing(in: $0.value) }
+                : Array(
+                    repeating: Set<String>(),
+                    count: relevant.count))
     }
     // Capture avoidance: a binder whose name appears
     // free in an assignment value would capture that
@@ -6481,28 +6563,38 @@ func substituting(
     // substituting signedBlock := block must not let
     // the LET's block capture the existential's).
     // Rename such binders first.
-    let binderNames: Set<String> = switch expression.kind {
+    let binderNames: [String] = switch expression.kind {
     case .quantified(_, let binders, _),
          .functionConstructor(let binders, _),
          .setBuilder(_, let binders, _):
-        Set(binders.flatMap(\.boundNames))
+        binders.flatMap(\.boundNames)
     case .choose(let binder, _):
-        Set(binder.boundNames)
+        binder.boundNames
     case .letIn(let bindings, _):
-        Set(bindings.map(\.name))
-            .union(bindings.flatMap(\.parameters))
+        bindings.map(\.name)
+            + bindings.flatMap(\.parameters)
     case .lambda(let parameters, _):
-        Set(parameters)
+        parameters
     default:
         []
     }
     if !binderNames.isEmpty, !assignments.isEmpty {
-        let capturedNames = zip(assignments, valueNames)
-            .filter { !binderNames.contains($0.0.name) }
-            .reduce(into: Set<String>()) {
-                $0.formUnion($1.1)
+        // Only build the captured-name union when a
+        // binder name actually appears in a value that
+        // would be inserted under it; the union was
+        // rebuilt at every binder node before.
+        let captures = binderNames.contains { binder in
+            zip(assignments, valueNames).contains {
+                !binderNames.contains($0.0.name)
+                    && $0.1.contains(binder)
             }
-        if !binderNames.intersection(capturedNames).isEmpty {
+        }
+        if captures {
+            let capturedNames = zip(assignments, valueNames)
+                .filter { !binderNames.contains($0.0.name) }
+                .reduce(into: Set<String>()) {
+                    $0.formUnion($1.1)
+                }
             var taken = capturedNames.union(
                 namesAppearing(in: expression))
             var counter = 0
@@ -6521,6 +6613,27 @@ func substituting(
                 renamed, assignments: assignments,
                 renaming: renaming, valueNames: valueNames)
         }
+    }
+    // Assignments narrowed by shadowing keep their
+    // value-name sets paired. The narrowed calls used to
+    // omit `valueNames`, which re-entered the entry scan
+    // over the whole subtree at every binder body -- the
+    // other half of the YoYoAllGraphs profile.
+    func keeping(
+        _ predicate: (String) -> Bool
+    ) -> (
+        assignments: [(name: String, value: Expr)],
+        valueNames: [Set<String>]
+    ) {
+        var keptAssignments: [(name: String, value: Expr)] = []
+        var keptNames: [Set<String>] = []
+        for (assignment, names)
+            in zip(assignments, valueNames)
+        where predicate(assignment.name) {
+            keptAssignments.append(assignment)
+            keptNames.append(names)
+        }
+        return (keptAssignments, keptNames)
     }
     switch expression.kind {
     case .literal, .nilLiteral:
@@ -6642,10 +6755,14 @@ func substituting(
         return Expr(
             .allSatisfy(
                 base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames),
-                predicate: substituting(
-                    predicate,
-                    assignments: assignments.filter { $0.name != "$0" },
-                    renaming: renaming, valueNames: valueNames)
+                predicate: {
+                    let kept = keeping { $0 != "$0" }
+                    return substituting(
+                        predicate,
+                        assignments: kept.assignments,
+                        renaming: renaming,
+                        valueNames: kept.valueNames)
+                }()
             ),
             line: expression.line, column: expression.column
         )
@@ -6788,16 +6905,19 @@ func substituting(
                     tupleNames: $0.tupleNames
                 )
             },
-            body: substituting(
-                body,
-                assignments: assignments.filter { !shadowed.contains($0.name) }, renaming: renaming
-            )
+            body: {
+                let kept = keeping { !shadowed.contains($0) }
+                return substituting(
+                    body, assignments: kept.assignments,
+                    renaming: renaming,
+                    valueNames: kept.valueNames)
+            }()
         ), line: expression.line, column: expression.column)
     case .setBuilder(let element, let binders, let predicate):
         let shadowed = Set(binders.flatMap(\.boundNames))
-        let inner = assignments.filter { !shadowed.contains($0.name) }
+        let inner = keeping { !shadowed.contains($0) }
         return Expr(.setBuilder(
-            element: substituting(element, assignments: inner, renaming: renaming, valueNames: valueNames),
+            element: substituting(element, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames),
             binders: binders.map {
                 TLABinder(
                     name: $0.name,
@@ -6805,7 +6925,7 @@ func substituting(
                     tupleNames: $0.tupleNames
                 )
             },
-            predicate: predicate.map { substituting($0, assignments: inner, renaming: renaming, valueNames: valueNames) }
+            predicate: predicate.map { substituting($0, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames) }
         ), line: expression.line, column: expression.column)
     case .functionConstructor(let binders, let body):
         let shadowed = Set(binders.flatMap(\.boundNames))
@@ -6817,10 +6937,13 @@ func substituting(
                     tupleNames: $0.tupleNames
                 )
             },
-            body: substituting(
-                body,
-                assignments: assignments.filter { !shadowed.contains($0.name) }, renaming: renaming
-            )
+            body: {
+                let kept = keeping { !shadowed.contains($0) }
+                return substituting(
+                    body, assignments: kept.assignments,
+                    renaming: renaming,
+                    valueNames: kept.valueNames)
+            }()
         ), line: expression.line, column: expression.column)
     case .functionSet(let domain, let codomain):
         return Expr(.functionSet(
@@ -6865,10 +6988,13 @@ func substituting(
                 domain: substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames),
                 tupleNames: binder.tupleNames
             ),
-            body: substituting(
-                body,
-                assignments: assignments.filter { $0.name != binder.name }, renaming: renaming
-            )
+            body: {
+                let kept = keeping { $0 != binder.name }
+                return substituting(
+                    body, assignments: kept.assignments,
+                    renaming: renaming,
+                    valueNames: kept.valueNames)
+            }()
         ), line: expression.line, column: expression.column)
     case .letIn(let bindings, let body):
         let shadowed = Set(bindings.map(\.name))
@@ -6877,19 +7003,26 @@ func substituting(
                 TLALetBinding(
                     name: binding.name,
                     parameters: binding.parameters,
-                    value: substituting(
-                        binding.value,
-                        assignments: assignments.filter {
-                            !shadowed.contains($0.name)
-                                && !binding.parameters.contains($0.name)
-                        }, renaming: renaming
-                    )
+                    value: {
+                        let kept = keeping {
+                            !shadowed.contains($0)
+                                && !binding.parameters.contains($0)
+                        }
+                        return substituting(
+                            binding.value,
+                            assignments: kept.assignments,
+                            renaming: renaming,
+                            valueNames: kept.valueNames)
+                    }()
                 )
             },
-            body: substituting(
-                body,
-                assignments: assignments.filter { !shadowed.contains($0.name) }, renaming: renaming
-            )
+            body: {
+                let kept = keeping { !shadowed.contains($0) }
+                return substituting(
+                    body, assignments: kept.assignments,
+                    renaming: renaming,
+                    valueNames: kept.valueNames)
+            }()
         ), line: expression.line, column: expression.column)
     case .prime(let inner):
         return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames)), line: expression.line, column: expression.column)
@@ -6936,12 +7069,15 @@ func substituting(
     case .lambda(let parameters, let body):
         return Expr(.lambda(
             parameters: parameters,
-            body: substituting(
-                body,
-                assignments: assignments.filter {
-                    !parameters.contains($0.name)
-                }, renaming: renaming
-            )
+            body: {
+                let kept = keeping {
+                    !parameters.contains($0)
+                }
+                return substituting(
+                    body, assignments: kept.assignments,
+                    renaming: renaming,
+                    valueNames: kept.valueNames)
+            }()
         ), line: expression.line, column: expression.column)
     case .enabled(let inner):
         return Expr(
@@ -7233,8 +7369,9 @@ private func collectAppearingNames(
     default:
         break
     }
-    for child in expressionChildren(of: expression) {
+    forEachExpressionChild(of: expression) { child in
         collectAppearingNames(in: child, into: &names)
+        return true
     }
 }
 
@@ -7274,9 +7411,12 @@ func expressionMentionsAny(
     default:
         break
     }
-    return expressionChildren(of: expression).contains {
-        expressionMentionsAny(of: names, in: $0)
+    var mentioned = false
+    forEachExpressionChild(of: expression) { child in
+        mentioned = expressionMentionsAny(of: names, in: child)
+        return !mentioned
     }
+    return mentioned
 }
 
 /// Alpha-renames binders whose name is in `avoiding`, so a
@@ -12558,6 +12698,123 @@ func expressionChildren(of expression: Expr) -> [Expr] {
         return [body]
     case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
         return []
+    }
+}
+
+/// `expressionChildren` without the array: the name scans
+/// walk every node of large expressions per successor,
+/// and allocating a child array (retaining every child
+/// box) per node was a measurable share of the
+/// YoYoAllGraphs and SlidingPuzzles profiles. The body
+/// returns false to stop early.
+@discardableResult
+func forEachExpressionChild(
+    of expression: Expr, _ body: (Expr) -> Bool
+) -> Bool {
+    switch expression.kind {
+    case .unary(_, let inner), .unwrap(let inner),
+         .tail(let inner), .prime(let inner),
+         .unchanged(let inner), .always(let inner),
+         .eventually(let inner), .enabled(let inner),
+         .label(_, let inner),
+         .subexpression(let inner, _),
+         .member(let inner, _),
+         .enumPayload(let inner, _, _),
+         .enumCaseMatch(let inner, _, _),
+         .lambda(_, let inner):
+        return body(inner)
+    case .subexpressionApply(let base, let arguments):
+        guard body(base) else { return false }
+        for argument in arguments where !body(argument) {
+            return false
+        }
+        return true
+    case .actionCompose(let left, let right),
+         .binary(_, let left, let right),
+         .coalesce(let left, let right),
+         .leadsTo(let left, let right),
+         .index(let left, let right),
+         .tlaIndex(let left, let right),
+         .append(let left, let right),
+         .setInsert(let left, let right),
+         .setRemove(let left, let right),
+         .allSatisfy(let left, let right),
+         .functionSet(let left, let right),
+         .actionBox(let left, let right, _),
+         .actionDiamond(let left, let right),
+         .fairness(_, let left, let right):
+        return body(left) && body(right)
+    case .conditional(
+        let condition, let thenExpr, let elseExpr):
+        return body(condition) && body(thenExpr)
+            && body(elseExpr)
+    case .dictionaryLiteral(let entries):
+        for entry in entries {
+            guard body(entry.key), body(entry.value)
+            else { return false }
+        }
+        return true
+    case .arrayLiteral(let elements),
+         .setLiteral(let elements):
+        for element in elements where !body(element) {
+            return false
+        }
+        return true
+    case .tupleLiteral(let elements),
+         .functionCall(_, let elements),
+         .enumCase(_, _, let elements):
+        for element in elements where !body(element.value) {
+            return false
+        }
+        return true
+    case .dictionaryUpdate(let base, let key, let value),
+         .arrayUpdate(let base, let key, let value):
+        return body(base) && body(key) && body(value)
+    case .call(let base, _, let arguments):
+        guard body(base) else { return false }
+        for argument in arguments where !body(argument) {
+            return false
+        }
+        return true
+    case .quantified(_, let binders, let bodyExpr),
+         .functionConstructor(let binders, let bodyExpr):
+        for binder in binders where !body(binder.domain) {
+            return false
+        }
+        return body(bodyExpr)
+    case .setBuilder(let element, let binders, let predicate):
+        guard body(element) else { return false }
+        for binder in binders where !body(binder.domain) {
+            return false
+        }
+        return predicate.map(body) ?? true
+    case .recordSet(let fields):
+        for field in fields where !body(field.domain) {
+            return false
+        }
+        return true
+    case .except(let base, let updates):
+        guard body(base) else { return false }
+        for update in updates {
+            for component in update.path {
+                if case .key(let key) = component,
+                   !body(key) {
+                    return false
+                }
+            }
+            guard body(update.value) else { return false }
+        }
+        return true
+    case .choose(let binder, let bodyExpr):
+        return body(binder.domain) && body(bodyExpr)
+    case .letIn(let bindings, let bodyExpr):
+        for binding in bindings where !body(binding.value) {
+            return false
+        }
+        return body(bodyExpr)
+    case .literal, .identifier, .memberAccess,
+         .nilLiteral, .trap:
+        return true
     }
 }
 
