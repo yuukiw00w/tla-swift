@@ -4556,9 +4556,7 @@ private func replacingSubtree(
         kind = .quantified(
             isUniversal: isUniversal,
             binders: binders.map {
-                TLABinder(
-                    name: $0.name, domain: map($0.domain),
-                    tupleNames: $0.tupleNames)
+                $0.withDomain(map($0.domain))
             },
             body: map(body))
     default:
@@ -6946,11 +6944,7 @@ func substituting(
         return Expr(.quantified(
             isUniversal: isUniversal,
             binders: binders.map {
-                TLABinder(
-                    name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                    tupleNames: $0.tupleNames
-                )
+                $0.withDomain(substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
             },
             body: {
                 let kept = keeping { !shadowed.contains($0) }
@@ -6966,11 +6960,7 @@ func substituting(
         return Expr(.setBuilder(
             element: substituting(element, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames, candidateBloom: candidateBloom),
             binders: binders.map {
-                TLABinder(
-                    name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                    tupleNames: $0.tupleNames
-                )
+                $0.withDomain(substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
             },
             predicate: predicate.map { substituting($0, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames, candidateBloom: candidateBloom) }
         ), line: expression.line, column: expression.column)
@@ -6978,11 +6968,7 @@ func substituting(
         let shadowed = Set(binders.flatMap(\.boundNames))
         return Expr(.functionConstructor(
             binders: binders.map {
-                TLABinder(
-                    name: $0.name,
-                    domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                    tupleNames: $0.tupleNames
-                )
+                $0.withDomain(substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
             },
             body: {
                 let kept = keeping { !shadowed.contains($0) }
@@ -7030,11 +7016,7 @@ func substituting(
         ), line: expression.line, column: expression.column)
     case .choose(let binder, let body):
         return Expr(.choose(
-            binder: TLABinder(
-                name: binder.name,
-                domain: substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                tupleNames: binder.tupleNames
-            ),
+            binder: binder.withDomain(substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)),
             body: {
                 let kept = keeping { $0 != binder.name }
                 return substituting(

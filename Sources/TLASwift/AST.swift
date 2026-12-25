@@ -859,6 +859,28 @@ struct TLABinder: Equatable, Hashable, Sendable {
         self.tupleNames = tupleNames
     }
 
+    private init(
+        name: String, nameID: Int, domain: Expr,
+        tupleNames: [String]?
+    ) {
+        self.name = name
+        self.nameID = nameID
+        self.domain = domain
+        self.tupleNames = tupleNames
+    }
+
+    /// This binder over a rewritten domain, keeping the
+    /// interned id: substitution and target rewriting
+    /// rebuild binder nodes per successor, and
+    /// re-interning the name (a lock plus a string hash)
+    /// per rebuild showed in the remaining-timeout
+    /// profiles (slice 126).
+    func withDomain(_ domain: Expr) -> TLABinder {
+        TLABinder(
+            name: name, nameID: nameID, domain: domain,
+            tupleNames: tupleNames)
+    }
+
     var boundNames: [String] { tupleNames ?? [name] }
 
     /// The interned ids of `boundNames`, in the same order.
@@ -1347,8 +1369,14 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
     }
     // Scalar sets take the fast paths below without hashing
     // the input into the cache; structured elements (the
-    // expensive canonicalisations) consult it first.
-    let cacheable = elements.count > 1 && elements.contains {
+    // expensive canonicalisations) consult it first. A
+    // domain-sized set (GameOfLife's 65,536 functions from
+    // `[Pos -> BOOLEAN]`) is built once and never recurs,
+    // so hashing every element into the cache only to
+    // miss -- twice, lookup and store -- is pure cost
+    // (slice 126).
+    let cacheable = elements.count > 1 && elements.count <= 4096
+        && elements.contains {
         switch $0 {
         case .dictionary, .array, .set, .optional, .enumeration:
             return true
@@ -1493,8 +1521,16 @@ private func canonicalSetElementsUncached(
         }
     }
     // Decorate-sort: each sort key is a built string, so compute
-    // it once per element, not once per comparison.
-    let keyed = elements.map { (key: setElementSortKey($0), value: $0) }
+    // it once per element, not once per comparison. A large
+    // set's elements are mostly unique (a domain
+    // enumeration), so the per-element key cache would
+    // hash every record only to miss and store; build
+    // those keys directly (slice 126).
+    let keyed = elements.count > 512
+        ? elements.map {
+            (key: setElementSortKeyUncached($0), value: $0)
+        }
+        : elements.map { (key: setElementSortKey($0), value: $0) }
     if isMergeSafeSet(elements) {
         // Every element is a dictionary (or every one an array)
         // with no optional/set/infinite part inside, so two
@@ -1642,18 +1678,21 @@ func setElementSortKey(_ value: Value) -> String {
         if let cached = SortKeyCache.key(for: value) {
             return cached
         }
-        var key: [UInt8] = []
-        key.reserveCapacity(128)
-        appendSortKey(value, into: &key)
-        let built = String(decoding: key, as: UTF8.self)
+        let built = setElementSortKeyUncached(value)
         SortKeyCache.store(built, for: value)
         return built
     default:
-        var key: [UInt8] = []
-        key.reserveCapacity(64)
-        appendSortKey(value, into: &key)
-        return String(decoding: key, as: UTF8.self)
+        return setElementSortKeyUncached(value)
     }
+}
+
+/// The sort key built without consulting the cache, for
+/// callers whose values are mostly unique.
+func setElementSortKeyUncached(_ value: Value) -> String {
+    var key: [UInt8] = []
+    key.reserveCapacity(128)
+    appendSortKey(value, into: &key)
+    return String(decoding: key, as: UTF8.self)
 }
 
 /// The sort key built by appending into one byte buffer:
@@ -1680,20 +1719,22 @@ func appendSortKey(_ value: Value, into key: inout [UInt8]) {
         // first.
         key.append(UInt8(ascii: "1"))
         key.append(int < 0 ? UInt8(ascii: "0") : UInt8(ascii: "1"))
-        var magnitude = int.magnitude
-        var digits: [UInt8] = []
-        repeat {
-            digits.append(UInt8(magnitude % 10))
-            magnitude /= 10
-        } while magnitude > 0
+        // Twenty digit slots written in place from the
+        // least significant end: a digits array per
+        // integer allocated per component of every record
+        // key (slice 126). The bytes are unchanged.
         let pad = int < 0 ? UInt8(ascii: "9") : UInt8(ascii: "0")
-        for _ in digits.count..<20 {
-            key.append(pad)
-        }
-        for digit in digits.reversed() {
+        let start = key.count
+        key.append(contentsOf: repeatElement(pad, count: 20))
+        var magnitude = int.magnitude
+        var position = start + 19
+        repeat {
+            let digit = UInt8(magnitude % 10)
             let shown = int < 0 ? 9 - digit : digit
-            key.append(UInt8(ascii: "0") + shown)
-        }
+            key[position] = UInt8(ascii: "0") + shown
+            magnitude /= 10
+            position -= 1
+        } while magnitude > 0
     case .string(let string):
         key.append(UInt8(ascii: "2"))
         key.append(contentsOf: string.utf8)
@@ -1752,18 +1793,26 @@ func appendSortKey(_ value: Value, into key: inout [UInt8]) {
 }
 
 private func appendPaddedCount(_ count: Int, into key: inout [UInt8]) {
-    var digits: [UInt8] = []
+    // Ten digit slots in place, as the integer key
+    // above; counts beyond ten digits keep every digit,
+    // as the joined construction did.
     var remaining = count
-    repeat {
-        digits.append(UInt8(remaining % 10))
+    var digits = 1
+    while remaining >= 10 {
         remaining /= 10
+        digits += 1
+    }
+    let width = max(digits, 10)
+    let start = key.count
+    key.append(
+        contentsOf: repeatElement(UInt8(ascii: "0"), count: width))
+    remaining = count
+    var position = start + width - 1
+    repeat {
+        key[position] = UInt8(ascii: "0") + UInt8(remaining % 10)
+        remaining /= 10
+        position -= 1
     } while remaining > 0
-    for _ in digits.count..<10 {
-        key.append(UInt8(ascii: "0"))
-    }
-    for digit in digits.reversed() {
-        key.append(UInt8(ascii: "0") + digit)
-    }
 }
 
 /// Dictionary entries in sort-key order of their keys. When
