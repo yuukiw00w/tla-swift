@@ -4867,3 +4867,47 @@ then implement smallest-first:
       (retain/release, captured-binding installation,
       name interning) for the remaining timeouts,
       Isabelle/Zenon backends proper
+
+## Slice 118: evaluator-level performance (115/120)
+
+- [x] Profiled the 5 remaining timeouts and the
+      benchmarks (gprofng, release): retain/release,
+      Hasher seeding/SipHash in Value's synthesised
+      Hashable, name interning under lock on captured
+      binding installation, string-set name collection
+      per LET/operator argument, sort-key building for
+      tuple sets and tuple-keyed dictionaries
+- [x] Value.hash(into:) is the fast structural mix
+      (one combine); set/dictionary semantics pinned
+      incl. cross-representation distinctness
+- [x] Captured bindings collected and installed by
+      interned id (collectNameIDs mirrors collectNames;
+      captures sorted by id for deterministic equality);
+      no string hashing or interner lock per invocation
+- [x] Scalar-tuple order is structural (exactly the
+      sort-key order, pinned against built keys):
+      tuple sets canonicalise and tuple-keyed
+      dictionary entries sort without sort keys;
+      sequence-dictionary hash check fails fast on a
+      non-int first key instead of allocating
+- [x] Same-session interleaved A/B, release: GameOfLife
+      4,000 states 1.91 s -> 1.34 s (-30%),
+      SlidingPuzzles 1,000 states 4.56 s -> 4.28 s,
+      MCCRDT 1,000 states 1.91 s -> 1.88 s (within
+      noise), YoYoAllGraphs 1,000 states 9.63 s ->
+      9.63 s (no improvement). Benchmarks: commit
+      282,251 states 33.9/31.6 s -> 29.7/29.9 s,
+      philosophers 128,889 states 4.87 s -> 4.97 s
+      (within noise), queue 44,044 states 0.46 s ->
+      0.45 s. Verdicts and state counts unchanged
+      everywhere; none of the 5 reaches the 60 s cap
+- [x] Slice118Tests, 5 tests. VM full suite 1179 tests
+      pass (1174 + 5); corpus 900 batch 895/900
+      (99.4%) unchanged; Examples 115/120, remaining 5
+      the same 60 s timeouts
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-118 pending)
+- [ ] Next candidates: remaining timeout performance
+      (retain/release in the tree-walking evaluator,
+      TransitiveClosure ASSUME enumeration),
+      Isabelle/Zenon backends proper

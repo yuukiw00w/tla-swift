@@ -1449,3 +1449,33 @@ TransitiveClosure, and YoYoAllGraphs (26,731, now
 exploration-bound at ~9 ms/state) still exceed the 60 s
 per-model cap. No new intentional deviation; the corpus
 900 batch stays 895/900 (99.4%).
+Slice 118 (2026-12-26) profiled the evaluator level
+slice 117 named — retain/release, `Hasher` traffic in
+`Value`'s synthesised `Hashable`, name interning on
+captured binding installation, string-set name
+collection per LET/operator argument, and sort-key
+building for tuple sets and tuple-keyed dictionaries
+— and removed the repeated work without changing any
+verdict or state count: `Value.hash(into:)` is the
+fast structural mix (one combine; set/dictionary
+semantics pinned, including cross-representation
+spellings staying distinct entries), captured
+bindings are collected (`collectNameIDs`, mirroring
+`collectNames`) and installed by interned id with no
+string hashing or interner lock per invocation, and
+scalar tuples order structurally, which is exactly
+the sort-key order (pinned against built keys), so
+tuple sets canonicalise and tuple-keyed dictionary
+entries sort without sort keys. Same-session
+interleaved A/B (release, bounded runs): GameOfLife
+4,000 states 1.91 s to 1.34 s, SlidingPuzzles 1,000
+states 4.56 s to 4.28 s, MCCRDT 1,000 states and
+YoYoAllGraphs 1,000 states unchanged within noise.
+Benchmarks: commit 282,251 states 33.9/31.6 s to
+29.7/29.9 s (two pairs), philosophers 128,889 states
+and queue 44,044 states unchanged within noise. The
+batch stays **115/120**: the same five 60 s timeouts
+(MCCRDT, GameOfLife, SlidingPuzzles,
+TransitiveClosure, YoYoAllGraphs) still exceed the
+per-model cap. No new intentional deviation; the
+corpus 900 batch stays 895/900 (99.4%).

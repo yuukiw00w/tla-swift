@@ -5716,3 +5716,24 @@ improvement; evaluator retain/release dominates).
 Examples stay 115/120 — none of the five reaches the
 60 s cap yet — and the corpus 900 batch stays 895/900.
 Pinned by Slice117Tests (10 tests).
+Slice 118 attacked the evaluator overheads slice 117
+named: `Value` hashing is the fast structural mix
+instead of the synthesised SipHash walk (Hasher
+seeding/combining/finalising was a top cost wherever
+values hash into a set or dictionary), captured
+bindings for LET and operator arguments are collected
+and installed by interned name id instead of string
+sets plus interner-lock lookups per invocation, and
+scalar-tuple sets and tuple-keyed dictionaries order
+structurally — exactly the sort-key order, pinned
+against built keys — instead of building a sort key
+per element or key. Same-session interleaved A/B
+(release): GameOfLife 4,000 states 1.91 s to 1.34 s,
+SlidingPuzzles 1,000 states 4.56 s to 4.28 s, MCCRDT
+and YoYoAllGraphs bounded runs unchanged within noise;
+benchmarks commit 282,251 states about 32.8 s to
+29.8 s (two pairs), philosophers and queue unchanged
+within noise. Examples stay 115/120 — none of the
+five timeouts reaches the 60 s cap yet — and the
+corpus 900 batch stays 895/900. Pinned by
+Slice118Tests (5 tests).
