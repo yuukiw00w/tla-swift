@@ -4986,3 +4986,51 @@ then implement smallest-first:
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release), real modern Isabelle
       verification, LS4/PTL backend proper
+
+## Slice 121: remaining timeout performance (116/120)
+
+- [x] Profiled the four remaining 60 s timeouts
+      (gprofng, release): substitution's entry scan
+      dominated YoYoAllGraphs (substituting 52%
+      inclusive, collectAppearingNames 35%, Set<String>
+      insertion 19%) and SlidingPuzzles
+      (collectAppearingNames 16%). Every substituting
+      call built the full appearing-name Set<String>
+      plus a name set per assignment value, and the
+      shadow-narrowed recursive calls omitted
+      valueNames, re-entering that scan over the whole
+      subtree at every binder body
+- [x] Entry scan now decides relevance, renaming, and
+      binder presence in one walk with no name set
+      built (linear candidate compare, early exit);
+      value name sets are collected only when a binder
+      could capture; narrowed calls keep assignments
+      and valueNames paired; the captured-name union
+      is built only when a binder name actually
+      appears in an inserted value; name scans walk
+      children through a visitor instead of allocating
+      a child array per node
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs each: YoYoAllGraphs 1,000 states
+      9.89/9.73 s -> 6.54/6.48 s (-34%),
+      SlidingPuzzles 1,000 states 4.14/4.20 s ->
+      3.76/3.69 s (-11%), MCCRDT 2,000 states and
+      GameOfLife 8,000 states unchanged within noise.
+      Benchmarks: philosophers 128,889 states and
+      queue 44,044 states unchanged within noise.
+      Verdicts and state counts unchanged everywhere;
+      none of the four reaches the 60 s cap yet
+      (YoYoAllGraphs still ~6.5 ms/state over 26,731
+      states, GameOfLife's cost is successor
+      evaluation over 65,536 initial states)
+- [x] Slice121Tests, 7 tests. VM full suite 1207 tests
+      pass (1200 + 7); corpus 900 batch 895/900
+      (99.4%) unchanged; Examples 116/120, remaining 4
+      the same 60 s timeouts (MCCRDT, GameOfLife,
+      SlidingPuzzles, YoYoAllGraphs)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-121 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release, substitution tree
+      rebuild per successor), real modern Isabelle
+      verification, LS4/PTL backend proper

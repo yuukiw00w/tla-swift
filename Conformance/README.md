@@ -1506,3 +1506,28 @@ states), GameOfLife (65,536), SlidingPuzzles, and
 YoYoAllGraphs (26,731) still exceed the 60 s
 per-model cap. No new intentional deviation; the
 corpus 900 batch stays 895/900 (99.4%).
+Slice 121 (2026-12-26) profiled the remaining four
+timeouts and found substitution's entry scan dominating
+YoYoAllGraphs (`substituting` 52% inclusive,
+`collectAppearingNames` 35%, `Set<String>` insertion
+19%) and SlidingPuzzles: every call built the full
+appearing-name set plus a name set per assignment
+value, and shadow-narrowed recursive calls omitted
+`valueNames`, re-entering the scan over the whole
+subtree at every binder body. The entry scan now
+decides relevance, renaming, and binder presence in
+one walk with no name set built, value name sets are
+collected only when a binder could capture, narrowed
+calls keep assignments and value names paired, and
+name scans walk children through a visitor instead of
+allocating a child array per node. Same-session
+interleaved A/B (release, bounded runs, two pairs):
+YoYoAllGraphs 1,000 states 9.89/9.73 s to 6.54/6.48 s,
+SlidingPuzzles 1,000 states 4.14/4.20 s to 3.76/3.69 s,
+MCCRDT 2,000 states and GameOfLife 8,000 states
+unchanged within noise; philosophers and queue
+benchmarks unchanged. The batch stays **116/120**:
+MCCRDT (25,000 states), GameOfLife (65,536),
+SlidingPuzzles, and YoYoAllGraphs (26,731) still
+exceed the 60 s per-model cap. No new intentional
+deviation; the corpus 900 batch stays 895/900 (99.4%).

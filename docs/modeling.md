@@ -5805,3 +5805,28 @@ Examples batch to 116/120. The remaining four 60 s
 timeouts (MCCRDT, GameOfLife, SlidingPuzzles,
 YoYoAllGraphs) are unchanged within noise on bounded
 1,000-state runs and still exceed the per-model cap.
+
+## Slice 121: remaining timeout performance (116/120)
+
+Profiling the four remaining 60 s timeouts showed
+substitution's entry scan dominating YoYoAllGraphs
+(`substituting` 52% inclusive, `collectAppearingNames`
+35%, `Set<String>` insertion 19%) and SlidingPuzzles.
+Every `substituting` call built the full appearing-name
+set plus a name set per assignment value, and the
+shadow-narrowed recursive calls omitted `valueNames`,
+re-entering that scan over the whole subtree at every
+binder body. The entry scan now decides relevance,
+renaming, and binder presence in one walk with no name
+set built; value name sets are collected only when a
+binder could capture; narrowed calls keep assignments
+and value names paired; the captured-name union is
+built only on an actual capture; and name scans walk
+children through a visitor instead of allocating a
+child array per node. Same-session interleaved A/B
+(release, bounded runs): YoYoAllGraphs 1,000 states
+9.8 s to 6.5 s, SlidingPuzzles 1,000 states 4.2 s to
+3.7 s, MCCRDT and GameOfLife unchanged within noise,
+benchmarks unchanged. The batch stays 116/120: the
+same four models still exceed the 60 s cap, honestly
+recorded rather than claimed.
