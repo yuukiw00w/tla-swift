@@ -1226,13 +1226,18 @@ struct PredicateSolver {
         guard depth < 100 else { return expression }
         if let expanded = try? expand(
             expression, environment: [:], bound: bound, depth: depth
-        ), expanded != expression,
-           !mentionsTargets(expanded, bound: bound).isEmpty
-            || !mentionsTargets(expression, bound: bound).isEmpty {
+        ), expanded != expression {
+            // Each side's mentions computed once: asking
+            // again per condition re-expanded every
+            // definition in the tree per layer (slice 123).
+            let expandedMentions = mentionsTargets(
+                expanded, bound: bound)
+            let mentions = mentionsTargets(
+                expression, bound: bound)
             // Only expand when targets are involved; plain calls
             // evaluate through the operator table as usual.
-            if mentionsTargets(expanded, bound: bound)
-                != mentionsTargets(expression, bound: bound)
+            if !expandedMentions.isEmpty || !mentions.isEmpty,
+               expandedMentions != mentions
                 || expanded.kind != expression.kind {
                 return expandCallsMentioningTargets(
                     expanded, bound: bound, depth: depth + 1
@@ -1348,9 +1353,9 @@ struct PredicateSolver {
             return mentionsTargets(expanded, bound: bound, depth: depth + 1)
         }
         var result: Set<String> = []
+        var expanding: Set<String> = []
         func walk(
-            _ expr: Expr, _ bound: Set<String>, _ depth: Int = 0,
-            expanding: Set<String> = []
+            _ expr: Expr, _ bound: Set<String>, _ depth: Int = 0
         ) {
             // A definition mentioned inside a larger
             // expression (`{FALSE, terminated}` in
@@ -1365,7 +1370,7 @@ struct PredicateSolver {
             let definitionName: String?
             switch expr.kind {
             case .identifier(let name), .functionCall(let name, _):
-                definitionName = operators[name] != nil
+                definitionName = operators.contains(id: expr.nameID)
                     && !bound.contains(name) ? name : nil
             default:
                 definitionName = nil
@@ -1375,8 +1380,11 @@ struct PredicateSolver {
                let expanded = try? expand(
                    expr, environment: [:], bound: bound, depth: depth),
                expanded != expr {
-                walk(expanded, bound, depth + 1,
-                     expanding: expanding.union([definitionName]))
+                // Insert/remove instead of a union copy per
+                // expansion (slice 123).
+                expanding.insert(definitionName)
+                walk(expanded, bound, depth + 1)
+                expanding.remove(definitionName)
                 return
             }
             switch expr.kind {
@@ -1386,33 +1394,53 @@ struct PredicateSolver {
                 // Inner primes are bound by the inner ENABLED; in
                 // Init mode plain variables inside still read the
                 // initial state being solved for.
-                if !primed { walk(inner, bound, depth + 1, expanding: expanding) }
+                if !primed { walk(inner, bound, depth + 1) }
             case .quantified(_, let binders, let body),
                  .functionConstructor(let binders, let body):
-                for binder in binders { walk(binder.domain, bound, depth + 1, expanding: expanding) }
-                walk(body, bound.union(binders.flatMap(\.boundNames)), depth + 1, expanding: expanding)
-            case .setBuilder(let element, let binders, let predicate):
-                for binder in binders { walk(binder.domain, bound, depth + 1, expanding: expanding) }
-                let inner = bound.union(binders.flatMap(\.boundNames))
-                walk(element, inner, depth + 1, expanding: expanding)
-                if let predicate { walk(predicate, inner, depth + 1, expanding: expanding) }
-            case .choose(let binder, let body):
-                walk(binder.domain, bound, depth + 1, expanding: expanding)
-                walk(body, bound.union(binder.boundNames), depth + 1, expanding: expanding)
-            case .letIn(let bindings, let body):
-                let names = bound.union(bindings.map(\.name))
-                for binding in bindings {
-                    walk(binding.value, names.union(binding.parameters), depth + 1, expanding: expanding)
+                for binder in binders { walk(binder.domain, bound, depth + 1) }
+                var inner = bound
+                for binder in binders {
+                    for name in binder.boundNames { inner.insert(name) }
                 }
-                walk(body, names, depth + 1, expanding: expanding)
+                walk(body, inner, depth + 1)
+            case .setBuilder(let element, let binders, let predicate):
+                for binder in binders { walk(binder.domain, bound, depth + 1) }
+                var inner = bound
+                for binder in binders {
+                    for name in binder.boundNames { inner.insert(name) }
+                }
+                walk(element, inner, depth + 1)
+                if let predicate { walk(predicate, inner, depth + 1) }
+            case .choose(let binder, let body):
+                walk(binder.domain, bound, depth + 1)
+                var inner = bound
+                for name in binder.boundNames { inner.insert(name) }
+                walk(body, inner, depth + 1)
+            case .letIn(let bindings, let body):
+                var names = bound
+                for binding in bindings { names.insert(binding.name) }
+                for binding in bindings {
+                    var inner = names
+                    for parameter in binding.parameters {
+                        inner.insert(parameter)
+                    }
+                    walk(binding.value, inner, depth + 1)
+                }
+                walk(body, names, depth + 1)
             case .lambda(let parameters, let body):
-                walk(body, bound.union(parameters), depth + 1, expanding: expanding)
+                var inner = bound
+                for parameter in parameters { inner.insert(parameter) }
+                walk(body, inner, depth + 1)
             case .actionBox(let body, _, _), .actionDiamond(let body, _):
-                walk(body, bound, depth + 1, expanding: expanding)
+                walk(body, bound, depth + 1)
             case .fairness(_, _, let action):
-                walk(action, bound, depth + 1, expanding: expanding)
+                walk(action, bound, depth + 1)
             default:
-                for child in children(of: expr) { walk(child, bound, depth + 1, expanding: expanding) }
+                // Visitor instead of a child array per node.
+                _ = forEachExpressionChild(of: expr) { child in
+                    walk(child, bound, depth + 1)
+                    return true
+                }
             }
         }
         walk(expression, bound)
@@ -1448,9 +1476,10 @@ struct PredicateSolver {
         }
         switch expression.kind {
         case .identifier(let name):
-            guard !bound.contains(name), environment[name] == nil,
+            guard !bound.contains(name),
+                  environment.value(forID: expression.nameID) == nil,
                   !variables.contains(name),
-                  let definition = operators[name],
+                  let definition = operators[expression.nameID],
                   definition.parameters.isEmpty,
                   definition.operatorParameters.isEmpty else {
                 return expression
@@ -1458,7 +1487,7 @@ struct PredicateSolver {
             return rewriteTargets(definition.expression, bound: bound)
         case .functionCall(let name, let arguments):
             guard !bound.contains(name),
-                  let definition = operators[name],
+                  let definition = operators[expression.nameID],
                   definition.parameters.count == arguments.count,
                   definition.operatorParameters.isEmpty else {
                 return expression
@@ -1482,7 +1511,7 @@ struct PredicateSolver {
             var constructor = base
             if case .identifier(let name) = base.kind,
                !bound.contains(name),
-               let definition = operators[name],
+               let definition = operators[base.nameID],
                definition.parameters.isEmpty {
                 constructor = definition.expression
             }
@@ -1613,7 +1642,7 @@ struct PredicateSolver {
                 }
                 if primed, case .identifier(let name) = inner.kind,
                    !bound.contains(name),
-                   let definition = operators[name],
+                   let definition = operators[inner.nameID],
                    definition.parameters.isEmpty {
                     // V' where V == x: prime of a definition.
                     let expanded = rewriteTargets(

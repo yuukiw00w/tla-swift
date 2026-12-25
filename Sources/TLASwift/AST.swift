@@ -675,17 +675,22 @@ struct Expr: Equatable, Hashable, Sendable {
     var containsBinder: Bool { nameBloom & Expr.binderFlag != 0 }
     var containsEnabled: Bool { nameBloom & Expr.enabledFlag != 0 }
 
-    /// The bloom bit for one name.
+    /// The bloom bit for one name, derived from its
+    /// interned id: construction already interns an
+    /// identifier/call name, and hashing the string again
+    /// for the summary showed in the remaining-timeout
+    /// profiles (slice 123). The splitmix finaliser
+    /// spreads the small sequential ids over the 56 bits.
     static func nameBloomBit(for name: String) -> UInt64 {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in name.utf8 {
-            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
-        }
-        // Splitmix finaliser: FNV's low bits are weak for
-        // the short names models use.
-        hash ^= hash >> 30
-        hash &*= 0xbf58_476d_1ce4_e5b9
-        hash ^= hash >> 27
+        nameBloomBit(forID: NameInterner.id(for: name))
+    }
+
+    static func nameBloomBit(forID id: Int) -> UInt64 {
+        var hash = UInt64(bitPattern: Int64(id))
+            &+ 0x9e37_79b9_7f4a_7c15
+        hash = (hash ^ (hash >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        hash = (hash ^ (hash >> 27)) &* 0x94d0_49bb_1331_11eb
+        hash ^= hash >> 31
         return 1 << (hash % 56)
     }
 
@@ -699,7 +704,7 @@ struct Expr: Equatable, Hashable, Sendable {
         default:
             nameID = -1
         }
-        nameBloom = Expr.nameBloom(of: kind)
+        nameBloom = Expr.nameBloom(of: kind, nameID: nameID)
     }
 
     /// Rebuilding an identifier/call expression whose name is
@@ -713,17 +718,17 @@ struct Expr: Equatable, Hashable, Sendable {
         self.line = line
         self.column = column
         self.nameID = nameID
-        nameBloom = Expr.nameBloom(of: kind)
+        nameBloom = Expr.nameBloom(of: kind, nameID: nameID)
     }
 
     /// The bloom summary of a kind: its own read name, if
     /// any, OR-ed with every child expression's summary.
     /// The switch is exhaustive so a new kind cannot
     /// silently drop its children's names.
-    private static func nameBloom(of kind: Kind) -> UInt64 {
+    private static func nameBloom(of kind: Kind, nameID: Int) -> UInt64 {
         switch kind {
-        case .identifier(let name), .functionCall(let name, _):
-            var bloom = nameBloomBit(for: name)
+        case .identifier, .functionCall:
+            var bloom = nameBloomBit(forID: nameID)
             if case .functionCall(_, let arguments) = kind {
                 for argument in arguments {
                     bloom |= argument.value.nameBloom

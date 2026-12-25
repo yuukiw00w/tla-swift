@@ -6451,6 +6451,7 @@ private func substitutionScan(
     renamingNames: Set<String>?,
     candidateBloom: UInt64,
     found: inout [Bool],
+    remaining: inout Int,
     renamingFound: inout Bool,
     hasBinder: inout Bool
 ) {
@@ -6468,6 +6469,7 @@ private func substitutionScan(
         for index in candidates.indices
         where !found[index] && candidates[index] == name {
             found[index] = true
+            remaining -= 1
         }
         if !renamingFound,
            renamingNames?.contains(name) == true {
@@ -6503,7 +6505,7 @@ private func substitutionScan(
     default:
         break
     }
-    if hasBinder, renamingFound, found.allSatisfy({ $0 }) {
+    if hasBinder, renamingFound, remaining == 0 {
         return
     }
     forEachExpressionChild(of: expression) { child in
@@ -6511,10 +6513,10 @@ private func substitutionScan(
             in: child, candidates: candidates,
             renamingNames: renamingNames,
             candidateBloom: candidateBloom, found: &found,
+            remaining: &remaining,
             renamingFound: &renamingFound,
             hasBinder: &hasBinder)
-        return !(hasBinder && renamingFound
-            && found.allSatisfy({ $0 }))
+        return !(hasBinder && renamingFound && remaining == 0)
     }
 }
 
@@ -6545,6 +6547,7 @@ func substituting(
         // (slice 121).
         var found = [Bool](
             repeating: false, count: assignments.count)
+        var remaining = assignments.count
         var renamingFound = renaming == nil
         var hasBinder = false
         var scanBloom: UInt64 = 0
@@ -6561,7 +6564,8 @@ func substituting(
             candidates: assignments.map(\.name),
             renamingNames: renaming?.names,
             candidateBloom: scanBloom,
-            found: &found, renamingFound: &renamingFound,
+            found: &found, remaining: &remaining,
+            renamingFound: &renamingFound,
             hasBinder: &hasBinder)
         let relevant = zip(assignments, found)
             .filter(\.1).map(\.0)
@@ -14143,14 +14147,15 @@ func internAwareSortKey(_ value: Value) -> String {
         let size = String(entries.count)
         let paddedSize = String(
             repeating: "0", count: max(0, 10 - size.count)) + size
+        // Decorate once: the comparator rebuilt both key
+        // sort keys per comparison (slice 123).
         let body = entries
-            .sorted {
-                internAwareSortKey($0.key) < internAwareSortKey($1.key)
-            }
             .map {
-                internAwareSortKey($0.key) + ":"
-                    + internAwareSortKey($0.value)
+                (key: internAwareSortKey($0.key),
+                 value: internAwareSortKey($0.value))
             }
+            .sorted { $0.key < $1.key }
+            .map { $0.key + ":" + $0.value }
             .joined(separator: ",")
         return "7" + paddedSize + body
     default:
