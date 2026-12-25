@@ -1577,3 +1577,39 @@ states 4.20/4.52 s to 4.09/3.91 s, SlidingPuzzles
 still exceed the 60 s per-model cap. No new
 intentional deviation; the corpus 900 batch stays
 895/900 (99.4%).
+
+Slice 126 (2026-12-26) profiled the four remaining
+timeouts again: `substituting` about a third of
+YoYoAllGraphs inclusive, `mentionsTargets` expanding
+and substituting every definition call per ask,
+`evaluateLeaf` re-expanding its expression per
+candidate assignment, sort-key construction
+allocating a digits array per integer, and the
+canonical-set caches hashing every element of a
+domain-sized set (GameOfLife's 65,536 functions from
+`[Pos -> BOOLEAN]`) only to miss. Definition mentions
+are now computed once per solver from the
+target-rewritten body -- mentions plus the parameters
+the body actually reads, so an unread parameter's
+argument is not mentioned, exactly as substitution
+dropping it decided -- and cached, with recursion
+cycles, a parameter called as an operator, a nested
+fallback, a binder shadowing a variable or a
+referenced definition, and the depth guard all
+keeping the expanding walk; the cache clears when
+LET operators register or restore. Candidate loops
+hoist the leaf expansion, sort-key digits are written
+in place (key bytes unchanged), large-set
+canonicalisation bypasses the caches whose lookups
+hash every record only to miss, and binder copies
+keep their interned id. Same-session interleaved A/B
+(release, bounded runs, two pairs): SlidingPuzzles
+1,000 states 3.53/3.38 s to 3.01/2.56 s, GameOfLife
+8,000 states 1.65/1.56 s to 1.00/1.21 s,
+YoYoAllGraphs 1,000 states and MCCRDT 2,000 states
+unchanged within noise. The batch stays **116/120**:
+MCCRDT (25,000 states), GameOfLife (65,536),
+SlidingPuzzles, and YoYoAllGraphs (26,731) still
+exceed the 60 s per-model cap. No new intentional
+deviation; the corpus 900 batch stays 895/900
+(99.4%).

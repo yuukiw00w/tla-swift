@@ -5221,3 +5221,52 @@ then implement smallest-first:
 - [ ] Next candidates: remaining Examples timeout
       performance (evaluator retain/release,
       mentionsTargets definition expansion)
+
+## Slice 126: remaining timeout performance
+
+- [x] Profiled the four remaining 60 s Examples
+      timeouts again: `substituting` about a third of
+      YoYoAllGraphs inclusive, `mentionsTargets`
+      expanding and substituting every definition call
+      per ask, `evaluateLeaf` re-expanding its
+      expression per candidate assignment, sort-key
+      construction allocating a digits array per
+      integer, and the canonical-set caches hashing
+      every element of a domain-sized set (GameOfLife's
+      65,536 functions) only to miss
+- [x] Definition mentions are computed once per solver
+      from the target-rewritten body (mentions plus the
+      parameters the body actually reads, so an unread
+      parameter's argument is not mentioned, exactly as
+      substitution dropping it decided) and cached;
+      recursion cycles, a parameter called as an
+      operator, a nested fallback, a binder shadowing
+      a variable or a referenced definition, and the
+      depth guard all keep the expanding walk. The
+      cache clears when LET operators register or
+      restore. Candidate loops hoist the leaf expansion
+      out of the per-candidate evaluation, and two
+      double `mentionsTargets` asks are computed once
+- [x] Sort-key integer and count digits are written in
+      place (key bytes unchanged); canonicalisation of
+      a large set bypasses the whole-set and per-element
+      key caches whose lookups hash every record only
+      to miss; binder copies keep their interned id
+      instead of re-interning per rebuild
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: SlidingPuzzles 1,000 states
+      3.53/3.38 s -> 3.01/2.56 s, GameOfLife 8,000
+      states 1.65/1.56 s -> 1.00/1.21 s, YoYoAllGraphs
+      1,000 states and MCCRDT 2,000 states unchanged
+      within noise. Verdicts and state counts
+      unchanged; none of the four reaches the 60 s cap
+      yet, honestly recorded rather than claimed
+- [x] Slice126Tests, 8 tests. VM full suite 1242 tests
+      pass (1234 + 8); Examples 116/120,
+      remaining 4 the same 60 s timeouts (MCCRDT,
+      GameOfLife, SlidingPuzzles, YoYoAllGraphs);
+      corpus 900 batch 895/900 (99.4%) unchanged
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-126 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release)

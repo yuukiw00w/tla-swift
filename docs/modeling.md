@@ -5959,3 +5959,39 @@ other backend (SMT, Zenon, LS4) from inheriting a
 host mask. This is still deliberately not TLAPM's
 Isabelle/TLA+ object logic: the obligation is encoded
 in Isabelle/HOL over the integer/Bool fragment.
+
+## Slice 126: remaining timeout performance (116/120)
+
+Profiling the four remaining timeouts showed
+`substituting` at about a third of YoYoAllGraphs
+inclusive, `mentionsTargets` expanding and
+substituting every definition call per ask,
+`evaluateLeaf` re-expanding its expression per
+candidate assignment, sort-key construction
+allocating a digits array per integer, and the
+canonical-set caches hashing every element of a
+domain-sized set (GameOfLife's 65,536 functions)
+only to miss. Definition mentions are now computed
+once per solver from the target-rewritten body --
+mentions plus the parameters the body actually
+reads, so an unread parameter's argument is not
+mentioned, exactly as substitution dropping it
+decided -- and cached, with recursion cycles, a
+parameter called as an operator, a nested fallback,
+a binder shadowing a variable or a referenced
+definition, and the depth guard all keeping the
+expanding walk; the cache clears when LET operators
+register or restore. Candidate loops hoist the leaf
+expansion, sort-key digits are written in place
+(key bytes unchanged), large-set canonicalisation
+bypasses the caches whose lookups hash every record
+only to miss, and binder copies keep their interned
+id. Same-session interleaved A/B (release, bounded
+runs, two pairs): SlidingPuzzles 1,000 states
+3.53/3.38 s to 3.01/2.56 s, GameOfLife 8,000 states
+1.65/1.56 s to 1.00/1.21 s, YoYoAllGraphs 1,000
+states and MCCRDT 2,000 states unchanged within
+noise. Verdicts and state counts unchanged. The
+batch stays 116/120: the same four models still
+exceed the 60 s cap, honestly recorded rather than
+claimed.
