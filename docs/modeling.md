@@ -330,12 +330,19 @@ A payload ranges over its type's bounds-table domain (an `Int`
 payload over `-3...3`), so a parameter of the enum type ranges
 over every case/payload combination, and `@bounded` / `Param(in:)`
 narrow that as usual (`@bounded next [.idle, .failed(code: 5)]`).
-In TLA+ a plain case stays its string and a payload case is a
-record carrying the tag and the payload fields
-(`[tag |-> "failed", code |-> 3]`; an unlabeled payload's field
-is `arg1`, `arg2`, ...), so the parameter domain prints as the
-union of the plain strings and each payload case's record set
-(`{"idle"} \cup [tag: {"failed"}, code: -3..3]`). Equality
+In TLA+ every case of a payload enum is a record carrying the
+tag and the payload fields (`[tag |-> "failed", code |-> 3]`,
+`[tag |-> "idle"]` for a plain case; an unlabeled payload's
+field is `arg1`, `arg2`, ...), so the parameter domain prints
+as the union of the plain cases' tag record set and each
+payload case's record set
+(`[tag: {"idle"}] \cup [tag: {"failed"}, code: -3..3]`). The
+plain cases were strings until the hundred-sixth slice's real
+TLC run showed TLC has no total test separating the shapes:
+record-set membership errors on the string, STRING membership
+errors on the record, and cross-shape equality errors, so one
+enum prints in one shape family. (A plain-only enum's cases
+stay strings.) Equality
 distinguishes payloads. Switch binds payloads
 (`case .failed(let code)`, `case let .failed(code)`,
 `case .failed(_)`, literal payloads `case .failed(2)` matching
@@ -1531,7 +1538,18 @@ ninety-first slice over all Examples, including the six generated
 models added since (nested enum, bounded deposit, multi-condition
 `if`, predicate statements, record view, nested struct): 63/63
 models agree (45 generated + 18 hand-written), liveness still
-46/46, no defect in the generated TLA+ or the harness. Unbounded prover examples
+46/46, no defect in the generated TLA+ or the harness. Re-run
+again in the hundred-sixth slice over all Examples, including
+while loops, dynamic-array iteration, payload enums, string
+operations, raw enums/tuples, break/continue, and the multi-file
+example as one model: 70/70 models agree (52 generated + 18
+hand-written), liveness still 46/46. That run found two
+generated-TLA+ defects (a payload enum's plain cases as strings
+beside payload records, which TLC cannot test across; string
+case helpers reading with Head/Tail, which TLC rejects on
+strings), both fixed test-first, and the harness now names a
+4 GB heap for SANY/TLC, which the 4.3 MB break-continue module
+needs for SANY's level check. Unbounded prover examples
 are cross-checked depth-bounded (`-dfid 8`) rather than exhausted.
 Three proof-syntax extensions are unknown to SANY and accepted
 only as documented extensions: `BY SMTT`, bare library-lemma

@@ -4357,3 +4357,55 @@ then implement smallest-first:
       CausalOrder function-set enumeration, wider
       Examples batch (runtime <= 5s), real TLC/SANY
       revalidation of post-slice-91 examples
+
+## Slice 106: real TLC/SANY re-verification
+
+- [x] Re-ran `Conformance/verify_with_tlc.py` over all
+      Examples with official tla2tools v1.8.0 and Temurin
+      JRE 21 (fetched to temp, not committed; TMPDIR and
+      `-Djava.io.tmpdir` pointed at disk-backed storage),
+      including every generated model added since slice 91
+      (while-loops 68 states, dynamic-array-iteration 17,
+      payload-enum 72, string-operations 58,
+      raw-enum-tuple 100, break-continue 1,301, and the
+      multi-file example as one model over both files, 5):
+      **70/70 models agree** (52 generated Swift models +
+      18 hand-written `.tla` modules), SANY acceptance,
+      verdict, and distinct-state count wherever both
+      exhaust; unbounded prover examples depth-bounded
+      (`-dfid 8`) as before. Liveness differential re-run:
+      **46/46** (23 models x 2 modes)
+- [x] First run 66/69 found two generated-TLA+ defects,
+      fixed test-first (Slice106Tests, 2 tests): a payload
+      enum's plain cases printed as strings beside payload
+      records, but TLC has no total test separating the
+      shapes (record-set membership errors on the string,
+      STRING membership on the record, cross-shape
+      equality errors), so every case of a payload enum
+      now prints as a record (`[tag |-> "idle"]`, domain
+      `[tag: {"idle"}] \cup ...`); and the string
+      case-conversion helpers read with `Head`/`Tail`,
+      which TLC rejects on strings, so they slice with
+      `SubSeq`. Each test also re-checks the generated
+      module through the TLA+ frontend for the same
+      verdict and state count
+- [x] Harness: the multi-file example is one model over
+      both its files (previously skipped as a
+      subdirectory), and SANY/TLC run with an explicit
+      `-Xmx4g` heap (break-continue's 4.3 MB generated
+      module OOMs SANY's level check at the default heap);
+      harness logic pinned by
+      `Conformance/test_verify_with_tlc.py` (17 tests)
+- [x] VM full suite 1074 tests pass (1072 + 2); corpus
+      900 batch 895/900 (99.4%) unchanged, failures still
+      the 5 verdict-differences; site generation succeeds
+      (9 pages + llms.txt). Conformance/README,
+      docs/modeling.md, README, and website conformance
+      page updated (63/63 -> 70/70)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; 2026-12-24 covered slices 41-90, slice
+      91 docs only, slices 92-106 pending)
+- [ ] Next candidates: PaxosHow performance (invariant /
+      guard evaluation at 3,921 states), EWD998ChanTrace
+      CausalOrder function-set enumeration, wider
+      tlaplus/Examples batch (runtime <= 5s)

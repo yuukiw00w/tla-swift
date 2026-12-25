@@ -709,8 +709,9 @@ the suggestion added.
   (`transfer(from: .alice, amount: -3)`). Associated values are part
   of the domain: `enum Status { case idle; case failed(code: Int) }`
   ranges over every case/payload combination (an `Int` payload over
-  `-3...3`; `@bounded` narrows it), a payload case prints as a
-  record (`[tag |-> "failed", code |-> 3]`), and switch binds the
+  `-3...3`; `@bounded` narrows it), every case of a payload enum
+  prints as a record (`[tag |-> "failed", code |-> 3]`,
+  `[tag |-> "idle"]`), and switch binds the
   payload (`case .failed(let code)`). A recursive payload, a
   payload labelled `tag`, and `allCases` on a payload enum are
   semantic errors. See `Examples/payload-enum.swift`.

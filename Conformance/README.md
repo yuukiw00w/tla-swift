@@ -914,6 +914,33 @@ count wherever both exhaust, and the liveness differential below
 still agrees 46/46. No defect surfaced in the generated TLA+ or
 the harness; no code changed in this slice.
 
+Re-run again in the hundred-sixth slice (2026-12-25, tla2tools
+v1.8.0 / Temurin JRE 21, fetched to temp) over all Examples,
+including every generated model added since the ninety-first
+slice (`while-loops`, `dynamic-array-iteration`, `payload-enum`,
+`string-operations`, `raw-enum-tuple`, `break-continue`, and the
+multi-file example, which the harness now passes to the CLI as
+one model over both its files): **70/70 models agree** (52
+generated Swift models + 18 hand-written `.tla` modules), SANY
+acceptance, verdict, and distinct-state count wherever both
+exhaust, and the liveness differential below still agrees 46/46.
+The first run was 66/69 and found two generated-TLA+ defects,
+both fixed test-first (Slice106Tests): a payload enum's plain
+cases printed as strings beside its payload cases' records, but
+TLC has no total test separating the shapes (record-set
+membership errors on the string, STRING membership errors on
+the record, cross-shape equality errors), so every case of a
+payload enum now prints as a record (`[tag |-> "idle"]`); and
+the string case-conversion helpers read with `Head`/`Tail`,
+which TLC rejects on strings, so they slice with `SubSeq` as
+every other string operation already did. The third failure was
+the harness's heap: `break-continue`'s generated module is
+4.3 MB of unrolled paths and SANY's level check (and TLC's
+semantic processing) run out of the default heap on it, so the
+harness now names `-Xmx4g` explicitly; with it the model agrees
+at 1,301 states. Harness logic is pinned by
+`Conformance/test_verify_with_tlc.py` (17 tests).
+
 `verify_liveness_with_tlc.py` differential-tests liveness verdicts
 specifically, comparing the verdict category (ok / invariant /
 temporal / deadlock) rather than just ok-vs-violation: the 18
