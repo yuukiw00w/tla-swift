@@ -290,17 +290,25 @@ indirect enum ValueType: Equatable, Sendable {
     /// strings (model values for a `@symmetric` enum, as
     /// tla-ts prints a literal union), a payload case as the
     /// record set over its tag and payload fields, the parts
-    /// unioned in declaration order.
+    /// unioned in declaration order. An enum with any payload
+    /// case prints its plain cases as tag records too, so
+    /// every value of the type is a record (TLC errors on
+    /// cross-shape membership and equality; slice 106).
     static func enumerationDomain(
         name: String, cases: [EnumCaseType], binder: String,
         symmetric: Set<String>
     ) -> String {
         let plain = cases.filter { $0.payloads.isEmpty }
+        let hasPayload = cases.contains { !$0.payloads.isEmpty }
         var parts: [String] = []
         if !plain.isEmpty {
             if symmetric.contains(name) {
                 parts.append(
                     "{" + plain.map(\.name).joined(separator: ", ") + "}")
+            } else if hasPayload {
+                let quoted = plain.map { "\"" + $0.name + "\"" }
+                    .joined(separator: ", ")
+                parts.append("[tag: {" + quoted + "}]")
             } else {
                 let quoted = plain.map { "\"" + $0.name + "\"" }
                     .joined(separator: ", ")
@@ -494,8 +502,9 @@ struct Expr: Equatable, Hashable, Sendable {
         /// `subject` is the named payload case, whatever its
         /// payloads: the guard of a binding switch pattern,
         /// built by analysis. Prints as record-set
-        /// membership, which is false (not an error) for a
-        /// plain case's string.
+        /// membership; every case of a payload enum prints
+        /// as a record, so a plain case is simply not a
+        /// member.
         indirect case enumCaseMatch(
             subject: Expr, typeName: String, caseName: String)
         indirect case unary(UnaryOperator, Expr)

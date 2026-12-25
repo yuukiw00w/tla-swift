@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Verify generated TLA+ against the real SANY parser and TLC checker.
 
-For every Swift model in Examples/ (the source-frontend inputs; the DSL
-and macro examples are library code whose generated TLA+ is pinned
-byte-identical to a source example by the equivalence tests), this
-script:
+For every Swift model in Examples/ (the source-frontend inputs,
+including the multi-file example as one model over both its files;
+the DSL and macro examples are library code whose generated TLA+
+is pinned byte-identical to a source example by the equivalence
+tests), this script:
 
   1. runs the `tla` CLI, capturing the generated TLA+ module and our
      checker's verdict / explored-state count,
@@ -83,6 +84,40 @@ DFID_DEPTH = 8
 # opt-in benchmark specs keep the large cap.
 HANDWRITTEN_MAX_STATES = 2000
 BENCHMARK_MAX_STATES = 1000000
+# Heap for SANY/TLC. The break-continue example's generated
+# module is 4.3 MB of unrolled paths; SANY's level check
+# and TLC's semantic processing run out of the default heap
+# (and TLC's 2 GB) on it, so the harness names the heap
+# instead of depending on the machine's default.
+JAVA_HEAP = "-Xmx4g"
+
+
+def java_command(java, args):
+    return [java, JAVA_HEAP, *args]
+
+
+def swift_models():
+    """(label, [paths]) for every Swift example model.
+
+    The top-level Examples/*.swift files are one model each
+    (minus SKIP); Examples/multi-file/ is one model split
+    over several files, passed to the CLI together.
+    """
+    models = [
+        (path.name, [path])
+        for path in sorted(EXAMPLES.glob("*.swift"))
+        if path.name not in SKIP
+    ]
+    for directory in sorted(
+        path for path in EXAMPLES.iterdir() if path.is_dir()
+    ):
+        paths = sorted(directory.glob("*.swift"))
+        if paths:
+            label = directory.name + "/" + "+".join(
+                path.name for path in paths
+            )
+            models.append((label, paths))
+    return sorted(models)
 
 
 def run(cmd, cwd=None, timeout=300):
@@ -351,26 +386,25 @@ def main() -> int:
         print(f"tla CLI not built at {tla_bin} (swift build first)",
               file=sys.stderr)
         return 2
-    version = run([java, "-jar", jar, "-help"])
+    version = run(java_command(java, ["-jar", jar, "-help"]))
     print((version.stdout + version.stderr).splitlines()[0])
 
-    models = sorted(
-        p for p in EXAMPLES.glob("*.swift") if p.name not in SKIP
-    )
+    models = swift_models()
     failures = []
     with tempfile.TemporaryDirectory(prefix="tla-verify-") as tmp:
         work = Path(tmp)
         # Sibling modules a generated module may INSTANCE (refines).
         for sibling in EXAMPLES.glob("*.tla"):
             (work / sibling.name).write_text(sibling.read_text())
-        for model in models:
-            cli = run([tla_bin, str(model)])
+        for label, paths in models:
+            cli = run([tla_bin, *[str(path) for path in paths]])
             tla = cli.stdout.split("\n====\n")[0] + "\n====\n"
             module = re.search(r"MODULE (\w+)", tla).group(1)
             (work / f"{module}.tla").write_text(tla)
             (work / f"{module}.cfg").write_text(derive_cfg(tla))
             sany = run(
-                [java, "-cp", jar, "tla2sany.SANY", f"{module}.tla"],
+                java_command(java, ["-cp", jar, "tla2sany.SANY",
+                                    f"{module}.tla"]),
                 cwd=work,
             )
             sany_ok = sany.returncode == 0 and "Semantic errors" not in (
@@ -381,7 +415,8 @@ def main() -> int:
             )
             # Unbounded model: TLC cannot exhaust it either, so
             # cross-check to a bounded depth instead of hanging.
-            tlc_cmd = [java, "-jar", jar, "-workers", "1"]
+            tlc_cmd = java_command(
+                java, ["-jar", jar, "-workers", "1"])
             if cutoff:
                 tlc_cmd += ["-dfid", str(DFID_DEPTH)]
             tlc = run(tlc_cmd + [f"{module}.tla"], cwd=work)
@@ -409,13 +444,13 @@ def main() -> int:
                     count_note = f" states={states}"
             status = "OK " if agree else "FAIL"
             print(
-                f"{status} {model.name:38} module={module:22} "
+                f"{status} {label:38} module={module:22} "
                 f"sany={'ok' if sany_ok else 'ERROR'} "
                 f"ours=exit{exit_code} tlc={verdict}{count_note}",
                 flush=True,
             )
             if not agree:
-                failures.append(model.name)
+                failures.append(label)
                 print("--- generated TLA+ ---")
                 print(tla)
                 print("--- cfg ---")
@@ -466,7 +501,8 @@ def main() -> int:
                 augmented = tla.replace("====", defs + "\n====", 1)
             (copy_dir / f"{module}.tla").write_text(augmented)
             sany = run(
-                [java, "-cp", jar, "tla2sany.SANY", f"{module}.tla"],
+                java_command(java, ["-cp", jar, "tla2sany.SANY",
+                                    f"{module}.tla"]),
                 cwd=copy_dir,
             )
             sany_out = sany.stdout + sany.stderr
@@ -496,8 +532,11 @@ def main() -> int:
                     strip_proofs(augmented)
                 )
                 retry = run(
-                    [java, "-cp", jar, "tla2sany.SANY",
-                     f"{module}.tla"],
+                    java_command(
+                        java,
+                        ["-cp", jar, "tla2sany.SANY",
+                         f"{module}.tla"],
+                    ),
                     cwd=stripped_dir,
                 )
                 if retry.returncode == 0 and "Semantic errors" not in (
@@ -563,7 +602,8 @@ def main() -> int:
             exit_code, states, exhausted, cutoff = our_verdict(
                 cli.stdout, cli.returncode
             )
-            tlc_cmd = [java, "-jar", jar, "-workers", "1"]
+            tlc_cmd = java_command(
+                java, ["-jar", jar, "-workers", "1"])
             if cutoff:
                 # Unbounded: rerun ours depth-bounded too, and
                 # compare only that neither finds a violation.

@@ -7,8 +7,26 @@ func symmetricEnumNames(_ model: AnalyzedModel) -> Set<String> {
     Set(model.enums.filter { !$0.tags.isEmpty }.map(\.name))
 }
 
+/// The enums with a payload case: every case prints as a
+/// record (`[tag |-> "idle"]` for a plain case), because TLC
+/// has no total test separating a plain case's string from a
+/// payload case's record -- record-set membership, STRING
+/// membership, and cross-shape equality are all evaluation
+/// errors (verified against real TLC, slice 106). One enum,
+/// one shape family.
+func payloadEnumNames(_ model: AnalyzedModel) -> Set<String> {
+    var names: Set<String> = []
+    for enumDecl in model.enums
+    where enumDecl.cases.contains(where: { !$0.payloads.isEmpty }) {
+        names.insert(enumDecl.name)
+        names.insert(enumDecl.qualifiedName)
+    }
+    return names
+}
+
 func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     let symmetric = symmetricEnumNames(model)
+    let payloadEnums = payloadEnumNames(model)
     var lines: [String] = []
     lines.append("---- MODULE \(moduleName) ----")
     lines.append("EXTENDS Integers, Sequences, FiniteSets, TLC")
@@ -56,7 +74,9 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
     // the directions the model reads (`uppercased()` /
     // `lowercased()`). ASCII letters only, as the checker
     // maps them; every other character passes through.
-    // The names are reserved in analysis.
+    // The names are reserved in analysis. The first
+    // character and the rest are sliced with SubSeq:
+    // TLC's Head/Tail reject string arguments.
     let caseShapes = stringCaseShapes(model)
     if caseShapes.contains(.upper) {
         lines.append("RECURSIVE UppercasedString(_)")
@@ -68,10 +88,10 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
                         Unicode.Scalar(UInt8(97 + offset)))
                     let upper = Character(
                         Unicode.Scalar(UInt8(65 + offset)))
-                    return "Head(s) = \"\(lower)\" -> \"\(upper)\""
+                    return "SubSeq(s, 1, 1) = \"\(lower)\" -> \"\(upper)\""
                 }.joined(separator: " [] ")
-                + " [] OTHER -> Head(s)) "
-                + "\\o UppercasedString(Tail(s))")
+                + " [] OTHER -> SubSeq(s, 1, 1)) "
+                + "\\o UppercasedString(SubSeq(s, 2, Len(s)))")
     }
     if caseShapes.contains(.lower) {
         lines.append("RECURSIVE LowercasedString(_)")
@@ -83,13 +103,13 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
                         Unicode.Scalar(UInt8(97 + offset)))
                     let upper = Character(
                         Unicode.Scalar(UInt8(65 + offset)))
-                    return "Head(s) = \"\(upper)\" -> \"\(lower)\""
+                    return "SubSeq(s, 1, 1) = \"\(upper)\" -> \"\(lower)\""
                 }.joined(separator: " [] ")
-                + " [] OTHER -> Head(s)) "
-                + "\\o LowercasedString(Tail(s))")
+                + " [] OTHER -> SubSeq(s, 1, 1)) "
+                + "\\o LowercasedString(SubSeq(s, 2, Len(s)))")
     }
     for constant in model.constants {
-        lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types, symmetric: symmetric))")
+        lines.append("\(constant.name) == \(tlaExpression(constant.value, types: model.types, symmetric: symmetric, payloadEnums: payloadEnums))")
     }
     // Helpers and computed properties are operators, defined before
     // Init in dependency order. A referenced invariant is promoted
@@ -101,10 +121,10 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         let name = analyzedOperator.parameters.isEmpty
             ? analyzedOperator.name
             : "\(analyzedOperator.name)(\(analyzedOperator.parameters.map(\.name).joined(separator: ", ")))"
-        lines.append("\(name) == \(tlaExpression(analyzedOperator.expression, types: types, symmetric: symmetric))")
+        lines.append("\(name) == \(tlaExpression(analyzedOperator.expression, types: types, symmetric: symmetric, payloadEnums: payloadEnums))")
     }
     let initialConjuncts = zip(model.variables, model.initialValues).map { variable, _ in
-        "\(variable.name) = \(tlaExpression(variable.initial, types: model.types, symmetric: symmetric))"
+        "\(variable.name) = \(tlaExpression(variable.initial, types: model.types, symmetric: symmetric, payloadEnums: payloadEnums))"
     }
     lines.append(definition(name: "Init", conjuncts: initialConjuncts, empty: "TRUE"))
     for action in model.actions {
@@ -155,7 +175,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         && !emittedNames.contains(analyzedOperator.name) {
         lines.append(
             "\(analyzedOperator.name) == "
-                + tlaExpression(analyzedOperator.expression, types: modelTypes(model), symmetric: symmetric)
+                + tlaExpression(analyzedOperator.expression, types: modelTypes(model), symmetric: symmetric, payloadEnums: payloadEnums)
         )
         if analyzedOperator.kind == .view {
             // A VIEW is a .cfg entry in TLC, recorded as a comment
@@ -224,7 +244,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         let fields = abstract.variables.map { variable in
             let field = refinement.fields.first { $0.name == variable }
             let expression = field.map {
-                tlaExpression($0.expression, types: modelTypes(model), symmetric: symmetric)
+                tlaExpression($0.expression, types: modelTypes(model), symmetric: symmetric, payloadEnums: payloadEnums)
             } ?? "Null"
             return "\(variable) |-> \(expression)"
         }
@@ -234,7 +254,7 @@ func generateTLA(model: AnalyzedModel, moduleName: String) -> String {
         let substitutions = abstract.variables.map {
             "\($0) <- \(refinement.name).\($0)"
         } + abstract.constantSubstitutions.map {
-            "\($0.name) <- \(tlaExpression($0.value, types: [:]))"
+            "\($0.name) <- \(tlaExpression($0.value, types: [:], symmetric: symmetric, payloadEnums: payloadEnums))"
         }
         lines.append(
             "\(instanceName) == INSTANCE \(abstract.moduleName) "
@@ -307,7 +327,8 @@ private func parameterDomain(
     let values = domain.map {
         tlaExpression(
             Expr(.literal($0), line: 1), types: model.types,
-            symmetric: symmetricEnumNames(model))
+            symmetric: symmetricEnumNames(model),
+            payloadEnums: payloadEnumNames(model))
     }
     return "{" + values.joined(separator: ", ") + "}"
 }
@@ -350,7 +371,9 @@ private func pathConjuncts(
         Dictionary(uniqueKeysWithValues: action.parameters.map { ($0.name, $0.type) })
     ) { _, parameter in parameter }
     var conjuncts = path.guards.map {
-        tlaExpression($0, types: types, symmetric: symmetricEnumNames(model))
+        tlaExpression(
+            $0, types: types, symmetric: symmetricEnumNames(model),
+            payloadEnums: payloadEnumNames(model))
     }
     let variableOrder = Dictionary(
         uniqueKeysWithValues: model.variables.enumerated().map { ($0.element.name, $0.offset) }
@@ -363,7 +386,8 @@ private func pathConjuncts(
             "\(assignment.name)' = "
                 + tlaExpression(
                     assignment.value, types: types,
-                    symmetric: symmetricEnumNames(model)))
+                    symmetric: symmetricEnumNames(model),
+                    payloadEnums: payloadEnumNames(model)))
     }
     let assignedNames = Set(path.assignments.map(\.name))
     let unchanged = model.variables.map(\.name).filter { !assignedNames.contains($0) }
@@ -388,11 +412,29 @@ private func modelTypes(_ model: AnalyzedModel) -> [String: ValueType] {
 
 func tlaExpression(
     _ expression: Expr, types: [String: ValueType],
-    symmetric: Set<String> = []
+    symmetric: Set<String> = [], payloadEnums: Set<String> = []
 ) -> String {
     print(
         expression, types: types, parentPrecedence: 0,
-        isRightChild: false, symmetric: symmetric)
+        isRightChild: false, symmetric: symmetric,
+        payloadEnums: payloadEnums)
+}
+
+/// A payload-case match over a printed subject: membership
+/// in the case's record set. Every case of a payload enum
+/// prints as a record, so a plain case is simply not a
+/// member; a string here would be a TLC evaluation error,
+/// not a false answer.
+private func payloadCaseMatch(
+    subjectText: String,
+    enumCase: EnumCaseType,
+    types: [String: ValueType],
+    symmetric: Set<String>
+) -> String {
+    "\(subjectText) \\in "
+        + enumCase.recordSet(
+            binder: freshDomainBinder(types), symmetric: symmetric,
+            full: true)
 }
 
 private func print(
@@ -400,7 +442,8 @@ private func print(
     types: [String: ValueType],
     parentPrecedence: Int,
     isRightChild: Bool,
-    symmetric: Set<String>
+    symmetric: Set<String>,
+    payloadEnums: Set<String>
 ) -> String {
     switch expression.kind {
     case .literal(let value):
@@ -412,10 +455,15 @@ private func print(
             // Plain cases are strings in TLA+, as tla-ts prints
             // a literal union -- except a `@symmetric` enum's,
             // which are model values so TLC accepts the
-            // SYMMETRY set over them. A payload case is a
-            // record carrying its tag and payload fields.
+            // SYMMETRY set over them, and a payload enum's,
+            // which are records like its payload cases (see
+            // payloadEnumNames). A payload case is a record
+            // carrying its tag and payload fields.
             if payloads.isEmpty {
                 if symmetric.contains(typeName) { return caseName }
+                if payloadEnums.contains(typeName) {
+                    return "[tag |-> \"\(escapeTLAString(caseName))\"]"
+                }
                 return "\"\(escapeTLAString(caseName))\""
             }
             var fields = ["tag |-> \"\(escapeTLAString(caseName))\""]
@@ -423,32 +471,38 @@ private func print(
                 let field = payload.label ?? "arg\(index + 1)"
                 fields.append(
                     "\(field) |-> "
-                        + tlaLiteralValue(payload.value, symmetric: symmetric))
+                        + tlaLiteralValue(payload.value, symmetric: symmetric, payloadEnums: payloadEnums))
             }
             return "[" + fields.joined(separator: ", ") + "]"
         case .dictionary(let entries):
             return tlaDictionaryLiteral(
                 entries.map {
                     (key: $0.key,
-                     valueText: tlaLiteralValue($0.value, symmetric: symmetric))
+                     valueText: tlaLiteralValue($0.value, symmetric: symmetric, payloadEnums: payloadEnums))
                 },
-                symmetric: symmetric)
+                symmetric: symmetric, payloadEnums: payloadEnums)
         case .optional(let wrapped):
-            return wrapped.map { tlaLiteralValue($0, symmetric: symmetric) } ?? "Null"
+            return wrapped.map { tlaLiteralValue($0, symmetric: symmetric, payloadEnums: payloadEnums) } ?? "Null"
         case .array(let elements):
-            return "<<\(elements.map { tlaLiteralValue($0, symmetric: symmetric) }.joined(separator: ", "))>>"
+            return "<<\(elements.map { tlaLiteralValue($0, symmetric: symmetric, payloadEnums: payloadEnums) }.joined(separator: ", "))>>"
         case .set(let elements):
-            return "{\(elements.map { tlaLiteralValue($0, symmetric: symmetric) }.joined(separator: ", "))}"
+            return "{\(elements.map { tlaLiteralValue($0, symmetric: symmetric, payloadEnums: payloadEnums) }.joined(separator: ", "))}"
         case .modelValue(let name):
             return name
         case .infiniteSet(let set):
             return set.description
         }
-    case .memberAccess(_, let caseName):
+    case .memberAccess(let typeName, let caseName):
         // Resolved to a literal during analysis; this is only a fallback.
+        if let typeName, payloadEnums.contains(typeName) {
+            return "[tag |-> \"\(escapeTLAString(caseName))\"]"
+        }
         return "\"\(escapeTLAString(caseName))\""
-    case .enumCase(_, let caseName, let arguments):
+    case .enumCase(let typeName, let caseName, let arguments):
         if arguments.isEmpty {
+            if let typeName, payloadEnums.contains(typeName) {
+                return "[tag |-> \"\(escapeTLAString(caseName))\"]"
+            }
             return "\"\(escapeTLAString(caseName))\""
         }
         var fields = ["tag |-> \"\(escapeTLAString(caseName))\""]
@@ -459,27 +513,26 @@ private func print(
                     + print(
                         argument.value, types: types,
                         parentPrecedence: 0, isRightChild: false,
-                        symmetric: symmetric))
+                        symmetric: symmetric, payloadEnums: payloadEnums))
         }
         return "[" + fields.joined(separator: ", ") + "]"
     case .enumCaseMatch(let subject, _, let caseName):
-        // Membership in the case's record set: a plain case's
-        // string is simply not a member, where `subject.tag`
-        // would error in TLC.
+        // The payload-case match (see payloadCaseMatch).
         let subjectText = print(
             subject, types: types, parentPrecedence: 8,
-            isRightChild: false, symmetric: symmetric)
+            isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let text: String
         if let subjectType = inferredType(of: subject, types: types),
            case .enumeration(_, let cases) = subjectType,
            let enumCase = cases.first(where: { $0.name == caseName }) {
-            text = "\(subjectText) \\in "
-                + enumCase.recordSet(
-                    binder: freshDomainBinder(types), symmetric: symmetric,
-                    full: true)
-        } else {
-            text = "\(subjectText).tag = \"\(escapeTLAString(caseName))\""
+            text = payloadCaseMatch(
+                subjectText: subjectText, enumCase: enumCase,
+                types: types, symmetric: symmetric)
+            return parentPrecedence
+                > BinaryOperator.membership.precedence
+                ? "(\(text))" : text
         }
+        text = "\(subjectText).tag = \"\(escapeTLAString(caseName))\""
         return parentPrecedence
             > BinaryOperator.membership.precedence
             ? "(\(text))" : text
@@ -490,7 +543,7 @@ private func print(
         // payload type's default instead of an error.
         let baseText = print(
             base, types: types, parentPrecedence: 8,
-            isRightChild: false, symmetric: symmetric)
+            isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         guard let baseType = inferredType(of: base, types: types),
               case .enumeration(_, let cases) = baseType,
               let enumCase = cases.first(where: { $0.name == caseName }),
@@ -500,12 +553,12 @@ private func print(
         }
         let payload = enumCase.payloads[index]
         let field = payload.fieldName(index: index)
-        let text = "IF \(baseText) \\in "
-            + enumCase.recordSet(
-                binder: freshDomainBinder(types), symmetric: symmetric,
-                full: true)
+        let text = "IF "
+            + payloadCaseMatch(
+                subjectText: baseText, enumCase: enumCase,
+                types: types, symmetric: symmetric)
             + " THEN \(baseText).\(field) ELSE "
-            + tlaDefaultValue(payload.type, symmetric: symmetric)
+            + tlaDefaultValue(payload.type, symmetric: symmetric, payloadEnums: payloadEnums)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .nilLiteral:
         return "Null"
@@ -516,18 +569,18 @@ private func print(
                     key: literalKeyValue(entry.key),
                     valueText: print(
                         entry.value, types: types, parentPrecedence: 0,
-                        isRightChild: false, symmetric: symmetric)
+                        isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
                 )
             },
-            symmetric: symmetric)
+            symmetric: symmetric, payloadEnums: payloadEnums)
     case .arrayLiteral(let elements):
         let body = elements
-            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
+            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) }
             .joined(separator: ", ")
         return "<<\(body)>>"
     case .setLiteral(let elements):
         let body = elements
-            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
+            .map { print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) }
             .joined(separator: ", ")
         return "{\(body)}"
     case .tupleLiteral(let elements):
@@ -535,11 +588,11 @@ private func print(
         // labels are access spelling only and never print.
         let body = elements.enumerated().map { index, element in
             "arg\(index + 1) |-> "
-                + print(element.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+                + print(element.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         }.joined(separator: ", ")
         return "[\(body)]"
     case .member(let base, let name):
-        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         // A literal's shape decides even when its element
         // type does not infer (`allCases` resolves to an
         // array literal of enum cases).
@@ -576,14 +629,14 @@ private func print(
             guard !rawCases.isEmpty else { return baseText }
             var text = tlaLiteralValue(
                 rawCases[rawCases.count - 1].rawValue!,
-                symmetric: symmetric)
+                symmetric: symmetric, payloadEnums: payloadEnums)
             for enumCase in rawCases.dropLast().reversed() {
                 let caseText = symmetric.contains(typeName)
                     ? enumCase.name
                     : "\"\(escapeTLAString(enumCase.name))\""
                 text = "IF \(baseText) = \(caseText) THEN "
                     + tlaLiteralValue(
-                        enumCase.rawValue!, symmetric: symmetric)
+                        enumCase.rawValue!, symmetric: symmetric, payloadEnums: payloadEnums)
                     + " ELSE \(text)"
             }
             return parentPrecedence > 0 ? "(\(text))" : text
@@ -635,7 +688,7 @@ private func print(
             let binder = freshBinder("key")
             let innerText = print(
                 inner, types: types, parentPrecedence: 8,
-                isRightChild: false, symmetric: symmetric)
+                isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             domain = "\(binder) \\in DOMAIN \(innerText)"
             element = Expr(
                 .tlaIndex(
@@ -649,7 +702,7 @@ private func print(
             let binder = freshBinder("element")
             let baseText = print(
                 base, types: types, parentPrecedence: 8,
-                isRightChild: false, symmetric: symmetric)
+                isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             domain = "\(binder) \\in \(baseText)"
             element = Expr(
                 .identifier(binder), line: expression.line, column: expression.column)
@@ -657,7 +710,7 @@ private func print(
             let binder = freshBinder("index")
             let baseText = print(
                 base, types: types, parentPrecedence: 8,
-                isRightChild: false, symmetric: symmetric)
+                isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             domain = "\(binder) \\in DOMAIN \(baseText)"
             element = Expr(
                 .tlaIndex(
@@ -672,7 +725,7 @@ private func print(
         let text = "\\A \(domain) : "
             + print(
                 body, types: types, parentPrecedence: 0,
-                isRightChild: false, symmetric: symmetric)
+                isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .call(let base, let method, let arguments):
         // Only contains and reduce reach code generation;
@@ -685,21 +738,21 @@ private func print(
             if case .member(let inner, "values") = base.kind {
                 let innerText = print(
                     inner, types: types, parentPrecedence: 8,
-                    isRightChild: false, symmetric: symmetric)
+                    isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
                 return "ElementSumValues(\(innerText), "
                     + "DOMAIN \(innerText))"
             }
             let baseText = print(
                 base, types: types, parentPrecedence: 8,
-                isRightChild: false, symmetric: symmetric)
+                isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             if case .set = inferredType(of: base, types: types) {
                 return "ElementSumSet(\(baseText))"
             }
             return "ElementSumSeq(\(baseText))"
         }
-        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let argumentText = arguments.first.map {
-            print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            print($0, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         } ?? ""
         if method == "stringify" {
             // Interpolation's conversion: Int through
@@ -784,28 +837,28 @@ private func print(
         let text = "\(argumentText) \\in \(baseText)"
         return parentPrecedence > BinaryOperator.equal.precedence ? "(\(text))" : text
     case .append(let base, let element):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return "Append(\(baseText), \(elementText))"
     case .tail(let base):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return "Tail(\(baseText))"
     case .arrayUpdate(let base, let index, let value):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        return "[\(baseText) EXCEPT ![\(tlaArrayIndex(index, types: types, symmetric: symmetric))] = \(valueText)]"
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        return "[\(baseText) EXCEPT ![\(tlaArrayIndex(index, types: types, symmetric: symmetric, payloadEnums: payloadEnums))] = \(valueText)]"
     case .setInsert(let base, let element):
-        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric)
-        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let text = "\(baseText) \\cup {\(elementText)}"
         return parentPrecedence > 5 ? "(\(text))" : text
     case .setRemove(let base, let element):
-        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric)
-        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let elementText = print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let text = "\(baseText) \\ {\(elementText)}"
         return parentPrecedence > 5 ? "(\(text))" : text
     case .index(let base, let key):
-        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         if case .record = inferredType(of: base, types: types),
            case .literal(.string(let field)) = key.kind {
             // `view["count"]` is the same field read as
@@ -813,75 +866,75 @@ private func print(
             return "\(baseText).\(field)"
         }
         if case .array = inferredType(of: base, types: types) {
-            return "\(baseText)[\(tlaArrayIndex(key, types: types, symmetric: symmetric))]"
+            return "\(baseText)[\(tlaArrayIndex(key, types: types, symmetric: symmetric, payloadEnums: payloadEnums))]"
         }
-        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return "\(baseText)[\(keyText)]"
     case .dictionaryUpdate(let base, let key, let value):
-        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let keyText = print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let valueText = print(value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return "[\(baseText) EXCEPT ![\(keyText)] = \(valueText)]"
     case .coalesce(let left, let right):
-        let leftText = print(left, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let rightText = print(right, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let leftText = print(left, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let rightText = print(right, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let text = "IF \(leftText) = Null THEN \(rightText) ELSE \(leftText)"
         return parentPrecedence > 0 ? "(\(text))" : text
     case .unwrap(let inner):
         // An unwrapped `queue.first` is just Head(queue): the binding
         // path already guards non-emptiness.
         if case .member(let base, "first") = inner.kind {
-            let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             return "Head(\(baseText))"
         }
-        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild, symmetric: symmetric)
+        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild, symmetric: symmetric, payloadEnums: payloadEnums)
     case .conditional(let condition, let thenExpr, let elseExpr):
-        let conditionText = print(condition, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let thenText = print(thenExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-        let elseText = print(elseExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+        let conditionText = print(condition, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let thenText = print(thenExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let elseText = print(elseExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let text = "IF \(conditionText) THEN \(thenText) ELSE \(elseText)"
         return parentPrecedence > 0 ? "(\(text))" : text
     case .functionCall(let name, let arguments):
         guard !arguments.isEmpty else { return name }
         let argumentText = arguments
-            .map { print($0.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) }
+            .map { print($0.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) }
             .joined(separator: ", ")
         return "\(name)(\(argumentText))"
     case .identifier(let name):
         return name
     case .quantified(let isUniversal, let binders, let body):
         let binderText = binders.map {
-            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums))"
         }.joined(separator: ", ")
         let symbol = isUniversal ? "\\A" : "\\E"
         let text = "\(symbol) \(binderText) : "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .setBuilder(let element, let binders, let predicate):
         let binderText = binders.map {
-            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums))"
         }.joined(separator: ", ")
         if let predicate {
             return "{\(binderText) : "
-                + print(predicate, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + "}"
+                + print(predicate, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + "}"
         }
         return "{"
-            + print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(element, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + " : \(binderText)}"
     case .functionConstructor(let binders, let body):
         let binderText = binders.map {
-            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
+            "\($0.name) \\in \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums))"
         }.joined(separator: ", ")
         return "[\(binderText) |-> "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + "]"
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + "]"
     case .functionSet(let domain, let codomain):
         return "["
-            + print(domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + " -> "
-            + print(codomain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + "]"
+            + print(codomain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + "]"
     case .recordSet(let fields):
         let body = fields.map {
-            "\($0.name) : \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))"
+            "\($0.name) : \(print($0.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums))"
         }.joined(separator: ", ")
         return "[\(body)]"
     case .except(let base, let updates):
@@ -889,98 +942,98 @@ private func print(
             let path = update.path.map { component in
                 switch component {
                 case .key(let key):
-                    return "![\(print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))]"
+                    return "![\(print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums))]"
                 case .field(let name):
                     return "!.\(name)"
                 }
             }.joined()
             return "\(path) = "
-                + print(update.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+                + print(update.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         }.joined(separator: ", ")
         return "["
-            + print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + " EXCEPT \(updateText)]"
     case .tlaIndex(let base, let key):
-        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
-            + "[\(print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric))]"
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + "[\(print(key, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums))]"
     case .choose(let binder, let body):
         return "(CHOOSE \(binder.name) \\in "
-            + print(binder.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
-            + " : " + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + ")"
+            + print(binder.domain, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + " : " + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + ")"
     case .letIn(let bindings, let body):
         let bindingText = bindings.map { binding in
             let parameters = binding.parameters.isEmpty
                 ? ""
                 : "(\(binding.parameters.joined(separator: ", ")))"
             return "\(binding.name)\(parameters) == "
-                + print(binding.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+                + print(binding.value, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         }.joined(separator: " ")
         let text = "LET \(bindingText) IN "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .prime(let inner):
-        return print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric) + "'"
+        return print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + "'"
     case .unchanged(let inner):
         return "UNCHANGED "
-            + print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
     case .always(let inner):
         return "[]"
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .eventually(let inner):
         return "<>"
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .leadsTo(let left, let right):
-        let text = print(left, types: types, parentPrecedence: 1, isRightChild: false, symmetric: symmetric)
-            + " ~> " + print(right, types: types, parentPrecedence: 1, isRightChild: true, symmetric: symmetric)
+        let text = print(left, types: types, parentPrecedence: 1, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + " ~> " + print(right, types: types, parentPrecedence: 1, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
         return parentPrecedence > 1 ? "(\(text))" : text
     case .actionBox(let body, let subscriptExpression, let isAlways):
         let prefix = isAlways ? "[][" : "["
         return "\(prefix)"
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + "]_"
-            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
     case .actionDiamond(let body, let subscriptExpression):
         return "<<"
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + ">>_"
-            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
     case .fairness(let isStrong, let subscriptExpression, let action):
         let name = isStrong ? "SF" : "WF"
         return "\(name)_"
-            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
-            + "(" + print(action, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric) + ")"
+            + print(subscriptExpression, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+            + "(" + print(action, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + ")"
     case .trap:
         return "FALSE"
     case .lambda(let parameters, let body):
         return "LAMBDA " + parameters.joined(separator: ", ") + " : "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
     case .label(let name, let body):
         return "\(name):: "
-            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
     case .subexpression(let base, let selector):
-        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric)
+        return print(base, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + "!" + selector
     case .enabled(let inner):
         return "ENABLED ("
-            + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + ")" 
     case .unary(.domain, let inner):
         return "DOMAIN "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .unary(.subset, let inner):
         return "SUBSET "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .unary(.unionSet, let inner):
         return "UNION "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .unary(.not, let inner):
-        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
         return "~\(innerText)"
     case .unary(.negate, let inner):
         if case .literal(.int(let value)) = inner.kind {
             return "-\(value)"
         }
-        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric)
+        let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
         return "-\(innerText)"
     case .binary(let binaryOperator, let left, let right)
     where binaryOperator == .divide || binaryOperator == .remainder:
@@ -993,7 +1046,8 @@ private func print(
             let text = print(
                 operand, types: types,
                 parentPrecedence: BinaryOperator.multiply.precedence,
-                isRightChild: false, symmetric: symmetric
+                isRightChild: false, symmetric: symmetric,
+                payloadEnums: payloadEnums
             )
             // A negated operand would rebind under `%` / `\div`.
             if case .unary(.negate, _) = operand.kind {
@@ -1021,8 +1075,8 @@ private func print(
                 || isStringExpression(right, types: types))
         let symbol = isStringConcat ? "\\o" : binaryOperator.tlaSymbol
         let precedence = binaryOperator.precedence
-        let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false, symmetric: symmetric)
-        let rightText = print(right, types: types, parentPrecedence: precedence, isRightChild: true, symmetric: symmetric)
+        let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+        let rightText = print(right, types: types, parentPrecedence: precedence, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
         let text = "\(leftText) \(symbol) \(rightText)"
         // TLA+ does not give /\ and \/ the Swift && / || precedence split,
         // so a mixed conjunction/disjunction is always parenthesised.
@@ -1117,7 +1171,8 @@ private func freshDomainBinder(_ types: [String: ValueType]) -> String {
 /// A value of the type, for the untaken branch of a payload
 /// read: any value works, since the guard already decided.
 private func tlaDefaultValue(
-    _ type: ValueType, symmetric: Set<String>
+    _ type: ValueType, symmetric: Set<String>,
+    payloadEnums: Set<String>
 ) -> String {
     switch type {
     case .int: return "0"
@@ -1126,14 +1181,17 @@ private func tlaDefaultValue(
     case .enumeration(let name, let cases):
         guard let first = cases.first else { return "\"\"" }
         if first.payloads.isEmpty {
-            return symmetric.contains(name)
-                ? first.name : "\"\(escapeTLAString(first.name))\""
+            if symmetric.contains(name) { return first.name }
+            if payloadEnums.contains(name) {
+                return "[tag |-> \"\(escapeTLAString(first.name))\"]"
+            }
+            return "\"\(escapeTLAString(first.name))\""
         }
         var fields = ["tag |-> \"\(escapeTLAString(first.name))\""]
         for (index, payload) in first.payloads.enumerated() {
             fields.append(
                 "\(payload.fieldName(index: index)) |-> "
-                    + tlaDefaultValue(payload.type, symmetric: symmetric))
+                    + tlaDefaultValue(payload.type, symmetric: symmetric, payloadEnums: payloadEnums))
         }
         return "[" + fields.joined(separator: ", ") + "]"
     case .optional: return "Null"
@@ -1144,16 +1202,20 @@ private func tlaDefaultValue(
         let body = fields.map {
             "\($0.name) |-> "
                 + ($0.type.map {
-                    tlaDefaultValue($0, symmetric: symmetric)
+                    tlaDefaultValue($0, symmetric: symmetric, payloadEnums: payloadEnums)
                 } ?? "0")
         }.joined(separator: ", ")
         return "[\(body)]"
     }
 }
 
-private func tlaLiteralValue(_ value: Value, symmetric: Set<String>) -> String {
+private func tlaLiteralValue(
+    _ value: Value, symmetric: Set<String>,
+    payloadEnums: Set<String>
+) -> String {
     tlaExpression(
-        Expr(.literal(value), line: 0), types: [:], symmetric: symmetric)
+        Expr(.literal(value), line: 0), types: [:],
+        symmetric: symmetric, payloadEnums: payloadEnums)
 }
 
 private func literalKeyValue(_ expression: Expr) -> Value? {
@@ -1167,7 +1229,7 @@ private func literalKeyValue(_ expression: Expr) -> Value? {
 /// over the key set, since they cannot be record fields.
 private func tlaDictionaryLiteral(
     _ entries: [(key: Value?, valueText: String)],
-    symmetric: Set<String>
+    symmetric: Set<String>, payloadEnums: Set<String>
 ) -> String {
     if entries.isEmpty {
         return "[key \\in {} |-> key]"
@@ -1175,9 +1237,11 @@ private func tlaDictionaryLiteral(
     let fieldNames: [String?] = entries.map { entry in
         switch entry.key {
         case .enumeration(let typeName, let caseName, let payloads)
-        where !symmetric.contains(typeName) && payloads.isEmpty:
-            // A symmetric enum's cases are model values, and a record
-            // field is a string, so those dictionaries take the CASE
+        where !symmetric.contains(typeName)
+            && !payloadEnums.contains(typeName) && payloads.isEmpty:
+            // A symmetric enum's cases are model values and a
+            // payload enum's are records, and a record field
+            // is a string, so those dictionaries take the CASE
             // function form below.
             return caseName
         case .string(let name) where isTLAIdentifier(name): return name
@@ -1191,7 +1255,7 @@ private func tlaDictionaryLiteral(
         return "[\(body)]"
     }
     let keyTexts = entries.map { entry in
-        entry.key.map { tlaLiteralValue($0, symmetric: symmetric) } ?? "\"\""
+        entry.key.map { tlaLiteralValue($0, symmetric: symmetric, payloadEnums: payloadEnums) } ?? "\"\""
     }
     let cases = zip(keyTexts, entries)
         .map { "key = \($0) -> \($1.valueText)" }
@@ -1201,12 +1265,13 @@ private func tlaDictionaryLiteral(
 
 /// A Swift 0-based array index as a TLA+ 1-based sequence index.
 private func tlaArrayIndex(
-    _ index: Expr, types: [String: ValueType], symmetric: Set<String>
+    _ index: Expr, types: [String: ValueType],
+    symmetric: Set<String>, payloadEnums: Set<String>
 ) -> String {
     if case .literal(.int(let value)) = index.kind {
         return String(value + 1)
     }
-    return "\(print(index, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric)) + 1"
+    return "\(print(index, types: types, parentPrecedence: 5, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)) + 1"
 }
 
 private func isTLAIdentifier(_ name: String) -> Bool {

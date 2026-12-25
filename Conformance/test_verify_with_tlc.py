@@ -12,10 +12,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from verify_with_tlc import (
     derive_cfg,
+    java_command,
     library_lemma_names,
     run,
     sany_extension_errors,
     strip_proofs,
+    swift_models,
     theorem_properties,
     tlc_verdict,
 )
@@ -242,6 +244,39 @@ class RunTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 124)
         self.assertIn("timed out", result.stderr)
+
+
+class SwiftModelsTests(unittest.TestCase):
+    def test_multi_file_example_is_one_model(self):
+        # Examples/multi-file/ is one model split over two
+        # files; neither file checks alone, so the harness
+        # must pass both to the CLI as a single model instead
+        # of skipping the subdirectory.
+        models = swift_models()
+        labels = [label for label, _paths in models]
+        self.assertIn("multi-file/Model.swift+Types.swift", labels)
+        paths = dict(models)["multi-file/Model.swift+Types.swift"]
+        self.assertEqual(
+            [path.name for path in paths], ["Model.swift", "Types.swift"]
+        )
+        # The DSL/macro library examples stay skipped, and no
+        # model is listed twice.
+        self.assertNotIn("dsl-bank.swift", labels)
+        self.assertNotIn("macro-bank.swift", labels)
+        self.assertEqual(len(labels), len(set(labels)))
+
+
+class JavaCommandTests(unittest.TestCase):
+    def test_heap_is_explicit(self):
+        # The break-continue example's generated module is
+        # 4.3 MB of unrolled paths; SANY's level check and
+        # TLC's semantic processing run out of the default
+        # heap on it. The harness names the heap instead of
+        # depending on the machine's default.
+        self.assertEqual(
+            java_command("java", ["-jar", "tla2tools.jar"]),
+            ["java", "-Xmx4g", "-jar", "tla2tools.jar"],
+        )
 
 
 if __name__ == "__main__":
