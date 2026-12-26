@@ -226,9 +226,41 @@ struct Environment: Equatable, Sendable {
         var installed: [Binding] = []
         installed.reserveCapacity(bindings.count)
         for entry in bindings {
-            let token = binding(forID: entry.id)
-            set(entry.value, for: token)
-            installed.append(token)
+            installed.append(
+                installOne(id: entry.id, value: entry.value))
+        }
+        return installed
+    }
+
+    /// One install step in a single scan: the token
+    /// was just located, so a present entry is
+    /// replaced at its index and an absent one
+    /// appended, without `set(_:for:)` rescanning
+    /// to confirm the absence (slice 141).
+    private mutating func installOne(
+        id: Int, value: Value
+    ) -> Binding {
+        let token = binding(forID: id)
+        if token.previous != nil {
+            entries[token.index].value = value
+        } else {
+            entries.append(Entry(id: id, value: value))
+        }
+        return token
+    }
+
+    /// `install` for captured bindings directly:
+    /// mapping them to tuples first allocated two
+    /// arrays per captured-operator application
+    /// (GameOfLife's sc[p] per cell; slice 141).
+    mutating func install(
+        _ captured: [CapturedValue]
+    ) -> [Binding] {
+        var installed: [Binding] = []
+        installed.reserveCapacity(captured.count)
+        for entry in captured {
+            installed.append(
+                installOne(id: entry.id, value: entry.value))
         }
         return installed
     }
@@ -329,6 +361,16 @@ final class OperatorBox: @unchecked Sendable {
     /// the table after re-interning the argument's
     /// name (slice 139).
     let isFunctionConstructorDefinition: Bool
+    /// This box binds a lazy function-constructor
+    /// argument, with the captures from where the
+    /// constructor was written already inside: the
+    /// call path passes such a box onward as-is
+    /// instead of re-capturing in the passing scope
+    /// (slice 141). A LET binding's box is not one:
+    /// its captures deliberately leave the LET
+    /// names dynamic, so passing it as an argument
+    /// still captures them at the passing scope.
+    let isLazyConstructorArgument: Bool
     /// Memoised value of a closed constant operator
     /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
     /// functions, read repeatedly while solving Init):
@@ -377,8 +419,13 @@ final class OperatorBox: @unchecked Sendable {
         [(id: Int, box: ObjectIdentifier?)]??
     private var stateMemoCache: [StateFingerprint: Value] = [:]
 
-    init(_ value: AnalyzedOperator) {
+    init(
+        _ value: AnalyzedOperator,
+        isLazyConstructorArgument: Bool = false
+    ) {
         self.value = value
+        self.isLazyConstructorArgument =
+            isLazyConstructorArgument
         parameterCount = value.parameters.count
         if case .functionConstructor = value.expression.kind {
             isFunctionConstructorDefinition = true
@@ -652,11 +699,23 @@ struct OperatorTable: Sendable {
     mutating func setBox(
         _ box: OperatorBox?, forID id: Int
     ) {
+        _ = replaceBox(box, forID: id)
+    }
+
+    /// `setBox` returning the previous binding, so
+    /// install saves and installs in one slot scan
+    /// instead of looking the name up twice
+    /// (slice 141).
+    @discardableResult
+    mutating func replaceBox(
+        _ box: OperatorBox?, forID id: Int
+    ) -> OperatorBox? {
         if slots.isEmpty {
             reserveCapacity(forCount: 1)
         }
         if let index = slotIndex(forID: id) {
-            if let previous = slots[index].box {
+            let previous = slots[index].box
+            if let previous {
                 toggleFingerprint(id: id, box: previous)
             }
             if box == nil {
@@ -666,9 +725,9 @@ struct OperatorTable: Sendable {
                 slots[index].box = box
                 toggleFingerprint(id: id, box: box!)
             }
-            return
+            return previous
         }
-        guard let box else { return }
+        guard let box else { return nil }
         if (usedSlots + 1) * 10 > slots.count * 7 {
             grow()
         }
@@ -685,6 +744,7 @@ struct OperatorTable: Sendable {
         slots[index] = (id: id, box: box)
         toggleFingerprint(id: id, box: box)
         count += 1
+        return nil
     }
 
     private mutating func grow() {
@@ -741,7 +801,7 @@ struct OperatorTable: Sendable {
 
     subscript(id: Int) -> AnalyzedOperator? {
         get { box(id: id)?.value }
-        set { setBox(newValue.map(OperatorBox.init), forID: id) }
+        set { setBox(newValue.map { OperatorBox($0) }, forID: id) }
     }
 
     /// Trail-based scoping, as on `Environment`: snapshot
@@ -786,8 +846,25 @@ struct OperatorTable: Sendable {
         installed.reserveCapacity(bindings.count)
         for binding in bindings {
             installed.append(Binding(
-                id: binding.id, previous: box(id: binding.id)))
-            setBox(binding.box, forID: binding.id)
+                id: binding.id,
+                previous: replaceBox(
+                    binding.box, forID: binding.id)))
+        }
+        return installed
+    }
+
+    /// `install` for captured bindings directly, as
+    /// on `Environment` (slice 141).
+    mutating func install(
+        _ captured: [CapturedOperator]
+    ) -> [Binding] {
+        var installed: [Binding] = []
+        installed.reserveCapacity(captured.count)
+        for entry in captured {
+            installed.append(Binding(
+                id: entry.id,
+                previous: replaceBox(
+                    entry.box, forID: entry.id)))
         }
         return installed
     }
@@ -802,7 +879,7 @@ struct OperatorTable: Sendable {
         get { box(name: name)?.value }
         set {
             setBox(
-                newValue.map(OperatorBox.init),
+                newValue.map { OperatorBox($0) },
                 forID: NameInterner.id(for: name))
         }
     }

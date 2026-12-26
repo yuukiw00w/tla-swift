@@ -10717,13 +10717,9 @@ private func evaluateCaptured(
             operators: &operators, depth: depth, variables: variables)
     }
     let installedEnvironment = environment.install(
-        analyzedOperator.capturedEnvironment.map {
-            ($0.id, $0.value)
-        })
+        analyzedOperator.capturedEnvironment)
     let installedOperators = operators.install(
-        analyzedOperator.capturedOperators.map {
-            ($0.id, $0.box)
-        })
+        analyzedOperator.capturedOperators)
     defer {
         environment.restoreInstalled(installedEnvironment)
         operators.restoreInstalled(installedOperators)
@@ -12105,6 +12101,36 @@ private func evaluateCallAndSet(
             // identifier argument was MCCRDT's call
             // overhead (slice 139). The definition is
             // only read when it is a constructor.
+            // An identifier already bound to a lazy
+            // constructor (the marker in the
+            // environment, a parameterless constructor
+            // box in the table) passes its box onward
+            // as-is: the box already carries the
+            // captures from where the constructor was
+            // written, so re-capturing here both
+            // allocated a fresh box with sorted
+            // capture arrays at every recursion level
+            // of GameOfLife's Sum(sc, points) and
+            // wrongly re-resolved the constructor's
+            // free names in the passing scope, where
+            // a shadowing binding changed its value
+            // (slice 141).
+            if case .identifier = argument.value.kind,
+               environment.value(
+                   forID: argument.value.nameID)
+                   == lazyFunctionMarker,
+               let boundBox = operators.box(
+                   id: argument.value.nameID),
+               boundBox.parameterCount == 0,
+               boundBox.isLazyConstructorArgument {
+                operatorBindings.append(
+                    (parameter.nameID, boundBox))
+                environmentBindings.append((
+                    parameter.nameID,
+                    lazyFunctionMarker))
+                callCacheArguments = nil
+                continue
+            }
             let lazyConstructor: Expr? = {
                 if case .functionConstructor = argument.value.kind {
                     return argument.value
@@ -12158,7 +12184,11 @@ private func evaluateCallAndSet(
                     environment: environment, operators: operators)
                 lazy.capturedEnvironment = captured.environment
                 lazy.capturedOperators = captured.operators
-                operatorBindings.append((parameter.nameID, OperatorBox(lazy)))
+                operatorBindings.append((
+                    parameter.nameID,
+                    OperatorBox(
+                        lazy,
+                        isLazyConstructorArgument: true)))
                 environmentBindings.append((
                     parameter.nameID,
                     lazyFunctionMarker))
@@ -16275,8 +16305,15 @@ func applyOperatorArgument(
     depth: Int,
     variables: borrowing [String]
 ) throws(TLAError) -> Value {
-    var environmentBindings = analyzedOperator
-        .capturedEnvironment.map { ($0.id, $0.value) }
+    // Captured bindings install directly, then
+    // parameters and the operator itself override
+    // them, as the single combined install did;
+    // restoring in the reverse order of the two
+    // installs is the combined restore (slice 141).
+    let installedCapturedEnvironment = environment.install(
+        analyzedOperator.capturedEnvironment)
+    var environmentBindings: [(id: Int, value: Value)] = []
+    environmentBindings.reserveCapacity(arguments.count)
     for (parameter, value) in zip(
         analyzedOperator.parameters, arguments
     ) {
@@ -16284,14 +16321,17 @@ func applyOperatorArgument(
     }
     let installedEnvironment = environment.install(
         environmentBindings)
+    let installedCapturedOperators = operators.install(
+        analyzedOperator.capturedOperators)
     let installedOperators = operators.install(
-        analyzedOperator.capturedOperators.map {
-            ($0.id, $0.box)
-        } + [(analyzedOperator.nameID,
-              OperatorBox(analyzedOperator))])
+        [(analyzedOperator.nameID,
+          OperatorBox(analyzedOperator))])
     defer {
         environment.restoreInstalled(installedEnvironment)
+        environment.restoreInstalled(
+            installedCapturedEnvironment)
         operators.restoreInstalled(installedOperators)
+        operators.restoreInstalled(installedCapturedOperators)
     }
     return try evaluate(
         analyzedOperator.expression, environment: &environment,
@@ -16332,8 +16372,16 @@ private func capturedOperators(
     let (calls, identifiers) = collectedNameIDs(
         in: body, operators: operators)
     var captured: [CapturedOperator] = []
-    for id in calls + identifiers.filter({ !calls.contains($0) })
-    where !excluded.contains(id) {
+    // Calls first, then identifiers that are not
+    // calls, without building the concatenated and
+    // filtered arrays per capture (slice 141).
+    for id in calls where !excluded.contains(id) {
+        if let box = operators.box(id: id) {
+            captured.append(CapturedOperator(id: id, box: box))
+        }
+    }
+    for id in identifiers
+    where !calls.contains(id) && !excluded.contains(id) {
         if let box = operators.box(id: id) {
             captured.append(CapturedOperator(id: id, box: box))
         }
@@ -16341,7 +16389,8 @@ private func capturedOperators(
     // Sorted by id: capture order is not semantic, and
     // deterministic order keeps operator equality and
     // cache keys stable across captures of the same names.
-    return captured.sorted { $0.id < $1.id }
+    captured.sort { $0.id < $1.id }
+    return captured
 }
 
 /// Both capture sets in one name-collection pass: a LET
@@ -16363,16 +16412,22 @@ func capturedBindings(
         }
     }
     var capturedOperators: [CapturedOperator] = []
-    for id in calls + identifiers.filter({ !calls.contains($0) })
-    where !excluded.contains(id) {
+    for id in calls where !excluded.contains(id) {
         if let box = operators.box(id: id) {
             capturedOperators.append(
                 CapturedOperator(id: id, box: box))
         }
     }
-    return (
-        capturedEnvironment.sorted { $0.id < $1.id },
-        capturedOperators.sorted { $0.id < $1.id })
+    for id in identifiers
+    where !calls.contains(id) && !excluded.contains(id) {
+        if let box = operators.box(id: id) {
+            capturedOperators.append(
+                CapturedOperator(id: id, box: box))
+        }
+    }
+    capturedEnvironment.sort { $0.id < $1.id }
+    capturedOperators.sort { $0.id < $1.id }
+    return (capturedEnvironment, capturedOperators)
 }
 
 func operatorArgument(
