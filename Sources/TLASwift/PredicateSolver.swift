@@ -1488,27 +1488,37 @@ struct PredicateSolver {
         var fellBack = false
         var referenced: Set<String> = []
         var reach = 0
-        return mentionsWalk(
-            expression, bound: bound, depth: depth,
+        var bound = copy bound
+        var mentions: Set<String> = []
+        mentionsWalk(
+            expression, bound: &bound, depth: depth,
             expanding: &expanding, tracked: [],
             used: &used, callUsed: &callUsed,
             fellBack: &fellBack, referenced: &referenced,
-            reach: &reach)
+            reach: &reach, into: &mentions)
+        return mentions
     }
 
-    /// The mention walk. `tracked` names are the
-    /// parameters of the definition whose cache entry is
-    /// being computed: identifier and member-base reads
-    /// of them land in `used`, a call through one sets
-    /// `callUsed` (substitution would transform that call
-    /// only for a lambda or definition argument, so such
-    /// a definition is not cached), and any expansion
-    /// that could not use the cache sets `fellBack` (its
+    /// The mention walk, accumulating into `mentions`:
+    /// building and unioning a fresh set at every node,
+    /// and copying the bound set at every binder, was a
+    /// measurable share of the YoYoAllGraphs profile
+    /// (slice 130). The bound set is trailed instead:
+    /// binder names are inserted for the body walk and
+    /// removed after, restoring the caller's set.
+    /// `tracked` names are the parameters of the
+    /// definition whose cache entry is being computed:
+    /// identifier and member-base reads of them land in
+    /// `used`, a call through one sets `callUsed`
+    /// (substitution would transform that call only for
+    /// a lambda or definition argument, so such a
+    /// definition is not cached), and any expansion that
+    /// could not use the cache sets `fellBack` (its
     /// result may depend on the expansion context, so
     /// the enclosing entry is not cached either).
     private func mentionsWalk(
         _ expr: borrowing Expr,
-        bound: borrowing Set<String>,
+        bound: inout Set<String>,
         depth: Int,
         expanding: inout Set<String>,
         tracked: borrowing Set<String>,
@@ -1516,8 +1526,9 @@ struct PredicateSolver {
         callUsed: inout Bool,
         fellBack: inout Bool,
         referenced: inout Set<String>,
-        reach: inout Int
-    ) -> Set<String> {
+        reach: inout Int,
+        into mentions: inout Set<String>
+    ) {
         reach = max(reach, depth)
         // A definition mentioned inside a larger
         // expression (`{FALSE, terminated}` in
@@ -1574,23 +1585,23 @@ struct PredicateSolver {
                 // argument for an unread parameter is not
                 // mentioned, exactly as substitution
                 // dropping it decided before.
-                var result = entry.mentions
+                mentions.formUnion(entry.mentions)
                 if case .functionCall(_, let arguments) = expr.kind {
                     for (parameter, argument) in zip(
                         definition.operator.parameters, arguments
                     ) where entry.usedParameters.contains(parameter.name) {
-                        result.formUnion(mentionsWalk(
-                            argument.value, bound: bound,
+                        mentionsWalk(
+                            argument.value, bound: &bound,
                             depth: depth + 1,
                             expanding: &expanding,
                             tracked: tracked, used: &used,
                             callUsed: &callUsed,
                             fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
+                            reach: &reach, into: &mentions)
                     }
                 }
                 reach = max(reach, depth + entry.reach)
-                return result
+                return
             } else {
                 // Uncacheable, or a binder shadowing a
                 // variable (the body's target rewriting
@@ -1601,14 +1612,14 @@ struct PredicateSolver {
                     expr, environment: [:], bound: bound, depth: depth),
                    expanded != expr {
                     expanding.insert(definition.name)
-                    let result = mentionsWalk(
-                        expanded, bound: bound, depth: depth + 1,
+                    mentionsWalk(
+                        expanded, bound: &bound, depth: depth + 1,
                         expanding: &expanding, tracked: tracked,
                         used: &used, callUsed: &callUsed,
                         fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
+                        reach: &reach, into: &mentions)
                     expanding.remove(definition.name)
-                    return result
+                    return
                 }
             }
         }
@@ -1617,166 +1628,178 @@ struct PredicateSolver {
             if tracked.contains(key), !bound.contains(key) {
                 used.insert(key)
             }
-            if let name = targetName(ofKey: key) { return [name] }
-            return []
+            if let name = targetName(ofKey: key) {
+                mentions.insert(name)
+            }
         case .functionCall(let name, let arguments):
             if tracked.contains(name), !bound.contains(name) {
                 callUsed = true
             }
-            var result: Set<String> = []
             for argument in arguments {
-                result.formUnion(mentionsWalk(
-                    argument.value, bound: bound, depth: depth + 1,
+                mentionsWalk(
+                    argument.value, bound: &bound, depth: depth + 1,
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
+                    reach: &reach, into: &mentions)
             }
-            return result
         case .memberAccess(let typeName, _):
             if let typeName, tracked.contains(typeName),
                !bound.contains(typeName) {
                 used.insert(typeName)
             }
-            return []
         case .enabled(let inner):
             // Inner primes are bound by the inner ENABLED; in
             // Init mode plain variables inside still read the
             // initial state being solved for.
             if !primed {
-                return mentionsWalk(
-                    inner, bound: bound, depth: depth + 1,
+                mentionsWalk(
+                    inner, bound: &bound, depth: depth + 1,
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
+                    reach: &reach, into: &mentions)
             }
-            return []
         case .quantified(_, let binders, let body),
              .functionConstructor(let binders, let body):
-            var result: Set<String> = []
             for binder in binders {
-                result.formUnion(mentionsWalk(
-                    binder.domain, bound: bound, depth: depth + 1,
+                mentionsWalk(
+                    binder.domain, bound: &bound, depth: depth + 1,
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
+                    reach: &reach, into: &mentions)
             }
-            var inner = copy bound
+            var inserted: [String] = []
             for binder in binders {
-                for name in binder.boundNames { inner.insert(name) }
-            }
-            result.formUnion(mentionsWalk(
-                body, bound: inner, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
-            return result
-        case .setBuilder(let element, let binders, let predicate):
-            var result: Set<String> = []
-            for binder in binders {
-                result.formUnion(mentionsWalk(
-                    binder.domain, bound: bound, depth: depth + 1,
-                    expanding: &expanding, tracked: tracked,
-                    used: &used, callUsed: &callUsed,
-                    fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
-            }
-            var inner = copy bound
-            for binder in binders {
-                for name in binder.boundNames { inner.insert(name) }
-            }
-            result.formUnion(mentionsWalk(
-                element, bound: inner, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
-            if let predicate {
-                result.formUnion(mentionsWalk(
-                    predicate, bound: inner, depth: depth + 1,
-                    expanding: &expanding, tracked: tracked,
-                    used: &used, callUsed: &callUsed,
-                    fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
-            }
-            return result
-        case .choose(let binder, let body):
-            var result = mentionsWalk(
-                binder.domain, bound: bound, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
-            var inner = copy bound
-            for name in binder.boundNames { inner.insert(name) }
-            result.formUnion(mentionsWalk(
-                body, bound: inner, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
-            return result
-        case .letIn(let bindings, let body):
-            var names = copy bound
-            for binding in bindings { names.insert(binding.name) }
-            var result: Set<String> = []
-            for binding in bindings {
-                var inner = names
-                for parameter in binding.parameters {
-                    inner.insert(parameter)
+                for name in binder.boundNames
+                where bound.insert(name).inserted {
+                    inserted.append(name)
                 }
-                result.formUnion(mentionsWalk(
-                    binding.value, bound: inner, depth: depth + 1,
-                    expanding: &expanding, tracked: tracked,
-                    used: &used, callUsed: &callUsed,
-                    fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
             }
-            result.formUnion(mentionsWalk(
-                body, bound: names, depth: depth + 1,
+            mentionsWalk(
+                body, bound: &bound, depth: depth + 1,
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
-            return result
-        case .lambda(let parameters, let body):
-            var inner = copy bound
-            for parameter in parameters { inner.insert(parameter) }
-            return mentionsWalk(
-                body, bound: inner, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
-        case .actionBox(let body, _, _), .actionDiamond(let body, _):
-            return mentionsWalk(
-                body, bound: bound, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
-        case .fairness(_, _, let action):
-            return mentionsWalk(
-                action, bound: bound, depth: depth + 1,
-                expanding: &expanding, tracked: tracked,
-                used: &used, callUsed: &callUsed,
-                fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
-        default:
-            var result: Set<String> = []
-            _ = forEachExpressionChild(of: expr) { child in
-                result.formUnion(mentionsWalk(
-                    child, bound: bound, depth: depth + 1,
+                reach: &reach, into: &mentions)
+            for name in inserted { bound.remove(name) }
+        case .setBuilder(let element, let binders, let predicate):
+            for binder in binders {
+                mentionsWalk(
+                    binder.domain, bound: &bound, depth: depth + 1,
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach))
+                    reach: &reach, into: &mentions)
+            }
+            var inserted: [String] = []
+            for binder in binders {
+                for name in binder.boundNames
+                where bound.insert(name).inserted {
+                    inserted.append(name)
+                }
+            }
+            mentionsWalk(
+                element, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+            if let predicate {
+                mentionsWalk(
+                    predicate, bound: &bound, depth: depth + 1,
+                    expanding: &expanding, tracked: tracked,
+                    used: &used, callUsed: &callUsed,
+                    fellBack: &fellBack, referenced: &referenced,
+                    reach: &reach, into: &mentions)
+            }
+            for name in inserted { bound.remove(name) }
+        case .choose(let binder, let body):
+            mentionsWalk(
+                binder.domain, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+            var inserted: [String] = []
+            for name in binder.boundNames
+            where bound.insert(name).inserted {
+                inserted.append(name)
+            }
+            mentionsWalk(
+                body, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+            for name in inserted { bound.remove(name) }
+        case .letIn(let bindings, let body):
+            var inserted: [String] = []
+            for binding in bindings
+            where bound.insert(binding.name).inserted {
+                inserted.append(binding.name)
+            }
+            for binding in bindings {
+                var insertedParameters: [String] = []
+                for parameter in binding.parameters
+                where bound.insert(parameter).inserted {
+                    insertedParameters.append(parameter)
+                }
+                mentionsWalk(
+                    binding.value, bound: &bound, depth: depth + 1,
+                    expanding: &expanding, tracked: tracked,
+                    used: &used, callUsed: &callUsed,
+                    fellBack: &fellBack, referenced: &referenced,
+                    reach: &reach, into: &mentions)
+                for parameter in insertedParameters {
+                    bound.remove(parameter)
+                }
+            }
+            mentionsWalk(
+                body, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+            for name in inserted { bound.remove(name) }
+        case .lambda(let parameters, let body):
+            var inserted: [String] = []
+            for parameter in parameters
+            where bound.insert(parameter).inserted {
+                inserted.append(parameter)
+            }
+            mentionsWalk(
+                body, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+            for name in inserted { bound.remove(name) }
+        case .actionBox(let body, _, _), .actionDiamond(let body, _):
+            mentionsWalk(
+                body, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+        case .fairness(_, _, let action):
+            mentionsWalk(
+                action, bound: &bound, depth: depth + 1,
+                expanding: &expanding, tracked: tracked,
+                used: &used, callUsed: &callUsed,
+                fellBack: &fellBack, referenced: &referenced,
+                reach: &reach, into: &mentions)
+        default:
+            _ = forEachExpressionChild(of: expr) { child in
+                mentionsWalk(
+                    child, bound: &bound, depth: depth + 1,
+                    expanding: &expanding, tracked: tracked,
+                    used: &used, callUsed: &callUsed,
+                    fellBack: &fellBack, referenced: &referenced,
+                    reach: &reach, into: &mentions)
                 return true
             }
-            return result
         }
     }
 
@@ -1809,12 +1832,14 @@ struct PredicateSolver {
         // shadows definition expansion for a parameter
         // sharing a definition's name, as substitution
         // replacing the parameter would.
-        let mentions = mentionsWalk(
-            body, bound: [], depth: 0,
+        var bound: Set<String> = []
+        var mentions: Set<String> = []
+        mentionsWalk(
+            body, bound: &bound, depth: 0,
             expanding: &expanding, tracked: parameters,
             used: &used, callUsed: &callUsed,
             fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach)
+            reach: &reach, into: &mentions)
         expanding.remove(name)
         guard !callUsed, !fellBack else {
             mentionsCache.store(nil, for: name)

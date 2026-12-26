@@ -6440,9 +6440,11 @@ func renamingCalls(
 }
 
 /// The substitution entry scan: which candidate names
-/// appear (in the `namesAppearing` sense), whether a
-/// renaming name appears, and whether any binder exists.
-/// Stops once all three are decided.
+/// appear (in the `namesAppearing` sense) and whether a
+/// renaming name appears. Binder presence is the
+/// expression summary's flag, so the scan stops as soon
+/// as both questions are decided instead of walking a
+/// binder-free tree to its end (slice 130).
 private func substitutionScan(
     in expression: borrowing Expr,
     candidates: borrowing [String],
@@ -6450,17 +6452,14 @@ private func substitutionScan(
     candidateBloom: UInt64,
     found: inout [Bool],
     remaining: inout Int,
-    renamingFound: inout Bool,
-    hasBinder: inout Bool
+    renamingFound: inout Bool
 ) {
     // A subtree reading none of the candidate names
-    // decides nothing but binder presence, which the
-    // summary already knows (slice 122). A candidate
+    // decides nothing (slice 122). A candidate
     // occurring only as a binder name is not a read:
     // dropping it changes nothing, as every occurrence
     // under that binder is shadowed.
     if expression.nameBloom & candidateBloom == 0 {
-        if expression.containsBinder { hasBinder = true }
         return
     }
     func visit(_ name: String) {
@@ -6482,15 +6481,12 @@ private func substitutionScan(
     case .quantified(_, let binders, _),
          .functionConstructor(let binders, _),
          .setBuilder(_, let binders, _):
-        hasBinder = true
         for binder in binders {
             for name in binder.boundNames { visit(name) }
         }
     case .choose(let binder, _):
-        hasBinder = true
         for name in binder.boundNames { visit(name) }
     case .letIn(let bindings, _):
-        hasBinder = true
         for binding in bindings {
             visit(binding.name)
             for parameter in binding.parameters {
@@ -6498,12 +6494,11 @@ private func substitutionScan(
             }
         }
     case .lambda(let parameters, _):
-        hasBinder = true
         for parameter in parameters { visit(parameter) }
     default:
         break
     }
-    if hasBinder, renamingFound, remaining == 0 {
+    if renamingFound, remaining == 0 {
         return
     }
     forEachExpressionChild(of: expression) { child in
@@ -6512,9 +6507,8 @@ private func substitutionScan(
             renamingNames: renamingNames,
             candidateBloom: candidateBloom, found: &found,
             remaining: &remaining,
-            renamingFound: &renamingFound,
-            hasBinder: &hasBinder)
-        return !(hasBinder && renamingFound && remaining == 0)
+            renamingFound: &renamingFound)
+        return !(renamingFound && remaining == 0)
     }
 }
 
@@ -6547,7 +6541,7 @@ func substituting(
             repeating: false, count: assignments.count)
         var remaining = assignments.count
         var renamingFound = renaming == nil
-        var hasBinder = false
+        let hasBinder = expression.containsBinder
         var scanBloom: UInt64 = 0
         for assignment in assignments {
             scanBloom |= Expr.nameBloomBit(for: assignment.name)
@@ -6557,14 +6551,18 @@ func substituting(
                 scanBloom |= Expr.nameBloomBit(for: name)
             }
         }
+        // The summary decides irrelevance without a
+        // walk: no candidate or renaming name is read.
+        if expression.nameBloom & scanBloom == 0 {
+            return copy expression
+        }
         substitutionScan(
             in: expression,
             candidates: assignments.map(\.name),
             renamingNames: renaming?.names,
             candidateBloom: scanBloom,
             found: &found, remaining: &remaining,
-            renamingFound: &renamingFound,
-            hasBinder: &hasBinder)
+            renamingFound: &renamingFound)
         let relevant = zip(assignments, found)
             .filter(\.1).map(\.0)
         if relevant.isEmpty, renaming == nil || !renamingFound {

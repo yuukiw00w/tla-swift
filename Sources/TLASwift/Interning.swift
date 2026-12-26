@@ -97,8 +97,13 @@ struct Environment: Equatable, Sendable {
         // bindings (binders, parameters) sit at the end
         // and are the reads successor generation repeats
         // (slice 128).
-        for entry in entries.reversed() where entry.id == id {
-            return entry.value
+        // Index the entries rather than iterating them:
+        // copying each scanned `Entry` retains its value,
+        // and identifier reads scan past most entries
+        // (slice 130).
+        for index in entries.indices.reversed()
+        where entries[index].id == id {
+            return entries[index].value
         }
         return nil
     }
@@ -161,7 +166,8 @@ struct Environment: Equatable, Sendable {
         entries.reserveCapacity(entries.count + state.count)
         for position in state.indices {
             let id = variableIDs[position]
-            if let index = entries.firstIndex(where: { $0.id == id }) {
+            if let index = entries.indices.first(
+                where: { entries[$0].id == id }) {
                 entries[index].value = state[position]
             } else {
                 entries.append(Entry(id: id, value: state[position]))
