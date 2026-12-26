@@ -6159,3 +6159,83 @@ then implement smallest-first:
       (MCCRDT's EXCEPT evaluation and GameOfLife's
       successor generation; retain/release still
       dominates both)
+
+## Slice 143: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      3,000 states -- EXCEPT evaluation 63%
+      inclusive, retain/release about 14%
+      combined; GameOfLife full run -- function
+      application 89% inclusive, retain/release
+      about 14% combined. Two memoisation paths
+      cost more than they saved: `score(p)` runs
+      once per cell per state (the boolean chain
+      short-circuits; the slice-136 comment
+      claiming twice was wrong), so its state
+      memo fingerprinted the whole grid per call
+      and never hit, and MCCRDT's LET
+      `Max(a, b)` is a single IF, cheaper than
+      the call memo's locks and argument hashing.
+      The call path also built binding tuple
+      arrays per call, boolean chains an operand
+      array per evaluation, single-binder
+      builders / constructors / quantifiers a
+      domains array plus a recursion closure per
+      element, and a lazy constructor application
+      (`sc[point]`) a synthetic index/literal
+      expression plus capture tuple maps per
+      neighbour point
+- [x] Memoisation is adaptive: a box whose call
+      or state cache misses 512 times with no hit
+      disables that cache for good (a hit resets
+      the run, so the temporal second-call
+      pattern never accumulates one), and a
+      straight-line cheap body (no call, binder,
+      constructor, or index, at most 16 nodes)
+      never call-memoises. Correctness never
+      depends on either cache. A call with no
+      captures, no operator parameters, and no
+      lazy-constructor argument installs its
+      parameters through tokens directly, the
+      lazy shapes decided before any argument
+      evaluates so the fallback never
+      re-evaluates a side effect; the memoised
+      tail is shared with the general path.
+      OperatorBox caches its call-path fields
+      (expression, return type, parameter ids
+      and types, has-captures) instead of
+      copying the operator struct per read.
+      Boolean chains of at most 64 operands
+      evaluate by left-spine recursion with the
+      same order and short-circuit (longer
+      chains keep the array form). Single-binder
+      set builders, function constructors, and
+      quantifiers iterate their domain directly,
+      sharing the general path's domain
+      evaluation and failure shapes. A lazy
+      constructor definition applies through a
+      shared helper with captures installed
+      as-is, building no synthetic expression
+- [x] Same-session interleaved A/B (release):
+      MCCRDT 6,000 states 13.47/13.10 s ->
+      12.60/12.25 s (about -7%, two pairs);
+      GameOfLife full (65,536 states) 127.55 s
+      -> 119.76 s (about -6%, one pair; an
+      earlier pair before the lazy-application
+      work was flat at 128.77/128.73 s, recorded
+      honestly). Verdicts and explored counts
+      unchanged; MCCRDT and GameOfLife still
+      exceed the 60 s cap
+- [x] Slice143Tests, 8 tests. VM full suite 1355
+      tests pass (1347 + 8). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 117/120, matching the recorded
+      count; MCCRDT and GameOfLife still time
+      out. Website builds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-143 pending)
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT's EXCEPT evaluation and GameOfLife's
+      successor generation; retain/release still
+      dominates both)

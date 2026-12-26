@@ -2019,3 +2019,33 @@ batch this session 117/120 (SlidingPuzzles timing
 out under load as well), so the recorded count
 stays 117/120, and MCCRDT and GameOfLife still
 time out.
+
+Slice 143 (2026-12-27): memoisation became
+adaptive -- a box whose call or state cache
+misses 512 times with no hit disables that
+cache for good, a hit resetting the run, and a
+straight-line cheap body (MCCRDT's LET
+`Max(a, b)`, one IF) never call-memoises, since
+GameOfLife's `score(p)` runs once per cell per
+state and its state memo fingerprinted the
+whole grid per call without ever hitting. Calls
+with no captures, operator parameters, or
+lazy-constructor arguments install parameters
+through tokens directly; boolean chains of at
+most 64 operands evaluate without an operand
+array; single-binder set builders, function
+constructors, and quantifiers iterate their
+domain directly; and a lazy constructor
+definition (`sc[point]`) applies through a
+shared helper with captures installed as-is,
+building no synthetic expression per neighbour
+point. Same-session interleaved A/B: MCCRDT
+6,000 states 13.47/13.10 s -> 12.60/12.25 s
+(about -7%, two pairs), GameOfLife full
+127.55 s -> 119.76 s (about -6%, one pair);
+verdicts and explored counts unchanged. The
+corpus 900 batch stays 895/900 (99.4%), the
+same 5 verdict-differences. Examples batch
+this session 117/120, matching the recorded
+count, and MCCRDT and GameOfLife still time
+out.

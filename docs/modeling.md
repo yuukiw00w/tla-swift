@@ -6594,3 +6594,60 @@ unchanged; MCCRDT and GameOfLife still exceed the
 this session (SlidingPuzzles timing out under
 load as well), so the recorded count stays
 117/120.
+
+Slice 143 attacked memoisation that cost more
+than it saved, and the per-call allocation
+traffic around it. GameOfLife's `score(p)` runs
+once per cell per state -- the boolean chain
+short-circuits, so the slice-136 comment
+claiming twice was wrong -- and its state memo
+fingerprinted the whole grid per call without
+ever hitting; MCCRDT's LET `Max(a, b)` is a
+single IF, cheaper than the call memo's locks
+and argument hashing. A box whose call or state
+cache now misses 512 times with no hit disables
+that cache for good, a hit resetting the run so
+the temporal second-call pattern the caches
+were built for never accumulates one, and a
+straight-line cheap body (no call, binder,
+constructor, or index, at most 16 nodes) never
+call-memoises. Correctness never depends on
+either cache. A call with no captures, no
+operator parameters, and no lazy-constructor
+argument installs its parameters through tokens
+directly instead of building binding tuple
+arrays, the lazy shapes decided before any
+argument evaluates so falling back never
+re-evaluates a side effect, and the memoised
+tail is shared with the general path.
+OperatorBox caches its call-path fields
+(expression, return type, parameter ids and
+types, has-captures) instead of copying the
+operator struct per read. Boolean chains of at
+most 64 operands evaluate by left-spine
+recursion with the same order and
+short-circuit, longer chains keeping the array
+form so their stack depth stays bounded.
+Single-binder set builders, function
+constructors, and quantifiers iterate their
+domain directly instead of building a domains
+array and recursing through a closure per
+element, sharing the general path's domain
+evaluation and failure shapes. A lazy
+constructor definition applies through a shared
+helper with its captures installed as-is,
+building no synthetic index/literal expression
+and no capture tuple maps per neighbour point.
+
+Same-session interleaved A/B (release): MCCRDT
+6,000 states 13.47/13.10 s -> 12.60/12.25 s
+(about -7%, two pairs), GameOfLife full
+(65,536 states) 127.55 s -> 119.76 s (about
+-6%, one pair; an earlier pair before the
+lazy-application work was flat at
+128.77/128.73 s, recorded honestly). Verdicts
+and explored counts unchanged; MCCRDT and
+GameOfLife still exceed the 60 s cap. VM full
+suite 1355 tests pass; corpus 900 batch
+895/900 unchanged; Examples 117/120 this
+session, matching the recorded count.
