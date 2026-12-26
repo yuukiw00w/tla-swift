@@ -5366,3 +5366,50 @@ then implement smallest-first:
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release, Expr copying in
       substitution and child walks)
+
+## Slice 129: remaining timeout performance (2026-12-26)
+
+- [x] Profiled YoYoAllGraphs (gprofng, bounded run):
+      retain/release throughout, `substituting` about
+      25% inclusive, `forEachExpressionChild` about 14%
+      inclusive, every walk copying the `Expr` it
+      visits; `rewriteTargets` also rebuilt the
+      variable-name bloom (an interner lookup per
+      variable) on every call, and expanding a
+      definition rebuilt its target-rewritten body per
+      successor
+- [x] The substitution, name-scan, alpha-renaming,
+      rebuilding, and child walks take the expression
+      `borrowing` (child closures too), as do the
+      solver's mention walks; `rebuildingExpression`
+      now preserves source columns it used to drop
+      (pinned by a test that failed first)
+- [x] Target-rewritten definition bodies are cached
+      per solver by definition and bound set, cleared
+      with the mentions cache when LET operators
+      register or restore; the variable bloom is
+      computed once per solver; LET-binding
+      substitution decides identity from the name
+      bloom instead of a structural equality walk per
+      pass, and expanding calls no longer pays a
+      structural equality walk to learn nothing
+      changed
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: GameOfLife 8,000 states
+      1.73/1.77 s -> 1.55/1.46 s; YoYoAllGraphs 1,000
+      states, SlidingPuzzles 1,000 states, and MCCRDT
+      2,000 states unchanged within session noise.
+      Verdicts and explored counts unchanged; none of
+      the four reaches the 60 s cap yet, honestly
+      recorded rather than claimed
+- [x] Slice129Tests, 7 tests. VM full suite 1261 tests
+      pass (1254 + 7); corpus 900 batch 895/900
+      (99.4%) unchanged. Examples batch this session
+      115/120, as in the previous sessions under load
+      (SimplifiedFastPaxos/Paxos also exceeds the cap);
+      the recorded 116/120 stands on the earlier
+      session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-129 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release)

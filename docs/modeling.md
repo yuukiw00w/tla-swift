@@ -6075,3 +6075,37 @@ Examples batch this session measured 115/120, as in
 the previous session under load; the recorded 116/120
 stands on the earlier session. Corpus 900 batch
 stays 895/900.
+
+## Slice 129: remaining timeout performance
+
+Profiling YoYoAllGraphs (gprofng, bounded run)
+showed retain/release throughout, with
+`substituting` about 25% inclusive and
+`forEachExpressionChild` about 14% inclusive: every
+walk copied the `Expr` it visited. The substitution,
+name-scan, alpha-renaming, rebuilding, and child
+walks now take the expression `borrowing` (child
+closures too), as do the solver's mention walks, and
+`rebuildingExpression` preserves the source columns
+it used to drop. The solver also rebuilt the
+variable-name bloom (an interner lookup per
+variable) on every `rewriteTargets` call and rebuilt
+a definition's target-rewritten body at every
+expansion; both are now cached per solver, the body
+cache cleared with the mentions cache when LET
+operators register or restore. LET-binding
+substitution decides identity from the name bloom
+instead of a structural equality walk per pass, and
+expanding calls no longer pays a structural equality
+walk to learn nothing changed. Same-session
+interleaved A/B (release, bounded runs, two pairs):
+GameOfLife 8,000 states 1.73/1.77 s to 1.55/1.46 s;
+YoYoAllGraphs 1,000 states, SlidingPuzzles 1,000
+states, and MCCRDT 2,000 states unchanged within
+session noise. Verdicts and explored counts
+unchanged; none of the four reaches the 60 s cap
+yet, honestly recorded rather than claimed. The
+Examples batch this session measured 115/120, as in
+the previous sessions under load; the recorded
+116/120 stands on the earlier session. Corpus 900
+batch stays 895/900.

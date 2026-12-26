@@ -1678,3 +1678,30 @@ the earlier session, and none of the four remaining
 timeouts reaches the 60 s cap yet. No new
 intentional deviation; the corpus 900 batch stays
 895/900 (99.4%).
+
+Slice 129 (2026-12-26) profiled YoYoAllGraphs
+(gprofng, bounded run): retain/release throughout,
+`substituting` about 25% inclusive and
+`forEachExpressionChild` about 14% inclusive, every
+walk copying the `Expr` it visits, plus
+`rewriteTargets` rebuilding the variable-name bloom
+per call and definition expansion rebuilding the
+target-rewritten body per successor. The
+substitution, name-scan, alpha-renaming, rebuilding,
+and child walks now take the expression `borrowing`,
+as do the solver's mention walks;
+`rebuildingExpression` preserves source columns it
+used to drop; rewritten definition bodies and the
+variable bloom are cached per solver; LET-binding
+substitution and call expansion no longer pay
+structural equality walks to learn nothing changed.
+Same-session interleaved A/B (release, bounded runs,
+two pairs): GameOfLife 8,000 states 1.73/1.77 s to
+1.55/1.46 s; YoYoAllGraphs, SlidingPuzzles, and
+MCCRDT unchanged within session noise. The batch
+this session measured **115/120**, as in the previous
+sessions under load; the recorded 116/120 stands on
+the earlier session, and none of the four remaining
+timeouts reaches the 60 s cap yet. No new
+intentional deviation; the corpus 900 batch stays
+895/900 (99.4%).
