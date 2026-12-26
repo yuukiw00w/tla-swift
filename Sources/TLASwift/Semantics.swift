@@ -119,11 +119,11 @@ struct AnalyzedParameter: Equatable, Sendable {
 
     init(
         label: String?, name: String, type: ValueType, line: Int,
-        domainOverride: [Value]? = nil
+        domainOverride: [Value]? = nil, nameID: Int? = nil
     ) {
         self.label = label
         self.name = name
-        nameID = NameInterner.id(for: name)
+        self.nameID = nameID ?? NameInterner.id(for: name)
         self.type = type
         self.line = line
         self.domainOverride = domainOverride
@@ -190,10 +190,21 @@ struct CapturedValue: Equatable, Sendable {
 }
 
 /// One captured operator binding, by interned name id
-/// (see `CapturedValue`).
+/// (see `CapturedValue`). The box in scope is kept
+/// itself: installing a capture per call used to
+/// allocate a fresh box around a copy of the operator
+/// and drop its memoised value (slice 132).
 struct CapturedOperator: Equatable, Sendable {
     let id: Int
-    let binding: AnalyzedOperator
+    let box: OperatorBox
+
+    var binding: AnalyzedOperator { box.value }
+
+    static func == (
+        left: CapturedOperator, right: CapturedOperator
+    ) -> Bool {
+        left.id == right.id && left.box.value == right.box.value
+    }
 }
 
 /// A pure helper, a computed property, or an invariant, analysed to a
@@ -274,10 +285,11 @@ struct AnalyzedOperator: Equatable, Sendable {
         name: String, kind: Kind, parameters: [AnalyzedParameter],
         returnType: ValueType, expression: Expr, line: Int,
         beforeParameterName: String? = nil,
-        operatorParameters: [String: Int] = [:]
+        operatorParameters: [String: Int] = [:],
+        nameID: Int? = nil
     ) {
         self.name = name
-        nameID = NameInterner.id(for: name)
+        self.nameID = nameID ?? NameInterner.id(for: name)
         self.kind = kind
         self.parameters = parameters
         self.returnType = returnType
@@ -2379,14 +2391,30 @@ func collectNames(in expression: Expr, calls: inout Set<String>, identifiers: in
 /// `collectNames` case for case.
 private let dollarZeroNameID = NameInterner.id(for: "$0")
 
-func collectNameIDs(in expression: borrowing Expr, calls: inout Set<Int>, identifiers: inout Set<Int>) {
+/// The lazy-function environment marker, built once:
+/// LET evaluation installed a fresh model value per
+/// binding per evaluation (slice 132).
+let lazyFunctionMarker = Value.modelValue("\u{1}lazyFunction")
+
+/// The EXCEPT `@` name id, interned once: applying
+/// an EXCEPT re-interned it through the lock per
+/// leaf (slice 132).
+let atNameID = NameInterner.id(for: "@")
+
+func collectNameIDs(in expression: borrowing Expr, calls: inout [Int], identifiers: inout [Int]) {
+    // A body's distinct names are few: a small array
+    // with linear dedup replaces two SipHash sets
+    // built per LET / LAMBDA capture (slice 132).
+    func insert(_ id: Int, into ids: inout [Int]) {
+        if !ids.contains(id) { ids.append(id) }
+    }
     switch expression.kind {
     case .literal, .memberAccess, .nilLiteral:
         break
     case .identifier:
-        identifiers.insert(expression.nameID)
+        insert(expression.nameID, into: &identifiers)
     case .functionCall(_, let arguments):
-        calls.insert(expression.nameID)
+        insert(expression.nameID, into: &calls)
         for argument in arguments {
             collectNameIDs(in: argument.value, calls: &calls, identifiers: &identifiers)
         }
@@ -2427,12 +2455,14 @@ func collectNameIDs(in expression: borrowing Expr, calls: inout Set<Int>, identi
         collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
         // The element `$0` is bound by the closure, not a
         // name the model declares.
-        var predicateIdentifiers: Set<Int> = []
+        var predicateIdentifiers: [Int] = []
         collectNameIDs(
             in: predicate, calls: &calls,
             identifiers: &predicateIdentifiers)
-        identifiers.formUnion(
-            predicateIdentifiers.subtracting([dollarZeroNameID]))
+        for id in predicateIdentifiers
+        where id != dollarZeroNameID {
+            insert(id, into: &identifiers)
+        }
     case .dictionaryUpdate(let base, let key, let value),
          .arrayUpdate(let base, let key, let value):
         collectNameIDs(in: base, calls: &calls, identifiers: &identifiers)
@@ -10262,7 +10292,7 @@ func evaluate(
 /// `AnalyzedOperator.capturedOperators`), restoring the
 /// caller's bindings on exit.
 private func evaluateCaptured(
-    _ analyzedOperator: AnalyzedOperator,
+    _ analyzedOperator: borrowing AnalyzedOperator,
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
@@ -10274,19 +10304,17 @@ private func evaluateCaptured(
             analyzedOperator.expression, environment: &environment,
             operators: &operators, depth: depth, variables: variables)
     }
-    let savedEnvironment = environment.savedValues(
-        forIDs: analyzedOperator.capturedEnvironment.map(\.id))
-    let savedOperators = operators.savedOperators(
-        forIDs: analyzedOperator.capturedOperators.map(\.id))
+    let installedEnvironment = environment.install(
+        analyzedOperator.capturedEnvironment.map {
+            ($0.id, $0.value)
+        })
+    let installedOperators = operators.install(
+        analyzedOperator.capturedOperators.map {
+            ($0.id, $0.box)
+        })
     defer {
-        environment.restore(savedEnvironment)
-        operators.restore(savedOperators)
-    }
-    for captured in analyzedOperator.capturedEnvironment {
-        environment.set(captured.value, forID: captured.id)
-    }
-    for captured in analyzedOperator.capturedOperators {
-        operators[captured.id] = captured.binding
+        environment.restoreInstalled(installedEnvironment)
+        operators.restoreInstalled(installedOperators)
     }
     return try evaluate(
         analyzedOperator.expression, environment: &environment,
@@ -11383,9 +11411,9 @@ private func evaluateCallAndSet(
             box.value.capturedEnvironment.map {
                 ($0.id, $0.value)
             }
-        var operatorBindings: [(id: Int, value: AnalyzedOperator)] =
+        var operatorBindings: [(id: Int, box: OperatorBox)] =
             box.value.capturedOperators.map {
-                ($0.id, $0.binding)
+                ($0.id, $0.box)
             }
         // Pure operator calls memoise by argument values
         // (TransitiveClosure's TC1(R) per relation). An
@@ -11397,7 +11425,7 @@ private func evaluateCallAndSet(
                 || box.callEligibilityValue() == false
             ? nil : []
         for (parameter, argument) in zip(box.value.parameters, arguments) {
-            if let arity = box.value.operatorParameters[parameter.name] {
+            if let arity = box.operatorParameterArities[parameter.nameID] {
                 // An operator argument is bound, not evaluated: a
                 // LAMBDA becomes an operator over its parameters, an
                 // operator name aliases that operator. Captured names
@@ -11405,11 +11433,14 @@ private func evaluateCallAndSet(
                 // enclosing locals through (a shadowing parameter of
                 // the callee with the captured name would win; SANY
                 // forbids most such rebinding).
-                operatorBindings.append((parameter.nameID, try operatorArgument(
-                    argument.value, arity: arity,
-                    environment: environment, operators: &operators,
-                    line: expression.line, column: expression.column
-                )))
+                operatorBindings.append((
+                    parameter.nameID,
+                    OperatorBox(try operatorArgument(
+                        argument.value, arity: arity,
+                        environment: environment,
+                        operators: &operators,
+                        line: expression.line,
+                        column: expression.column))))
                 callCacheArguments = nil
                 continue
             }
@@ -11464,14 +11495,14 @@ private func evaluateCallAndSet(
                     line: expression.line)
                 let captured = capturedBindings(
                     forBody: lazyConstructor,
-                    excluding: Set(binders.flatMap(\.boundNames)),
+                    excludingIDs: binders.flatMap(\.boundNameIDs),
                     environment: environment, operators: operators)
                 lazy.capturedEnvironment = captured.environment
                 lazy.capturedOperators = captured.operators
-                operatorBindings.append((parameter.nameID, lazy))
+                operatorBindings.append((parameter.nameID, OperatorBox(lazy)))
                 environmentBindings.append((
                     parameter.nameID,
-                    .modelValue("\u{1}lazyFunction")))
+                    lazyFunctionMarker))
                 callCacheArguments = nil
                 continue
             }
@@ -11504,19 +11535,16 @@ private func evaluateCallAndSet(
                 }
             }
         }
-        let savedEnvironment = environment.savedValues(
-            forBindings: environmentBindings)
-        let savedOperators = operators.savedOperators(
-            forBindings: operatorBindings)
-        for binding in environmentBindings {
-            environment.set(binding.value, forID: binding.id)
-        }
-        for binding in operatorBindings {
-            operators[binding.id] = binding.value
-        }
+        // Install in the pass that saves (slice 132):
+        // three scans per binding become one, and
+        // captured operators keep their box.
+        let installedEnvironment = environment.install(
+            environmentBindings)
+        let installedOperators = operators.install(
+            operatorBindings)
         defer {
-            environment.restore(savedEnvironment)
-            operators.restore(savedOperators)
+            environment.restoreInstalled(installedEnvironment)
+            operators.restoreInstalled(installedOperators)
         }
         let cacheArguments = callCacheArguments.flatMap {
             arguments -> [Value]? in
@@ -11642,9 +11670,9 @@ private func evaluateCallAndSet(
                 context: "domain of binder '\(binders[0].name)'")
             try validateComparableElements(domain)
             // Trail scoping: bind in place, restore on exit.
-            let saved = environment.savedValues(
+            let tokens = environment.bindings(
                 forIDs: binders[0].boundNameIDs)
-            defer { environment.restore(saved) }
+            defer { environment.restoreBindings(tokens) }
             for element in canonicalSetElements(domain) {
                 guard let components = sequenceElements(of: element),
                       components.count == tupleNames.count else {
@@ -11652,10 +11680,10 @@ private func evaluateCallAndSet(
                         message: "tuple binder '\(binders[0].name)' "
                             + "cannot destructure \(element)")
                 }
-                for (id, component) in zip(
-                    binders[0].boundNameIDs, components
+                for (token, component) in zip(
+                    tokens, components
                 ) {
-                    environment.set(component, forID: id)
+                    environment.set(component, for: token)
                 }
                 guard case .bool(let holds) = try evaluate(
                     body, environment: &environment, operators: &operators,
@@ -11724,9 +11752,9 @@ private func evaluateCallAndSet(
                 return nil
             }
             let binder = binders[index]
-            let saved = environment.savedValues(
+            let tokens = environment.bindings(
                 forIDs: binder.boundNameIDs)
-            defer { environment.restore(saved) }
+            defer { environment.restoreBindings(tokens) }
             for element in domains[index] {
                 if let tupleNames = binder.tupleNames {
                     guard let components = sequenceElements(of: element),
@@ -11735,13 +11763,13 @@ private func evaluateCallAndSet(
                             message: "tuple binder '\(binder.name)' "
                                 + "cannot destructure \(element)")
                     }
-                    for (id, component) in zip(
-                        binder.boundNameIDs, components
+                    for (token, component) in zip(
+                        tokens, components
                     ) {
-                        environment.set(component, forID: id)
+                        environment.set(component, for: token)
                     }
                 } else {
-                    environment.set(element, forID: binder.nameID)
+                    environment.set(element, for: tokens[0])
                 }
                 if let decided = try search(
                     index + 1, environment: &environment,
@@ -11923,9 +11951,9 @@ private func evaluateCallAndSet(
                 return
             }
             let binder = binders[index]
-            let saved = environment.savedValues(
+            let tokens = environment.bindings(
                 forIDs: binder.boundNameIDs)
-            defer { environment.restore(saved) }
+            defer { environment.restoreBindings(tokens) }
             for entry in domains[index] {
                 if let tupleNames = binder.tupleNames {
                     guard let components = sequenceElements(
@@ -11937,13 +11965,13 @@ private func evaluateCallAndSet(
                                 + "'\(binder.name)' cannot "
                                 + "destructure \(entry)")
                     }
-                    for (id, component) in zip(
-                        binder.boundNameIDs, components
+                    for (token, component) in zip(
+                        tokens, components
                     ) {
-                        environment.set(component, forID: id)
+                        environment.set(component, for: token)
                     }
                 } else {
-                    environment.set(entry, forID: binder.nameID)
+                    environment.set(entry, for: tokens[0])
                 }
                 try collect(
                     index + 1, environment: &environment,
@@ -11984,8 +12012,15 @@ private func evaluateCallAndSet(
         }
         var entries: [DictionaryEntry] = []
         entries.reserveCapacity(min(combinationCount, 100_000))
+        // Key components accumulate in one array,
+        // appended and popped per binder, instead of
+        // concatenating a fresh key array per node
+        // (slice 132).
+        var keyValues: [Value] = []
+        keyValues.reserveCapacity(
+            binders.reduce(0) { $0 + $1.boundNameIDs.count })
         func build(
-            _ index: Int, keyValues: [Value],
+            _ index: Int,
             environment: inout Environment,
             operators: inout OperatorTable
         ) throws(TLAError) {
@@ -12007,9 +12042,9 @@ private func evaluateCallAndSet(
                 return
             }
             let binder = binders[index]
-            let saved = environment.savedValues(
+            let tokens = environment.bindings(
                 forIDs: binder.boundNameIDs)
-            defer { environment.restore(saved) }
+            defer { environment.restoreBindings(tokens) }
             for entry in domains[index] {
                 if let tupleNames = binder.tupleNames {
                     guard let components = sequenceElements(
@@ -12021,27 +12056,30 @@ private func evaluateCallAndSet(
                                 + "'\(binder.name)' cannot "
                                 + "destructure \(entry)")
                     }
-                    for (id, component) in zip(
-                        binder.boundNameIDs, components
+                    for (token, component) in zip(
+                        tokens, components
                     ) {
-                        environment.set(component, forID: id)
+                        environment.set(component, for: token)
                     }
+                    keyValues.append(contentsOf: components)
                     try build(
                         index + 1,
-                        keyValues: keyValues + components,
                         environment: &environment,
                         operators: &operators)
+                    keyValues.removeLast(components.count)
                 } else {
-                    environment.set(entry, forID: binder.nameID)
+                    environment.set(entry, for: tokens[0])
+                    keyValues.append(entry)
                     try build(
-                        index + 1, keyValues: keyValues + [entry],
+                        index + 1,
                         environment: &environment,
                         operators: &operators)
+                    keyValues.removeLast()
                 }
             }
         }
         try build(
-            0, keyValues: [], environment: &environment,
+            0, environment: &environment,
             operators: &operators)
         return .dictionary(entries)
     case .functionSet(let domain, let codomain):
@@ -12067,18 +12105,59 @@ private func evaluateCallAndSet(
         }
         let domainValues = try setElements(of: domainValue, context: "function-set domain")
         let codomainValues = try setElements(of: codomainValue, context: "function-set codomain")
-        var functions: [[DictionaryEntry]] = [[]]
-        for key in domainValues {
-            functions = functions.flatMap { prefix in
-                codomainValues.map { prefix + [DictionaryEntry(key: key, value: $0)] }
-            }
-            guard functions.count <= 100_000 else {
+        // Backtracking enumeration: the flatMap form
+        // built every prefix array at every domain
+        // element and copied it per codomain value
+        // (GameOfLife's 65,536 grids; slice 132). The
+        // cap is decided from the counts first, as the
+        // intermediate counts only grow.
+        var functionCount = 1
+        for _ in domainValues {
+            functionCount *= codomainValues.count
+            guard functionCount <= 100_000 else {
                 throw TLAError.evaluation(
                     message: "function set is too large to enumerate"
                 )
             }
         }
-        return .set(canonicalSetElements(functions.map(Value.dictionary)))
+        var functions: [Value] = []
+        functions.reserveCapacity(functionCount)
+        var entries: [DictionaryEntry] = []
+        entries.reserveCapacity(domainValues.count)
+        func buildFunction(_ index: Int) {
+            if index == domainValues.count {
+                functions.append(.dictionary(entries))
+                return
+            }
+            for value in codomainValues {
+                entries.append(DictionaryEntry(
+                    key: domainValues[index], value: value))
+                buildFunction(index + 1)
+                entries.removeLast()
+            }
+        }
+        buildFunction(0)
+        // A scalar-container domain and codomain, each
+        // in canonical order, enumerate functions in
+        // canonical order already: adjacent functions
+        // first differ where the codomain value
+        // increases. Canonicalising then only
+        // re-validated every grid (slice 132).
+        func canonicalScalar(_ values: [Value]) -> Bool {
+            guard values.allSatisfy({ isScalarContainer($0) })
+            else { return false }
+            for index in values.indices.dropFirst()
+            where scalarContainerOrder(
+                values[index - 1], values[index]) != -1 {
+                return false
+            }
+            return true
+        }
+        if canonicalScalar(domainValues),
+           canonicalScalar(codomainValues) {
+            return .set(functions)
+        }
+        return .set(canonicalSetElements(functions))
     case .recordSet(let fields):
         var fieldValues: [(name: String, value: Value)] = []
         for field in fields {
@@ -12098,23 +12177,41 @@ private func evaluateCallAndSet(
                 DictionaryEntry(key: .string($0.name), value: $0.value)
             }))
         }
-        var records: [[DictionaryEntry]] = [[]]
-        for field in fields {
+        // Each field domain evaluates once (the
+        // flatMap form evaluated it again to
+        // enumerate), and records build by
+        // backtracking as functions do above.
+        var domains: [[Value]] = []
+        var recordCount = 1
+        for field in fieldValues {
             let values = try setElements(
-                of: evaluate(
-                    field.domain, environment: &environment,
-                    operators: &operators, depth: depth, variables: variables
-                ),
-                context: "record-set field '\(field.name)'"
-            )
-            records = records.flatMap { prefix in
-                values.map { prefix + [DictionaryEntry(key: .string(field.name), value: $0)] }
-            }
-            guard records.count <= 100_000 else {
+                of: field.value,
+                context: "record-set field '\(field.name)'")
+            domains.append(values)
+            recordCount *= values.count
+            guard recordCount <= 100_000 else {
                 throw TLAError.evaluation(message: "record set is too large to enumerate")
             }
         }
-        return .set(canonicalSetElements(records.map(Value.dictionary)))
+        var records: [Value] = []
+        records.reserveCapacity(recordCount)
+        var recordEntries: [DictionaryEntry] = []
+        recordEntries.reserveCapacity(fields.count)
+        func buildRecord(_ index: Int) {
+            if index == fields.count {
+                records.append(.dictionary(recordEntries))
+                return
+            }
+            for value in domains[index] {
+                recordEntries.append(DictionaryEntry(
+                    key: .string(fields[index].name),
+                    value: value))
+                buildRecord(index + 1)
+                recordEntries.removeLast()
+            }
+        }
+        buildRecord(0)
+        return .set(canonicalSetElements(records))
     default:
         throw TLAError.evaluation(message: "unreachable")
     }
@@ -12410,7 +12507,7 @@ private func evaluateExceptAndControl(
             // still reads the caller's scope.
             if environment.value(forID: base.nameID) == nil
                 || environment.value(forID: base.nameID)
-                    == .modelValue("\u{1}lazyFunction"),
+                    == lazyFunctionMarker,
                let box = operators.box(id: base.nameID),
                box.value.parameters.isEmpty,
                box.value.expression.kind.isLazyFunctionForm {
@@ -12437,22 +12534,18 @@ private func evaluateExceptAndControl(
                         operators: &operators, depth: depth + 1,
                         variables: variables)
                 }
-                let savedEnvironment = environment.savedValues(
-                    forIDs: box.value.capturedEnvironment
-                        .map(\.id))
-                let savedOperators = operators.savedOperators(
-                    forIDs: box.value.capturedOperators
-                        .map(\.id))
+                let installedEnvironment = environment.install(
+                    box.value.capturedEnvironment.map {
+                        ($0.id, $0.value)
+                    })
+                let installedOperators = operators.install(
+                    box.value.capturedOperators.map {
+                        ($0.id, $0.box)
+                    })
                 defer {
-                    environment.restore(savedEnvironment)
-                    operators.restore(savedOperators)
-                }
-                for captured in box.value.capturedEnvironment {
-                    environment.set(
-                        captured.value, forID: captured.id)
-                }
-                for captured in box.value.capturedOperators {
-                    operators[captured.id] = captured.binding
+                    environment.restoreInstalled(
+                        installedEnvironment)
+                    operators.restoreInstalled(installedOperators)
                 }
                 return try evaluate(
                     applied, environment: &environment,
@@ -12599,7 +12692,7 @@ private func evaluateExceptAndControl(
         )
     case .letIn(let bindings, let body):
         let savedOperators = operators.savedOperators(
-            forIDs: bindings.map { NameInterner.id(for: $0.name) })
+            forIDs: bindings.map(\.nameID))
         defer { operators.restore(savedOperators) }
         // A LET binding shadows an environment entry of the
         // same name (a state variable, a parameter, a binder):
@@ -12609,22 +12702,27 @@ private func evaluateExceptAndControl(
         // lazy-function marker makes the read evaluate the
         // binding's expression instead, on use, as TLC does.
         let savedValues = environment.savedValues(
-            forIDs: bindings.map { NameInterner.id(for: $0.name) })
+            forIDs: bindings.map(\.nameID))
         defer { environment.restore(savedValues) }
         for binding in bindings {
-            environment[binding.name] = .modelValue("\u{1}lazyFunction")
+            environment.set(lazyFunctionMarker, forID: binding.nameID)
         }
         for binding in bindings {
             var analyzed = AnalyzedOperator(
                 name: binding.name,
                 kind: .helper,
-                parameters: binding.parameters.map {
-                    AnalyzedParameter(label: nil, name: $0, type: .int, line: expression.line)
+                parameters: zip(
+                    binding.parameters, binding.parameterIDs
+                ).map {
+                    AnalyzedParameter(
+                        label: nil, name: $0.0, type: .int,
+                        line: expression.line, nameID: $0.1)
                 },
                 returnType: .int,
                 expression: binding.value,
                 line: expression.line,
-                operatorParameters: binding.operatorParameters
+                operatorParameters: binding.operatorParameters,
+                nameID: binding.nameID
             )
             // The binding's free names resolve where the
             // LET is written, not where it is read: a
@@ -12635,10 +12733,10 @@ private func evaluateExceptAndControl(
             // stay dynamic so recursive and mutually
             // recursive bindings read the installed
             // operators.
-            let excluded = Set(binding.parameters)
-                .union(bindings.map(\.name))
+            let excluded = binding.parameterIDs
+                + bindings.map(\.nameID)
             let captured = capturedBindings(
-                forBody: binding.value, excluding: excluded,
+                forBody: binding.value, excludingIDs: excluded,
                 environment: environment, operators: operators)
             analyzed.capturedEnvironment = captured.environment
             analyzed.capturedOperators = captured.operators
@@ -12646,7 +12744,7 @@ private func evaluateExceptAndControl(
                 binding, body: body, operators: operators) {
                 analyzed.cacheFirstValue = true
             }
-            operators[binding.name] = analyzed
+            operators[binding.nameID] = analyzed
         }
         return try evaluate(
             body, environment: &environment, operators: &operators, depth: depth, variables: variables
@@ -14015,11 +14113,17 @@ func setMembershipChecker(
     depth: Int,
     variables: borrowing [String] = []
 ) throws(TLAError) -> (Value) throws(TLAError) -> Bool {
-    func containsSubset(_ expression: Expr) -> Bool {
+    func containsSubset(_ expression: borrowing Expr) -> Bool {
         if case .unary(.subset, _) = expression.kind { return true }
-        return expressionChildren(of: expression).contains {
-            containsSubset($0)
+        var found = false
+        forEachExpressionChild(of: expression) { child in
+            if containsSubset(child) {
+                found = true
+                return false
+            }
+            return true
         }
+        return found
     }
     func evaluatesOnce(_ expression: Expr, hops: Int) -> Bool {
         // A SUBSET anywhere inside makes evaluating the set
@@ -14052,19 +14156,25 @@ func setMembershipChecker(
         case .setLiteral(let elementExpressions):
             // All-literal, one kind: canonicalisation cannot
             // reorder a hit past an incomparable element.
-            let kinds = elementExpressions.map { expression -> String? in
-                guard case .literal(let value) = expression.kind
-                else { return nil }
+            var kind: Int?
+            for elementExpression in elementExpressions {
+                guard case .literal(let value)
+                    = elementExpression.kind
+                else { return false }
+                let elementKind: Int
                 switch value {
-                case .int: return "int"
-                case .bool: return "bool"
-                case .string: return "string"
-                case .modelValue: return "model"
-                default: return nil
+                case .int: elementKind = 0
+                case .bool: elementKind = 1
+                case .string: elementKind = 2
+                case .modelValue: elementKind = 3
+                default: return false
                 }
+                if let kind, kind != elementKind {
+                    return false
+                }
+                kind = elementKind
             }
-            return !kinds.isEmpty
-                && kinds.allSatisfy { $0 != nil && $0 == kinds[0] }
+            return kind != nil
         default:
             return false
         }
@@ -14078,7 +14188,21 @@ func setMembershipChecker(
     // canonicalised per ledger entry per state):
     // membership is structural there, so take the
     // per-element isMember path.
-    let tooLargeToEvaluate = mayNeedSetStreaming(
+    // A literal, a scalar set literal, or a name bound
+    // in the environment evaluates to a value already
+    // materialised; the size estimate cannot change
+    // the decision and only re-walks definitions per
+    // TypeOK check (slice 132).
+    let alreadyMaterialised: Bool = switch setExpression.kind {
+    case .literal, .setLiteral:
+        true
+    case .identifier:
+        environment.value(forID: setExpression.nameID) != nil
+    default:
+        false
+    }
+    let tooLargeToEvaluate = !alreadyMaterialised
+        && mayNeedSetStreaming(
         setExpression, operators: operators
     ) && (setSizeEstimate(
         of: setExpression, environment: &environment,
@@ -14160,13 +14284,84 @@ func structuredSetMembership(
             of: domainValue, context: "function-set domain")
         guard entries.count == domainValues.count else { return false }
         if entries.isEmpty { return true }
+        // Entries already in domain order (a function
+        // built by a constructor over this domain, as
+        // GameOfLife's grids are) are members without
+        // scanning the domain per entry: the scan
+        // compared every key against every earlier
+        // domain element per TypeOK check. The shortcut
+        // only applies where every key compares with
+        // every domain element -- scalar containers
+        // with trivially comparable neighbours, or one
+        // scalar kind -- so an incomparable domain
+        // element still fails in the linear search
+        // below, in TLC's order (slice 132).
+        var exactDomain = true
+        for index in entries.indices {
+            guard sameValueBuffer(
+                entries[index].key, domainValues[index])
+                || entries[index].key == domainValues[index]
+            else {
+                exactDomain = false
+                break
+            }
+        }
+        if exactDomain {
+            func scalarKind(_ value: Value) -> Int? {
+                switch value {
+                case .bool: return 0
+                case .int: return 1
+                case .string: return 2
+                case .enumeration: return 3
+                case .modelValue: return 4
+                default: return nil
+                }
+            }
+            let firstKind = scalarKind(domainValues[0])
+            var oneScalarKind = firstKind != nil
+                && domainValues.allSatisfy {
+                    scalarKind($0) == firstKind
+                }
+            if oneScalarKind, firstKind == 4 {
+                // Typed model values of two types do not
+                // compare, even with an untyped value
+                // between them that compares with both.
+                var typedType: Character?
+                for value in domainValues {
+                    guard case .modelValue(let name) = value,
+                          isTypedModelValue(name)
+                    else { continue }
+                    if let typedType, typedType != name.first {
+                        oneScalarKind = false
+                        break
+                    }
+                    typedType = name.first
+                }
+            }
+            let scalarContainers = domainValues.allSatisfy {
+                isScalarContainer($0)
+            }
+            if !oneScalarKind, !scalarContainers {
+                exactDomain = false
+            } else {
+                for index in domainValues.indices.dropFirst()
+                where !areTriviallyComparable(
+                    domainValues[index - 1],
+                    domainValues[index]) {
+                    exactDomain = false
+                    break
+                }
+            }
+        }
         let inCodomain = try setMembershipChecker(for: codomain, environment: &environment, operators: &operators, depth: depth, variables: variables)
         for entry in entries {
             // The domain is already evaluated above; membership
             // in it is value membership, not a re-evaluation of
             // the domain expression per entry.
-            guard try valueMembership(entry.key, in: domainValue)
-            else { return false }
+            if !exactDomain {
+                guard try valueMembership(entry.key, in: domainValue)
+                else { return false }
+            }
             guard try inCodomain(entry.value) else { return false }
         }
         return true
@@ -14279,21 +14474,40 @@ func internAwareSortKey(_ value: Value) -> String {
 }
 
 func chooseOrdered(_ elements: [Value]) -> [Value] {
-    // Ints, bools, and tuples of them order the same
+    // Scalar containers (Bool/Int leaves under sets,
+    // arrays, dictionaries, optionals) order the same
     // canonically as by intern-aware key, and callers
     // pass a set value's canonical elements: building
     // sort keys per CHOOSE (GameOfLife's Sum, one per
-    // neighbour point) showed in profiles.
+    // neighbour point; SlidingPuzzles' pieces, sets
+    // of tuples) showed in profiles. Already in
+    // order is decided by adjacent structural
+    // comparisons, with no key strings and no
+    // canonicalisation cache hash of the input
+    // (slice 132).
+    var canonical = true
+    for index in elements.indices.dropFirst()
+    where scalarContainerOrder(
+        elements[index - 1], elements[index]) != -1 {
+        canonical = false
+        break
+    }
+    if canonical,
+       elements.allSatisfy({ isScalarContainer($0) }) {
+        return elements
+    }
     func scalarTuple(_ value: Value) -> Bool {
         switch value {
         case .int, .bool:
             return true
-        case .array(let elements):
+        case .array(let elements), .set(let elements):
             return elements.allSatisfy(scalarTuple)
         case .dictionary(let entries):
             return entries.allSatisfy {
                 scalarTuple($0.key) && scalarTuple($0.value)
             }
+        case .optional(let wrapped):
+            return wrapped.map(scalarTuple) ?? true
         default:
             return false
         }
@@ -14939,7 +15153,8 @@ func streamSetElements(
 /// `handled` is false when a non-scalar entry key is
 /// reached first, leaving the generic search to decide.
 private func scalarKeyIndex(
-    _ entries: [DictionaryEntry], key: Value,
+    _ entries: borrowing [DictionaryEntry],
+    key: borrowing Value,
     checkComparability: Bool
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
     // The probe is unpacked once and entries are read by
@@ -15051,10 +15266,12 @@ private func scalarKeyIndex(
 
 /// TLA+ function application `f[x]`: a record/function lookup by
 /// key, or a sequence index (1-based).
-func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
+func tlaApply(
+    _ base: borrowing Value, key: borrowing Value
+) throws(TLAError) -> Value {
     switch base {
     case .array(let elements):
-        guard case .int(let position) = key else {
+        guard case .int(let position) = copy key else {
             throw TLAError.evaluation(message: "sequence index is not an integer: \(key)")
         }
         guard (1...elements.count).contains(position) else {
@@ -15069,7 +15286,7 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
         // is checked, and every earlier key must be an integer
         // (comparable with the probe) for the jump to preserve
         // TLC's linear-search failure semantics below.
-        if case .int(let probe) = key,
+        if case .int(let probe) = copy key,
            let first = entries.first,
            case .int(let firstKey) = first.key {
             let offset = probe - firstKey
@@ -15138,10 +15355,9 @@ private func applyingExcept(
     // common successor shape.
     guard pathIndex < update.path.count else {
         // `@` reads the old value at this path.
-        let atID = NameInterner.id(for: "@")
-        let saved = environment.savedValues(forIDs: [atID])
-        defer { environment.restore(saved) }
-        environment.set(base, forID: atID)
+        let token = environment.binding(forID: atNameID)
+        defer { environment.restore(token) }
+        environment.set(base, for: token)
         return try evaluate(
             update.value, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
@@ -15240,28 +15456,24 @@ func applyOperatorArgument(
     depth: Int,
     variables: borrowing [String]
 ) throws(TLAError) -> Value {
-    let savedEnvironment = environment.savedValues(
-        forIDs: analyzedOperator.capturedEnvironment.map(\.id)
-            + analyzedOperator.parameters.map(\.nameID))
-    let savedOperators = operators.savedOperators(
-        forIDs: analyzedOperator.capturedOperators.map(\.id)
-            + [analyzedOperator.nameID])
-    defer {
-        environment.restore(savedEnvironment)
-        operators.restore(savedOperators)
-    }
-    for captured in analyzedOperator.capturedEnvironment {
-        environment.set(captured.value, forID: captured.id)
-    }
+    var environmentBindings = analyzedOperator
+        .capturedEnvironment.map { ($0.id, $0.value) }
     for (parameter, value) in zip(
         analyzedOperator.parameters, arguments
     ) {
-        environment.set(value, forID: parameter.nameID)
+        environmentBindings.append((parameter.nameID, value))
     }
-    for captured in analyzedOperator.capturedOperators {
-        operators[captured.id] = captured.binding
+    let installedEnvironment = environment.install(
+        environmentBindings)
+    let installedOperators = operators.install(
+        analyzedOperator.capturedOperators.map {
+            ($0.id, $0.box)
+        } + [(analyzedOperator.nameID,
+              OperatorBox(analyzedOperator))])
+    defer {
+        environment.restoreInstalled(installedEnvironment)
+        operators.restoreInstalled(installedOperators)
     }
-    operators[analyzedOperator.nameID] = analyzedOperator
     return try evaluate(
         analyzedOperator.expression, environment: &environment,
         operators: &operators, depth: depth, variables: variables)
@@ -15273,19 +15485,17 @@ func applyOperatorArgument(
 /// binds itself (its parameters, and its own name for a
 /// recursive definition) are not captured.
 private func capturedOperators(
-    forBody body: Expr, excluding excluded: Set<String>,
+    forBody body: Expr, excludingIDs excluded: [Int],
     operators: borrowing OperatorTable
 ) -> [CapturedOperator] {
-    var calls: Set<Int> = []
-    var identifiers: Set<Int> = []
+    var calls: [Int] = []
+    var identifiers: [Int] = []
     collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
-    let excludedIDs = Set(excluded.map { NameInterner.id(for: $0) })
     var captured: [CapturedOperator] = []
-    for id in calls.union(identifiers)
-    where !excludedIDs.contains(id) {
+    for id in calls + identifiers.filter({ !calls.contains($0) })
+    where !excluded.contains(id) {
         if let box = operators.box(id: id) {
-            captured.append(
-                CapturedOperator(id: id, binding: box.value))
+            captured.append(CapturedOperator(id: id, box: box))
         }
     }
     // Sorted by id: capture order is not semantic, and
@@ -15297,29 +15507,28 @@ private func capturedOperators(
 /// Both capture sets in one name-collection pass: a LET
 /// evaluation or lazy-constructor argument capture used to
 /// walk the body twice (once per set) per successor.
-private func capturedBindings(
-    forBody body: Expr, excluding excluded: Set<String>,
+func capturedBindings(
+    forBody body: Expr, excludingIDs excluded: [Int],
     environment: borrowing Environment,
     operators: borrowing OperatorTable
 ) -> (environment: [CapturedValue],
       operators: [CapturedOperator]) {
-    var calls: Set<Int> = []
-    var identifiers: Set<Int> = []
+    var calls: [Int] = []
+    var identifiers: [Int] = []
     collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
-    let excludedIDs = Set(excluded.map { NameInterner.id(for: $0) })
     var capturedEnvironment: [CapturedValue] = []
-    for id in identifiers where !excludedIDs.contains(id) {
+    for id in identifiers where !excluded.contains(id) {
         if let value = environment.value(forID: id) {
             capturedEnvironment.append(
                 CapturedValue(id: id, value: value))
         }
     }
     var capturedOperators: [CapturedOperator] = []
-    for id in calls.union(identifiers)
-    where !excludedIDs.contains(id) {
+    for id in calls + identifiers.filter({ !calls.contains($0) })
+    where !excluded.contains(id) {
         if let box = operators.box(id: id) {
             capturedOperators.append(
-                CapturedOperator(id: id, binding: box.value))
+                CapturedOperator(id: id, box: box))
         }
     }
     return (
@@ -15350,7 +15559,7 @@ func operatorArgument(
             returnType: .int, expression: body, line: line
         )
         let captured = capturedBindings(
-            forBody: body, excluding: Set(parameters),
+            forBody: body, excludingIDs: parameters.map { NameInterner.id(for: $0) },
             environment: environment, operators: operators)
         lambda.capturedOperators = captured.operators
         lambda.capturedEnvironment = captured.environment
@@ -15373,8 +15582,8 @@ func operatorArgument(
         // written against when it is a LET definition.
         for captured in capturedOperators(
             forBody: referenced.expression,
-            excluding: Set(referenced.parameters.map(\.name))
-                .union([name]),
+            excludingIDs: referenced.parameters.map(\.nameID)
+                + [argument.nameID],
             operators: operators
         ) {
             if let index = referenced.capturedOperators
@@ -18171,75 +18380,127 @@ func deepNormalize(_ value: Value) throws(TLAError) {
 /// Scalar pairs checkComparable always accepts; the linear
 /// searches (function application, set membership) test this
 /// inline instead of paying the full comparison walk per entry.
-func areTriviallyComparable(_ left: Value, _ right: Value) -> Bool {
-    switch (left, right) {
-    case (.bool, .bool), (.int, .int),
-         (.string, .string), (.string, .enumeration),
-         (.enumeration, .string), (.enumeration, .enumeration):
-        return true
-    case (.modelValue(let leftName), .modelValue(let rightName)):
-        // checkComparable rejects only typed model values of
-        // different types; every other model-value pair compares
-        // (unequal unless identical). The queue benchmark's
-        // TypeOK searches Items = {a, b, c} per sequence element,
-        // so paying the full comparison walk per candidate was
-        // measurable there.
-        return !(isTypedModelValue(leftName)
-            && isTypedModelValue(rightName)
-            && leftName.first != rightName.first)
-    case (.modelValue(let name), _), (_, .modelValue(let name)):
-        // An untyped model value compares unequal to any other
-        // value; a typed one rejects non-model values, which
-        // the full walk still decides.
-        return !isTypedModelValue(name)
-    case (.optional(let wrapped), _):
+func areTriviallyComparable(
+    _ left: borrowing Value, _ right: borrowing Value
+) -> Bool {
+    // Nested cases and index loops, not a tuple switch
+    // and zip: both copied (retained) the values and
+    // every element per candidate in the linear
+    // searches (slice 132).
+    switch left {
+    case .bool:
+        if case .bool = copy right { return true }
+    case .int:
+        if case .int = copy right { return true }
+    case .string:
+        switch copy right {
+        case .string, .enumeration: return true
+        default: break
+        }
+    case .enumeration:
+        switch copy right {
+        case .string, .enumeration: return true
+        default: break
+        }
+    case .modelValue(let leftName):
+        if case .modelValue(let rightName) = copy right {
+            // checkComparable rejects only typed model
+            // values of different types; every other
+            // model-value pair compares (unequal unless
+            // identical). The queue benchmark's TypeOK
+            // searches Items = {a, b, c} per sequence
+            // element, so paying the full comparison
+            // walk per candidate was measurable there.
+            return !(isTypedModelValue(leftName)
+                && isTypedModelValue(rightName)
+                && leftName.first != rightName.first)
+        }
+        // An untyped model value compares unequal to
+        // any other value; a typed one rejects
+        // non-model values, which the full walk still
+        // decides.
+        return !isTypedModelValue(leftName)
+    case .optional(let wrapped):
         // checkComparable unwraps; nil compares with
         // anything.
-        return wrapped.map { areTriviallyComparable($0, right) }
-            ?? true
-    case (_, .optional(let wrapped)):
-        return wrapped.map { areTriviallyComparable(left, $0) }
-            ?? true
-    case (.array(let leftElements), .array(let rightElements)):
-        // Differing lengths decide without reaching the
-        // elements; equal lengths compare pairwise until a
-        // difference, so pairwise trivial comparability is
-        // sufficient.
-        return leftElements.count != rightElements.count
-            || zip(leftElements, rightElements).allSatisfy {
-                areTriviallyComparable($0, $1)
-            }
-    case (.dictionary(let leftEntries),
-          .dictionary(let rightEntries)):
+        return wrapped.map {
+            areTriviallyComparable($0, right)
+        } ?? true
+    case .array(let leftElements):
+        guard case .array(let rightElements) = copy right
+        else { break }
+        // Differing lengths decide without reaching
+        // the elements; equal lengths compare pairwise
+        // until a difference, so pairwise trivial
+        // comparability is sufficient.
+        if leftElements.count != rightElements.count {
+            return true
+        }
+        for index in leftElements.indices
+        where !areTriviallyComparable(
+            leftElements[index], rightElements[index]) {
+            return false
+        }
+        return true
+    case .dictionary(let leftEntries):
+        guard case .dictionary(let rightEntries) = copy right
+        else { break }
         if leftEntries.count != rightEntries.count {
             return true
         }
-        // Same keys in the same order (records built the
-        // same way): values decide. Otherwise the sorted
-        // walk in checkComparable still decides.
-        return zip(leftEntries, rightEntries).allSatisfy {
-            (sameValueBuffer($0.key, $1.key) || $0.key == $1.key)
-                && areTriviallyComparable($0.value, $1.value)
+        // Same keys in the same order (records built
+        // the same way): values decide. Otherwise the
+        // sorted walk in checkComparable still decides.
+        for index in leftEntries.indices {
+            guard sameValueBuffer(
+                leftEntries[index].key, rightEntries[index].key)
+                || leftEntries[index].key
+                    == rightEntries[index].key,
+                areTriviallyComparable(
+                    leftEntries[index].value,
+                    rightEntries[index].value)
+            else { return false }
         }
-    case (.set(let leftElements), .set(let rightElements)):
-        // checkComparable validates each side's adjacent
-        // pairs, then compares the canonical forms pairwise.
-        // Adjacent and pairwise trivial comparability (the
-        // edge sets and message sets of the timeout models)
-        // is sufficient; anything else falls back.
+        return true
+    case .set(let leftElements):
+        guard case .set(let rightElements) = copy right
+        else { break }
+        // checkComparable validates each side's
+        // adjacent pairs, then compares the canonical
+        // forms pairwise. Adjacent and pairwise
+        // trivial comparability (the edge sets and
+        // message sets of the timeout models) is
+        // sufficient; anything else falls back.
         func adjacentTrivial(_ elements: [Value]) -> Bool {
-            zip(elements, elements.dropFirst()).allSatisfy {
-                areTriviallyComparable($0, $1)
+            for index in elements.indices.dropFirst()
+            where !areTriviallyComparable(
+                elements[index - 1], elements[index]) {
+                return false
             }
+            return true
         }
-        return adjacentTrivial(leftElements)
-            && adjacentTrivial(rightElements)
-            && zip(leftElements, rightElements).allSatisfy {
-                areTriviallyComparable($0, $1)
-            }
-    default:
-        return false
+        guard adjacentTrivial(leftElements),
+              adjacentTrivial(rightElements)
+        else { return false }
+        for index in 0..<min(
+            leftElements.count, rightElements.count)
+        where !areTriviallyComparable(
+            leftElements[index], rightElements[index]) {
+            return false
+        }
+        return true
+    case .infiniteSet:
+        break
     }
+    if case .modelValue(let name) = copy right {
+        return !isTypedModelValue(name)
+    }
+    if case .optional(let wrapped) = copy right {
+        return wrapped.map {
+            areTriviallyComparable(left, $0)
+        } ?? true
+    }
+    return false
 }
 
 func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
@@ -18392,8 +18653,14 @@ private enum ValidatedElementsCache {
 func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) {
     // Scalar domains validate in one adjacent pass already;
     // the cache is for structured elements, where the walk
-    // recurses. The copy is the cache key.
-    let cacheable = elements.count > 1 && elements.contains {
+    // recurses. The copy is the cache key. A domain-sized
+    // list (GameOfLife's 65,536 functions) is validated
+    // once and never recurs, so hashing every element
+    // into the cache only to miss -- twice, lookup and
+    // store -- is pure cost, as with canonicalisation
+    // (slice 132).
+    let cacheable = elements.count > 1
+        && elements.count <= 4096 && elements.contains {
         switch $0 {
         case .dictionary, .array, .set, .optional, .enumeration:
             return true
@@ -18438,88 +18705,147 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
 /// Equality with optional promotion: `pending == 3` and `pending == nil`
 /// compare against the wrapped value / nil. Dictionaries compare as
 /// functions, independent of entry order.
-func valuesEqual(_ left: Value, _ right: Value) -> Bool {
+func valuesEqual(
+    _ left: borrowing Value, _ right: borrowing Value
+) -> Bool {
     // The same buffer is the same value, without the
     // derived-equality walk over every entry (slice 128).
     if sameValueBuffer(left, right) { return true }
-    if left == right { return true }
-    // Two plain scalars that are not structurally equal are
-    // not equal under any of the readings below (optional
-    // promotion, tuple/function, set): the search paths
-    // compare model values and strings per candidate, and
-    // walking the remaining cases per pair showed there.
-    switch (left, right) {
-    case (.bool, .bool), (.bool, .int), (.bool, .string),
-         (.bool, .modelValue), (.bool, .enumeration),
-         (.int, .bool), (.int, .int), (.int, .string),
-         (.int, .modelValue), (.int, .enumeration),
-         (.string, .bool), (.string, .int), (.string, .string),
-         (.string, .modelValue), (.string, .enumeration),
-         (.modelValue, .bool), (.modelValue, .int),
-         (.modelValue, .string), (.modelValue, .modelValue),
-         (.modelValue, .enumeration),
-         (.enumeration, .bool), (.enumeration, .int),
-         (.enumeration, .string), (.enumeration, .modelValue),
-         (.enumeration, .enumeration):
-        return false
-    default:
-        break
-    }
-    if case .optional(let wrapped) = left {
-        return wrapped.map { valuesEqual($0, right) } ?? false
-    }
-    if case .optional(let wrapped) = right {
-        return wrapped.map { valuesEqual(left, $0) } ?? false
-    }
-    if case .dictionary(let leftEntries) = left,
-       case .dictionary(let rightEntries) = right {
-        guard leftEntries.count == rightEntries.count else { return false }
-        // Records built the same way carry their entries in
-        // the same order; the pairwise pass decides those
-        // without a search per entry. Duplicate keys are
-        // rejected at construction, so a pairwise match is
-        // the match the search below would find.
-        if zip(leftEntries, rightEntries).allSatisfy({
-            $0.key == $1.key && valuesEqual($0.value, $1.value)
-        }) {
+    // Nested cases and index loops, not derived
+    // equality plus a tuple switch plus zip: the
+    // search paths compare a probe against every
+    // candidate, and each of those copied (retained)
+    // both values and their elements, then walked
+    // them again (slice 132).
+    switch left {
+    case .bool(let a):
+        if case .bool(let b) = copy right { return a == b }
+    case .int(let a):
+        if case .int(let b) = copy right { return a == b }
+    case .string(let a):
+        if case .string(let b) = copy right { return a == b }
+    case .modelValue(let a):
+        if case .modelValue(let b) = copy right {
+            return a == b
+        }
+    case .enumeration(let typeName, let caseName, let payloads):
+        if case .enumeration(
+            let otherType, let otherCase, let otherPayloads
+        ) = copy right {
+            guard typeName == otherType, caseName == otherCase,
+                  payloads.count == otherPayloads.count
+            else { return false }
+            for index in payloads.indices
+            where payloads[index].label
+                != otherPayloads[index].label
+                || payloads[index].value
+                    != otherPayloads[index].value {
+                return false
+            }
             return true
         }
-        return leftEntries.allSatisfy { entry in
-            rightEntries.first(where: { $0.key == entry.key })
-                .map { valuesEqual(entry.value, $0.value) } ?? false
+    case .optional(let wrapped):
+        // Optional promotion: compare against the
+        // wrapped value; nil equals only nil.
+        switch wrapped {
+        case .some(let value):
+            return valuesEqual(value, right)
+        case .none:
+            if case .optional(.none) = copy right {
+                return true
+            }
+            return false
+        }
+    case .dictionary(let leftEntries):
+        if case .dictionary(let rightEntries) = copy right {
+            guard leftEntries.count == rightEntries.count
+            else { return false }
+            // Records built the same way carry their
+            // entries in the same order; the pairwise
+            // pass decides those without a search per
+            // entry. Duplicate keys are rejected at
+            // construction, so a pairwise match is the
+            // match the search below would find.
+            var pairwise = true
+            for index in leftEntries.indices {
+                guard sameValueBuffer(
+                    leftEntries[index].key,
+                    rightEntries[index].key)
+                    || leftEntries[index].key
+                        == rightEntries[index].key,
+                    valuesEqual(
+                        leftEntries[index].value,
+                        rightEntries[index].value)
+                else {
+                    pairwise = false
+                    break
+                }
+            }
+            if pairwise { return true }
+            for leftIndex in leftEntries.indices {
+                var matched = false
+                for rightIndex in rightEntries.indices
+                where leftEntries[leftIndex].key
+                    == rightEntries[rightIndex].key {
+                    matched = valuesEqual(
+                        leftEntries[leftIndex].value,
+                        rightEntries[rightIndex].value)
+                    break
+                }
+                if !matched { return false }
+            }
+            return true
+        }
+    case .array(let leftElements):
+        if case .array(let rightElements) = copy right {
+            guard leftElements.count == rightElements.count
+            else { return false }
+            for index in leftElements.indices
+            where !valuesEqual(
+                leftElements[index], rightElements[index]) {
+                return false
+            }
+            return true
+        }
+    case .set(let leftElements):
+        if case .set(let rightElements) = copy right {
+            // Sets compare as sets, canonicalised.
+            let canonicalLeft = canonicalSetElements(leftElements)
+            let canonicalRight =
+                canonicalSetElements(rightElements)
+            guard canonicalLeft.count == canonicalRight.count
+            else { return false }
+            for index in canonicalLeft.indices
+            where !valuesEqual(
+                canonicalLeft[index], canonicalRight[index]) {
+                return false
+            }
+            return true
+        }
+    case .infiniteSet(let set):
+        if case .infiniteSet(let other) = copy right {
+            return set == other
         }
     }
-    if case .array(let leftElements) = left, case .array(let rightElements) = right {
-        guard leftElements.count == rightElements.count else { return false }
-        return zip(leftElements, rightElements).allSatisfy { valuesEqual($0, $1) }
+    if case .optional(let wrapped) = copy right {
+        return wrapped.map { valuesEqual(left, $0) } ?? false
     }
-    // A tuple is a function on 1..n, so it equals the dictionary
-    // (function) with that domain and the same values: SetToBag's
-    // result equals <<1, 1, 1>>, and a record equals the equal
+    // A tuple is a function on 1..n, so it equals the
+    // dictionary (function) with that domain and the
+    // same values: SetToBag's result equals
+    // <<1, 1, 1>>, and a record equals the equal
     // string-keyed function (handled above).
     if let leftElements = sequenceElements(of: left),
        let rightElements = sequenceElements(of: right),
        (left.isDictionary != right.isDictionary) {
-        guard leftElements.count == rightElements.count else { return false }
-        return zip(leftElements, rightElements).allSatisfy { valuesEqual($0, $1) }
-    }
-    // Sets compare as sets; a tuple is not a set (<<1>> # {1},
-    // and Cardinality({<<1>>, {1}}) fails to normalize).
-    let leftSet: [Value]?
-    let rightSet: [Value]?
-    switch (left, right) {
-    case (.set(let elements), .set(let other)):
-        leftSet = elements
-        rightSet = other
-    default:
-        leftSet = nil
-        rightSet = nil
-    }
-    if let leftSet, let rightSet {
-        let canonicalLeft = canonicalSetElements(leftSet)
-        let canonicalRight = canonicalSetElements(rightSet)
-        guard canonicalLeft.count == canonicalRight.count else { return false }
-        return zip(canonicalLeft, canonicalRight).allSatisfy { valuesEqual($0, $1) }
+        guard leftElements.count == rightElements.count
+        else { return false }
+        for index in leftElements.indices
+        where !valuesEqual(
+            leftElements[index], rightElements[index]) {
+            return false
+        }
+        return true
     }
     return false
 }

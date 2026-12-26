@@ -926,11 +926,31 @@ struct TLAExceptUpdate: Equatable, Hashable, Sendable {
 
 struct TLALetBinding: Equatable, Hashable, Sendable {
     let name: String
+    /// The interned id of `name`, and of each
+    /// parameter: LET evaluation installed its
+    /// bindings by re-interning every name through
+    /// the interner lock per evaluation (slice 132).
+    /// Derived from the names alone, so equality and
+    /// hashing are unaffected.
+    let nameID: Int
     let parameters: [String]
+    let parameterIDs: [Int]
     let value: Expr
     /// Operator parameters by name, with their arities:
     /// `LET Apply(f(_)) == ... IN ...`.
     var operatorParameters: [String: Int] = [:]
+
+    init(
+        name: String, parameters: [String], value: Expr,
+        operatorParameters: [String: Int] = [:]
+    ) {
+        self.name = name
+        nameID = NameInterner.id(for: name)
+        self.parameters = parameters
+        parameterIDs = parameters.map { NameInterner.id(for: $0) }
+        self.value = value
+        self.operatorParameters = operatorParameters
+    }
 }
 
 struct DictionaryLiteralEntry: Equatable, Hashable, Sendable {
@@ -1314,9 +1334,12 @@ func scalarTupleOrder(
     case .array(let elements): rightElements = elements
     default: return nil
     }
+    // Index, do not iterate: copying each element
+    // retains its payload, and the two-element array
+    // of arrays allocated per comparison (slice 132).
     for elements in [leftElements, rightElements] {
-        for element in elements {
-            switch element {
+        for index in elements.indices {
+            switch elements[index] {
             case .int, .bool:
                 break
             default:
@@ -1328,9 +1351,8 @@ func scalarTupleOrder(
         return leftElements.count < rightElements.count
             ? -1 : 1
     }
-    for (leftElement, rightElement)
-        in zip(leftElements, rightElements) {
-        switch (leftElement, rightElement) {
+    for index in leftElements.indices {
+        switch (leftElements[index], rightElements[index]) {
         case (.bool(let a), .bool(let b)):
             if a != b {
                 return a ? 1 : -1
@@ -1568,6 +1590,169 @@ private func isFixedShape(_ value: borrowing Value) -> Bool {
         }
         for index in entries.indices.dropFirst() {
             let order = fixedSortKeyOrder(
+                entries[index - 1].key, entries[index].key)
+            if order == nil || order == 1 { return false }
+        }
+        return true
+    default:
+        return false
+    }
+}
+
+/// Sort-key order decided structurally for values
+/// whose leaves are Bool/Int under sets, arrays,
+/// dictionaries, and optionals (SlidingPuzzles'
+/// pieces, sets of scalar tuples): the encoding's
+/// tag order and count-first container order are
+/// mirrored exactly, and order 0 holds exactly when
+/// the keys are equal. Nil when a leaf's key is
+/// variable-shape (a string, model value,
+/// enumeration, or infinite part) or a dictionary's
+/// entries are not in key order, where the built
+/// key still decides. For such values the
+/// intern-aware CHOOSE order is this order too:
+/// intern ranks only move strings, model values,
+/// and enumerations.
+func scalarContainerOrder(
+    _ left: borrowing Value, _ right: borrowing Value
+) -> Int? {
+    if sameValueBuffer(left, right) { return 0 }
+    func rank(_ value: borrowing Value) -> Int? {
+        switch value {
+        case .bool: return 0
+        case .int: return 1
+        case .optional: return 4
+        case .set: return 5
+        case .array: return 6
+        case .dictionary: return 7
+        default: return nil
+        }
+    }
+    guard let leftRank = rank(left), let rightRank = rank(right)
+    else { return nil }
+    if leftRank != rightRank {
+        return leftRank < rightRank ? -1 : 1
+    }
+    switch left {
+    case .bool(let a):
+        guard case .bool(let b) = copy right else { return nil }
+        return a == b ? 0 : (a ? 1 : -1)
+    case .int(let a):
+        guard case .int(let b) = copy right else { return nil }
+        return a == b ? 0 : (a < b ? -1 : 1)
+    case .optional(let wrapped):
+        guard case .optional(let other) = copy right
+        else { return nil }
+        switch (wrapped, other) {
+        case (nil, nil): return 0
+        case (nil, .some): return -1
+        case (.some, nil): return 1
+        case (.some(let a), .some(let b)):
+            return scalarContainerOrder(a, b)
+        }
+    case .set(let leftElements):
+        guard case .set(let rightElements) = copy right
+        else { return nil }
+        if leftElements.count != rightElements.count {
+            return leftElements.count < rightElements.count
+                ? -1 : 1
+        }
+        for index in leftElements.indices {
+            guard let order = scalarContainerOrder(
+                leftElements[index], rightElements[index])
+            else { return nil }
+            if order != 0 { return order }
+        }
+        return 0
+    case .array(let leftElements):
+        guard case .array(let rightElements) = copy right
+        else { return nil }
+        if leftElements.count != rightElements.count {
+            return leftElements.count < rightElements.count
+                ? -1 : 1
+        }
+        for index in leftElements.indices {
+            guard let order = scalarContainerOrder(
+                leftElements[index], rightElements[index])
+            else { return nil }
+            if order != 0 { return order }
+        }
+        return 0
+    case .dictionary(let leftEntries):
+        guard case .dictionary(let rightEntries) = copy right
+        else { return nil }
+        if leftEntries.count != rightEntries.count {
+            return leftEntries.count < rightEntries.count
+                ? -1 : 1
+        }
+        // Entries are in key order, as the built key
+        // sorts them; an unsorted dictionary falls
+        // back to the built key.
+        for entries in [leftEntries, rightEntries] {
+            for index in entries.indices.dropFirst() {
+                let order = scalarContainerOrder(
+                    entries[index - 1].key, entries[index].key)
+                if order == nil || order == 1 { return nil }
+            }
+        }
+        for index in leftEntries.indices {
+            guard let keyOrder = scalarContainerOrder(
+                leftEntries[index].key, rightEntries[index].key)
+            else { return nil }
+            if keyOrder != 0 { return keyOrder }
+            guard let valueOrder = scalarContainerOrder(
+                leftEntries[index].value,
+                rightEntries[index].value)
+            else { return nil }
+            if valueOrder != 0 { return valueOrder }
+        }
+        return 0
+    default:
+        return nil
+    }
+}
+
+/// Whether `scalarContainerOrder` decides this
+/// value's order against any other scalar container:
+/// Bool/Int leaves only, dictionary entries in key
+/// order. The order's same-buffer shortcut does not
+/// validate leaves, so callers that trust the order
+/// as the intern-aware order check this first.
+func isScalarContainer(_ value: borrowing Value) -> Bool {
+    switch value {
+    case .bool, .int:
+        return true
+    case .optional(let wrapped):
+        return wrapped.map { isScalarContainer($0) } ?? true
+    case .array(let elements):
+        for index in elements.indices
+        where !isScalarContainer(elements[index]) {
+            return false
+        }
+        return true
+    case .set(let elements):
+        // Stored in canonical order, as a set value
+        // is: the intern-aware key sorts a set's
+        // elements, the canonical key reads them as
+        // stored, and the two agree only then.
+        for index in elements.indices
+        where !isScalarContainer(elements[index]) {
+            return false
+        }
+        for index in elements.indices.dropFirst()
+        where scalarContainerOrder(
+            elements[index - 1], elements[index]) != -1 {
+            return false
+        }
+        return true
+    case .dictionary(let entries):
+        for index in entries.indices
+        where !isScalarContainer(entries[index].key)
+            || !isScalarContainer(entries[index].value) {
+            return false
+        }
+        for index in entries.indices.dropFirst() {
+            let order = scalarContainerOrder(
                 entries[index - 1].key, entries[index].key)
             if order == nil || order == 1 { return false }
         }

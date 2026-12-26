@@ -159,6 +159,97 @@ struct Environment: Equatable, Sendable {
         }
     }
 
+    /// One scoped binding, located once: a binder loop
+    /// rebinds through the token instead of rescanning
+    /// the entries per element, and an operator call
+    /// installs its bindings in the same pass that
+    /// saves the previous ones instead of scanning
+    /// three times (save, install, restore) per
+    /// binding (slice 132). `index` is where the entry
+    /// sits, or where it will be appended; a scope
+    /// that reshapes the entries underneath falls back
+    /// to the by-id scan, so the token is an
+    /// optimisation, never a semantic commitment.
+    struct Binding {
+        let id: Int
+        let index: Int
+        let previous: Value?
+    }
+
+    func binding(forID id: Int) -> Binding {
+        var index = entries.count - 1
+        while index >= 0 {
+            if entries[index].id == id {
+                return Binding(
+                    id: id, index: index,
+                    previous: entries[index].value)
+            }
+            index -= 1
+        }
+        return Binding(
+            id: id, index: entries.count, previous: nil)
+    }
+
+    mutating func set(_ value: Value?, for binding: Binding) {
+        if binding.index < entries.count,
+           entries[binding.index].id == binding.id {
+            if let value {
+                entries[binding.index].value = value
+            } else {
+                entries.remove(at: binding.index)
+            }
+            return
+        }
+        if binding.index == entries.count, let value,
+           !entries.contains(where: { $0.id == binding.id }) {
+            entries.append(Entry(id: binding.id, value: value))
+            return
+        }
+        set(value, forID: binding.id)
+    }
+
+    mutating func restore(_ binding: Binding) {
+        set(binding.previous, for: binding)
+    }
+
+    /// Installs bindings left to right (a later
+    /// binding of the same name wins, as sequential
+    /// `set` did), returning the tokens that restore
+    /// the previous state.
+    mutating func install(
+        _ bindings: [(id: Int, value: Value)]
+    ) -> [Binding] {
+        var installed: [Binding] = []
+        installed.reserveCapacity(bindings.count)
+        for entry in bindings {
+            let token = binding(forID: entry.id)
+            set(entry.value, for: token)
+            installed.append(token)
+        }
+        return installed
+    }
+
+    mutating func restoreInstalled(_ bindings: [Binding]) {
+        // Reverse order: a duplicated name's earlier
+        // token holds the value from before the whole
+        // install, the later token the intermediate.
+        for binding in bindings.reversed() {
+            restore(binding)
+        }
+    }
+
+    /// Tokens for a binder's names, located once for
+    /// the whole loop over its domain.
+    func bindings(forIDs ids: [Int]) -> [Binding] {
+        ids.map { binding(forID: $0) }
+    }
+
+    mutating func restoreBindings(_ bindings: [Binding]) {
+        for binding in bindings.reversed() {
+            restore(binding)
+        }
+    }
+
     /// This environment with a state's variables bound, built
     /// in one entry-array pass: the checker builds one per
     /// successor evaluation, and going through `set` per
@@ -215,6 +306,12 @@ extension Environment: ExpressibleByDictionaryLiteral {
 /// mutation.
 final class OperatorBox: @unchecked Sendable {
     let value: AnalyzedOperator
+    /// Operator-parameter arities by interned id: the
+    /// call path asked `operatorParameters[name]` per
+    /// parameter, hashing the name into a dictionary
+    /// that is usually empty (slice 132). The boxed
+    /// value is immutable, so this is decided once.
+    let operatorParameterArities: [Int: Int]
     /// Memoised value of a closed constant operator
     /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
     /// functions, read repeatedly while solving Init):
@@ -246,6 +343,10 @@ final class OperatorBox: @unchecked Sendable {
 
     init(_ value: AnalyzedOperator) {
         self.value = value
+        operatorParameterArities = Dictionary(
+            uniqueKeysWithValues: value.operatorParameters.map {
+                (NameInterner.id(for: $0.key), $0.value)
+            })
     }
 
     func cachedValue() -> Value? {
@@ -384,7 +485,7 @@ struct OperatorTable: Sendable {
         }
     }
 
-    private mutating func setBox(
+    mutating func setBox(
         _ box: OperatorBox?, forID id: Int
     ) {
         if slots.isEmpty {
@@ -477,6 +578,36 @@ struct OperatorTable: Sendable {
     ) {
         for entry in saved {
             setBox(entry.value, forID: entry.id)
+        }
+    }
+
+    /// Installs boxes left to right in the pass that
+    /// saves the previous bindings, as
+    /// `Environment.install` does (slice 132).
+    /// Captured operators install their existing box,
+    /// so no fresh box is allocated per call and its
+    /// memoised value survives.
+    struct Binding {
+        let id: Int
+        let previous: OperatorBox?
+    }
+
+    mutating func install(
+        _ bindings: [(id: Int, box: OperatorBox)]
+    ) -> [Binding] {
+        var installed: [Binding] = []
+        installed.reserveCapacity(bindings.count)
+        for binding in bindings {
+            installed.append(Binding(
+                id: binding.id, previous: box(id: binding.id)))
+            setBox(binding.box, forID: binding.id)
+        }
+        return installed
+    }
+
+    mutating func restoreInstalled(_ bindings: [Binding]) {
+        for binding in bindings.reversed() {
+            setBox(binding.previous, forID: binding.id)
         }
     }
 
