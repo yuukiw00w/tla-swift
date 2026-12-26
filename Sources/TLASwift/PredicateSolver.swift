@@ -76,6 +76,41 @@ struct PredicateSolver {
         /// nested fallback): those keep the expanding
         /// walk every time.
         private var entries: [String: Entry?] = [:]
+        /// Target-rewritten definition bodies by
+        /// definition name and bound set: expanding the
+        /// same definition per successor rebuilt its
+        /// whole body each time. Cleared with the
+        /// mentions when LET operators register, since
+        /// rewriting a prime can expand a definition a
+        /// LET name shadows.
+        private var rewrittenBodies: [String: Expr] = [:]
+        /// The variable-name bloom, computed once:
+        /// `rewriteTargets` rebuilt it (an interner
+        /// lookup per variable) on every call.
+        private var variableBloom: UInt64?
+
+        func rewrittenBody(for key: String) -> Expr? {
+            lock.lock()
+            defer { lock.unlock() }
+            return rewrittenBodies[key]
+        }
+
+        func storeRewrittenBody(_ body: Expr, for key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            rewrittenBodies[key] = body
+        }
+
+        func bloom(for variables: [String]) -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            if let variableBloom { return variableBloom }
+            let bloom = variables.reduce(into: UInt64(0)) {
+                $0 |= Expr.nameBloomBit(for: $1)
+            }
+            variableBloom = bloom
+            return bloom
+        }
 
         func entry(for name: String) -> Entry?? {
             lock.lock()
@@ -93,6 +128,7 @@ struct PredicateSolver {
             lock.lock()
             defer { lock.unlock() }
             entries.removeAll()
+            rewrittenBodies.removeAll()
         }
     }
 
@@ -1308,7 +1344,7 @@ struct PredicateSolver {
         guard depth < 100 else { return expression }
         if let expanded = try? expand(
             expression, environment: [:], bound: bound, depth: depth
-        ), expanded != expression {
+        ) {
             // Each side's mentions computed once: asking
             // again per condition re-expanded every
             // definition in the tree per layer (slice 123).
@@ -1426,7 +1462,8 @@ struct PredicateSolver {
     /// (a definition body may mention primed variables the call
     /// site does not spell).
     private func mentionsTargets(
-        _ expression: Expr, bound: Set<String>, depth: Int = 0
+        _ expression: borrowing Expr,
+        bound: borrowing Set<String>, depth: Int = 0
     ) -> Set<String> {
         guard depth < 100 else { return [] }
         // Definition references and calls are handled by
@@ -1470,11 +1507,11 @@ struct PredicateSolver {
     /// result may depend on the expansion context, so
     /// the enclosing entry is not cached either).
     private func mentionsWalk(
-        _ expr: Expr,
-        bound: Set<String>,
+        _ expr: borrowing Expr,
+        bound: borrowing Set<String>,
         depth: Int,
         expanding: inout Set<String>,
-        tracked: Set<String>,
+        tracked: borrowing Set<String>,
         used: inout Set<String>,
         callUsed: inout Bool,
         fellBack: inout Bool,
@@ -1626,7 +1663,7 @@ struct PredicateSolver {
                     fellBack: &fellBack, referenced: &referenced,
                             reach: &reach))
             }
-            var inner = bound
+            var inner = copy bound
             for binder in binders {
                 for name in binder.boundNames { inner.insert(name) }
             }
@@ -1647,7 +1684,7 @@ struct PredicateSolver {
                     fellBack: &fellBack, referenced: &referenced,
                             reach: &reach))
             }
-            var inner = bound
+            var inner = copy bound
             for binder in binders {
                 for name in binder.boundNames { inner.insert(name) }
             }
@@ -1673,7 +1710,7 @@ struct PredicateSolver {
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
                             reach: &reach)
-            var inner = bound
+            var inner = copy bound
             for name in binder.boundNames { inner.insert(name) }
             result.formUnion(mentionsWalk(
                 body, bound: inner, depth: depth + 1,
@@ -1683,7 +1720,7 @@ struct PredicateSolver {
                             reach: &reach))
             return result
         case .letIn(let bindings, let body):
-            var names = bound
+            var names = copy bound
             for binding in bindings { names.insert(binding.name) }
             var result: Set<String> = []
             for binding in bindings {
@@ -1706,7 +1743,7 @@ struct PredicateSolver {
                             reach: &reach))
             return result
         case .lambda(let parameters, let body):
-            var inner = bound
+            var inner = copy bound
             for parameter in parameters { inner.insert(parameter) }
             return mentionsWalk(
                 body, bound: inner, depth: depth + 1,
@@ -1759,8 +1796,8 @@ struct PredicateSolver {
             return cached
         }
         let parameters = Set(definition.parameters.map(\.name))
-        let body = rewriteTargets(
-            definition.expression, bound: parameters)
+        let body = rewrittenDefinitionBody(
+            definition, bound: parameters)
         var used: Set<String> = []
         var callUsed = false
         var fellBack = false
@@ -1802,6 +1839,23 @@ struct PredicateSolver {
         )
     }
 
+    /// A definition's target-rewritten body under a
+    /// bound set, cached per solver: the same expansion
+    /// recurs at every successor, and rewriting rebuilt
+    /// the body tree each time.
+    private func rewrittenDefinitionBody(
+        _ definition: AnalyzedOperator, bound: Set<String>
+    ) -> Expr {
+        let key = definition.name + "\u{2}"
+            + bound.sorted().joined(separator: "\u{2}")
+        if let cached = mentionsCache.rewrittenBody(for: key) {
+            return cached
+        }
+        let body = rewriteTargets(definition.expression, bound: bound)
+        mentionsCache.storeRewrittenBody(body, for: key)
+        return body
+    }
+
     // MARK: Definition expansion
 
     /// Expands a definition reference or call, and LET bindings,
@@ -1827,7 +1881,7 @@ struct PredicateSolver {
                   definition.operatorParameters.isEmpty else {
                 return expression
             }
-            return rewriteTargets(definition.expression, bound: bound)
+            return rewrittenDefinitionBody(definition, bound: bound)
         case .functionCall(let name, let arguments):
             guard !bound.contains(name),
                   let definition = operators[expression.nameID],
@@ -1835,8 +1889,8 @@ struct PredicateSolver {
                   definition.operatorParameters.isEmpty else {
                 return expression
             }
-            let body = rewriteTargets(
-                definition.expression,
+            let body = rewrittenDefinitionBody(
+                definition,
                 bound: bound.union(definition.parameters.map(\.name))
             )
             return substituting(
@@ -1968,9 +2022,7 @@ struct PredicateSolver {
         // absence without walking the subtree, which was
         // rebuilt whole per definition expansion
         // (slice 122).
-        let variableBloom = variables.reduce(into: UInt64(0)) {
-            $0 |= Expr.nameBloomBit(for: $1)
-        }
+        let variableBloom = mentionsCache.bloom(for: variables)
         func rewrite(_ expr: Expr, _ bound: Set<String>) -> Expr {
             if primed {
                 if !expr.containsPrime { return expr }
