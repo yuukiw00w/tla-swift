@@ -6523,3 +6523,34 @@ Examples 118/120 this session, of which
 SlidingPuzzles inside the cap remains the load
 effect of slices 136-139, so the recorded count
 rises to 117/120.
+
+Slice 141 attacked GameOfLife's lazy-constructor
+argument handling. Its recursive `Sum(sc, points)`
+re-captured the constructor argument at every
+recursion level -- a fresh operator box and sorted
+capture arrays per level, `capturedBindings` about
+9% inclusive in the profile -- and re-resolved the
+constructor's free names in the passing scope, so a
+shadowing binding there changed its value. A
+lazy-constructor argument box is now marked at
+creation and passed onward as-is, keeping the
+captures from where the constructor was written; a
+LET binding's box is not marked, since its captures
+leave the LET names dynamic and passing it still
+captures them at the passing scope. Captured
+bindings also install directly without tuple maps,
+capture collection builds no concatenated or
+filtered arrays and sorts in place, and environment
+and operator installs save and install in one scan
+each.
+
+Same-session interleaved A/B (release, two pairs):
+GameOfLife full (65,536 states) 123.90/128.07 s ->
+108.45/109.21 s (about -13%, both pairs, under
+load), MCCRDT 6,000 states flat. Verdicts and
+explored counts unchanged; MCCRDT and GameOfLife
+still exceed the 60 s cap. VM full suite 1340 tests
+pass; corpus 900 batch 895/900 unchanged; Examples
+118/120 this session, of which SlidingPuzzles
+inside the cap remains the load effect of slices
+136-139, so the recorded count stays 117/120.

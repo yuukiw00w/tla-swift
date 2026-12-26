@@ -6043,3 +6043,55 @@ then implement smallest-first:
       (MCCRDT's EXCEPT evaluation and GameOfLife's
       successor generation; retain/release still
       dominates both)
+
+## Slice 141: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 28%
+      combined, EXCEPT evaluation 66.1% inclusive;
+      GameOfLife full run -- retain/release about
+      32% combined, capturedBindings 8.7%
+      inclusive. GameOfLife's recursive
+      Sum(sc, points) re-captured the lazy
+      function-constructor argument at every
+      recursion level: a fresh operator box and
+      sorted capture arrays per level, and the
+      constructor's free names re-resolved in the
+      passing scope, so a shadowing binding there
+      changed its value (a semantics bug the new
+      test caught red: x = 99 instead of 7)
+- [x] A lazy-constructor argument box is marked
+      at creation and passed onward as-is, keeping
+      the captures from where the constructor was
+      written; a LET binding's box is not marked,
+      since its captures leave the LET names
+      dynamic and passing it still captures them
+      at the passing scope. Captured bindings
+      install directly without tuple maps, capture
+      collection builds no concatenated/filtered
+      arrays and sorts in place, and environment
+      and operator installs save and install in
+      one scan each
+- [x] Same-session interleaved A/B, release, two
+      pairs: GameOfLife full (65,536 states)
+      123.90/128.07 s -> 108.45/109.21 s (about
+      -13%, both pairs, under load); MCCRDT 6,000
+      states flat (10.60/11.00 s -> 10.72/10.40 s,
+      recorded honestly). Verdicts and explored
+      counts unchanged; MCCRDT and GameOfLife
+      still exceed the 60 s cap
+- [x] Slice141Tests, 4 tests. VM full suite 1340
+      tests pass (1336 + 4). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 118/120, as in slice 140:
+      SlidingPuzzles inside the cap remains the
+      load effect of slices 136-139, so the
+      recorded count stays 117/120; MCCRDT and
+      GameOfLife still time out
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-141 pending)
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT's EXCEPT evaluation and GameOfLife's
+      successor generation; retain/release still
+      dominates both)

@@ -1976,3 +1976,23 @@ verdict-differences. Examples batch this session
 load effect of slices 136-139, so the recorded
 count rises to 117/120, and MCCRDT and GameOfLife
 still time out.
+
+Slice 141 (2026-12-27): a lazy function-constructor
+argument box is marked at creation and passed
+onward as-is instead of being re-captured at every
+recursion level of GameOfLife's Sum(sc, points)
+(which also re-resolved the constructor's free
+names in the passing scope); captured bindings
+install without tuple maps, capture collection
+builds no concatenated/filtered arrays, and
+environment/operator installs are single-scan.
+Same-session interleaved A/B: GameOfLife full
+(65,536 states) 123.90/128.07 s -> 108.45/109.21 s
+(about -13%, under load), MCCRDT 6,000 states flat;
+verdicts and explored counts unchanged. The corpus
+900 batch stays 895/900 (99.4%), the same 5
+verdict-differences. Examples batch this session
+118/120, as in slice 140; SlidingPuzzles inside the
+cap remains the load effect of slices 136-139, so
+the recorded count stays 117/120, and MCCRDT and
+GameOfLife still time out.
