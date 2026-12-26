@@ -1850,3 +1850,28 @@ Examples batch this session 115/120 (the four
 timeouts plus one under load), as in the previous
 sessions; the recorded 116/120 stands on the
 earlier session.
+
+Slice 136 (2026-12-27): state-dependent operator
+memoisation (a parameterised pure operator memoises
+by arguments plus the environment values of every
+free name its body transitively reads, 128-bit
+fingerprint key, definition-box-checked against LET
+shadows), solver expansion caches by expression
+identity (target rewriting, LET folding, argument
+substitution), and cached LET first-value
+eligibility. Same-session interleaved A/B:
+YoYoAllGraphs 1,000 states 3.56/3.44 s ->
+2.44/2.40 s (about -31%), MCCRDT 2,000 states
+3.12/3.28 s -> 3.09/3.02 s, SlidingPuzzles 1,000
+states 1.40/1.32 s -> 1.33/1.26 s, GameOfLife
+within noise; verdicts and explored counts
+unchanged. No new intentional deviation beyond the
+documented fingerprint collision risk the state
+store already carries; the corpus 900 batch stays
+895/900 (99.4%), the same 5 verdict-differences.
+Examples batch this session 117/120 under far lower
+load than the slice 127-135 sessions:
+SlidingPuzzles is inside the 60 s cap both before
+(36.2 s) and after (32.8 s) the slice, so that is a
+load effect, not a slice gain; MCCRDT, GameOfLife,
+and YoYoAllGraphs still time out.

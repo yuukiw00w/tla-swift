@@ -6299,3 +6299,53 @@ counts unchanged; none of the four remaining
 timeouts reaches the 60 s cap. VM full suite 1301
 tests pass; corpus 900 batch 895/900 unchanged;
 Examples 115/120 this session, recorded 116/120.
+
+## Slice 136: remaining timeout performance
+
+Three repeated-work caches. First, state-dependent
+operator memoisation: a parameterised pure operator
+whose body reads state (SlidingPuzzles' `move` and
+`update`, GameOfLife's `score`) memoises by argument
+values plus the environment values of every free name
+its body transitively reads -- through definitions,
+LET operators, and operator arguments supplied inside
+the body -- keyed by a 128-bit fingerprint with the
+same documented collision risk as the state
+fingerprint store. Impure names, primes, temporal
+forms, caller-supplied operator parameters, and
+captured bindings are refused, and a call whose table
+resolves a read name to a different definition box
+than the plan recorded (a LET shadow) skips the
+cache, so no value is served across definitions.
+Parameterless operators are excluded: an invariant
+read once per new state would pay the key fingerprint
+for no hit. The cache clears whole at 16,384 entries;
+hits are temporal.
+
+Second, the predicate solver's state-independent
+expansions cache on the shared mentions cache by
+expression identity (retaining the keyed trees) plus
+bound set, variables fingerprint, primed mode, and
+table fingerprint: target rewriting of the whole
+predicate, LET folding, and argument substitution
+into a definition body, all rebuilt at every
+successor before. Third, LET first-value eligibility
+caches the same way instead of walking relevant and
+rebound names at every LET evaluation.
+
+Same-session interleaved A/B (release, bounded, two
+pairs): YoYoAllGraphs 1,000 states 3.56/3.44 s ->
+2.44/2.40 s (about -31%), MCCRDT 2,000 states
+3.12/3.28 s -> 3.09/3.02 s, SlidingPuzzles 1,000
+states 1.40/1.32 s -> 1.33/1.26 s, GameOfLife N=3
+full within noise (`score(p)` runs once per cell per
+state, so the memo has no second call to serve).
+Verdicts and explored counts unchanged. This
+session's load is far below the slice 127-135
+sessions, so absolute times do not compare across
+sessions. VM full suite 1308 tests pass; corpus 900
+batch 895/900 unchanged; Examples 117/120 this
+session, with SlidingPuzzles inside the cap both
+before and after the slice (a load effect) and
+MCCRDT, GameOfLife, and YoYoAllGraphs still timing
+out.

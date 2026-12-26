@@ -5731,3 +5731,75 @@ then implement smallest-first:
       (evaluation and successor generation now
       dominate; YoYoAllGraphs still about 10 ms
       per state)
+
+## Slice 136: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): YoYoAllGraphs
+      3,000 states -- retain/release about 23%
+      combined, substitutingByID 14.5% inclusive,
+      mentionsWalk 8.3%, Hasher about 10%;
+      SlidingPuzzles -- memoisationRelevantNames
+      7.3% inclusive from LET cache eligibility
+      recomputed at every LET evaluation;
+      GameOfLife successor generation (max-states
+      above the 65,536 initial states) --
+      binderCombinations 19.9% inclusive through
+      Sum's CHOOSE, evaluate 94.6%
+- [x] State-dependent operator memoisation:
+      a parameterised pure operator (no impure names,
+      primes, temporal forms, operator parameters,
+      or captures, checked transitively through
+      definitions, LET operators, and operator
+      arguments supplied inside the body) memoises by
+      argument values plus the environment values of
+      every free name its body transitively reads,
+      keyed by a 128-bit fingerprint with the same
+      documented collision risk as the state
+      fingerprint store. The plan records the
+      definition box each read name resolved to; a
+      table resolving one differently (a LET shadow)
+      skips the cache. The cache clears whole at
+      16,384 entries; hits are temporal. Relevant-name
+      expansion now goes through operator parameters
+      too, so a callee reading state beside its
+      operator argument is keyed on that read
+- [x] Solver expansion caches on the shared mentions
+      cache, keyed by expression identity (retaining
+      the keyed trees) plus bound set, variables
+      fingerprint, primed mode, and table
+      fingerprint: target rewriting of the whole
+      predicate, LET folding in `expand`, and
+      argument substitution into a definition body.
+      LET first-value eligibility caches the same
+      way instead of walking relevant and rebound
+      names at every LET evaluation
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      3.56/3.44 s -> 2.44/2.40 s (about -31%);
+      MCCRDT 2,000 states 3.12/3.28 s ->
+      3.09/3.02 s; SlidingPuzzles 1,000 states
+      1.40/1.32 s -> 1.33/1.26 s; GameOfLife N=3
+      full (512 states) 0.84/0.85 s -> 0.87/0.82 s
+      (no improvement: `score(p)` runs once per cell
+      per state, so the memo has no second call to
+      serve). Verdicts and explored counts unchanged.
+      This session's load is far below the slice
+      127-135 sessions (YoYoAllGraphs bounded was
+      10-12 s then), so absolute times are not
+      comparable across sessions; the A/B pairs are
+- [x] Slice136Tests, 7 tests. VM full suite 1308
+      tests pass (1301 + 7). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 117/120: SlidingPuzzles is inside the
+      60 s cap this session both before (36.2 s) and
+      after (32.8 s) the slice, so the fourth
+      recorded timeout is a load effect, not a slice
+      gain; MCCRDT, GameOfLife, and YoYoAllGraphs
+      still time out
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-136 pending)
+- [ ] Next candidates: remaining timeout performance
+      (GameOfLife's Sum/CHOOSE binder combinations,
+      MCCRDT's EXCEPT evaluation, YoYoAllGraphs
+      evaluation itself)
