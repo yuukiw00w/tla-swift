@@ -5324,3 +5324,45 @@ then implement smallest-first:
       permission; slices 92-127 pending)
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release)
+
+## Slice 128: remaining timeout performance (2026-12-26)
+
+- [x] Profiled the four remaining timeouts (gprofng,
+      bounded runs): fixed-shape canonicalisation
+      comparing GameOfLife's shared domain keys entry
+      by entry per function pair, tuple binder
+      component ids re-interned per binder evaluation,
+      EXCEPT repeating its linear key search after a
+      direct-index hit, operator calls collecting a
+      memoisation argument array when already known
+      ineligible, retain/release throughout
+- [x] Identical value buffers decide equality,
+      dictionary-key trivial comparability, and
+      fixed-shape sort order without a structural
+      walk (callers validate the fixed shape first)
+- [x] Tuple binder component ids interned once when
+      the names are set; EXCEPT trusts its
+      direct-index hit; ineligible operator calls
+      collect no argument array; memoisation node cap
+      stops at the cap; saved-binding lookups build
+      no id array per call; environment reads scan
+      from the most recent binding (ids are unique)
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: GameOfLife 20,000 states
+      2.09/2.14 s -> 1.98/1.92 s; YoYoAllGraphs 1,000
+      states, SlidingPuzzles 1,000 states, MCCRDT
+      2,000 states unchanged within session noise.
+      Verdicts and explored counts unchanged; none
+      of the four reaches the 60 s cap yet, honestly
+      recorded rather than claimed
+- [x] Slice128Tests, 6 tests. VM full suite 1254 tests
+      pass (1248 + 6); corpus 900 batch 895/900
+      (99.4%) unchanged. Examples batch this session
+      115/120, as in the previous session under load;
+      the recorded 116/120 stands on the earlier
+      session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-128 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release, Expr copying in
+      substitution and child walks)

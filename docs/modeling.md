@@ -6037,3 +6037,41 @@ cap with the pre-slice binary this session
 states both), so the fifth timeout is session load,
 not a slice regression. Corpus 900 batch stays
 895/900.
+
+## Slice 128: remaining timeout performance
+
+Profiling the four remaining timeouts again
+(gprofng, bounded runs) showed the fixed-shape
+canonicalisation still comparing the shared domain
+keys of GameOfLife's `[Pos -> BOOLEAN]` functions
+entry by entry per pair, tuple binder component ids
+re-interned (a lock plus a string hash per component)
+on every binder evaluation, EXCEPT repeating its
+linear key search after a direct-index hit, and
+operator calls collecting a memoisation argument
+array even for operators already known ineligible
+because they read state. Identical value buffers now
+decide equality, trivial comparability of dictionary
+keys, and fixed-shape sort order without a structural
+walk (callers validate the fixed shape before
+trusting that order, so a variable-shape pair cannot
+become a tie). Tuple binder component ids are
+interned once when the names are set. EXCEPT trusts
+its direct-index hit. Ineligible operator calls
+collect no argument array, the memoisation node cap
+stops counting at the cap instead of walking a large
+argument only to reject it, saved-binding lookups no
+longer build an id array per call, and environment
+reads scan from the most recent binding (ids are
+unique, so scan order is not semantic).
+Same-session interleaved A/B (release, bounded runs,
+two pairs): GameOfLife 20,000 states 2.09/2.14 s to
+1.98/1.92 s; YoYoAllGraphs 1,000 states,
+SlidingPuzzles 1,000 states, and MCCRDT 2,000 states
+unchanged within session noise. Verdicts and explored
+counts unchanged; none of the four reaches the 60 s
+cap yet, honestly recorded rather than claimed. The
+Examples batch this session measured 115/120, as in
+the previous session under load; the recorded 116/120
+stands on the earlier session. Corpus 900 batch
+stays 895/900.

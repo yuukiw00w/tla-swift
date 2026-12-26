@@ -1649,3 +1649,32 @@ states both) -- session load, not a slice
 regression; the recorded 116/120 stands on the
 earlier session. No new intentional deviation; the
 corpus 900 batch stays 895/900 (99.4%).
+
+Slice 128 (2026-12-26) profiled the four remaining
+timeouts again (gprofng, bounded runs): fixed-shape
+canonicalisation comparing GameOfLife's shared
+domain keys entry by entry per function pair, tuple
+binder component ids re-interned per binder
+evaluation, EXCEPT repeating its linear key search
+after a direct-index hit, and operator calls
+collecting a memoisation argument array even when
+already known ineligible. Identical value buffers
+now decide equality, dictionary-key trivial
+comparability, and fixed-shape sort order without a
+structural walk; tuple binder ids are interned once;
+EXCEPT trusts its direct-index hit; ineligible
+operator calls collect no argument array, the
+memoisation node cap stops at the cap, saved-binding
+lookups build no id array per call, and environment
+reads scan from the most recent binding.
+Same-session interleaved A/B (release, bounded runs,
+two pairs): GameOfLife 20,000 states 2.09/2.14 s to
+1.98/1.92 s; YoYoAllGraphs 1,000 states,
+SlidingPuzzles 1,000 states, and MCCRDT 2,000 states
+unchanged within session noise. The batch this
+session measured **115/120**, as in the previous
+session under load; the recorded 116/120 stands on
+the earlier session, and none of the four remaining
+timeouts reaches the 60 s cap yet. No new
+intentional deviation; the corpus 900 batch stays
+895/900 (99.4%).
