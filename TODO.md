@@ -5556,3 +5556,61 @@ then implement smallest-first:
       permission; slices 92-132 pending)
 - [ ] Next candidates: remaining timeout performance
       (YoYoAllGraphs substitution walks)
+
+## Slice 133: remaining timeout performance (2026-12-26)
+
+- [x] Profile first (gprofng, YoYoAllGraphs 1,000
+      states, 12.4 s): substituting inclusive 23.5%,
+      mentionsWalk 12.3%, swift_retain/release about
+      17% combined, name-string hashing a few percent
+      more. The substitution scan and rebuild and
+      the mention walk compared and hashed name
+      strings at every node
+- [x] Substitution by interned id end to end: the
+      relevance scan, the rebuild's identifier/call
+      lookup, renaming, binder shadowing, and capture
+      avoidance all compare ids (binder ids from the
+      precomputed boundNameIDs); captured ids convert
+      back to names only when a capture actually
+      happens. Assignment order semantics kept
+      (identifier/call take the first assignment, a
+      memberAccess base the last). The solver's hot
+      callers pass ids they already carry through a
+      new entry, so assignment names are not
+      re-interned per successor
+- [x] Mention walk by id: bound/tracked/expanding/
+      used/referenced sets, the rewritten-definition
+      cache key, and target-key lookup all by
+      interned id; the walk prunes subtrees whose
+      name bloom reads no target, tracked, or
+      operator name (operator bloom cached until LET
+      registration clears it). rewriteTargets walks
+      by bound ids with cached variable pairs
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      12.50/11.80 s -> 11.84/11.67 s; SlidingPuzzles
+      1,000 states 4.41/4.22 s -> 4.27/4.18 s;
+      MCCRDT 2,000 states 7.89/7.96 s ->
+      8.12/8.01 s (no improvement, within noise);
+      GameOfLife 8,000 states 0.78/0.63 s ->
+      0.71/0.76 s (noise). Verdicts and explored
+      counts unchanged; none of the four reaches
+      the 60 s cap yet. An intermediate build
+      without the bloom pruning and id entry showed
+      no YoYoAllGraphs improvement at all; the
+      gains here are small and honestly recorded
+- [x] Slice133Tests, 7 tests. VM full suite 1289
+      tests pass on rerun (1282 + 7); the first full
+      run reported 1 issue whose identity the tail
+      output did not capture, and the rerun passed
+      clean. Corpus 900 batch 895/900 (99.4%)
+      unchanged, failures the same 5
+      verdict-differences. Examples batch this
+      session 115/120 (the four timeouts plus one
+      under load), as in the previous sessions; the
+      recorded 116/120 stands on the earlier session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-133 pending)
+- [ ] Next candidates: remaining timeout performance
+      (retain/release and Expr copying now dominate;
+      YoYoAllGraphs successor generation)

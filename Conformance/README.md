@@ -1791,3 +1791,16 @@ of the four remaining timeouts reaches the 60 s
 cap yet. No new intentional deviation; the corpus
 900 batch stays 895/900 (99.4%), the same 5
 verdict-differences.
+
+Slice 133 (2026-12-26): substitution and the mention
+walk compare interned ids end to end, and the mention
+walk prunes by name bloom. Same-session interleaved
+A/B: YoYoAllGraphs 1,000 states 12.50/11.80 s ->
+11.84/11.67 s, SlidingPuzzles 1,000 states
+4.41/4.22 s -> 4.27/4.18 s, MCCRDT and GameOfLife
+within noise; verdicts and explored counts unchanged.
+Examples batch this session 115/120; the recorded
+116/120 stands on the earlier session, and none of
+the four remaining timeouts reaches the 60 s cap yet.
+No new intentional deviation; the corpus 900 batch
+stays 895/900 (99.4%), the same 5 verdict-differences.

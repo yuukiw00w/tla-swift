@@ -6238,3 +6238,36 @@ plus SimplifiedFastPaxos/Paxos under load), as in
 the previous sessions; the recorded 116/120 stands
 on the earlier session. Corpus 900 batch stays
 895/900, the same 5 verdict-differences.
+
+## Slice 133: remaining timeout performance
+
+YoYoAllGraphs' profile (gprofng, 1,000 states) put
+substitution at 23.5% inclusive and the mention walk
+at 12.3%, both comparing and hashing name strings at
+every node, with retain/release about 17% combined.
+Substitution now compares interned ids end to end —
+the relevance scan, identifier/call lookup, renaming,
+binder shadowing, and capture avoidance (binder ids
+from the precomputed `boundNameIDs`; captured ids
+convert back to names only when a capture actually
+happens) — and the solver's hot callers pass assignment
+ids they already carry, so names are not re-interned
+per successor. Assignment order semantics are kept:
+identifier/call take the first assignment, a
+memberAccess base the last. The mention walk's
+bound/tracked/expanding/used/referenced sets, the
+rewritten-definition cache key, and target-key lookup
+are likewise by id, and the walk prunes subtrees whose
+name bloom reads no target, tracked, or operator name.
+
+Same-session interleaved A/B (release, bounded, two
+pairs): YoYoAllGraphs 1,000 states 12.50/11.80 s ->
+11.84/11.67 s, SlidingPuzzles 1,000 states
+4.41/4.22 s -> 4.27/4.18 s, MCCRDT 2,000 states
+7.89/7.96 s -> 8.12/8.01 s (no improvement),
+GameOfLife 8,000 states within noise. Verdicts and
+explored counts unchanged; none of the four remaining
+timeouts reaches the 60 s cap. VM full suite 1289
+tests pass on rerun (the first run reported one
+uncaptured issue); corpus 900 batch 895/900 unchanged;
+Examples 115/120 this session, recorded 116/120.
