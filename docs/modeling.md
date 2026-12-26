@@ -6394,3 +6394,60 @@ Examples 117/120 this session, as in slice 136's
 session -- SlidingPuzzles inside the cap is the
 same load effect, not a slice gain, and the
 recorded 116/120 stands.
+
+## Slice 138: remaining timeout performance
+
+The predicate solver asked which targets each
+conjunct mentions at every successor, and the
+conjuncts of the cached rewritten predicate are the
+same nodes each time, yet the mention walk --
+expanding definitions and allocating its bound,
+expanding, used, and referenced sets -- reran per
+ask (mentionsTargets was a quarter of the
+YoYoAllGraphs profile, inclusive). Top-level asks
+now cache by expression identity on the shared
+mentions cache: the answer is a pure function of
+the expression, the bound set, the variables, the
+primed mode, and the operator table, which is the
+existing expansion-cache key, and entries retain
+the keyed expression so its identity cannot be
+reused by an unrelated tree. The recursive
+expansion ask starts from a depth the answer
+depends on, so it still walks.
+
+The operator table's fingerprint, the mention
+cache's table key, rescanned every slot at every
+solve. It is now maintained incrementally: each
+binding XORs a 128-bit entry mix (name id and box
+identity crossed in two lanes) in on install and
+out on removal or replacement, so the value depends
+only on the bindings -- not insertion order, slot
+layout, or growth -- and trail restore returns to
+the saved value. Two tables with the same
+fingerprint still resolve every definition
+reference to the same box, up to the documented
+128-bit collision risk.
+
+`Expr.kind` was a plain computed property, so every
+evaluator switch copied the kind payload -- child
+expressions, strings, and arrays, retaining each --
+out of the node's box. It is now a borrowed
+(`_read`) access yielding the stored kind, so a
+switch matches in place; code that stores the kind
+still copies it. A solver also resolves its
+variables fingerprint and mention tables once
+instead of once per solve.
+
+Same-session interleaved A/B (release, bounded,
+two pairs): YoYoAllGraphs 1,000 states
+2.58/2.30 s -> 1.96/1.91 s (about -21%),
+GameOfLife N=3 full (512 states) 0.66/0.76 s ->
+0.57/0.58 s, MCCRDT 2,000 states 3.18/3.01 s ->
+3.03/3.13 s (within noise). Verdicts and explored
+counts unchanged; MCCRDT, GameOfLife, and
+YoYoAllGraphs still exceed the 60 s cap. VM full
+suite 1322 tests pass; corpus 900 batch 895/900
+unchanged; Examples 117/120 this session, as in
+slices 136-137 -- SlidingPuzzles inside the cap is
+the same load effect, not a slice gain, and the
+recorded 116/120 stands.

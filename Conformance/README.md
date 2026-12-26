@@ -1902,3 +1902,30 @@ session: SlidingPuzzles inside the 60 s cap is
 the same load effect, not a slice gain, the
 recorded 116/120 stands, and MCCRDT, GameOfLife,
 and YoYoAllGraphs still time out.
+
+Slice 138 (2026-12-27): whole-expression target
+mentions cache by expression identity on the
+shared mentions cache (the solver re-asked which
+targets each conjunct mentions at every successor;
+mentionsTargets was a quarter of the YoYoAllGraphs
+profile inclusive), the operator table fingerprint
+is maintained incrementally by XORing each
+binding's entry mix in and out instead of
+rescanning every slot at every solve, `Expr.kind`
+is a borrowed read yielding the box's stored kind
+instead of copying the payload at every evaluator
+switch, and a solver resolves its variables
+fingerprint and mention tables once. Same-session
+interleaved A/B: YoYoAllGraphs 1,000 states
+2.58/2.30 s -> 1.96/1.91 s (about -21%),
+GameOfLife N=3 full 0.66/0.76 s -> 0.57/0.58 s,
+MCCRDT 2,000 states within noise; verdicts and
+explored counts unchanged. No new intentional
+deviation beyond the documented fingerprint
+collision risk; the corpus 900 batch stays
+895/900 (99.4%), the same 5 verdict-differences.
+Examples batch this session 117/120, as in slices
+136-137: SlidingPuzzles inside the cap is the same
+load effect, not a slice gain, the recorded
+116/120 stands, and MCCRDT, GameOfLife, and
+YoYoAllGraphs still time out.

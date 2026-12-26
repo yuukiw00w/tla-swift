@@ -5868,3 +5868,67 @@ then implement smallest-first:
 - [ ] Next candidates: remaining timeout performance
       (retain/release and evaluation itself now
       dominate all three remaining timeouts)
+
+## Slice 138: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): YoYoAllGraphs
+      3,000 states -- retain/release about 21%
+      combined, mentionsWalk 9.6% inclusive with
+      mentionsTargets 25.0% inclusive re-asked for
+      the same conjuncts at every successor, Hasher
+      about 10%; MCCRDT 4,000 states --
+      retain/release about 34% combined,
+      evaluateExceptAndControl 67.3% inclusive,
+      Environment reads 9.8% inclusive; GameOfLife
+      N=3 full -- retain/release about 33% combined.
+      Every evaluator switch copied the `Expr` kind
+      payload out of its box, and the operator
+      table fingerprint rescanned every slot at
+      every solve
+- [x] Whole-expression target mentions cache by
+      expression identity on the shared mentions
+      cache (top-level asks only; the answer is a
+      pure function of the expression, bound set,
+      variables, primed mode, and operator table,
+      which is the existing `ExpansionKey`, and
+      entries retain the keyed expression). The
+      operator table fingerprint is maintained
+      incrementally: each binding XORs its entry
+      mix in on install and out on removal or
+      replacement, so it depends only on the
+      bindings, not insertion order, slot layout,
+      or growth, and trail restore returns to the
+      saved value. `Expr.kind` is a borrowed
+      (`_read`) access yielding the box's stored
+      kind, so a switch matches in place instead of
+      copying child expressions, strings, and
+      arrays per node. A solver resolves its
+      variables fingerprint and mention tables once,
+      not once per solve
+- [x] Same-session interleaved A/B, release,
+      bounded runs, two pairs: YoYoAllGraphs 1,000
+      states 2.58/2.30 s -> 1.96/1.91 s (about
+      -21%); GameOfLife N=3 full (512 states)
+      0.66/0.76 s -> 0.57/0.58 s; MCCRDT 2,000
+      states 3.18/3.01 s -> 3.03/3.13 s (within
+      noise, recorded honestly). Verdicts and
+      explored counts unchanged; MCCRDT,
+      GameOfLife, and YoYoAllGraphs still exceed
+      the 60 s cap
+- [x] Slice138Tests, 7 tests. VM full suite 1322
+      tests pass (1315 + 7). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 117/120, as in slices 136-137:
+      SlidingPuzzles inside the cap is the same
+      load effect, not a slice gain, and the
+      recorded 116/120 stands; the three timeouts
+      are MCCRDT, GameOfLife, and YoYoAllGraphs.
+      Site generation succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-138 pending)
+- [ ] Next candidates: remaining timeout performance
+      (retain/release and evaluation itself still
+      dominate all three remaining timeouts;
+      MCCRDT's EXCEPT evaluation and Environment
+      reads are its largest named costs)
