@@ -5454,3 +5454,44 @@ then implement smallest-first:
       permission; slices 92-130 pending)
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release)
+
+## Slice 131: remaining timeout performance (2026-12-26)
+
+- [x] Profiled the four remaining timeouts (gprofng,
+      bounded runs): retain/release throughout, the
+      operator table's SipHash dictionary lookup on
+      every operator call (Hasher seeding/finalising
+      in every profile), and GameOfLife canonicalising
+      its function set through two validation walks
+      (merge-safety, then fixed shape) over every grid
+- [x] The operator table is an open-addressing slot
+      array keyed by interned id (multiplicative
+      scramble, linear probing, tombstones), so calls
+      hash nothing; environment reads and writes scan
+      by manual reverse index; fixed-shape validation
+      is one fused walk (a fixed-shape element is
+      key-faithful by construction, so merge safety
+      only adds same container kind), and the
+      fixed-shape order/shape walks and value mixing
+      take values borrowing and index elements
+      instead of copying them
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: GameOfLife 8,000 states
+      1.70/1.48 s -> 1.06/1.06 s; YoYoAllGraphs 1,000
+      states 13.68/12.27 s -> 12.38/12.04 s; MCCRDT
+      2,000 states 9.62/9.33 s -> 9.11/9.17 s;
+      SlidingPuzzles 1,000 states 6.48/6.64 s ->
+      6.47/6.50 s. Verdicts and explored counts
+      unchanged; none of the four reaches the 60 s
+      cap yet (GameOfLife full run still exceeds
+      75 s), honestly recorded rather than claimed
+- [x] Slice131Tests, 5 tests. VM full suite 1272 tests
+      pass (1267 + 5); corpus 900 batch 895/900
+      (99.4%) unchanged. Examples batch this session
+      115/120, as in the previous sessions under load;
+      the recorded 116/120 stands on the earlier
+      session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-131 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release)

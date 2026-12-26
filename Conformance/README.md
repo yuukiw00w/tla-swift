@@ -1733,3 +1733,27 @@ the earlier session, and none of the four remaining
 timeouts reaches the 60 s cap yet. No new
 intentional deviation; the corpus 900 batch stays
 895/900 (99.4%).
+
+Slice 131 (2026-12-26) profiled the four remaining
+timeouts: retain/release throughout, the operator
+table's SipHash dictionary lookup on every operator
+call, and GameOfLife canonicalising its function set
+through two validation walks over every grid. The
+operator table is now an open-addressing slot array
+keyed by interned id, fixed-shape validation is one
+fused walk (a fixed-shape element is key-faithful by
+construction), and the fixed-shape and value-mixing
+walks take values borrowing and index elements
+instead of copying them. Same-session interleaved
+A/B (release, bounded runs, two pairs): GameOfLife
+8,000 states 1.70/1.48 s to 1.06/1.06 s;
+YoYoAllGraphs 1,000 states 13.68/12.27 s to
+12.38/12.04 s; MCCRDT 2,000 states 9.62/9.33 s to
+9.11/9.17 s; SlidingPuzzles 1,000 states
+6.48/6.64 s to 6.47/6.50 s. The batch this session
+measured **115/120**, as in the previous sessions
+under load; the recorded 116/120 stands on the
+earlier session, and none of the four remaining
+timeouts reaches the 60 s cap yet. No new
+intentional deviation; the corpus 900 batch stays
+895/900 (99.4%).

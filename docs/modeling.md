@@ -6142,3 +6142,40 @@ Examples batch this session measured 115/120, as in
 the previous sessions under load; the recorded
 116/120 stands on the earlier session. Corpus 900
 batch stays 895/900.
+
+## Slice 131: remaining timeout performance
+
+Profiling the four remaining Examples timeouts
+(gprofng, bounded runs) showed retain/release
+throughout, the operator table's SipHash dictionary
+lookup on every operator call, and GameOfLife
+canonicalising its 65,536-function set through two
+validation walks over every grid: merge-safety
+(key-faithfulness) and then fixed shape. The operator
+table is now an open-addressing slot array keyed by
+interned id — a multiplicative scramble and linear
+probing decide the same lookups without hashing, with
+tombstones for removals and trail restore unchanged.
+Environment reads and writes scan entries by manual
+reverse index. Fixed-shape validation is one fused
+walk: a fixed-shape element is key-faithful by
+construction, so merge safety only had to add that
+every element is the same container kind as the
+first; a set failing the fused check falls through to
+the keyed path, which re-decides merge safety for its
+own form. The fixed-shape order and shape walks take
+values borrowing (nested cases, since a tuple switch
+or `guard case` would consume the borrowed value)
+and index elements instead of copying them, as does
+value mixing. Same-session interleaved A/B (release,
+bounded runs, two pairs): GameOfLife 8,000 states
+1.70/1.48 s to 1.06/1.06 s; YoYoAllGraphs 1,000
+states 13.68/12.27 s to 12.38/12.04 s; MCCRDT 2,000
+states 9.62/9.33 s to 9.11/9.17 s; SlidingPuzzles
+1,000 states 6.48/6.64 s to 6.47/6.50 s. Verdicts
+and explored counts unchanged; none of the four
+reaches the 60 s cap yet, honestly recorded rather
+than claimed. The Examples batch this session
+measured 115/120, as in the previous sessions under
+load; the recorded 116/120 stands on the earlier
+session. Corpus 900 batch stays 895/900.
