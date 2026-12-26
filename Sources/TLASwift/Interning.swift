@@ -581,7 +581,12 @@ struct OperatorTable: Sendable {
     /// environment, for closed-constant memoisation.
     /// Nil where the table's creator did not say, which
     /// disables memoisation.
-    var constantNames: Set<String>?
+    var constantNames: Set<String>? {
+        didSet { hasConstantNames = constantNames != nil }
+    }
+    /// `constantNames != nil` without retaining the
+    /// set at every evaluation (slice 142).
+    private(set) var hasConstantNames = false
     /// The constant values behind `constantNames`, so
     /// memoisation can tell a constant read from a
     /// binder shadowing the constant's name.

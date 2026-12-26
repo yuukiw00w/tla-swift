@@ -652,12 +652,41 @@ struct Expr: Equatable, Hashable, Sendable,
     /// the tree; identity then decides equality for the
     /// unchanged tree a rebuild walk hands back, where
     /// derived equality walked the whole subtree.
+    /// A closed-constant set expression's memoised
+    /// value (slice 142): the relevant free names
+    /// with the constant value each must read as
+    /// (nil for a definition name, which must be
+    /// unbound in the environment) and the
+    /// definition box each resolved to when the
+    /// plan was made, so a later scope resolving a
+    /// name differently never reads the value.
+    struct ClosedConstantCache {
+        let relevant: [(
+            id: Int, constant: Value?,
+            box: ObjectIdentifier?)]
+        let eligible: Bool
+        var value: Value?
+    }
+
     private final class Box: @unchecked Sendable {
         let kind: Kind
         let line: Int
         let column: Int
         let nameID: Int
         let nameBloom: UInt64
+        /// The closed-constant cache slot, the
+        /// box's only mutable state, guarded by the
+        /// shared lock below: a lock object per node
+        /// allocated on every expression construction
+        /// and regressed MCCRDT (slice 142).
+        var closedCache: ClosedConstantCache?
+        /// Whether this node is a set construction
+        /// worth memoising when closed-constant,
+        /// decided at construction: asking the kind
+        /// at every evaluation copied its payload
+        /// (child expressions retained) per node and
+        /// regressed MCCRDT (slice 142).
+        let isClosedConstantCandidate: Bool
 
         init(
             kind: Kind, line: Int, column: Int,
@@ -668,6 +697,28 @@ struct Expr: Equatable, Hashable, Sendable,
             self.column = column
             self.nameID = nameID
             self.nameBloom = nameBloom
+            switch kind {
+            case .setLiteral, .setBuilder, .functionSet,
+                 .recordSet:
+                isClosedConstantCandidate = true
+            case .binary(let binaryOperator, _, _):
+                switch binaryOperator {
+                case .product, .range, .union, .intersect,
+                     .setMinus:
+                    isClosedConstantCandidate = true
+                default:
+                    isClosedConstantCandidate = false
+                }
+            case .unary(let unaryOperator, _):
+                switch unaryOperator {
+                case .domain, .subset, .unionSet:
+                    isClosedConstantCandidate = true
+                default:
+                    isClosedConstantCandidate = false
+                }
+            default:
+                isClosedConstantCandidate = false
+            }
         }
     }
 
@@ -724,6 +775,30 @@ struct Expr: Equatable, Hashable, Sendable,
     /// This node's identity as a cache key (slice 135).
     var identityToken: ObjectIdentifier {
         ObjectIdentifier(box)
+    }
+
+    var isClosedConstantCandidate: Bool {
+        box.isClosedConstantCandidate
+    }
+
+    /// Guards every node's closed-constant cache
+    /// slot: parallel workers share expression
+    /// trees, and candidate evaluations are the
+    /// only contended path.
+    private static let closedCacheLock = CoreLock()
+
+    func closedConstantCache() -> ClosedConstantCache? {
+        Expr.closedCacheLock.lock()
+        defer { Expr.closedCacheLock.unlock() }
+        return box.closedCache
+    }
+
+    func storeClosedConstantCache(
+        _ cache: ClosedConstantCache
+    ) {
+        Expr.closedCacheLock.lock()
+        defer { Expr.closedCacheLock.unlock() }
+        box.closedCache = cache
     }
 
     /// The structural description the stored-property

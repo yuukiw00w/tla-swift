@@ -10652,6 +10652,149 @@ func evaluate(
     depth: Int = 0,
     variables: borrowing [String] = []
 ) throws(TLAError) -> Value {
+    // A closed-constant set construction (the
+    // neighbour-offset product and `{2, 3}` in
+    // GameOfLife's `score`, re-evaluated per cell
+    // per state) memoises its value on the node:
+    // eligibility is the closed-constant check the
+    // operator memo uses, and a hit requires every
+    // relevant name to still resolve to the same
+    // definition box and read clean in the
+    // environment, so a shadowing binder or LET
+    // never reads the cached value (slice 142).
+    if expression.isClosedConstantCandidate,
+       operators.hasConstantNames {
+        return try evaluateClosedConstantCandidate(
+            expression, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
+    }
+    return try evaluateDispatch(
+        expression, environment: &environment,
+        operators: &operators, depth: depth,
+        variables: variables)
+}
+
+private func evaluateClosedConstantCandidate(
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Value {
+    if let cache = expression.closedConstantCache() {
+        guard cache.eligible else {
+            return try evaluateDispatch(
+                expression, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
+        }
+        let planMatches = cache.relevant.allSatisfy {
+            entry in
+            operators.box(id: entry.id).map {
+                ObjectIdentifier($0)
+            } == entry.box
+        }
+        let clean = cache.relevant.allSatisfy { entry in
+            guard let value = environment.value(
+                forID: entry.id)
+            else { return true }
+            guard let constant = entry.constant
+            else { return false }
+            return value == constant
+        }
+        if planMatches, clean, let value = cache.value {
+            return value
+        }
+        let result = try evaluateDispatch(
+            expression, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
+        if planMatches, clean, cache.value == nil,
+           closedConstantValueCacheable(result) {
+            var stored = cache
+            stored.value = result
+            expression.storeClosedConstantCache(stored)
+        }
+        return result
+    }
+    // First evaluation in a table that knows its
+    // constants: decide eligibility once. A node
+    // first read where a relevant name resolves
+    // differently (a LET shadow) keeps that plan
+    // and simply misses elsewhere, as the
+    // state-memo plan does.
+    let eligible = operators.constantNames.map {
+        isClosedConstantExpression(
+            copy expression, bound: [],
+            operators: copy operators,
+            constantNames: $0,
+            variables: copy variables,
+            visited: [])
+    } ?? false
+    let relevant: [(
+        id: Int, constant: Value?,
+        box: ObjectIdentifier?
+    )] = eligible
+        ? memoisationRelevantNames(
+            copy expression, bound: [],
+            operators: copy operators
+        ).map { entry in
+            (
+                id: entry.id,
+                constant: entry.constant,
+                box: operators.box(id: entry.id).map {
+                    ObjectIdentifier($0)
+                })
+        }
+        : []
+    let clean = relevant.allSatisfy { entry in
+        guard let value = environment.value(forID: entry.id)
+        else { return true }
+        guard let constant = entry.constant else {
+            return false
+        }
+        return value == constant
+    }
+    let result = try evaluateDispatch(
+        expression, environment: &environment,
+        operators: &operators, depth: depth,
+        variables: variables)
+    expression.storeClosedConstantCache(
+        Expr.ClosedConstantCache(
+            relevant: relevant, eligible: eligible,
+            value: eligible && clean
+                && closedConstantValueCacheable(result)
+                ? result : nil))
+    return result
+}
+
+/// A domain-sized closed value (the 65,536
+/// functions of `[Pos -> BOOLEAN]`, enumerated
+/// once while solving Init) is not retained on
+/// its node for the life of the model.
+private func closedConstantValueCacheable(
+    _ value: borrowing Value
+) -> Bool {
+    switch value {
+    case .set(let elements):
+        return elements.count <= 8192
+    case .dictionary(let entries):
+        return entries.count <= 8192
+    case .array(let elements):
+        return elements.count <= 8192
+    default:
+        return true
+    }
+}
+
+private func evaluateDispatch(
+    _ expression: borrowing Expr,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int = 0,
+    variables: borrowing [String] = []
+) throws(TLAError) -> Value {
     switch expression.kind {
     case .literal(_), .identifier(_), .memberAccess(_, _), .nilLiteral, .dictionaryLiteral(_), .arrayLiteral(_), .setLiteral(_), .tupleLiteral(_), .member(_, _), .call(_, _, _), .append(_, _), .tail(_), .arrayUpdate(_, _, _), .setInsert(_, _), .setRemove(_, _), .index(_, _), .dictionaryUpdate(_, _, _), .coalesce(_, _), .unwrap(_), .conditional(_, _, _), .allSatisfy(_, _), .enumCase(_, _, _), .enumPayload(_, _, _), .enumCaseMatch(_, _, _):
         return try evaluatePrimary(
@@ -12052,12 +12195,18 @@ private func evaluateCallAndSet(
                 ($0.id, $0.box)
             }
         // Sized once: appending one binding per
-        // parameter otherwise regrows both arrays on
-        // every call (slice 139).
+        // parameter otherwise regrows the array on
+        // every call (slice 139). The operator
+        // bindings reserve only when captures exist:
+        // most calls bind no operator, and reserving
+        // allocated a buffer they never used
+        // (slice 142).
         environmentBindings.reserveCapacity(
             environmentBindings.count + box.parameterCount)
-        operatorBindings.reserveCapacity(
-            operatorBindings.count + box.parameterCount)
+        if !operatorBindings.isEmpty {
+            operatorBindings.reserveCapacity(
+                operatorBindings.count + box.parameterCount)
+        }
         // Pure operator calls memoise by argument values
         // (TransitiveClosure's TC1(R) per relation), and
         // state-reading pure calls by arguments plus
@@ -16086,6 +16235,47 @@ private func scalarKeyIndex(
     }
 }
 
+/// The index of a scalar-tuple key in a
+/// dictionary's entries, decided by one structural
+/// order walk per entry instead of the generic
+/// comparability walk plus the equality walk
+/// (GameOfLife's `grid[<<x, y>>]` per neighbour
+/// point per cell per state; slice 142). An entry
+/// that is not a scalar tuple falls back to the
+/// generic per-entry decision, so TLC's linear
+/// failure order is preserved: an incomparable
+/// entry reached before the match still throws
+/// when `checkComparability` is set, and a
+/// dictionary-representation tuple key still
+/// matches by equality. `handled` is false when
+/// the probe is not a scalar tuple.
+private func scalarTupleKeyIndex(
+    _ entries: borrowing [DictionaryEntry],
+    key: borrowing Value,
+    checkComparability: Bool
+) throws(TLAError) -> (handled: Bool, index: Int?) {
+    guard scalarTupleOrder(key, key) != nil else {
+        return (false, nil)
+    }
+    for index in entries.indices {
+        if let order = scalarTupleOrder(
+            entries[index].key, key)
+        {
+            if order == 0 { return (true, index) }
+            continue
+        }
+        if checkComparability,
+           !areTriviallyComparable(entries[index].key, key) {
+            try checkComparable(
+                entries[index].key, copy key)
+        }
+        if valuesEqual(entries[index].key, key) {
+            return (true, index)
+        }
+    }
+    return (true, nil)
+}
+
 /// Direct index for the common function-over-an-
 /// interval shape (entries in domain order): the
 /// candidate entry is checked, and every earlier key
@@ -16141,6 +16331,19 @@ func tlaApply(
             entries, key: key, checkComparability: true)
         if scalar.handled {
             guard let index = scalar.index else {
+                throw TLAError.evaluation(
+                    message: "function has no value for key \(key) (outside its domain)"
+                )
+            }
+            return entries[index].value
+        }
+        // Scalar-tuple keys search by structural
+        // order, with the same failure order
+        // (slice 142).
+        let tuple = try scalarTupleKeyIndex(
+            entries, key: key, checkComparability: true)
+        if tuple.handled {
+            guard let index = tuple.index else {
                 throw TLAError.evaluation(
                     message: "function has no value for key \(key) (outside its domain)"
                 )
@@ -16261,11 +16464,20 @@ private func applyingExcept(
         } else {
             let scalar = try scalarKeyIndex(
                 entries, key: key, checkComparability: false)
-            searchedIndex = scalar.handled
-                ? scalar.index
-                : entries.firstIndex(where: {
-                    valuesEqual($0.key, key)
-                })
+            if scalar.handled {
+                searchedIndex = scalar.index
+            } else {
+                // Scalar-tuple keys likewise
+                // (slice 142).
+                let tuple = try scalarTupleKeyIndex(
+                    entries, key: key,
+                    checkComparability: false)
+                searchedIndex = tuple.handled
+                    ? tuple.index
+                    : entries.firstIndex(where: {
+                        valuesEqual($0.key, key)
+                    })
+            }
         }
         guard let index = searchedIndex else {
             // TLC warns and leaves the value unchanged.
@@ -16717,6 +16929,44 @@ func isMember(
             }
         }
         return true
+    }
+    if case .binary(.range, let lowExpression, let highExpression)
+        = setExpression.kind {
+        // Membership in a range decides from its
+        // bounds: materialising the interval set
+        // (GameOfLife's constructor domain
+        // `(0..N+1) \X (0..N+1)`, checked per
+        // neighbour point) allocated and
+        // canonicalised it per probe (slice 142).
+        // The failure shapes match the materialised
+        // search: an empty range contains nothing
+        // and compares nothing, and an incomparable
+        // probe fails against the first element.
+        let lowValue = try evaluate(
+            lowExpression, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
+        let highValue = try evaluate(
+            highExpression, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
+        guard case .int(let low) = lowValue,
+              case .int(let high) = highValue
+        else {
+            throw TLAError.evaluation(
+                message: "'..' requires Int operands")
+        }
+        guard low <= high else { return false }
+        var probe = element
+        while case .optional(let wrapped) = probe {
+            guard let wrapped else { return false }
+            probe = wrapped
+        }
+        if case .int(let value) = probe {
+            return value >= low && value <= high
+        }
+        try checkComparable(.int(low), element)
+        return false
     }
     if case .binary(.product, _, _) = setExpression.kind {
         func productParts(_ expression: Expr) -> [Expr] {
