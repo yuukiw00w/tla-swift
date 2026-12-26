@@ -1705,3 +1705,31 @@ the earlier session, and none of the four remaining
 timeouts reaches the 60 s cap yet. No new
 intentional deviation; the corpus 900 batch stays
 895/900 (99.4%).
+
+Slice 130 (2026-12-26) profiled YoYoAllGraphs and
+MCCRDT (gprofng, bounded runs): retain/release
+throughout, `substituting` about 22% inclusive on
+YoYo (its entry scan walking the whole tree even
+after every candidate was found, because binder
+presence was still undecided), `mentionsWalk` about
+13% inclusive building and unioning a fresh set at
+every node and copying the bound set at every
+binder, and environment reads copying each scanned
+entry. Binder presence now comes from the expression
+summary flag, so the entry scan stops once every
+candidate and renaming name is decided and a
+bloom-disjoint substitution returns without a walk;
+`mentionsWalk` accumulates into one set and trails
+the bound set; environment reads index entries
+instead of copying them. Same-session interleaved
+A/B (release, bounded runs, two pairs):
+YoYoAllGraphs 1,000 states 12.93/12.03 s to
+12.21/11.81 s; SlidingPuzzles 1,000 states
+6.29/6.79 s to 6.35/6.34 s; MCCRDT and GameOfLife
+unchanged within session noise. The batch this
+session measured **115/120**, as in the previous
+sessions under load; the recorded 116/120 stands on
+the earlier session, and none of the four remaining
+timeouts reaches the 60 s cap yet. No new
+intentional deviation; the corpus 900 batch stays
+895/900 (99.4%).

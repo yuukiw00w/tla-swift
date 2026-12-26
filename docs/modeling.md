@@ -6109,3 +6109,36 @@ Examples batch this session measured 115/120, as in
 the previous sessions under load; the recorded
 116/120 stands on the earlier session. Corpus 900
 batch stays 895/900.
+
+## Slice 130: remaining timeout performance
+
+Profiling YoYoAllGraphs and MCCRDT (gprofng, bounded
+runs) showed retain/release throughout, with
+`substituting` about 22% inclusive on YoYo: its entry
+scan walked the whole tree even after every candidate
+name was found, because binder presence was still
+undecided, although the expression summary already
+carries it as a flag. `mentionsWalk` was about 13%
+inclusive, building and unioning a fresh `Set<String>`
+at every node and copying the bound set at every
+binder, and environment reads copied each scanned
+entry, retaining its value. Binder presence now comes
+from the summary flag, so the entry scan stops once
+every candidate and renaming name is decided, and a
+bloom-disjoint substitution returns without a walk.
+`mentionsWalk` accumulates into one set and trails
+the bound set (insert binder names for the body walk,
+remove them after, restoring the caller's set), and
+environment reads index entries instead of copying
+them. Same-session interleaved A/B (release, bounded
+runs, two pairs): YoYoAllGraphs 1,000 states
+12.93/12.03 s to 12.21/11.81 s; SlidingPuzzles 1,000
+states 6.29/6.79 s to 6.35/6.34 s; MCCRDT 2,000
+states and GameOfLife 8,000 states unchanged within
+session noise. Verdicts and explored counts
+unchanged; none of the four reaches the 60 s cap
+yet, honestly recorded rather than claimed. The
+Examples batch this session measured 115/120, as in
+the previous sessions under load; the recorded
+116/120 stands on the earlier session. Corpus 900
+batch stays 895/900.

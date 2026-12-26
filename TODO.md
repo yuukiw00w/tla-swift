@@ -5413,3 +5413,44 @@ then implement smallest-first:
       permission; slices 92-129 pending)
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release)
+
+## Slice 130: remaining timeout performance (2026-12-26)
+
+- [x] Profiled YoYoAllGraphs and MCCRDT (gprofng,
+      bounded runs): retain/release throughout,
+      `substituting` about 22% inclusive on YoYo (its
+      entry scan walking the whole tree even after
+      every candidate was found, because binder
+      presence was still undecided), `mentionsWalk`
+      about 13% inclusive building and unioning a
+      fresh `Set<String>` at every node and copying
+      the bound set at every binder, environment
+      reads copying each scanned entry
+- [x] Binder presence comes from the expression
+      summary flag, so the substitution entry scan
+      stops once every candidate and renaming name
+      is decided, and a bloom-disjoint substitution
+      returns without a walk; `mentionsWalk`
+      accumulates into one set and trails the bound
+      set (insert binder names, remove after);
+      environment reads index entries instead of
+      copying them
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      12.93/12.03 s -> 12.21/11.81 s; SlidingPuzzles
+      1,000 states 6.29/6.79 s -> 6.35/6.34 s;
+      MCCRDT 2,000 states and GameOfLife 8,000 states
+      unchanged within session noise. Verdicts and
+      explored counts unchanged; none of the four
+      reaches the 60 s cap yet, honestly recorded
+      rather than claimed
+- [x] Slice130Tests, 6 tests. VM full suite 1267 tests
+      pass (1261 + 6); corpus 900 batch 895/900
+      (99.4%) unchanged. Examples batch this session
+      115/120, as in the previous sessions under load;
+      the recorded 116/120 stands on the earlier
+      session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-130 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release)
