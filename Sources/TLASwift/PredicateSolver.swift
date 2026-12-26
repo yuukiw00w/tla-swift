@@ -197,6 +197,132 @@ struct PredicateSolver {
             entries[key] = entry
         }
 
+        /// Solver expansion results by expression
+        /// identity (slice 136): target rewriting of the
+        /// whole Next predicate, LET folding in
+        /// `expand`, and argument substitution into a
+        /// definition body are pure functions of the
+        /// expression, the bound set, the variables, and
+        /// the operator table, yet were rebuilt at every
+        /// successor. Keys carry expression identities,
+        /// so entries retain the keyed expressions --
+        /// a deallocated node's identity could otherwise
+        /// be reused by an unrelated tree. Each cache
+        /// clears whole at a cap; expansions recur
+        /// temporally, so the working set re-warms.
+        struct ExpansionKey: Hashable {
+            let expression: ObjectIdentifier
+            let boundIDs: [Int]
+            let variablesFingerprint: UInt64
+            let primed: Bool
+            let fingerprintFirst: UInt64
+            let fingerprintSecond: UInt64
+        }
+
+        struct SubstitutionKey: Hashable {
+            let body: ObjectIdentifier
+            let assignmentIDs: [Int]
+            let values: [ObjectIdentifier]
+        }
+
+        struct LetEligibilityKey: Hashable {
+            let value: ObjectIdentifier
+            let body: ObjectIdentifier
+            let nameID: Int
+            let parameterIDs: [Int]
+            let operatorParameters: [Int]
+            let fingerprintFirst: UInt64
+            let fingerprintSecond: UInt64
+        }
+
+        private var rewrittenPredicates:
+            [ExpansionKey: (retained: Expr, result: Expr)] = [:]
+        private var letExpansions:
+            [ExpansionKey: (retained: Expr, result: Expr)] = [:]
+        private var substitutions:
+            [SubstitutionKey: (retained: [Expr], result: Expr)]
+            = [:]
+        private var letEligibility:
+            [LetEligibilityKey: (retained: [Expr], eligible: Bool)]
+            = [:]
+
+        func rewrittenPredicate(
+            for key: ExpansionKey
+        ) -> Expr? {
+            lock.lock()
+            defer { lock.unlock() }
+            return rewrittenPredicates[key]?.result
+        }
+
+        func storeRewrittenPredicate(
+            _ result: Expr, retained: Expr,
+            for key: ExpansionKey
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if rewrittenPredicates.count >= 65_536 {
+                rewrittenPredicates.removeAll(
+                    keepingCapacity: true)
+            }
+            rewrittenPredicates[key] = (retained, result)
+        }
+
+        func letExpansion(for key: ExpansionKey) -> Expr? {
+            lock.lock()
+            defer { lock.unlock() }
+            return letExpansions[key]?.result
+        }
+
+        func storeLetExpansion(
+            _ result: Expr, retained: Expr,
+            for key: ExpansionKey
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if letExpansions.count >= 65_536 {
+                letExpansions.removeAll(keepingCapacity: true)
+            }
+            letExpansions[key] = (retained, result)
+        }
+
+        func substitution(for key: SubstitutionKey) -> Expr? {
+            lock.lock()
+            defer { lock.unlock() }
+            return substitutions[key]?.result
+        }
+
+        func storeSubstitution(
+            _ result: Expr, retained: [Expr],
+            for key: SubstitutionKey
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if substitutions.count >= 65_536 {
+                substitutions.removeAll(keepingCapacity: true)
+            }
+            substitutions[key] = (retained, result)
+        }
+
+        func letEligibility(
+            for key: LetEligibilityKey
+        ) -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            return letEligibility[key]?.eligible
+        }
+
+        func storeLetEligibility(
+            _ eligible: Bool, retained: [Expr],
+            for key: LetEligibilityKey
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if letEligibility.count >= 65_536 {
+                letEligibility.removeAll(keepingCapacity: true)
+            }
+            letEligibility[key] = (retained, eligible)
+        }
+
         /// Per-variable-list tables, computed once each:
         /// the mention and rewrite walks tested
         /// `variables.contains(name)` (a string hash per
@@ -398,7 +524,30 @@ struct PredicateSolver {
         }
         mentionTables = mentionsCache.mentionTables(
             for: variables)
-        let rewritten = rewriteTargets(expression, bound: bound)
+        // The target rewrite of the whole predicate is
+        // state-independent and was rebuilt at every
+        // successor (slice 136).
+        let rewriteKey = MentionsCache.ExpansionKey(
+            expression: expression.identityToken,
+            boundIDs: bound.map {
+                NameInterner.id(for: $0)
+            }.sorted(),
+            variablesFingerprint: variablesFingerprint,
+            primed: primed,
+            fingerprintFirst: operatorFingerprint.0,
+            fingerprintSecond: operatorFingerprint.1)
+        let rewritten: Expr
+        if let cached = mentionsCache.rewrittenPredicate(
+            for: rewriteKey)
+        {
+            rewritten = cached
+        } else {
+            rewritten = rewriteTargets(
+                expression, bound: bound)
+            mentionsCache.storeRewrittenPredicate(
+                rewritten, retained: expression,
+                for: rewriteKey)
+        }
         let solutions = try solveRewritten(
             rewritten, environment: environment, bound: bound,
             assignment: assignment, domains: domains, depth: depth
@@ -2262,7 +2411,24 @@ struct PredicateSolver {
                     NameInterner.id(for: $0)
                 }).union(definition.value.parameters.map(\.nameID))
             )
-            return substitutingByIDEntry(
+            // The same call site expands at every
+            // successor with the same argument trees;
+            // substitution is a pure function of the
+            // body and assignment trees (slice 136).
+            let substitutionKey =
+                MentionsCache.SubstitutionKey(
+                    body: body.identityToken,
+                    assignmentIDs: definition.value.parameters
+                        .map(\.nameID),
+                    values: arguments.map {
+                        $0.value.identityToken
+                    })
+            if let cached = mentionsCache.substitution(
+                for: substitutionKey)
+            {
+                return cached
+            }
+            let substituted = substitutingByIDEntry(
                 body,
                 assignments: zip(
                     definition.value.parameters,
@@ -2273,6 +2439,11 @@ struct PredicateSolver {
                         value: $0.1)
                 }
             )
+            mentionsCache.storeSubstitution(
+                substituted,
+                retained: [body] + arguments.map(\.value),
+                for: substitutionKey)
+            return substituted
         case .tlaIndex(let base, let key):
             // ENABLED F[1] with F == [i \in 1..2 |-> x' = i]:
             // applying the lambda runs its body as an action.
@@ -2317,6 +2488,22 @@ struct PredicateSolver {
                 rewritten,
                 assignments: [(name: binders[0].name, value: key)])
         case .letIn(let bindings, let body):
+            // LET folding is state-independent and
+            // recurred at every successor (slice 136).
+            let expansionKey = MentionsCache.ExpansionKey(
+                expression: expression.identityToken,
+                boundIDs: bound.map {
+                    NameInterner.id(for: $0)
+                }.sorted(),
+                variablesFingerprint: variablesFingerprint,
+                primed: primed,
+                fingerprintFirst: operatorFingerprint.0,
+                fingerprintSecond: operatorFingerprint.1)
+            if let cached = mentionsCache.letExpansion(
+                for: expansionKey)
+            {
+                return cached
+            }
             // Recursive bindings stay as a LET (see
             // TLALowering.expanded): substituting them
             // would unbind their inner references.
@@ -2357,14 +2544,23 @@ struct PredicateSolver {
                     copy.operatorParameters = binding.operatorParameters
                     return copy
                 }
-            if parameterized.isEmpty { return result }
-            // Parameterized LET operators register in the
-            // operator table in solveRewritten, as in
-            // evaluate(); the LET stays until then.
-            return Expr(
-                .letIn(bindings: parameterized, body: result),
-                line: expression.line, column: expression.column
-            )
+            let expanded: Expr
+            if parameterized.isEmpty {
+                expanded = result
+            } else {
+                // Parameterized LET operators register in
+                // the operator table in solveRewritten, as
+                // in evaluate(); the LET stays until then.
+                expanded = Expr(
+                    .letIn(
+                        bindings: parameterized, body: result),
+                    line: expression.line,
+                    column: expression.column)
+            }
+            mentionsCache.storeLetExpansion(
+                expanded, retained: expression,
+                for: expansionKey)
+            return expanded
         case .label(_, let body):
             return rewriteTargets(body, bound: bound)
         case .subexpression(let base, let selector):

@@ -262,6 +262,36 @@ func stateFingerprint(
     return StateFingerprint(hi: mixer.hi, lo: mixer.lo)
 }
 
+/// A 128-bit fingerprint of an operator call's memo key:
+/// its argument values plus the environment values of
+/// the free names its body reads (nil where a name is
+/// unbound, a definition name). The state-memo cache
+/// (slice 136) treats fingerprint equality as key
+/// equality, with the same documented collision risk as
+/// the state fingerprint store: a collision would serve
+/// one call's value for another, at a probability that
+/// needs on the order of 2^64 distinct keys to become
+/// likely.
+func memoFingerprint(
+    arguments: [Value], relevant: [Value?]
+) -> StateFingerprint {
+    var mixer = FingerprintMixer()
+    mixer.mix(UInt64(arguments.count))
+    for index in arguments.indices {
+        mixer.mixValue(arguments[index])
+    }
+    mixer.mix(UInt64(relevant.count))
+    for index in relevant.indices {
+        if let value = relevant[index] {
+            mixer.mix(1)
+            mixer.mixValue(value)
+        } else {
+            mixer.mix(0)
+        }
+    }
+    return StateFingerprint(hi: mixer.hi, lo: mixer.lo)
+}
+
 /// One traversal updating both halves. The `hi` operations are
 /// byte-for-byte the `mix` / `mixString` / `mixValue` above.
 private struct FingerprintMixer {

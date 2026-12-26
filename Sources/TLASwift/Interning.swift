@@ -345,6 +345,25 @@ final class OperatorBox: @unchecked Sendable {
     /// environment is clean for these names.
     private var constantRelevantNames: [(id: Int, constant: Value?)]?
     private var callRelevantNames: [(id: Int, constant: Value?)]?
+    /// State-dependent memoisation (slice 136): a
+    /// parameterised pure operator whose body reads
+    /// state (GameOfLife's `score(p)`, called twice per
+    /// cell in every state) memoises by argument values
+    /// plus the environment values of every free name
+    /// the body transitively reads. The plan is those
+    /// names with the definition box each resolved to
+    /// when the plan was made; a call whose table
+    /// resolves one differently (a LET shadow) does not
+    /// use the cache. A stored nil plan marks an
+    /// ineligible operator. The cache itself is keyed
+    /// by the 128-bit memo fingerprint and cleared
+    /// whole at a cap: hits are temporal (the second
+    /// call in the same state), so a generation clear
+    /// keeps them while bounding memory over a long
+    /// search.
+    private var stateMemoPlan:
+        [(id: Int, box: ObjectIdentifier?)]??
+    private var stateMemoCache: [StateFingerprint: Value] = [:]
 
     init(_ value: AnalyzedOperator) {
         self.value = value
@@ -423,6 +442,43 @@ final class OperatorBox: @unchecked Sendable {
         } else {
             constantRelevantNames = names
         }
+    }
+
+    /// The stored state-memo plan: outer nil when not
+    /// yet decided, inner nil when ineligible.
+    func storedStateMemoPlan()
+        -> [(id: Int, box: ObjectIdentifier?)]??
+    {
+        lock.lock()
+        defer { lock.unlock() }
+        return stateMemoPlan
+    }
+
+    func storeStateMemoPlan(
+        _ plan: [(id: Int, box: ObjectIdentifier?)]?
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        stateMemoPlan = plan
+    }
+
+    func cachedStateMemoValue(
+        fingerprint: StateFingerprint
+    ) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stateMemoCache[fingerprint]
+    }
+
+    func storeStateMemoValue(
+        fingerprint: StateFingerprint, value: Value
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if stateMemoCache.count >= 16_384 {
+            stateMemoCache.removeAll(keepingCapacity: true)
+        }
+        stateMemoCache[fingerprint] = value
     }
 }
 

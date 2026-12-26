@@ -10787,6 +10787,195 @@ private func isPureOperatorCall(
     return eligible
 }
 
+/// The state-memo plan for a parameterised operator
+/// (slice 136): the free names its body transitively
+/// reads, each with the definition box it resolved to
+/// here, when the body is pure -- no impure names, no
+/// primes or temporal forms, no caller-supplied
+/// operator parameters or captures -- so its value is
+/// a function of its arguments and those names'
+/// environment values alone. Nil when ineligible.
+/// Decided once per box; a later table resolving a
+/// planned name to a different box simply does not
+/// use the cache (see the call path), so a LET shadow
+/// can never be served a value computed under another
+/// definition. Parameterless operators are excluded:
+/// their repeated reads within a scope are the LET
+/// first-value cache's job, and an invariant read once
+/// per new state would pay the key fingerprint for no
+/// hit.
+func stateMemoPlan(
+    _ box: OperatorBox, operators: OperatorTable
+) -> [(id: Int, box: ObjectIdentifier?)]? {
+    if let stored = box.storedStateMemoPlan() {
+        return stored
+    }
+    let analyzedOperator = box.value
+    let plan: [(id: Int, box: ObjectIdentifier?)]?
+    if analyzedOperator.parameters.isEmpty
+        || !analyzedOperator.operatorParameters.isEmpty
+        || !analyzedOperator.capturedOperators.isEmpty
+        || !analyzedOperator.capturedEnvironment.isEmpty
+        || !isStateMemoisableExpression(
+            analyzedOperator.expression,
+            bound: Set(analyzedOperator.parameters.map(\.name)),
+            operators: operators,
+            visited: [analyzedOperator.name])
+    {
+        plan = nil
+    } else {
+        plan = memoisationRelevantNames(
+            analyzedOperator.expression,
+            bound: Set(analyzedOperator.parameters.map(\.name)),
+            operators: operators
+        ).map { entry in
+            (
+                id: entry.id,
+                box: operators.box(id: entry.id).map {
+                    ObjectIdentifier($0)
+                }
+            )
+        }
+    }
+    box.storeStateMemoPlan(plan)
+    return plan
+}
+
+/// Whether an expression's value is a pure function of
+/// the environment values of its free names: the
+/// closed-constant check with state reads allowed.
+/// A referenced definition is checked through, modulo
+/// its parameters; an operator parameter of a
+/// referenced definition is supplied at the call site
+/// inside the body (a LAMBDA, checked as a child), so
+/// it is pure exactly when that argument is, as with
+/// LET operators. Captured bindings are refused: they
+/// resolve names outside the table this walk reads.
+private func isStateMemoisableExpression(
+    _ expression: Expr, bound: Set<String>,
+    operators: OperatorTable, visited: Set<String>,
+    boundOperators: Set<String> = []
+) -> Bool {
+    func memoisable(
+        _ expr: Expr, bound: Set<String> = bound,
+        boundOperators: Set<String> = boundOperators
+    ) -> Bool {
+        isStateMemoisableExpression(
+            expr, bound: bound, operators: operators,
+            visited: visited, boundOperators: boundOperators)
+    }
+    switch expression.kind {
+    case .literal, .nilLiteral, .memberAccess:
+        return true
+    case .identifier(let name):
+        if bound.contains(name) { return true }
+        let plain = name.split(separator: "!").last
+            .map(String.init) ?? name
+        if memoisationImpureNames.contains(plain)
+            || plain == "IOEnv"
+        {
+            return false
+        }
+        if visited.contains(name) { return true }
+        guard let referenced = operators.box(name: name)
+        else { return true }
+        guard referenced.value.parameters.isEmpty,
+              referenced.value.operatorParameters.isEmpty,
+              referenced.value.capturedOperators.isEmpty,
+              referenced.value.capturedEnvironment.isEmpty
+        else { return false }
+        return isStateMemoisableExpression(
+            referenced.value.expression, bound: [],
+            operators: operators,
+            visited: visited.union([name]))
+    case .functionCall(let name, let arguments):
+        let plain = name.split(separator: "!").last
+            .map(String.init) ?? name
+        if memoisationImpureNames.contains(plain) {
+            return false
+        }
+        if bound.contains(name) {
+            return boundOperators.contains(name)
+                && arguments.allSatisfy { memoisable($0.value) }
+        }
+        if let referenced = operators.box(name: name) {
+            guard referenced.value.capturedOperators.isEmpty,
+                  referenced.value.capturedEnvironment.isEmpty
+            else { return false }
+            if !visited.contains(name),
+               !isStateMemoisableExpression(
+                   referenced.value.expression,
+                   bound: Set(
+                       referenced.value.parameters.map(\.name)),
+                   operators: operators,
+                   visited: visited.union([name]),
+                   boundOperators: Set(
+                       referenced.value.operatorParameters.keys))
+            {
+                return false
+            }
+        }
+        return arguments.allSatisfy { memoisable($0.value) }
+    case .quantified(_, let binders, let body),
+         .functionConstructor(let binders, let body):
+        return binders.allSatisfy { memoisable($0.domain) }
+            && memoisable(
+                body,
+                bound: bound.union(binders.flatMap(\.boundNames)),
+                boundOperators: boundOperators.subtracting(
+                    binders.flatMap(\.boundNames)))
+    case .setBuilder(let element, let binders, let predicate):
+        let inner = bound.union(binders.flatMap(\.boundNames))
+        let innerOperators = boundOperators.subtracting(
+            binders.flatMap(\.boundNames))
+        return binders.allSatisfy { memoisable($0.domain) }
+            && memoisable(
+                element, bound: inner,
+                boundOperators: innerOperators)
+            && (predicate.map {
+                memoisable(
+                    $0, bound: inner,
+                    boundOperators: innerOperators)
+            } ?? true)
+    case .choose(let binder, let body):
+        return memoisable(binder.domain)
+            && memoisable(
+                body, bound: bound.union(binder.boundNames),
+                boundOperators: boundOperators.subtracting(
+                    binder.boundNames))
+    case .letIn(let bindings, let body):
+        let names = bound.union(bindings.map(\.name))
+        let letOperators = boundOperators.union(
+            bindings.filter { !$0.parameters.isEmpty }
+                .map(\.name))
+        return bindings.allSatisfy { binding in
+            isStateMemoisableExpression(
+                binding.value,
+                bound: names.union(binding.parameters),
+                operators: operators, visited: visited,
+                boundOperators: letOperators
+                    .union(binding.operatorParameters.keys)
+                    .subtracting(binding.parameters.filter {
+                        binding.operatorParameters[$0] == nil
+                    }))
+        } && memoisable(
+            body, bound: names, boundOperators: letOperators)
+    case .lambda(let parameters, let body):
+        return memoisable(
+            body, bound: bound.union(parameters),
+            boundOperators: boundOperators.subtracting(parameters))
+    case .prime, .unchanged, .enabled, .always, .eventually,
+         .leadsTo, .actionBox, .actionDiamond, .fairness,
+         .trap, .subexpression, .subexpressionApply,
+         .actionCompose:
+        return false
+    default:
+        return expressionChildren(of: expression).allSatisfy {
+            memoisable($0)
+        }
+    }
+}
+
 /// The free names a memoised operator body depends on,
 /// transitively through definitions, each with the
 /// constant value it must read as in the environment
@@ -10818,10 +11007,17 @@ private func memoisationRelevantNames(
             }
             guard !bound.contains(name) else { return }
             names.insert(name)
+            // Expand through operator parameters too
+            // (slice 136): the callee body may read state
+            // beside its operator argument (ChooseOne's
+            // shape), and the state-memo key must name
+            // those reads. The operator parameter itself
+            // is bound in the expansion, so it is not
+            // inserted; the supplied argument was walked
+            // above.
             if !visited.contains(name),
                let definition = operators[name],
-               definition.parameters.count == arguments.count,
-               definition.operatorParameters.isEmpty {
+               definition.parameters.count == arguments.count {
                 walk(
                     definition.expression,
                     bound: Set(definition.parameters.map(\.name)),
@@ -10923,13 +11119,45 @@ func letValueCacheEligible(
     // after the first successful evaluation, so a
     // mutually recursive pair that never produces a
     // value caches nothing.
-    binding.parameters.isEmpty
-        && binding.operatorParameters.isEmpty
-        && !binding.value.kind.isLazyFunctionForm
-        && !letBindingIsRecursive(
-            binding, among: [binding.name])
+    //
+    // The decision walks the value's relevant names
+    // and the body's rebound names, and was recomputed
+    // at every LET evaluation (slice 136: about 7% of
+    // SlidingPuzzles). It is a pure function of the
+    // binding and body trees and the operator table,
+    // so it caches by expression identity plus the
+    // table fingerprint on the table's shared cache.
+    guard binding.parameters.isEmpty,
+          binding.operatorParameters.isEmpty,
+          !binding.value.kind.isLazyFunctionForm
+    else { return false }
+    let fingerprint = operators.fingerprint()
+    let key = PredicateSolver.MentionsCache
+        .LetEligibilityKey(
+            value: binding.value.identityToken,
+            body: body.identityToken,
+            nameID: binding.nameID,
+            parameterIDs: binding.parameterIDs,
+            operatorParameters: binding.operatorParameters
+                .map {
+                    NameInterner.id(for: $0.key) * 1024
+                        + $0.value
+                }
+                .sorted(),
+            fingerprintFirst: fingerprint.0,
+            fingerprintSecond: fingerprint.1)
+    if let cached = operators.mentionsCache.letEligibility(
+        for: key)
+    {
+        return cached
+    }
+    let eligible = !letBindingIsRecursive(
+        binding, among: [binding.name])
         && letValueCacheSafe(
             binding.value, body: body, operators: operators)
+    operators.mentionsCache.storeLetEligibility(
+        eligible, retained: [binding.value, body], for: key)
+    return eligible
 }
 
 /// Whether a parameterless LET value may memoise its
@@ -11798,13 +12026,22 @@ private func evaluateCallAndSet(
                 ($0.id, $0.box)
             }
         // Pure operator calls memoise by argument values
-        // (TransitiveClosure's TC1(R) per relation). An
-        // operator already known ineligible (it reads
-        // state, the common case) collects no argument
-        // array at all (slice 128).
+        // (TransitiveClosure's TC1(R) per relation), and
+        // state-reading pure calls by arguments plus
+        // their free names' environment values (slice
+        // 136). An operator already known ineligible for
+        // both collects no argument array at all
+        // (slice 128).
+        let stateMemoKnownIneligible: Bool =
+            if case .some(nil) = box.storedStateMemoPlan() {
+                true
+            } else {
+                false
+            }
         var callCacheArguments: [Value]? =
             box.value.parameters.isEmpty
-                || box.callEligibilityValue() == false
+                || (box.callEligibilityValue() == false
+                    && stateMemoKnownIneligible)
             ? nil : []
         for (parameter, argument) in zip(box.value.parameters, arguments) {
             if let arity = box.operatorParameterArities[parameter.nameID] {
@@ -11968,16 +12205,57 @@ private func evaluateCallAndSet(
                arguments: cacheArguments) {
             return cached
         }
+        // State memo (slice 136): keyed after the
+        // parameter bindings install, because a
+        // referenced definition's free read of a
+        // parameter's name resolves to the argument
+        // under dynamic scoping, and the key must name
+        // the value the body will actually read. A
+        // planned name resolving to a different
+        // definition box than at plan time (a LET
+        // shadow) skips the cache entirely. Lazy,
+        // operator, and deferred-error arguments left
+        // `callCacheArguments` nil and skip it too.
+        let stateMemoFingerprint: StateFingerprint? =
+            if cacheArguments == nil,
+               let arguments = callCacheArguments,
+               arguments.count == box.value.parameters.count,
+               depth < 1_000,
+               let plan = stateMemoPlan(
+                   box, operators: operators),
+               plan.allSatisfy({ entry in
+                   operators.box(id: entry.id).map {
+                       ObjectIdentifier($0)
+                   } == entry.box
+               })
+            {
+                memoFingerprint(
+                    arguments: arguments,
+                    relevant: plan.map {
+                        environment.value(forID: $0.id)
+                    })
+            } else {
+                nil
+            }
+        if let stateMemoFingerprint,
+           let cached = box.cachedStateMemoValue(
+               fingerprint: stateMemoFingerprint) {
+            return normalized(cached, as: box.value.returnType)
+        }
+        let rawResult = try evaluate(
+            box.value.expression, environment: &environment,
+            operators: &operators, depth: depth + 1,
+            variables: variables)
         let result = normalized(
-            try evaluate(
-                box.value.expression, environment: &environment,
-                operators: &operators, depth: depth + 1, variables: variables
-            ),
-            as: box.value.returnType
-        )
+            rawResult, as: box.value.returnType)
         if let cacheArguments {
             box.storeCallValue(
                 arguments: cacheArguments, value: result)
+        }
+        if let stateMemoFingerprint {
+            box.storeStateMemoValue(
+                fingerprint: stateMemoFingerprint,
+                value: rawResult)
         }
         return result
     case .quantified(let isUniversal, let binders, let body):
