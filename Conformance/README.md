@@ -1827,3 +1827,26 @@ deviation; the corpus 900 batch stays 895/900
 Examples batch this session 115/120 (the four
 timeouts plus SimplifiedFastPaxos/Paxos under load);
 the recorded 116/120 stands on the earlier session.
+
+Slice 135 (2026-12-26): the predicate solver's
+mention cache is shared on the operator table
+instead of rebuilt per solver (one per successor),
+keyed by definition box, variables fingerprint,
+primed mode, and table fingerprint, so LET
+registration no longer clears it; the mention walk
+hoists its tables and reads definitions through
+their box, and scalar key search reads entry keys
+borrowed. Same-session interleaved A/B:
+YoYoAllGraphs 1,000 states 10.22/10.01 s ->
+10.23/10.06 s (no improvement), MCCRDT 2,000
+states 7.37/7.66 s -> 7.39/7.49 s, SlidingPuzzles
+1,000 states 4.02/3.87 s -> 3.94/3.77 s,
+GameOfLife within noise; verdicts and explored
+counts unchanged, and none of the four remaining
+timeouts reaches the 60 s cap yet. No new
+intentional deviation; the corpus 900 batch stays
+895/900 (99.4%), the same 5 verdict-differences.
+Examples batch this session 115/120 (the four
+timeouts plus one under load), as in the previous
+sessions; the recorded 116/120 stands on the
+earlier session.

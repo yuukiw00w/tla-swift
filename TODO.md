@@ -5676,3 +5676,58 @@ then implement smallest-first:
       (evaluate/EXCEPT traffic and successor
       generation now dominate; YoYoAllGraphs still
       about 10 ms per state)
+
+## Slice 135: remaining timeout performance (2026-12-26)
+
+- [x] Profile first (gprofng, release): YoYoAllGraphs
+      1,000 states 10.3 s -- retain/release about 19%
+      combined, mentionsWalk 12.1% inclusive,
+      substitutingByID 11.7%; MCCRDT 2,000 states
+      7.9 s -- retain/release about 23%,
+      scalarKeyIndex 4.5% exclusive copying every
+      entry key it scanned past. A predicate solver
+      is built per successor, so its per-solver
+      mention cache recomputed every definition's
+      target mentions in every state, and LET
+      registration cleared it outright
+- [x] Mention cache shared on the operator table:
+      entries and rewritten bodies keyed by
+      definition box, variables fingerprint, primed
+      mode, and a 128-bit table fingerprint (bound
+      names and boxes), so LET registration changes
+      the fingerprint instead of clearing, and solver
+      LET boxes are cached by binding identity so the
+      fingerprint is stable across successors. The
+      walk hoists its variable/target tables once per
+      solve (the cache lock was taken twice per
+      identifier node) and reads definitions through
+      their box (parameter count decided once)
+      instead of copying the operator out. Scalar
+      key search reads entry keys borrowed
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      10.22/10.01 s -> 10.23/10.06 s (no improvement);
+      MCCRDT 2,000 states 7.37/7.66 s ->
+      7.39/7.49 s; SlidingPuzzles 1,000 states
+      4.02/3.87 s -> 3.94/3.77 s; GameOfLife 8,000
+      states within noise. Verdicts and explored
+      counts unchanged; none of the four reaches
+      the 60 s cap yet. The first cut keyed entries
+      by the variables array and hashed every name
+      string per lookup, eating the gain; the
+      fingerprint key above is the measured form,
+      and the remaining cost is evaluation itself
+      (evaluate 86% inclusive on YoYoAllGraphs)
+- [x] Slice135Tests, 5 tests. VM full suite 1301
+      tests pass (1296 + 5). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 115/120 (the four timeouts plus one
+      under load), as in the previous sessions; the
+      recorded 116/120 stands on the earlier session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-135 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluation and successor generation now
+      dominate; YoYoAllGraphs still about 10 ms
+      per state)

@@ -6271,3 +6271,31 @@ timeouts reaches the 60 s cap. VM full suite 1289
 tests pass on rerun (the first run reported one
 uncaptured issue); corpus 900 batch 895/900 unchanged;
 Examples 115/120 this session, recorded 116/120.
+
+## Slice 135: remaining timeout performance
+
+A predicate solver is built per successor, so its
+per-solver mention cache recomputed every
+definition's target mentions in every state, and
+LET registration cleared it outright. The cache now
+lives on the operator table, shared by every copy,
+with entries and rewritten bodies keyed by
+definition box, variables fingerprint, primed mode,
+and a 128-bit table fingerprint; LET registration
+changes the fingerprint instead of clearing, and
+solver LET boxes are cached by binding identity so
+the fingerprint is stable across successors. The
+mention walk hoists its variable/target tables once
+per solve and reads definitions through their box;
+scalar key search reads entry keys borrowed.
+
+Same-session interleaved A/B (release, bounded, two
+pairs): YoYoAllGraphs 1,000 states 10.22/10.01 s ->
+10.23/10.06 s (no improvement), MCCRDT 2,000
+states 7.37/7.66 s -> 7.39/7.49 s, SlidingPuzzles
+1,000 states 4.02/3.87 s -> 3.94/3.77 s,
+GameOfLife within noise. Verdicts and explored
+counts unchanged; none of the four remaining
+timeouts reaches the 60 s cap. VM full suite 1301
+tests pass; corpus 900 batch 895/900 unchanged;
+Examples 115/120 this session, recorded 116/120.
