@@ -54,13 +54,13 @@ struct PredicateSolver {
     final class MentionsCache: @unchecked Sendable {
         struct Entry {
             let mentions: Set<String>
-            let usedParameters: Set<String>
+            let usedParameters: Set<Int>
             /// Definitions the body expands: a call-site
             /// binder shadowing one of them would have
             /// stopped the uncached walk expanding it, so
             /// the entry is only reused where no binder
             /// does.
-            let referencedDefinitions: Set<String>
+            let referencedDefinitions: Set<Int>
             /// Deepest walk depth the computation reached,
             /// relative to the definition body: the cached
             /// result is only reused where the uncached
@@ -75,7 +75,7 @@ struct PredicateSolver {
         /// cycle, a parameter called as an operator, a
         /// nested fallback): those keep the expanding
         /// walk every time.
-        private var entries: [String: Entry?] = [:]
+        private var entries: [Int: Entry?] = [:]
         /// Target-rewritten definition bodies by
         /// definition name and bound set: expanding the
         /// same definition per successor rebuilt its
@@ -83,19 +83,31 @@ struct PredicateSolver {
         /// mentions when LET operators register, since
         /// rewriting a prime can expand a definition a
         /// LET name shadows.
-        private var rewrittenBodies: [String: Expr] = [:]
+        private var rewrittenBodies: [RewrittenKey: Expr] = [:]
+
+        /// A rewritten-body cache key by interned id:
+        /// building the string key (definition name plus
+        /// the sorted bound names joined) allocated and
+        /// hashed strings on every definition expansion
+        /// (slice 133).
+        struct RewrittenKey: Hashable {
+            let definitionID: Int
+            let boundIDs: [Int]
+        }
         /// The variable-name bloom, computed once:
         /// `rewriteTargets` rebuilt it (an interner
         /// lookup per variable) on every call.
         private var variableBloom: UInt64?
 
-        func rewrittenBody(for key: String) -> Expr? {
+        func rewrittenBody(for key: RewrittenKey) -> Expr? {
             lock.lock()
             defer { lock.unlock() }
             return rewrittenBodies[key]
         }
 
-        func storeRewrittenBody(_ body: Expr, for key: String) {
+        func storeRewrittenBody(
+            _ body: Expr, for key: RewrittenKey
+        ) {
             lock.lock()
             defer { lock.unlock() }
             rewrittenBodies[key] = body
@@ -112,16 +124,68 @@ struct PredicateSolver {
             return bloom
         }
 
-        func entry(for name: String) -> Entry?? {
+        func entry(for id: Int) -> Entry?? {
             lock.lock()
             defer { lock.unlock() }
-            return entries[name]
+            return entries[id]
         }
 
-        func store(_ entry: Entry?, for name: String) {
+        func store(_ entry: Entry?, for id: Int) {
             lock.lock()
             defer { lock.unlock() }
-            entries[name] = entry
+            entries[id] = entry
+        }
+
+        /// The variable ids and target-key ids, computed
+        /// once: the mention and rewrite walks tested
+        /// `variables.contains(name)` (a string hash per
+        /// identifier) and rebuilt target names by
+        /// dropping the marker prefix per target read
+        /// (slice 133).
+        private var variableIDSet: Set<Int>?
+        private var targetNameByID: [Int: String]?
+        private var targetKeyIDByName: [String: Int]?
+        private var variablePairList: [(name: String, id: Int)]?
+        private var operatorBloomValue: UInt64?
+        private var targetBloomValue: UInt64?
+
+        func variableIDs(for variables: [String]) -> Set<Int> {
+            lock.lock()
+            defer { lock.unlock() }
+            if let variableIDSet { return variableIDSet }
+            let ids = Set(variables.map {
+                NameInterner.id(for: $0)
+            })
+            variableIDSet = ids
+            return ids
+        }
+
+        func targetNames(
+            for variables: [String]
+        ) -> [Int: String] {
+            lock.lock()
+            defer { lock.unlock() }
+            if let targetNameByID { return targetNameByID }
+            var names: [Int: String] = [:]
+            for variable in variables {
+                names[NameInterner.id(for: "\u{1}\(variable)")]
+                    = variable
+            }
+            targetNameByID = names
+            return names
+        }
+
+        func variablePairs(
+            for variables: [String]
+        ) -> [(name: String, id: Int)] {
+            lock.lock()
+            defer { lock.unlock() }
+            if let variablePairList { return variablePairList }
+            let pairs = variables.map {
+                (name: $0, id: NameInterner.id(for: $0))
+            }
+            variablePairList = pairs
+            return pairs
         }
 
         func clear() {
@@ -129,6 +193,56 @@ struct PredicateSolver {
             defer { lock.unlock() }
             entries.removeAll()
             rewrittenBodies.removeAll()
+            operatorBloomValue = nil
+        }
+
+        /// The bloom a mention walk prunes by: target
+        /// keys, operator names, and tracked parameters.
+        /// A subtree reading none of them cannot mention
+        /// a target, read a tracked parameter, or expand
+        /// a definition, so the walk returns without
+        /// descending (slice 133). The operator bloom is
+        /// cached until LET registration clears it, as
+        /// the entries are.
+        func relevantBloom(
+            variables: [String],
+            operators: OperatorTable,
+            tracked: Set<Int>
+        ) -> UInt64 {
+            lock.lock()
+            if operatorBloomValue == nil {
+                operatorBloomValue = operators.nameBloom
+            }
+            if targetBloomValue == nil {
+                targetBloomValue = variables.reduce(
+                    into: UInt64(0)
+                ) {
+                    $0 |= Expr.nameBloomBit(
+                        forID: NameInterner.id(
+                            for: "\u{1}\($1)"))
+                }
+            }
+            let bloom = (operatorBloomValue ?? 0)
+                | (targetBloomValue ?? 0)
+            lock.unlock()
+            return tracked.reduce(into: bloom) {
+                $0 |= Expr.nameBloomBit(forID: $1)
+            }
+        }
+
+        func targetKeyIDs(
+            for variables: [String]
+        ) -> [String: Int] {
+            lock.lock()
+            defer { lock.unlock() }
+            if let targetKeyIDByName { return targetKeyIDByName }
+            var ids: [String: Int] = [:]
+            for variable in variables {
+                ids[variable] = NameInterner.id(
+                    for: "\u{1}\(variable)")
+            }
+            targetKeyIDByName = ids
+            return ids
         }
     }
 
@@ -1482,20 +1596,28 @@ struct PredicateSolver {
                     expanded, bound: bound, depth: depth + 1)
             }
         }
-        var expanding: Set<String> = []
-        var used: Set<String> = []
+        var expanding: Set<Int> = []
+        var used: Set<Int> = []
         var callUsed = false
         var fellBack = false
-        var referenced: Set<String> = []
+        var referenced: Set<Int> = []
         var reach = 0
-        var bound = copy bound
+        // The walk compares interned ids: bound,
+        // tracked, expanding, and referenced were
+        // string sets hashed at every node before
+        // (slice 133).
+        var bound = Set(bound.map { NameInterner.id(for: $0) })
         var mentions: Set<String> = []
         mentionsWalk(
             expression, bound: &bound, depth: depth,
             expanding: &expanding, tracked: [],
             used: &used, callUsed: &callUsed,
             fellBack: &fellBack, referenced: &referenced,
-            reach: &reach, into: &mentions)
+            reach: &reach,
+            relevantBloom: mentionsCache.relevantBloom(
+                variables: variables, operators: operators,
+                tracked: []),
+            into: &mentions)
         return mentions
     }
 
@@ -1518,18 +1640,22 @@ struct PredicateSolver {
     /// the enclosing entry is not cached either).
     private func mentionsWalk(
         _ expr: borrowing Expr,
-        bound: inout Set<String>,
+        bound: inout Set<Int>,
         depth: Int,
-        expanding: inout Set<String>,
-        tracked: borrowing Set<String>,
-        used: inout Set<String>,
+        expanding: inout Set<Int>,
+        tracked: borrowing Set<Int>,
+        used: inout Set<Int>,
         callUsed: inout Bool,
         fellBack: inout Bool,
-        referenced: inout Set<String>,
+        referenced: inout Set<Int>,
         reach: inout Int,
+        relevantBloom: UInt64,
         into mentions: inout Set<String>
     ) {
         reach = max(reach, depth)
+        if expr.nameBloom & relevantBloom == 0 {
+            return
+        }
         // A definition mentioned inside a larger
         // expression (`{FALSE, terminated}` in
         // SyncTerminationDetection's Init) may read
@@ -1540,24 +1666,27 @@ struct PredicateSolver {
         // duplicate its arguments at every level
         // (Sum(f, S) with S copied into the CHOOSE
         // domain and the recursive call).
-        let definition: (name: String, operator: AnalyzedOperator)?
+        let definition: (id: Int, operator: AnalyzedOperator)?
         switch expr.kind {
-        case .identifier(let name):
-            if !bound.contains(name), !tracked.contains(name),
-               !variables.contains(name),
+        case .identifier:
+            if !bound.contains(expr.nameID),
+               !tracked.contains(expr.nameID),
+               !mentionsCache.variableIDs(for: variables)
+                   .contains(expr.nameID),
                let found = operators[expr.nameID],
                found.parameters.isEmpty,
                found.operatorParameters.isEmpty {
-                definition = (name, found)
+                definition = (expr.nameID, found)
             } else {
                 definition = nil
             }
-        case .functionCall(let name, let arguments):
-            if !bound.contains(name), !tracked.contains(name),
+        case .functionCall(_, let arguments):
+            if !bound.contains(expr.nameID),
+               !tracked.contains(expr.nameID),
                let found = operators[expr.nameID],
                found.parameters.count == arguments.count,
                found.operatorParameters.isEmpty {
-                definition = (name, found)
+                definition = (expr.nameID, found)
             } else {
                 definition = nil
             }
@@ -1565,12 +1694,13 @@ struct PredicateSolver {
             definition = nil
         }
         if depth < 100, let definition {
-            referenced.insert(definition.name)
-            if expanding.contains(definition.name) {
+            referenced.insert(definition.id)
+            if expanding.contains(definition.id) {
                 fellBack = true
-            } else if bound.isDisjoint(with: variables),
+            } else if bound.isDisjoint(
+                          with: mentionsCache.variableIDs(
+                              for: variables)),
                       let entry = definitionMentions(
-                          definition.name,
                           definition.operator,
                           expanding: &expanding),
                       bound.isDisjoint(
@@ -1589,7 +1719,7 @@ struct PredicateSolver {
                 if case .functionCall(_, let arguments) = expr.kind {
                     for (parameter, argument) in zip(
                         definition.operator.parameters, arguments
-                    ) where entry.usedParameters.contains(parameter.name) {
+                    ) where entry.usedParameters.contains(parameter.nameID) {
                         mentionsWalk(
                             argument.value, bound: &bound,
                             depth: depth + 1,
@@ -1597,7 +1727,8 @@ struct PredicateSolver {
                             tracked: tracked, used: &used,
                             callUsed: &callUsed,
                             fellBack: &fellBack, referenced: &referenced,
-                            reach: &reach, into: &mentions)
+                            reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
                     }
                 }
                 reach = max(reach, depth + entry.reach)
@@ -1609,30 +1740,38 @@ struct PredicateSolver {
                 // set): expand and walk as before.
                 fellBack = true
                 if let expanded = try? expand(
-                    expr, environment: [:], bound: bound, depth: depth),
+                    expr, environment: [:],
+                    bound: Set(bound.map {
+                        NameInterner.name(for: $0)
+                    }),
+                    depth: depth),
                    expanded != expr {
-                    expanding.insert(definition.name)
+                    expanding.insert(definition.id)
                     mentionsWalk(
                         expanded, bound: &bound, depth: depth + 1,
                         expanding: &expanding, tracked: tracked,
                         used: &used, callUsed: &callUsed,
                         fellBack: &fellBack, referenced: &referenced,
-                        reach: &reach, into: &mentions)
-                    expanding.remove(definition.name)
+                        reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+                    expanding.remove(definition.id)
                     return
                 }
             }
         }
         switch expr.kind {
-        case .identifier(let key):
-            if tracked.contains(key), !bound.contains(key) {
-                used.insert(key)
+        case .identifier:
+            if tracked.contains(expr.nameID),
+               !bound.contains(expr.nameID) {
+                used.insert(expr.nameID)
             }
-            if let name = targetName(ofKey: key) {
+            if let name = mentionsCache.targetNames(
+                for: variables)[expr.nameID] {
                 mentions.insert(name)
             }
-        case .functionCall(let name, let arguments):
-            if tracked.contains(name), !bound.contains(name) {
+        case .functionCall(_, let arguments):
+            if tracked.contains(expr.nameID),
+               !bound.contains(expr.nameID) {
                 callUsed = true
             }
             for argument in arguments {
@@ -1641,12 +1780,15 @@ struct PredicateSolver {
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
             }
         case .memberAccess(let typeName, _):
-            if let typeName, tracked.contains(typeName),
-               !bound.contains(typeName) {
-                used.insert(typeName)
+            if let typeName {
+                let id = NameInterner.id(for: typeName)
+                if tracked.contains(id), !bound.contains(id) {
+                    used.insert(id)
+                }
             }
         case .enabled(let inner):
             // Inner primes are bound by the inner ENABLED; in
@@ -1658,7 +1800,8 @@ struct PredicateSolver {
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
             }
         case .quantified(_, let binders, let body),
              .functionConstructor(let binders, let body):
@@ -1668,13 +1811,14 @@ struct PredicateSolver {
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
             }
-            var inserted: [String] = []
+            var inserted: [Int] = []
             for binder in binders {
-                for name in binder.boundNames
-                where bound.insert(name).inserted {
-                    inserted.append(name)
+                for id in binder.boundNameIDs
+                where bound.insert(id).inserted {
+                    inserted.append(id)
                 }
             }
             mentionsWalk(
@@ -1682,8 +1826,9 @@ struct PredicateSolver {
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
-            for name in inserted { bound.remove(name) }
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+            for id in inserted { bound.remove(id) }
         case .setBuilder(let element, let binders, let predicate):
             for binder in binders {
                 mentionsWalk(
@@ -1691,13 +1836,14 @@ struct PredicateSolver {
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
             }
-            var inserted: [String] = []
+            var inserted: [Int] = []
             for binder in binders {
-                for name in binder.boundNames
-                where bound.insert(name).inserted {
-                    inserted.append(name)
+                for id in binder.boundNameIDs
+                where bound.insert(id).inserted {
+                    inserted.append(id)
                 }
             }
             mentionsWalk(
@@ -1705,55 +1851,60 @@ struct PredicateSolver {
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
             if let predicate {
                 mentionsWalk(
                     predicate, bound: &bound, depth: depth + 1,
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
             }
-            for name in inserted { bound.remove(name) }
+            for id in inserted { bound.remove(id) }
         case .choose(let binder, let body):
             mentionsWalk(
                 binder.domain, bound: &bound, depth: depth + 1,
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
-            var inserted: [String] = []
-            for name in binder.boundNames
-            where bound.insert(name).inserted {
-                inserted.append(name)
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+            var inserted: [Int] = []
+            for id in binder.boundNameIDs
+            where bound.insert(id).inserted {
+                inserted.append(id)
             }
             mentionsWalk(
                 body, bound: &bound, depth: depth + 1,
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
-            for name in inserted { bound.remove(name) }
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+            for id in inserted { bound.remove(id) }
         case .letIn(let bindings, let body):
-            var inserted: [String] = []
+            var inserted: [Int] = []
             for binding in bindings
-            where bound.insert(binding.name).inserted {
-                inserted.append(binding.name)
+            where bound.insert(binding.nameID).inserted {
+                inserted.append(binding.nameID)
             }
             for binding in bindings {
-                var insertedParameters: [String] = []
-                for parameter in binding.parameters
-                where bound.insert(parameter).inserted {
-                    insertedParameters.append(parameter)
+                var insertedParameters: [Int] = []
+                for id in binding.parameterIDs
+                where bound.insert(id).inserted {
+                    insertedParameters.append(id)
                 }
                 mentionsWalk(
                     binding.value, bound: &bound, depth: depth + 1,
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
-                for parameter in insertedParameters {
-                    bound.remove(parameter)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+                for id in insertedParameters {
+                    bound.remove(id)
                 }
             }
             mentionsWalk(
@@ -1761,35 +1912,41 @@ struct PredicateSolver {
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
-            for name in inserted { bound.remove(name) }
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+            for id in inserted { bound.remove(id) }
         case .lambda(let parameters, let body):
-            var inserted: [String] = []
-            for parameter in parameters
-            where bound.insert(parameter).inserted {
-                inserted.append(parameter)
+            var inserted: [Int] = []
+            for parameter in parameters {
+                let id = NameInterner.id(for: parameter)
+                if bound.insert(id).inserted {
+                    inserted.append(id)
+                }
             }
             mentionsWalk(
                 body, bound: &bound, depth: depth + 1,
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
-            for name in inserted { bound.remove(name) }
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
+            for id in inserted { bound.remove(id) }
         case .actionBox(let body, _, _), .actionDiamond(let body, _):
             mentionsWalk(
                 body, bound: &bound, depth: depth + 1,
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
         case .fairness(_, _, let action):
             mentionsWalk(
                 action, bound: &bound, depth: depth + 1,
                 expanding: &expanding, tracked: tracked,
                 used: &used, callUsed: &callUsed,
                 fellBack: &fellBack, referenced: &referenced,
-                reach: &reach, into: &mentions)
+                reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
         default:
             _ = forEachExpressionChild(of: expr) { child in
                 mentionsWalk(
@@ -1797,7 +1954,8 @@ struct PredicateSolver {
                     expanding: &expanding, tracked: tracked,
                     used: &used, callUsed: &callUsed,
                     fellBack: &fellBack, referenced: &referenced,
-                    reach: &reach, into: &mentions)
+                    reach: &reach, relevantBloom: relevantBloom,
+            into: &mentions)
                 return true
             }
         }
@@ -1811,55 +1969,69 @@ struct PredicateSolver {
     /// nil is remembered so the computation is not
     /// repeated.
     private func definitionMentions(
-        _ name: String,
         _ definition: AnalyzedOperator,
-        expanding: inout Set<String>
+        expanding: inout Set<Int>
     ) -> MentionsCache.Entry? {
-        if let cached = mentionsCache.entry(for: name) {
+        if let cached = mentionsCache.entry(
+            for: definition.nameID) {
             return cached
         }
-        let parameters = Set(definition.parameters.map(\.name))
+        let parameters = Set(
+            definition.parameters.map(\.nameID))
         let body = rewrittenDefinitionBody(
-            definition, bound: parameters)
-        var used: Set<String> = []
+            definition, boundIDs: parameters)
+        var used: Set<Int> = []
         var callUsed = false
         var fellBack = false
-        var referenced: Set<String> = []
+        var referenced: Set<Int> = []
         var reach = 0
-        expanding.insert(name)
+        expanding.insert(definition.nameID)
         // The parameters are free reads of the body, so
         // the walk starts with nothing bound; `tracked`
         // shadows definition expansion for a parameter
         // sharing a definition's name, as substitution
         // replacing the parameter would.
-        var bound: Set<String> = []
+        var bound: Set<Int> = []
         var mentions: Set<String> = []
         mentionsWalk(
             body, bound: &bound, depth: 0,
             expanding: &expanding, tracked: parameters,
             used: &used, callUsed: &callUsed,
             fellBack: &fellBack, referenced: &referenced,
-            reach: &reach, into: &mentions)
-        expanding.remove(name)
+            reach: &reach,
+            relevantBloom: mentionsCache.relevantBloom(
+                variables: variables, operators: operators,
+                tracked: parameters),
+            into: &mentions)
+        expanding.remove(definition.nameID)
         guard !callUsed, !fellBack else {
-            mentionsCache.store(nil, for: name)
+            mentionsCache.store(nil, for: definition.nameID)
             return nil
         }
         let entry = MentionsCache.Entry(
             mentions: mentions, usedParameters: used,
             referencedDefinitions: referenced, reach: reach)
-        mentionsCache.store(entry, for: name)
+        mentionsCache.store(entry, for: definition.nameID)
         return entry
     }
 
     private func substitutingTargets(
         _ expression: Expr, assignment: [String: Value]
     ) -> Expr {
-        substituting(
+        let keyIDs = mentionsCache.targetKeyIDs(
+            for: variables)
+        return substitutingByIDEntry(
             expression,
             assignments: assignment.map {
-                (name: targetKey($0.key),
-                 value: Expr(.literal($0.value), line: expression.line, column: expression.column))
+                (
+                    name: targetKey($0.key),
+                    id: keyIDs[$0.key]
+                        ?? NameInterner.id(
+                            for: targetKey($0.key)),
+                    value: Expr(
+                        .literal($0.value),
+                        line: expression.line,
+                        column: expression.column))
             }
         )
     }
@@ -1869,14 +2041,16 @@ struct PredicateSolver {
     /// recurs at every successor, and rewriting rebuilt
     /// the body tree each time.
     private func rewrittenDefinitionBody(
-        _ definition: AnalyzedOperator, bound: Set<String>
+        _ definition: AnalyzedOperator, boundIDs: Set<Int>
     ) -> Expr {
-        let key = definition.name + "\u{2}"
-            + bound.sorted().joined(separator: "\u{2}")
+        let key = MentionsCache.RewrittenKey(
+            definitionID: definition.nameID,
+            boundIDs: boundIDs.sorted())
         if let cached = mentionsCache.rewrittenBody(for: key) {
             return cached
         }
-        let body = rewriteTargets(definition.expression, bound: bound)
+        let body = rewriteTargets(
+            definition.expression, boundIDs: boundIDs)
         mentionsCache.storeRewrittenBody(body, for: key)
         return body
     }
@@ -1906,7 +2080,11 @@ struct PredicateSolver {
                   definition.operatorParameters.isEmpty else {
                 return expression
             }
-            return rewrittenDefinitionBody(definition, bound: bound)
+            return rewrittenDefinitionBody(
+                definition,
+                boundIDs: Set(bound.map {
+                    NameInterner.id(for: $0)
+                }))
         case .functionCall(let name, let arguments):
             guard !bound.contains(name),
                   let definition = operators[expression.nameID],
@@ -1916,13 +2094,19 @@ struct PredicateSolver {
             }
             let body = rewrittenDefinitionBody(
                 definition,
-                bound: bound.union(definition.parameters.map(\.name))
+                boundIDs: Set(bound.map {
+                    NameInterner.id(for: $0)
+                }).union(definition.parameters.map(\.nameID))
             )
-            return substituting(
+            return substitutingByIDEntry(
                 body,
                 assignments: zip(
                     definition.parameters, arguments.map(\.value)
-                ).map { (name: $0.0.name, value: $0.1) }
+                ).map {
+                    (
+                        name: $0.0.name, id: $0.0.nameID,
+                        value: $0.1)
+                }
             )
         case .tlaIndex(let base, let key):
             // ENABLED F[1] with F == [i \in 1..2 |-> x' = i]:
@@ -2041,6 +2225,17 @@ struct PredicateSolver {
     private func rewriteTargets(
         _ expression: Expr, bound: Set<String>
     ) -> Expr {
+        rewriteTargets(
+            expression,
+            boundIDs: Set(bound.map { NameInterner.id(for: $0) }))
+    }
+
+    /// The rewrite walk by interned id: bound and
+    /// variable membership hashed name strings at
+    /// every prime and identifier before (slice 133).
+    private func rewriteTargets(
+        _ expression: Expr, boundIDs: Set<Int>
+    ) -> Expr {
         // Prune subtrees the rewrite cannot change: in an
         // action only a prime starts a rewrite, in Init
         // only a variable read does. The summary proves
@@ -2048,7 +2243,12 @@ struct PredicateSolver {
         // rebuilt whole per definition expansion
         // (slice 122).
         let variableBloom = mentionsCache.bloom(for: variables)
-        func rewrite(_ expr: Expr, _ bound: Set<String>) -> Expr {
+        let variableIDs = mentionsCache.variableIDs(
+            for: variables)
+        let variablePairs = mentionsCache.variablePairs(
+            for: variables)
+        let dollarZero = NameInterner.id(for: "$0")
+        func rewrite(_ expr: Expr, _ bound: Set<Int>) -> Expr {
             if primed {
                 if !expr.containsPrime { return expr }
             } else if expr.nameBloom & variableBloom == 0 {
@@ -2057,16 +2257,17 @@ struct PredicateSolver {
             switch expr.kind {
             case .prime(let inner):
                 if primed, case .identifier(let name) = inner.kind,
-                   variables.contains(name), !bound.contains(name) {
+                   variableIDs.contains(inner.nameID),
+                   !bound.contains(inner.nameID) {
                     return Expr(.identifier(targetKey(name)), line: expr.line, column: expr.column)
                 }
-                if primed, case .identifier(let name) = inner.kind,
-                   !bound.contains(name),
+                if primed, case .identifier = inner.kind,
+                   !bound.contains(inner.nameID),
                    let definition = operators[inner.nameID],
                    definition.parameters.isEmpty {
                     // V' where V == x: prime of a definition.
                     let expanded = rewriteTargets(
-                        definition.expression, bound: bound
+                        definition.expression, boundIDs: bound
                     )
                     if let target = targetVariable(expanded) {
                         return Expr(
@@ -2079,15 +2280,19 @@ struct PredicateSolver {
                     if containsEnabled(expanded) {
                         return Expr(.prime(expanded), line: expr.line, column: expr.column)
                     }
-                    return substituting(
+                    return substitutingByIDEntry(
                         expanded,
-                        assignments: variables
-                            .filter { !bound.contains($0) }
+                        assignments: variablePairs
+                            .filter { !bound.contains($0.id) }
                             .map {
-                                (name: $0, value: Expr(
-                                    .identifier(targetKey($0)),
-                                    line: expr.line, column: expr.column
-                                ))
+                                (
+                                    name: $0.name, id: $0.id,
+                                    value: Expr(
+                                        .identifier(
+                                            targetKey($0.name)),
+                                        line: expr.line,
+                                        column: expr.column
+                                    ))
                             }
                     )
                 }
@@ -2102,22 +2307,26 @@ struct PredicateSolver {
                             .prime(rewrite(inner, bound)), line: expr.line, column: expr.column
                         )
                     }
-                    return substituting(
+                    return substitutingByIDEntry(
                         inner,
-                        assignments: variables
-                            .filter { !bound.contains($0) }
+                        assignments: variablePairs
+                            .filter { !bound.contains($0.id) }
                             .map {
-                                (name: $0, value: Expr(
-                                    .identifier(targetKey($0)),
-                                    line: expr.line, column: expr.column
-                                ))
+                                (
+                                    name: $0.name, id: $0.id,
+                                    value: Expr(
+                                        .identifier(
+                                            targetKey($0.name)),
+                                        line: expr.line,
+                                        column: expr.column
+                                    ))
                             }
                     )
                 }
                 return Expr(.prime(rewrite(inner, bound)), line: expr.line, column: expr.column)
             case .identifier(let name):
-                if !primed, variables.contains(name),
-                   !bound.contains(name) {
+                if !primed, variableIDs.contains(expr.nameID),
+                   !bound.contains(expr.nameID) {
                     return Expr(.identifier(targetKey(name)), line: expr.line, column: expr.column)
                 }
                 return expr
@@ -2134,11 +2343,11 @@ struct PredicateSolver {
                             rewrite(binder.domain, bound))
                     },
                     body: rewrite(
-                        body, bound.union(binders.flatMap(\.boundNames))
+                        body, bound.union(binders.flatMap(\.boundNameIDs))
                     )
                 ), line: expr.line, column: expr.column)
             case .setBuilder(let element, let binders, let predicate):
-                let inner = bound.union(binders.flatMap(\.boundNames))
+                let inner = bound.union(binders.flatMap(\.boundNameIDs))
                 return Expr(.setBuilder(
                     element: rewrite(element, inner),
                     binders: binders.map { binder in
@@ -2154,7 +2363,7 @@ struct PredicateSolver {
                             rewrite(binder.domain, bound))
                     },
                     body: rewrite(
-                        body, bound.union(binders.flatMap(\.boundNames))
+                        body, bound.union(binders.flatMap(\.boundNameIDs))
                     )
                 ), line: expr.line, column: expr.column)
             case .choose(let binder, let body):
@@ -2162,10 +2371,10 @@ struct PredicateSolver {
                     rewrite(binder.domain, bound))
                 return Expr(.choose(
                     binder: copy,
-                    body: rewrite(body, bound.union(binder.boundNames))
+                    body: rewrite(body, bound.union(binder.boundNameIDs))
                 ), line: expr.line, column: expr.column)
             case .letIn(let bindings, let body):
-                let names = bound.union(bindings.map(\.name))
+                let names = bound.union(bindings.map(\.nameID))
                 return Expr(.letIn(
                     bindings: bindings.map { binding in
                         var copy = TLALetBinding(
@@ -2173,7 +2382,7 @@ struct PredicateSolver {
                             parameters: binding.parameters,
                             value: rewrite(
                                 binding.value,
-                                names.union(binding.parameters)
+                                names.union(binding.parameterIDs)
                             )
                         )
                         copy.operatorParameters = binding.operatorParameters
@@ -2184,7 +2393,11 @@ struct PredicateSolver {
             case .lambda(let parameters, let body):
                 return Expr(.lambda(
                     parameters: parameters,
-                    body: rewrite(body, bound.union(parameters))
+                    body: rewrite(
+                    body,
+                    bound.union(parameters.map {
+                        NameInterner.id(for: $0)
+                    }))
                 ), line: expr.line, column: expr.column)
             case .allSatisfy(let base, let predicate):
                 // The element `$0` is bound by the closure;
@@ -2193,7 +2406,7 @@ struct PredicateSolver {
                 return Expr(.allSatisfy(
                     base: rewrite(base, bound),
                     predicate: rewrite(
-                        predicate, bound.union(["$0"]))
+                        predicate, bound.union([dollarZero]))
                 ), line: expr.line, column: expr.column)
             case .actionBox(let body, let subscriptExpression, let isAlways):
                 return Expr(.actionBox(
@@ -2218,7 +2431,7 @@ struct PredicateSolver {
                 return rebuilding(expr) { rewrite($0, bound) }
             }
         }
-        return rewrite(expression, bound)
+        return rewrite(expression, boundIDs)
     }
 
     private func rebuilding(

@@ -530,6 +530,19 @@ struct OperatorTable: Sendable {
         }
     }
 
+    /// A bloom of the bound operator names, for the
+    /// predicate solver's mention-walk pruning: a
+    /// subtree reading no target, tracked, or operator
+    /// name cannot mention a target or expand a
+    /// definition (slice 133).
+    var nameBloom: UInt64 {
+        var bloom: UInt64 = 0
+        for slot in slots where slot.id >= 0 {
+            bloom |= Expr.nameBloomBit(forID: slot.id)
+        }
+        return bloom
+    }
+
     /// Presence without copying the operator out of the table:
     /// the identifier path asks this per read, and an
     /// `AnalyzedOperator` copy retains its strings, parameter

@@ -6477,8 +6477,8 @@ func renamingCalls(
 /// binder-free tree to its end (slice 130).
 private func substitutionScan(
     in expression: borrowing Expr,
-    candidates: borrowing [String],
-    renamingNames: borrowing Set<String>?,
+    candidates: borrowing [Int],
+    renamingNames: borrowing Set<Int>?,
     candidateBloom: UInt64,
     found: inout [Bool],
     remaining: inout Int,
@@ -6488,43 +6488,46 @@ private func substitutionScan(
     // decides nothing (slice 122). A candidate
     // occurring only as a binder name is not a read:
     // dropping it changes nothing, as every occurrence
-    // under that binder is shadowed.
+    // under that binder is shadowed. Names compare by
+    // interned id: identifier/call expressions and
+    // binders carry theirs, so the scan hashes no
+    // string per node (slice 133).
     if expression.nameBloom & candidateBloom == 0 {
         return
     }
-    func visit(_ name: String) {
+    func visit(_ id: Int) {
         for index in candidates.indices
-        where !found[index] && candidates[index] == name {
+        where !found[index] && candidates[index] == id {
             found[index] = true
             remaining -= 1
         }
         if !renamingFound,
-           renamingNames?.contains(name) == true {
+           renamingNames?.contains(id) == true {
             renamingFound = true
         }
     }
     switch expression.kind {
-    case .identifier(let name), .functionCall(let name, _):
-        visit(name)
+    case .identifier, .functionCall:
+        visit(expression.nameID)
     case .memberAccess(let typeName, _):
-        if let typeName { visit(typeName) }
+        if let typeName { visit(NameInterner.id(for: typeName)) }
     case .quantified(_, let binders, _),
          .functionConstructor(let binders, _),
          .setBuilder(_, let binders, _):
         for binder in binders {
-            for name in binder.boundNames { visit(name) }
+            for id in binder.boundNameIDs { visit(id) }
         }
     case .choose(let binder, _):
-        for name in binder.boundNames { visit(name) }
+        for id in binder.boundNameIDs { visit(id) }
     case .letIn(let bindings, _):
         for binding in bindings {
-            visit(binding.name)
-            for parameter in binding.parameters {
-                visit(parameter)
-            }
+            visit(binding.nameID)
+            for id in binding.parameterIDs { visit(id) }
         }
     case .lambda(let parameters, _):
-        for parameter in parameters { visit(parameter) }
+        for parameter in parameters {
+            visit(NameInterner.id(for: parameter))
+        }
     default:
         break
     }
@@ -6541,82 +6544,116 @@ private func substitutionScan(
         return !(renamingFound && remaining == 0)
     }
 }
-
 func substituting(
     _ expression: borrowing Expr,
     assignments: [(name: String, value: Expr)],
-    renaming: (names: Set<String>, prefix: String)? = nil,
-    valueNames: [Set<String>]? = nil,
-    candidateBloom: UInt64 = .max
+    renaming: (names: Set<String>, prefix: String)? = nil
 ) -> Expr {
-    // Entry point (valueNames nil): one name scan decides
-    // relevance. A substitution whose names never appear
-    // returns the expression untouched instead of rebuilding
-    // the whole tree, and each relevant assignment value's
-    // names are collected once here rather than re-scanned
-    // at every binder node below (YoYoAllGraphs' successor
-    // generation spent most of its time in that rebuild).
-    guard let valueNames else {
-        // One scan, no name set built: which assignment
-        // names appear (linear compare against the few
-        // candidates, no SipHash per mentioned name),
-        // whether a renaming name appears, and whether
-        // any binder exists that could capture. Building
-        // the full appearing-name set here, plus a name
-        // set per assignment value even when no binder
-        // could capture, was the YoYoAllGraphs and
-        // SlidingPuzzles profile's dominant cost
-        // (slice 121).
-        var found = [Bool](
-            repeating: false, count: assignments.count)
-        var remaining = assignments.count
-        var renamingFound = renaming == nil
-        let hasBinder = expression.containsBinder
-        var scanBloom: UInt64 = 0
-        for assignment in assignments {
-            scanBloom |= Expr.nameBloomBit(for: assignment.name)
-        }
-        if let renaming {
-            for name in renaming.names {
-                scanBloom |= Expr.nameBloomBit(for: name)
-            }
-        }
-        // The summary decides irrelevance without a
-        // walk: no candidate or renaming name is read.
-        if expression.nameBloom & scanBloom == 0 {
-            return copy expression
-        }
-        substitutionScan(
-            in: expression,
-            candidates: assignments.map(\.name),
-            renamingNames: renaming?.names,
-            candidateBloom: scanBloom,
-            found: &found, remaining: &remaining,
-            renamingFound: &renamingFound)
-        let relevant = zip(assignments, found)
-            .filter(\.1).map(\.0)
-        if relevant.isEmpty, renaming == nil || !renamingFound {
-            return copy expression
-        }
-        var bloom: UInt64 = 0
-        for assignment in relevant {
-            bloom |= Expr.nameBloomBit(for: assignment.name)
-        }
-        if let renaming {
-            for name in renaming.names {
-                bloom |= Expr.nameBloomBit(for: name)
-            }
-        }
-        return substituting(
-            expression, assignments: relevant,
-            renaming: renaming,
-            valueNames: hasBinder
-                ? relevant.map { freeNamesAppearing(in: $0.value) }
-                : Array(
-                    repeating: Set<String>(),
-                    count: relevant.count),
-            candidateBloom: bloom)
+    substitutingByIDEntry(
+        expression,
+        assignments: assignments.map {
+            (
+                name: $0.name,
+                id: NameInterner.id(for: $0.name),
+                value: $0.value)
+        },
+        renamingIDs: renaming.map {
+            (
+                names: Set($0.names.map {
+                    NameInterner.id(for: $0)
+                }),
+                prefix: $0.prefix
+            )
+        })
+}
+
+/// The substitution entry scan by interned id, for
+/// callers that already carry assignment ids (the
+/// predicate solver's definition expansion): interning
+/// the assignment names again per successor took the
+/// interner lock per name (slice 133).
+func substitutingByIDEntry(
+    _ expression: borrowing Expr,
+    assignments: [(name: String, id: Int, value: Expr)],
+    renamingIDs: (names: Set<Int>, prefix: String)? = nil
+) -> Expr {
+    // One name scan decides relevance. A substitution
+    // whose names never appear returns the expression
+    // untouched instead of rebuilding the whole tree,
+    // and each relevant assignment value's free names
+    // are collected once here rather than re-scanned
+    // at every binder node below (YoYoAllGraphs'
+    // successor generation spent most of its time in
+    // that rebuild). Candidates compare by interned
+    // id: the scan and the rebuild walk hashed or
+    // compared name strings at every node before.
+    var found = [Bool](
+        repeating: false, count: assignments.count)
+    var remaining = assignments.count
+    var renamingFound = renamingIDs == nil
+    let hasBinder = expression.containsBinder
+    var scanBloom: UInt64 = 0
+    for assignment in assignments {
+        scanBloom |= Expr.nameBloomBit(forID: assignment.id)
     }
+    if let renamingIDs {
+        for id in renamingIDs.names {
+            scanBloom |= Expr.nameBloomBit(forID: id)
+        }
+    }
+    // The summary decides irrelevance without a
+    // walk: no candidate or renaming name is read.
+    if expression.nameBloom & scanBloom == 0 {
+        return copy expression
+    }
+    substitutionScan(
+        in: expression,
+        candidates: assignments.map(\.id),
+        renamingNames: renamingIDs?.names,
+        candidateBloom: scanBloom,
+        found: &found, remaining: &remaining,
+        renamingFound: &renamingFound)
+    var relevant: [(name: String, id: Int, value: Expr)] = []
+    for index in assignments.indices where found[index] {
+        relevant.append(assignments[index])
+    }
+    if relevant.isEmpty,
+       renamingIDs == nil || !renamingFound {
+        return copy expression
+    }
+    var bloom: UInt64 = 0
+    for assignment in relevant {
+        bloom |= Expr.nameBloomBit(forID: assignment.id)
+    }
+    if let renamingIDs {
+        for id in renamingIDs.names {
+            bloom |= Expr.nameBloomBit(forID: id)
+        }
+    }
+    return substitutingByID(
+        expression, assignments: relevant,
+        renamingIDs: renamingIDs,
+        valueNameIDs: hasBinder
+            ? relevant.map { freeNameIDsAppearing(in: $0.value) }
+            : Array(
+                repeating: Set<Int>(),
+                count: relevant.count),
+        candidateBloom: bloom)
+}
+
+/// The substitution rebuild, with candidates, renaming
+/// names, and assignment values' free names all as
+/// interned ids (slice 133). Assignment order is the
+/// entry order: identifier and call substitution take
+/// the first assignment for a name, the member-access
+/// base the last, exactly as the string form did.
+private func substitutingByID(
+    _ expression: borrowing Expr,
+    assignments: [(name: String, id: Int, value: Expr)],
+    renamingIDs: (names: Set<Int>, prefix: String)?,
+    valueNameIDs: [Set<Int>],
+    candidateBloom: UInt64
+) -> Expr {
     // Prune subtrees that read none of the candidate
     // names: rebuilding them per successor was the
     // remaining YoYoAllGraphs cost (slice 122). The
@@ -6636,38 +6673,40 @@ func substituting(
     // substituting signedBlock := block must not let
     // the LET's block capture the existential's).
     // Rename such binders first.
-    let binderNames: [String] = switch expression.kind {
+    let binderIDs: [Int] = switch expression.kind {
     case .quantified(_, let binders, _),
          .functionConstructor(let binders, _),
          .setBuilder(_, let binders, _):
-        binders.flatMap(\.boundNames)
+        binders.flatMap(\.boundNameIDs)
     case .choose(let binder, _):
-        binder.boundNames
+        binder.boundNameIDs
     case .letIn(let bindings, _):
-        bindings.map(\.name)
-            + bindings.flatMap(\.parameters)
+        bindings.map(\.nameID)
+            + bindings.flatMap(\.parameterIDs)
     case .lambda(let parameters, _):
-        parameters
+        parameters.map { NameInterner.id(for: $0) }
     default:
         []
     }
-    if !binderNames.isEmpty, !assignments.isEmpty {
+    if !binderIDs.isEmpty, !assignments.isEmpty {
         // Only build the captured-name union when a
         // binder name actually appears in a value that
         // would be inserted under it; the union was
         // rebuilt at every binder node before.
-        let captures = binderNames.contains { binder in
-            zip(assignments, valueNames).contains {
-                !binderNames.contains($0.0.name)
+        let captures = binderIDs.contains { binder in
+            zip(assignments, valueNameIDs).contains {
+                !binderIDs.contains($0.0.id)
                     && $0.1.contains(binder)
             }
         }
         if captures {
-            let capturedNames = zip(assignments, valueNames)
-                .filter { !binderNames.contains($0.0.name) }
-                .reduce(into: Set<String>()) {
-                    $0.formUnion($1.1)
-                }
+            let capturedNames = Set(
+                zip(assignments, valueNameIDs)
+                    .filter { !binderIDs.contains($0.0.id) }
+                    .reduce(into: Set<Int>()) {
+                        $0.formUnion($1.1)
+                    }
+                    .map { NameInterner.name(for: $0) })
             var taken = capturedNames.union(
                 namesAppearing(in: expression))
             var counter = 0
@@ -6682,9 +6721,9 @@ func substituting(
                 taken.insert(candidate)
                 return candidate
             }
-            return substituting(
+            return substitutingByID(
                 renamed, assignments: assignments,
-                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
         }
     }
     // Assignments narrowed by shadowing keep their
@@ -6693,18 +6732,22 @@ func substituting(
     // over the whole subtree at every binder body -- the
     // other half of the YoYoAllGraphs profile.
     func keeping(
-        _ assignments: borrowing [(name: String, value: Expr)],
-        _ valueNames: borrowing [Set<String>],
-        _ predicate: (String) -> Bool
+        _ assignments: borrowing [
+            (name: String, id: Int, value: Expr)
+        ],
+        _ valueNameIDs: borrowing [Set<Int>],
+        _ predicate: (Int) -> Bool
     ) -> (
-        assignments: [(name: String, value: Expr)],
-        valueNames: [Set<String>]
+        assignments: [(name: String, id: Int, value: Expr)],
+        valueNameIDs: [Set<Int>]
     ) {
-        var keptAssignments: [(name: String, value: Expr)] = []
-        var keptNames: [Set<String>] = []
+        var keptAssignments: [
+            (name: String, id: Int, value: Expr)
+        ] = []
+        var keptNames: [Set<Int>] = []
         for (assignment, names)
-            in zip(assignments, valueNames)
-        where predicate(assignment.name) {
+            in zip(assignments, valueNameIDs)
+        where predicate(assignment.id) {
             keptAssignments.append(assignment)
             keptNames.append(names)
         }
@@ -6735,31 +6778,31 @@ func substituting(
                 arguments: arguments.map {
                     CallArgument(
                         label: $0.label,
-                        value: substituting(
+                        value: substitutingByID(
                             $0.value, assignments: assignments,
-                            renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
+                            renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom))
                 }),
             line: expression.line, column: expression.column)
     case .enumPayload(let base, let caseName, let index):
         return Expr(
             .enumPayload(
-                base: substituting(
-                    base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                base: substitutingByID(
+                    base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
                 caseName: caseName, index: index),
             line: expression.line, column: expression.column)
     case .enumCaseMatch(let subject, let typeName, let caseName):
         return Expr(
             .enumCaseMatch(
-                subject: substituting(
-                    subject, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                subject: substitutingByID(
+                    subject, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
                 typeName: typeName, caseName: caseName),
             line: expression.line, column: expression.column)
     case .dictionaryLiteral(let entries):
         return Expr(
             .dictionaryLiteral(entries.map {
                 DictionaryLiteralEntry(
-                    key: substituting($0.key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                    value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                    key: substitutingByID($0.key, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                    value: substitutingByID($0.value, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
                 )
             }),
             line: expression.line, column: expression.column
@@ -6767,38 +6810,38 @@ func substituting(
     case .index(let base, let key):
         return Expr(
             .index(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                key: substitutingByID(key, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .dictionaryUpdate(let base, let key, let value):
         return Expr(
             .dictionaryUpdate(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                key: substitutingByID(key, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                value: substitutingByID(value, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .coalesce(let left, let right):
         return Expr(
             .coalesce(
-                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                substitutingByID(left, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                substitutingByID(right, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .unwrap(let inner):
-        return Expr(.unwrap(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
+        return Expr(.unwrap(substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .arrayLiteral(let elements):
         return Expr(
-            .arrayLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom) }),
+            .arrayLiteral(elements.map { substitutingByID($0, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom) }),
             line: expression.line, column: expression.column
         )
     case .setLiteral(let elements):
         return Expr(
-            .setLiteral(elements.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom) }),
+            .setLiteral(elements.map { substitutingByID($0, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom) }),
             line: expression.line, column: expression.column
         )
     case .tupleLiteral(let elements):
@@ -6806,37 +6849,37 @@ func substituting(
             .tupleLiteral(elements.map {
                 CallArgument(
                     label: $0.label,
-                    value: substituting(
+                    value: substitutingByID(
                         $0.value, assignments: assignments,
-                        renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
+                        renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom))
             }),
             line: expression.line, column: expression.column
         )
     case .member(let base, let name):
         return Expr(
-            .member(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom), name: name),
+            .member(base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom), name: name),
             line: expression.line, column: expression.column
         )
     case .call(let base, let method, let arguments):
         return Expr(
             .call(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
                 method: method,
-                arguments: arguments.map { substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom) }
+                arguments: arguments.map { substitutingByID($0, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom) }
             ),
             line: expression.line, column: expression.column
         )
     case .allSatisfy(let base, let predicate):
         return Expr(
             .allSatisfy(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
                 predicate: {
-                    let kept = keeping(assignments, valueNames) { $0 != "$0" }
-                    return substituting(
+                    let kept = keeping(assignments, valueNameIDs) { $0 != dollarZeroNameID }
+                    return substitutingByID(
                         predicate,
                         assignments: kept.assignments,
-                        renaming: renaming,
-                        valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                        renamingIDs: renamingIDs,
+                        valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
                 }()
             ),
             line: expression.line, column: expression.column
@@ -6844,44 +6887,44 @@ func substituting(
     case .append(let base, let element):
         return Expr(
             .append(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                element: substitutingByID(element, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .tail(let base):
-        return Expr(.tail(base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
+        return Expr(.tail(base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .arrayUpdate(let base, let index, let value):
         return Expr(
             .arrayUpdate(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                index: substituting(index, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                value: substituting(value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                index: substitutingByID(index, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                value: substitutingByID(value, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .setInsert(let base, let element):
         return Expr(
             .setInsert(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                element: substitutingByID(element, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .setRemove(let base, let element):
         return Expr(
             .setRemove(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                element: substituting(element, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                element: substitutingByID(element, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .conditional(let condition, let thenExpr, let elseExpr):
         return Expr(
             .conditional(
-                condition: substituting(condition, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                then: substituting(thenExpr, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                else: substituting(elseExpr, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                condition: substitutingByID(condition, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                then: substitutingByID(thenExpr, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                else: substitutingByID(elseExpr, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
@@ -6889,7 +6932,7 @@ func substituting(
         let substitutedArguments = arguments.map {
             CallArgument(
                 label: $0.label,
-                value: substituting($0.value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                value: substitutingByID($0.value, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             )
         }
         // An operator constant substituted through
@@ -6902,7 +6945,7 @@ func substituting(
         // binders alpha-renamed away from the arguments'
         // names); a definition name renames the call.
         if let assignment = assignments.first(
-            where: { $0.name == name }) {
+            where: { $0.id == expression.nameID }) {
             switch assignment.value.kind {
             case .lambda(let parameters, let body)
                 where parameters.count == arguments.count:
@@ -6941,10 +6984,11 @@ func substituting(
                 break
             }
         }
-        if let renaming, renaming.names.contains(name) {
+        if let renamingIDs,
+           renamingIDs.names.contains(expression.nameID) {
             return Expr(
                 .functionCall(
-                    name: renaming.prefix + name,
+                    name: renamingIDs.prefix + name,
                     arguments: substitutedArguments),
                 line: expression.line, column: expression.column)
         }
@@ -6953,175 +6997,176 @@ func substituting(
                 name: name, arguments: substitutedArguments),
             line: expression.line, column: expression.column,
             nameID: expression.nameID)
-    case .identifier(let name):
-        if let assignment = assignments.first(where: { $0.name == name }) {
+    case .identifier:
+        if let assignment = assignments.first(
+            where: { $0.id == expression.nameID }) {
             return assignment.value
         }
         return copy expression
     case .unary(let unaryOperator, let inner):
-        return Expr(.unary(unaryOperator, substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
+        return Expr(.unary(unaryOperator, substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .binary(let binaryOperator, let left, let right):
         return Expr(
             .binary(
                 binaryOperator,
-                substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                substitutingByID(left, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                substitutingByID(right, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .quantified(let isUniversal, let binders, let body):
-        let shadowed = Set(binders.flatMap(\.boundNames))
+        let shadowed = Set(binders.flatMap(\.boundNameIDs))
         return Expr(.quantified(
             isUniversal: isUniversal,
             binders: binders.map {
-                $0.withDomain(substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
+                $0.withDomain(substitutingByID($0.domain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom))
             },
             body: {
-                let kept = keeping(assignments, valueNames) { !shadowed.contains($0) }
-                return substituting(
+                let kept = keeping(assignments, valueNameIDs) { !shadowed.contains($0) }
+                return substitutingByID(
                     body, assignments: kept.assignments,
-                    renaming: renaming,
-                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                    renamingIDs: renamingIDs,
+                    valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .setBuilder(let element, let binders, let predicate):
-        let shadowed = Set(binders.flatMap(\.boundNames))
-        let inner = keeping(assignments, valueNames) { !shadowed.contains($0) }
+        let shadowed = Set(binders.flatMap(\.boundNameIDs))
+        let inner = keeping(assignments, valueNameIDs) { !shadowed.contains($0) }
         return Expr(.setBuilder(
-            element: substituting(element, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames, candidateBloom: candidateBloom),
+            element: substitutingByID(element, assignments: inner.assignments, renamingIDs: renamingIDs, valueNameIDs: inner.valueNameIDs, candidateBloom: candidateBloom),
             binders: binders.map {
-                $0.withDomain(substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
+                $0.withDomain(substitutingByID($0.domain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom))
             },
-            predicate: predicate.map { substituting($0, assignments: inner.assignments, renaming: renaming, valueNames: inner.valueNames, candidateBloom: candidateBloom) }
+            predicate: predicate.map { substitutingByID($0, assignments: inner.assignments, renamingIDs: renamingIDs, valueNameIDs: inner.valueNameIDs, candidateBloom: candidateBloom) }
         ), line: expression.line, column: expression.column)
     case .functionConstructor(let binders, let body):
-        let shadowed = Set(binders.flatMap(\.boundNames))
+        let shadowed = Set(binders.flatMap(\.boundNameIDs))
         return Expr(.functionConstructor(
             binders: binders.map {
-                $0.withDomain(substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
+                $0.withDomain(substitutingByID($0.domain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom))
             },
             body: {
-                let kept = keeping(assignments, valueNames) { !shadowed.contains($0) }
-                return substituting(
+                let kept = keeping(assignments, valueNameIDs) { !shadowed.contains($0) }
+                return substitutingByID(
                     body, assignments: kept.assignments,
-                    renaming: renaming,
-                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                    renamingIDs: renamingIDs,
+                    valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .functionSet(let domain, let codomain):
         return Expr(.functionSet(
-            domain: substituting(domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-            codomain: substituting(codomain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+            domain: substitutingByID(domain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+            codomain: substitutingByID(codomain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .recordSet(let fields):
         return Expr(.recordSet(fields: fields.map {
             TLARecordField(
                 name: $0.name,
-                domain: substituting($0.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                domain: substitutingByID($0.domain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             )
         }), line: expression.line, column: expression.column)
     case .except(let base, let updates):
         return Expr(.except(
-            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+            base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
             updates: updates.map { update in
                 TLAExceptUpdate(
                     path: update.path.map { component in
                         switch component {
                         case .key(let key):
-                            return .key(substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom))
+                            return .key(substitutingByID(key, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom))
                         case .field:
                             return component
                         }
                     },
                     // `@` is not an assignable name; substitution of
                     // other names inside the value is still right.
-                    value: substituting(update.value, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                    value: substitutingByID(update.value, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
                 )
             }
         ), line: expression.line, column: expression.column)
     case .tlaIndex(let base, let key):
         return Expr(.tlaIndex(
-            base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-            key: substituting(key, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+            base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+            key: substitutingByID(key, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .choose(let binder, let body):
         return Expr(.choose(
-            binder: binder.withDomain(substituting(binder.domain, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)),
+            binder: binder.withDomain(substitutingByID(binder.domain, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)),
             body: {
-                let kept = keeping(assignments, valueNames) { $0 != binder.name }
-                return substituting(
+                let kept = keeping(assignments, valueNameIDs) { $0 != binder.nameID }
+                return substitutingByID(
                     body, assignments: kept.assignments,
-                    renaming: renaming,
-                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                    renamingIDs: renamingIDs,
+                    valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .letIn(let bindings, let body):
-        let shadowed = Set(bindings.map(\.name))
+        let shadowed = Set(bindings.map(\.nameID))
         return Expr(.letIn(
             bindings: bindings.map { binding in
                 TLALetBinding(
                     name: binding.name,
                     parameters: binding.parameters,
                     value: {
-                        let kept = keeping(assignments, valueNames) {
+                        let kept = keeping(assignments, valueNameIDs) {
                             !shadowed.contains($0)
-                                && !binding.parameters.contains($0)
+                                && !binding.parameterIDs.contains($0)
                         }
-                        return substituting(
+                        return substitutingByID(
                             binding.value,
                             assignments: kept.assignments,
-                            renaming: renaming,
-                            valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                            renamingIDs: renamingIDs,
+                            valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
                     }()
                 )
             },
             body: {
-                let kept = keeping(assignments, valueNames) { !shadowed.contains($0) }
-                return substituting(
+                let kept = keeping(assignments, valueNameIDs) { !shadowed.contains($0) }
+                return substitutingByID(
                     body, assignments: kept.assignments,
-                    renaming: renaming,
-                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                    renamingIDs: renamingIDs,
+                    valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .prime(let inner):
-        return Expr(.prime(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
+        return Expr(.prime(substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .unchanged(let inner):
         return Expr(
-            .unchanged(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column
+            .unchanged(substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column
         )
     case .always(let inner):
-        return Expr(.always(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
+        return Expr(.always(substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
     case .eventually(let inner):
         return Expr(
-            .eventually(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)), line: expression.line, column: expression.column
+            .eventually(substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column
         )
     case .leadsTo(let left, let right):
         return Expr(.leadsTo(
-            substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-            substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+            substitutingByID(left, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+            substitutingByID(right, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .actionBox(let body, let subscriptExpression, let isAlways):
         return Expr(.actionBox(
-            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-            subscript: substituting(
+            body: substitutingByID(body, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+            subscript: substitutingByID(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
             isAlways: isAlways
         ), line: expression.line, column: expression.column)
     case .actionDiamond(let body, let subscriptExpression):
         return Expr(.actionDiamond(
-            body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-            subscript: substituting(
+            body: substitutingByID(body, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+            subscript: substitutingByID(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .fairness(let isStrong, let subscriptExpression, let action):
         return Expr(.fairness(
             isStrong: isStrong,
-            subscript: substituting(
+            subscript: substitutingByID(
                 subscriptExpression, assignments: assignments,
-                renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-            action: substituting(action, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+            action: substitutingByID(action, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
         ), line: expression.line, column: expression.column)
     case .trap:
         return copy expression
@@ -7129,32 +7174,35 @@ func substituting(
         return Expr(.lambda(
             parameters: parameters,
             body: {
-                let kept = keeping(assignments, valueNames) {
-                    !parameters.contains($0)
+                let parameterIDs = Set(parameters.map {
+                    NameInterner.id(for: $0)
+                })
+                let kept = keeping(assignments, valueNameIDs) {
+                    !parameterIDs.contains($0)
                 }
-                return substituting(
+                return substitutingByID(
                     body, assignments: kept.assignments,
-                    renaming: renaming,
-                    valueNames: kept.valueNames, candidateBloom: candidateBloom)
+                    renamingIDs: renamingIDs,
+                    valueNameIDs: kept.valueNameIDs, candidateBloom: candidateBloom)
             }()
         ), line: expression.line, column: expression.column)
     case .enabled(let inner):
         return Expr(
-            .enabled(substituting(inner, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)),
+            .enabled(substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)),
             line: expression.line, column: expression.column
         )
     case .label(let name, let body):
         return Expr(
             .label(
                 name: name,
-                body: substituting(body, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                body: substitutingByID(body, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
     case .subexpression(let base, let selector):
         return Expr(
             .subexpression(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
                 selector: selector
             ),
             line: expression.line, column: expression.column
@@ -7162,9 +7210,9 @@ func substituting(
     case .subexpressionApply(let base, let arguments):
         return Expr(
             .subexpressionApply(
-                base: substituting(base, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
+                base: substitutingByID(base, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
                 arguments: arguments.map {
-                    substituting($0, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                    substitutingByID($0, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
                 }
             ),
             line: expression.line, column: expression.column
@@ -7172,8 +7220,8 @@ func substituting(
     case .actionCompose(let left, let right):
         return Expr(
             .actionCompose(
-                left: substituting(left, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom),
-                right: substituting(right, assignments: assignments, renaming: renaming, valueNames: valueNames, candidateBloom: candidateBloom)
+                left: substitutingByID(left, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
+                right: substitutingByID(right, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
             ),
             line: expression.line, column: expression.column
         )
@@ -7423,6 +7471,107 @@ func freeNamesAppearing(in expression: borrowing Expr) -> Set<String> {
     var bound: [String] = []
     collectFreeNames(in: expression, bound: &bound, into: &names)
     return names
+}
+
+/// `freeNamesAppearing` by interned id: substitution's
+/// capture check compares these against binder ids at
+/// every binder node, and hashing the names into a
+/// string set per assignment value showed in the
+/// YoYoAllGraphs profile (slice 133). Identifier and
+/// call expressions and binders carry their ids, so
+/// only member-access bases and lambda parameters
+/// intern here.
+func freeNameIDsAppearing(
+    in expression: borrowing Expr
+) -> Set<Int> {
+    var ids: Set<Int> = []
+    var bound: [Int] = []
+    collectFreeNameIDs(in: expression, bound: &bound, into: &ids)
+    return ids
+}
+
+private func collectFreeNameIDs(
+    in expression: borrowing Expr, bound: inout [Int],
+    into ids: inout Set<Int>
+) {
+    switch expression.kind {
+    case .identifier, .functionCall:
+        if !bound.contains(expression.nameID) {
+            ids.insert(expression.nameID)
+        }
+    case .memberAccess(let typeName, _):
+        if let typeName {
+            let id = NameInterner.id(for: typeName)
+            if !bound.contains(id) { ids.insert(id) }
+        }
+        return
+    case .quantified(_, let binders, let body),
+         .functionConstructor(let binders, let body):
+        var pushed = 0
+        for binder in binders {
+            collectFreeNameIDs(
+                in: binder.domain, bound: &bound, into: &ids)
+            bound.append(contentsOf: binder.boundNameIDs)
+            pushed += binder.boundNameIDs.count
+        }
+        collectFreeNameIDs(in: body, bound: &bound, into: &ids)
+        bound.removeLast(pushed)
+        return
+    case .setBuilder(let element, let binders, let predicate):
+        var pushed = 0
+        for binder in binders {
+            collectFreeNameIDs(
+                in: binder.domain, bound: &bound, into: &ids)
+            bound.append(contentsOf: binder.boundNameIDs)
+            pushed += binder.boundNameIDs.count
+        }
+        collectFreeNameIDs(
+            in: element, bound: &bound, into: &ids)
+        if let predicate {
+            collectFreeNameIDs(
+                in: predicate, bound: &bound, into: &ids)
+        }
+        bound.removeLast(pushed)
+        return
+    case .choose(let binder, let body):
+        collectFreeNameIDs(
+            in: binder.domain, bound: &bound, into: &ids)
+        bound.append(contentsOf: binder.boundNameIDs)
+        collectFreeNameIDs(in: body, bound: &bound, into: &ids)
+        bound.removeLast(binder.boundNameIDs.count)
+        return
+    case .letIn(let bindings, let body):
+        for binding in bindings { bound.append(binding.nameID) }
+        for binding in bindings {
+            bound.append(contentsOf: binding.parameterIDs)
+            collectFreeNameIDs(
+                in: binding.value, bound: &bound, into: &ids)
+            bound.removeLast(binding.parameterIDs.count)
+        }
+        collectFreeNameIDs(in: body, bound: &bound, into: &ids)
+        bound.removeLast(bindings.count)
+        return
+    case .lambda(let parameters, let body):
+        bound.append(contentsOf: parameters.map {
+            NameInterner.id(for: $0)
+        })
+        collectFreeNameIDs(in: body, bound: &bound, into: &ids)
+        bound.removeLast(parameters.count)
+        return
+    case .allSatisfy(let base, let predicate):
+        collectFreeNameIDs(in: base, bound: &bound, into: &ids)
+        bound.append(dollarZeroNameID)
+        collectFreeNameIDs(
+            in: predicate, bound: &bound, into: &ids)
+        bound.removeLast()
+        return
+    default:
+        break
+    }
+    forEachExpressionChild(of: expression) { child in
+        collectFreeNameIDs(in: child, bound: &bound, into: &ids)
+        return true
+    }
 }
 
 // `bound` is a stack, not a set union per binder: this
