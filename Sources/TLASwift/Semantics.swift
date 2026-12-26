@@ -2396,6 +2396,36 @@ private let dollarZeroNameID = NameInterner.id(for: "$0")
 /// binding per evaluation (slice 132).
 let lazyFunctionMarker = Value.modelValue("\u{1}lazyFunction")
 
+/// How an environment value reads as an identifier:
+/// a plain value, the lazy-function marker (evaluate
+/// the operator definition instead), or a deferred
+/// argument error to rethrow on use. Classified
+/// borrowing, so the indexed-identifier path can ask
+/// without copying the bound function out of the
+/// environment (slice 139); the marker test is the
+/// single byte test the identifier case already paid.
+enum IdentifierBinding {
+    case plain
+    case lazyFunction
+    case deferred(String)
+}
+
+func identifierBinding(
+    of value: borrowing Value
+) -> IdentifierBinding {
+    guard case .modelValue(let marker) = copy value,
+          marker.utf8.first == 1 else {
+        return .plain
+    }
+    if marker.hasPrefix("\u{1}deferred:") {
+        return .deferred(String(marker.dropFirst(10)))
+    }
+    if marker == "\u{1}lazyFunction" {
+        return .lazyFunction
+    }
+    return .plain
+}
+
 /// The EXCEPT `@` name id, interned once: applying
 /// an EXCEPT re-interned it through the lock per
 /// leaf (slice 132).
@@ -12025,6 +12055,13 @@ private func evaluateCallAndSet(
             box.value.capturedOperators.map {
                 ($0.id, $0.box)
             }
+        // Sized once: appending one binding per
+        // parameter otherwise regrows both arrays on
+        // every call (slice 139).
+        environmentBindings.reserveCapacity(
+            environmentBindings.count + box.parameterCount)
+        operatorBindings.reserveCapacity(
+            operatorBindings.count + box.parameterCount)
         // Pure operator calls memoise by argument values
         // (TransitiveClosure's TC1(R) per relation), and
         // state-reading pure calls by arguments plus
@@ -12032,16 +12069,11 @@ private func evaluateCallAndSet(
         // 136). An operator already known ineligible for
         // both collects no argument array at all
         // (slice 128).
-        let stateMemoKnownIneligible: Bool =
-            if case .some(nil) = box.storedStateMemoPlan() {
-                true
-            } else {
-                false
-            }
+        let memoEligibility = box.memoEligibility()
         var callCacheArguments: [Value]? =
-            box.value.parameters.isEmpty
-                || (box.callEligibilityValue() == false
-                    && stateMemoKnownIneligible)
+            box.parameterCount == 0
+                || (memoEligibility.call == false
+                    && memoEligibility.stateMemoIneligible)
             ? nil : []
         for (parameter, argument) in zip(box.value.parameters, arguments) {
             if let arity = box.operatorParameterArities[parameter.nameID] {
@@ -12067,28 +12099,36 @@ private func evaluateCallAndSet(
             // definition is one (GameOfLife's Sum(sc, points),
             // sc a function-constructor definition reading
             // grid), stays lazy.
+            // Asked of the box by the argument's
+            // interned id: re-interning the name and
+            // copying the operator out of the table per
+            // identifier argument was MCCRDT's call
+            // overhead (slice 139). The definition is
+            // only read when it is a constructor.
             let lazyConstructor: Expr? = {
                 if case .functionConstructor = argument.value.kind {
                     return argument.value
                 }
                 switch argument.value.kind {
-                case .identifier(let argumentName):
-                    if let definition = operators[argumentName],
-                       definition.parameters.isEmpty,
-                       case .functionConstructor
-                           = definition.expression.kind {
-                        return definition.expression
+                case .identifier:
+                    if let definitionBox = operators.box(
+                        id: argument.value.nameID),
+                       definitionBox.parameterCount == 0,
+                       definitionBox
+                           .isFunctionConstructorDefinition {
+                        return definitionBox.value.expression
                     }
-                case .functionCall(let argumentName, let callArguments):
-                    if let definition = operators[argumentName],
-                       definition.parameters.count
+                case .functionCall(_, let callArguments):
+                    if let definitionBox = operators.box(
+                        id: argument.value.nameID),
+                       definitionBox.parameterCount
                            == callArguments.count,
-                       case .functionConstructor
-                           = definition.expression.kind {
+                       definitionBox
+                           .isFunctionConstructorDefinition {
                         return substituting(
-                            definition.expression,
+                            definitionBox.value.expression,
                             assignments: zip(
-                                definition.parameters,
+                                definitionBox.value.parameters,
                                 callArguments
                             ).map {
                                 (name: $0.0.name, value: $0.1.value)
@@ -12917,7 +12957,7 @@ private func evaluateExceptAndControl(
         )
         for update in updates {
             result = try applyingExcept(
-                update, to: result,
+                update, to: consume result,
                 environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         }
@@ -13050,7 +13090,7 @@ private func evaluateExceptAndControl(
             for update in updates {
                 guard let component = update.path.first else {
                     result = try applyingExcept(
-                        update, to: result,
+                        update, to: consume result,
                         environment: &environment, operators: &operators,
                         depth: depth, variables: variables)
                     continue
@@ -13067,7 +13107,7 @@ private func evaluateExceptAndControl(
                 }
                 guard valuesEqual(componentKey, keyValue) else { continue }
                 result = try applyingExcept(
-                    update, pathIndex: 1, to: result,
+                    update, pathIndex: 1, to: consume result,
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -13156,6 +13196,49 @@ private func evaluateExceptAndControl(
                     depth: depth, variables: variables)
             }
         case .identifier:
+            // A plain bound function (the state-variable
+            // read MCCRDT repeats per successor) applies
+            // borrowed in place: evaluating the base
+            // copied the whole function value out of the
+            // environment and released it after the
+            // lookup (slice 139). The binding is
+            // classified before the key evaluates, as
+            // the generic path reads the base first: a
+            // deferred error rethrows here, and the lazy
+            // marker falls through to the constructor
+            // application below. The entry index is
+            // revalidated after the key evaluates; a
+            // reshaped environment falls back to the
+            // generic read.
+            if let entryIndex = environment.index(
+                ofID: base.nameID) {
+                switch identifierBinding(
+                    of: environment.entries[entryIndex].value) {
+                case .deferred(let message):
+                    throw TLAError.evaluation(message: message)
+                case .plain:
+                    let keyValue = try evaluate(
+                        key, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables)
+                    if entryIndex < environment.entries.count,
+                       environment.entries[entryIndex].id
+                           == base.nameID {
+                        return try tlaApply(
+                            environment.entries[entryIndex].value,
+                            key: keyValue)
+                    }
+                    // The key already evaluated once; only
+                    // the base read repeats generically.
+                    let baseValue = try evaluate(
+                        base, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables)
+                    return try tlaApply(baseValue, key: keyValue)
+                case .lazyFunction:
+                    break
+                }
+            }
             // LET f == [x \in S |-> ...] IN f[k], or a top-level
             // operator defined as a function constructor: apply
             // at k without enumerating S. The constructor's
@@ -13169,7 +13252,7 @@ private func evaluateExceptAndControl(
                 || environment.value(forID: base.nameID)
                     == lazyFunctionMarker,
                let box = operators.box(id: base.nameID),
-               box.value.parameters.isEmpty,
+               box.parameterCount == 0,
                box.value.expression.kind.isLazyFunctionForm {
                 guard depth < 10_000 else {
                     throw TLAError.evaluation(
@@ -16049,10 +16132,27 @@ func tlaApply(
     }
 }
 
+/// Whether an EXCEPT leaf produced the value that
+/// was already there, decided cheaply: the same
+/// buffer, or equal scalars. A structural walk would
+/// cost more than the entry-array copy it saves
+/// (slice 139).
+private func exceptLeafUnchanged(
+    _ updated: borrowing Value, _ previous: borrowing Value
+) -> Bool {
+    if sameValueBuffer(updated, previous) { return true }
+    switch updated {
+    case .int, .bool, .string, .modelValue:
+        return valuesEqual(updated, previous)
+    default:
+        return false
+    }
+}
+
 private func applyingExcept(
     _ update: TLAExceptUpdate,
     pathIndex: Int = 0,
-    to base: Value,
+    to base: consuming Value,
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
@@ -16061,7 +16161,14 @@ private func applyingExcept(
     // The path is walked by index: rebuilding the remaining
     // path array (and the update carrying it) per level
     // allocated on every EXCEPT, the philosophers profile's
-    // common successor shape.
+    // common successor shape. The base is consumed: a
+    // multi-update EXCEPT feeds each result into the next
+    // update, and a consumed result's entry buffer is
+    // uniquely referenced, so later updates mutate it in
+    // place instead of copy-on-writing the entries (and
+    // retaining every key and value) per update. A base
+    // still shared with the state copies exactly as
+    // before (slice 139).
     guard pathIndex < update.path.count else {
         // `@` reads the old value at this path.
         let token = environment.binding(forID: atNameID)
@@ -16080,18 +16187,25 @@ private func applyingExcept(
     case .field(let name):
         key = .string(name)
     }
-    switch base {
+    switch consume base {
     case .array(var elements):
         guard case .int(let position) = key,
               (1...elements.count).contains(position) else {
             // TLC warns and leaves the value unchanged.
-            return base
+            return .array(elements)
         }
-        elements[position - 1] = try applyingExcept(
+        let updated = try applyingExcept(
             update, pathIndex: pathIndex + 1,
             to: elements[position - 1],
             environment: &environment, operators: &operators, depth: depth, variables: variables
         )
+        // A no-op leaf (or a nested no-op) keeps the
+        // original buffer: assigning would copy-on-write
+        // the elements for an identical value.
+        if exceptLeafUnchanged(updated, elements[position - 1]) {
+            return .array(elements)
+        }
+        elements[position - 1] = updated
         return .array(elements)
     case .dictionary(var entries):
         // Direct index for interval-domain functions, as in
@@ -16131,19 +16245,21 @@ private func applyingExcept(
         }
         guard let index = searchedIndex else {
             // TLC warns and leaves the value unchanged.
-            return base
+            return .dictionary(entries)
+        }
+        let updated = try applyingExcept(
+            update, pathIndex: pathIndex + 1,
+            to: entries[index].value,
+            environment: &environment, operators: &operators, depth: depth, variables: variables
+        )
+        if exceptLeafUnchanged(updated, entries[index].value) {
+            return .dictionary(entries)
         }
         entries[index] = DictionaryEntry(
-            key: entries[index].key,
-            value: try applyingExcept(
-                update, pathIndex: pathIndex + 1,
-                to: entries[index].value,
-                environment: &environment, operators: &operators, depth: depth, variables: variables
-            )
-        )
+            key: entries[index].key, value: updated)
         return .dictionary(entries)
-    default:
-        throw TLAError.evaluation(message: "EXCEPT on a non-function value \(base)")
+    case let other:
+        throw TLAError.evaluation(message: "EXCEPT on a non-function value \(other)")
     }
 }
 

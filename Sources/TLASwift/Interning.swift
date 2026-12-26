@@ -91,38 +91,46 @@ struct Environment: Equatable, Sendable {
         })
     }
 
-    func value(forID id: Int) -> Value? {
-        // Ids are unique in the list (`set` replaces), so
-        // scan order is not semantic; the most recent
-        // bindings (binders, parameters) sit at the end
-        // and are the reads successor generation repeats
-        // (slice 128).
-        // Index the entries rather than iterating them:
-        // copying each scanned `Entry` retains its value,
-        // and identifier reads scan past most entries
-        // (slice 130).
-        var index = entries.count - 1
-        while index >= 0 {
-            if entries[index].id == id {
-                return entries[index].value
+    /// Where `id` sits in the entries, or nil. Ids are
+    /// unique in the list (`set` replaces), so scan
+    /// order is not semantic; the most recent bindings
+    /// (binders, parameters) sit at the end and are the
+    /// reads successor generation repeats (slice 128).
+    /// The scan reads ids through the buffer pointer:
+    /// copying each scanned `Entry` retains its value
+    /// (slice 130), and the bounds check per entry was
+    /// part of MCCRDT's Environment-read profile
+    /// (slice 139). Callers that then read the value
+    /// by index borrow it in place instead of copying
+    /// it out (the indexed-identifier path).
+    func index(ofID id: Int) -> Int? {
+        entries.withUnsafeBufferPointer { buffer in
+            var index = buffer.count - 1
+            while index >= 0 {
+                if buffer[index].id == id {
+                    return index
+                }
+                index -= 1
             }
-            index -= 1
+            return nil
         }
-        return nil
+    }
+
+    func value(forID id: Int) -> Value? {
+        guard let index = index(ofID: id) else {
+            return nil
+        }
+        return entries[index].value
     }
 
     mutating func set(_ value: Value?, forID id: Int) {
-        var index = entries.count - 1
-        while index >= 0 {
-            if entries[index].id == id {
-                if let value {
-                    entries[index].value = value
-                } else {
-                    entries.remove(at: index)
-                }
-                return
+        if let index = index(ofID: id) {
+            if let value {
+                entries[index].value = value
+            } else {
+                entries.remove(at: index)
             }
-            index -= 1
+            return
         }
         if let value {
             entries.append(Entry(id: id, value: value))
@@ -177,14 +185,10 @@ struct Environment: Equatable, Sendable {
     }
 
     func binding(forID id: Int) -> Binding {
-        var index = entries.count - 1
-        while index >= 0 {
-            if entries[index].id == id {
-                return Binding(
-                    id: id, index: index,
-                    previous: entries[index].value)
-            }
-            index -= 1
+        if let index = index(ofID: id) {
+            return Binding(
+                id: id, index: index,
+                previous: entries[index].value)
         }
         return Binding(
             id: id, index: entries.count, previous: nil)
@@ -317,6 +321,14 @@ final class OperatorBox: @unchecked Sendable {
     /// node, copying the operator out of the table
     /// (slice 135).
     let parameterCount: Int
+    /// Whether the definition body is a function
+    /// constructor, decided once: the call path asks
+    /// this of every identifier/call argument (a lazy
+    /// constructor argument stays unevaluated), and
+    /// answering it copied the whole operator out of
+    /// the table after re-interning the argument's
+    /// name (slice 139).
+    let isFunctionConstructorDefinition: Bool
     /// Memoised value of a closed constant operator
     /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
     /// functions, read repeatedly while solving Init):
@@ -368,6 +380,11 @@ final class OperatorBox: @unchecked Sendable {
     init(_ value: AnalyzedOperator) {
         self.value = value
         parameterCount = value.parameters.count
+        if case .functionConstructor = value.expression.kind {
+            isFunctionConstructorDefinition = true
+        } else {
+            isFunctionConstructorDefinition = false
+        }
         operatorParameterArities = Dictionary(
             uniqueKeysWithValues: value.operatorParameters.map {
                 (NameInterner.id(for: $0.key), $0.value)
@@ -410,6 +427,24 @@ final class OperatorBox: @unchecked Sendable {
         if callCache.count < 100_000 {
             callCache[arguments] = value
         }
+    }
+
+    /// Both memoisation eligibility answers under one
+    /// lock acquisition: the call path asked them
+    /// separately, two lock round trips per operator
+    /// call (slice 139).
+    func memoEligibility()
+        -> (call: Bool?, stateMemoIneligible: Bool)
+    {
+        lock.lock()
+        defer { lock.unlock() }
+        let ineligible: Bool =
+            if case .some(nil) = stateMemoPlan {
+                true
+            } else {
+                false
+            }
+        return (callEligibility, ineligible)
     }
 
     func callEligibilityValue() -> Bool? {
