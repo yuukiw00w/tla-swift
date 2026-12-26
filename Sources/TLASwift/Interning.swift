@@ -383,6 +383,22 @@ final class OperatorBox: @unchecked Sendable {
     let parameterIDs: [Int]
     let parameterTypes: [ValueType]
     let hasCaptures: Bool
+    /// The remaining call-path fields, cached for
+    /// the same reason (slice 144): the general
+    /// call path mapped `box.value`'s captured
+    /// bindings and zipped its parameters per
+    /// call, the lazy-constructor application
+    /// installed `box.value`'s captures per
+    /// neighbour point, and identifier reads
+    /// asked `box.value.cacheFirstValue` -- each
+    /// copying the whole operator struct (its
+    /// strings, arrays, and expression tree) out
+    /// of the box, which the GameOfLife profile
+    /// put among the retain callers.
+    let parameters: [AnalyzedParameter]
+    let capturedEnvironment: [CapturedValue]
+    let capturedOperators: [CapturedOperator]
+    let cacheFirstValue: Bool
     /// Memoised value of a closed constant operator
     /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
     /// functions, read repeatedly while solving Init):
@@ -470,6 +486,10 @@ final class OperatorBox: @unchecked Sendable {
         parameterTypes = value.parameters.map(\.type)
         hasCaptures = !value.capturedOperators.isEmpty
             || !value.capturedEnvironment.isEmpty
+        parameters = value.parameters
+        capturedEnvironment = value.capturedEnvironment
+        capturedOperators = value.capturedOperators
+        cacheFirstValue = value.cacheFirstValue
     }
 
     func cachedValue() -> Value? {

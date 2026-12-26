@@ -10872,6 +10872,38 @@ private func evaluateCaptured(
         operators: &operators, depth: depth, variables: variables)
 }
 
+/// `evaluateCaptured` for a boxed operator,
+/// reading the box's cached call-path fields:
+/// passing `box.value` copied the whole operator
+/// struct per identifier read and lazy
+/// application (slice 144).
+private func evaluateCaptured(
+    _ box: OperatorBox,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> Value {
+    if !box.hasCaptures {
+        return try evaluate(
+            box.expression, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
+    }
+    let installedEnvironment = environment.install(
+        box.capturedEnvironment)
+    let installedOperators = operators.install(
+        box.capturedOperators)
+    defer {
+        environment.restoreInstalled(installedEnvironment)
+        operators.restoreInstalled(installedOperators)
+    }
+    return try evaluate(
+        box.expression, environment: &environment,
+        operators: &operators, depth: depth,
+        variables: variables)
+}
+
 /// Whether a parameterless operator's value depends
 /// only on constants: pure (no runtime-observing or
 /// side-effecting names, no primes/temporal forms) and
@@ -11616,10 +11648,10 @@ private func evaluatePrimary(
                         return cached
                     }
                     let value = try evaluateCaptured(
-                        box.value, environment: &environment,
+                        box, environment: &environment,
                         operators: &operators, depth: depth + 1,
                         variables: variables)
-                    if box.value.cacheFirstValue {
+                    if box.cacheFirstValue {
                         box.storeCachedValue(value)
                     }
                     return value
@@ -11696,7 +11728,7 @@ private func evaluatePrimary(
         }
         // A computed property (or invariant) referenced by name.
         if let box = operators.box(id: expression.nameID),
-           box.value.parameters.isEmpty {
+           box.parameterCount == 0 {
             guard depth < 10_000 else {
                 throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
             }
@@ -11706,10 +11738,10 @@ private func evaluatePrimary(
                 return cached
             }
             let value = try evaluateCaptured(
-                box.value, environment: &environment,
+                box, environment: &environment,
                 operators: &operators, depth: depth + 1,
                 variables: variables)
-            if box.value.cacheFirstValue {
+            if box.cacheFirstValue {
                 box.storeCachedValue(value)
             } else if let constantNames = operators.constantNames,
                isClosedConstantOperator(
@@ -12484,11 +12516,11 @@ private func evaluateCallAndSet(
         // Captured bindings first, so this call's arguments
         // override them where names coincide.
         var environmentBindings: [(id: Int, value: Value)] =
-            box.value.capturedEnvironment.map {
+            box.capturedEnvironment.map {
                 ($0.id, $0.value)
             }
         var operatorBindings: [(id: Int, box: OperatorBox)] =
-            box.value.capturedOperators.map {
+            box.capturedOperators.map {
                 ($0.id, $0.box)
             }
         // Sized once: appending one binding per
@@ -12517,7 +12549,7 @@ private func evaluateCallAndSet(
                 || (memoEligibility.call == false
                     && memoEligibility.stateMemoIneligible)
             ? nil : []
-        for (parameter, argument) in zip(box.value.parameters, arguments) {
+        for (parameter, argument) in zip(box.parameters, arguments) {
             if let arity = box.operatorParameterArities[parameter.nameID] {
                 // An operator argument is bound, not evaluated: a
                 // LAMBDA becomes an operator over its parameters, an
@@ -12588,7 +12620,7 @@ private func evaluateCallAndSet(
                        definitionBox.parameterCount == 0,
                        definitionBox
                            .isFunctionConstructorDefinition {
-                        return definitionBox.value.expression
+                        return definitionBox.expression
                     }
                 case .functionCall(_, let callArguments):
                     if let definitionBox = operators.box(
@@ -12598,9 +12630,9 @@ private func evaluateCallAndSet(
                        definitionBox
                            .isFunctionConstructorDefinition {
                         return substituting(
-                            definitionBox.value.expression,
+                            definitionBox.expression,
                             assignments: zip(
-                                definitionBox.value.parameters,
+                                definitionBox.parameters,
                                 callArguments
                             ).map {
                                 (name: $0.0.name, value: $0.1.value)
@@ -13728,12 +13760,11 @@ private func evaluateExceptAndControl(
                 outerConstructor = innerBase
             } else if case .identifier = innerBase.kind,
                       let box = operators.box(id: innerBase.nameID),
-                      box.value.parameters.isEmpty,
-                      box.value.capturedEnvironment.isEmpty,
-                      box.value.capturedOperators.isEmpty,
+                      box.parameterCount == 0,
+                      !box.hasCaptures,
                       case .functionConstructor
-                          = box.value.expression.kind {
-                outerConstructor = box.value.expression
+                          = box.expression.kind {
+                outerConstructor = box.expression
             }
             if let outerConstructor,
                case .functionConstructor(let binders, let body)
@@ -13752,14 +13783,13 @@ private func evaluateExceptAndControl(
             }
         case .functionCall(_, let arguments):
             if let box = operators.box(id: base.nameID),
-               box.value.parameters.count == arguments.count,
-               box.value.capturedEnvironment.isEmpty,
-               box.value.capturedOperators.isEmpty,
-               box.value.expression.kind.isLazyFunctionForm {
+               box.parameterCount == arguments.count,
+               !box.hasCaptures,
+               box.expression.kind.isLazyFunctionForm {
                 let substituted = substituting(
-                    box.value.expression,
+                    box.expression,
                     assignments: zip(
-                        box.value.parameters, arguments
+                        box.parameters, arguments
                     ).map { parameter, argument in
                 (name: parameter.name, value: argument.value)
             })
@@ -13862,10 +13892,10 @@ private func evaluateExceptAndControl(
                     }
                     let installedEnvironment =
                         environment.install(
-                            box.value.capturedEnvironment)
+                            box.capturedEnvironment)
                     let installedOperators =
                         operators.install(
-                            box.value.capturedOperators)
+                            box.capturedOperators)
                     defer {
                         environment.restoreInstalled(
                             installedEnvironment)
@@ -13895,9 +13925,9 @@ private func evaluateExceptAndControl(
                         variables: variables)
                 }
                 let installedEnvironment = environment.install(
-                    box.value.capturedEnvironment)
+                    box.capturedEnvironment)
                 let installedOperators = operators.install(
-                    box.value.capturedOperators)
+                    box.capturedOperators)
                 defer {
                     environment.restoreInstalled(
                         installedEnvironment)
@@ -14068,8 +14098,13 @@ private func evaluateExceptAndControl(
             message: "CHOOSE has no witness in its domain (undefined in TLA+)"
         )
     case .letIn(let bindings, let body):
+        // The binding ids once: mapping them per
+        // use allocated three arrays per LET
+        // evaluation (GameOfLife's score LET per
+        // cell per state; slice 144).
+        let bindingIDs = bindings.map(\.nameID)
         let savedOperators = operators.savedOperators(
-            forIDs: bindings.map(\.nameID))
+            forIDs: bindingIDs)
         defer { operators.restore(savedOperators) }
         // A LET binding shadows an environment entry of the
         // same name (a state variable, a parameter, a binder):
@@ -14079,7 +14114,7 @@ private func evaluateExceptAndControl(
         // lazy-function marker makes the read evaluate the
         // binding's expression instead, on use, as TLC does.
         let savedValues = environment.savedValues(
-            forIDs: bindings.map(\.nameID))
+            forIDs: bindingIDs)
         defer { environment.restore(savedValues) }
         for binding in bindings {
             environment.set(lazyFunctionMarker, forID: binding.nameID)
@@ -14110,8 +14145,9 @@ private func evaluateExceptAndControl(
             // stay dynamic so recursive and mutually
             // recursive bindings read the installed
             // operators.
-            let excluded = binding.parameterIDs
-                + bindings.map(\.nameID)
+            let excluded = binding.parameterIDs.isEmpty
+                ? bindingIDs
+                : binding.parameterIDs + bindingIDs
             let captured = capturedBindings(
                 forBody: binding.value, excludingIDs: excluded,
                 environment: environment, operators: operators)
@@ -14919,9 +14955,9 @@ private func isReducibleDomain(
         }
     case .identifier:
         guard let box = operators.box(id: domain.nameID),
-              box.value.parameters.isEmpty else { return false }
+              box.parameterCount == 0 else { return false }
         return isReducibleDomain(
-            box.value.expression, operators: operators,
+            box.expression, operators: operators,
             depth: depth + 1)
     case .label(_, let body):
         return isReducibleDomain(
@@ -14945,8 +14981,8 @@ private func evaluateUnary(
         if case .identifier = inner.kind,
            environment.value(forID: inner.nameID) == nil,
            let box = operators.box(id: inner.nameID),
-           box.value.parameters.isEmpty {
-            constructor = box.value.expression
+           box.parameterCount == 0 {
+            constructor = box.expression
         }
         if case .functionConstructor(let binders, _) = constructor.kind {
             if binders.count == 1, binders[0].tupleNames == nil {
@@ -15318,10 +15354,10 @@ private func evaluateBinary(
             if case .set(let elements) = leftValue,
                case .set(let removed) = rightValue,
                removed.count == 1,
-               scalarTupleOrder(removed[0], removed[0]) != nil,
+               isScalarTuple(removed[0]),
                elements.count <= 1
-                ? elements.allSatisfy({
-                    scalarTupleOrder($0, $0) != nil
+                ? elements.indices.allSatisfy({
+                    isScalarTuple(elements[$0])
                 })
                 : isCanonicalScalarTupleSet(elements) {
                 for index in elements.indices
@@ -15606,10 +15642,10 @@ func setMembershipChecker(
             }
             guard let box = operators.box(id: expression.nameID)
             else { return true }
-            guard box.value.parameters.isEmpty, hops < 8
+            guard box.parameterCount == 0, hops < 8
             else { return false }
             return evaluatesOnce(
-                box.value.expression, hops: hops + 1)
+                box.expression, hops: hops + 1)
         case .setLiteral(let elementExpressions):
             // All-literal, one kind: canonicalisation cannot
             // reorder a hit past an incomparable element.
@@ -15942,34 +15978,59 @@ func chooseOrdered(_ elements: [Value]) -> [Value] {
     // comparisons, with no key strings and no
     // canonicalisation cache hash of the input
     // (slice 132).
+    // One index pass deciding both, borrowed:
+    // the adjacent-order loop and the
+    // `allSatisfy` scalar-container walk each
+    // traversed (and the latter copied) every
+    // element per CHOOSE (slice 144).
     var canonical = true
-    for index in elements.indices.dropFirst()
-    where scalarContainerOrder(
-        elements[index - 1], elements[index]) != -1 {
-        canonical = false
-        break
+    for index in elements.indices {
+        if !isScalarContainer(elements[index]) {
+            canonical = false
+            break
+        }
+        if index > elements.startIndex,
+           scalarContainerOrder(
+               elements[index - 1],
+               elements[index]) != -1 {
+            canonical = false
+            break
+        }
     }
-    if canonical,
-       elements.allSatisfy({ isScalarContainer($0) }) {
+    if canonical {
         return elements
     }
-    func scalarTuple(_ value: Value) -> Bool {
+    func scalarTuple(_ value: borrowing Value) -> Bool {
         switch value {
         case .int, .bool:
             return true
         case .array(let elements), .set(let elements):
-            return elements.allSatisfy(scalarTuple)
-        case .dictionary(let entries):
-            return entries.allSatisfy {
-                scalarTuple($0.key) && scalarTuple($0.value)
+            for index in elements.indices
+            where !scalarTuple(elements[index]) {
+                return false
             }
+            return true
+        case .dictionary(let entries):
+            for index in entries.indices
+            where !scalarTuple(entries[index].key)
+                || !scalarTuple(entries[index].value) {
+                return false
+            }
+            return true
         case .optional(let wrapped):
-            return wrapped.map(scalarTuple) ?? true
+            switch wrapped {
+            case nil:
+                return true
+            case .some(let inner):
+                return scalarTuple(inner)
+            }
         default:
             return false
         }
     }
-    if elements.allSatisfy(scalarTuple) {
+    if elements.indices.allSatisfy({
+        scalarTuple(elements[$0])
+    }) {
         return canonicalSetElements(elements)
     }
     return elements
@@ -16741,7 +16802,7 @@ private func scalarTupleKeyIndex(
     key: borrowing Value,
     checkComparability: Bool
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
-    guard scalarTupleOrder(key, key) != nil else {
+    guard isScalarTuple(key) else {
         return (false, nil)
     }
     for index in entries.indices {
@@ -18166,9 +18227,9 @@ func forcesRecordConversion(
     case .identifier:
         if environment.value(forID: base.nameID) == nil,
            let box = operators.box(id: base.nameID),
-           box.value.parameters.isEmpty {
+           box.parameterCount == 0 {
             return try forcesRecordConversion(
-                box.value.expression, environment: &environment,
+                box.expression, environment: &environment,
                 operators: &operators, depth: depth,
                 variables: variables)
         }
@@ -20300,8 +20361,7 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
         for index in elements.indices {
             if !oneKind, !scalarTuples { break }
             if scalarTuples,
-               scalarTupleOrder(
-                elements[index], elements[index]) == nil {
+               !isScalarTuple(elements[index]) {
                 scalarTuples = false
             }
             if !oneKind { continue }

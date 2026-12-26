@@ -1492,61 +1492,97 @@ private enum CanonicalSetCache {
 func scalarTupleOrder(
     _ left: borrowing Value, _ right: borrowing Value
 ) -> Int? {
-    let leftElements: [Value]
-    let rightElements: [Value]
+    // Nested cases over the borrowed operands, and
+    // one fused walk: copying both element arrays
+    // out of the tuples retained their buffers per
+    // comparison, and validating every leaf before
+    // comparing re-walked the compared prefix
+    // (GameOfLife's grid lookup and CHOOSE /
+    // set-difference recursion pay this per
+    // neighbour point; slice 144). The nil shape
+    // is unchanged: a non-scalar leaf anywhere,
+    // even past a decided prefix, is nil, so the
+    // walk validates the tail after deciding.
     switch left {
-    case .array(let elements): leftElements = elements
-    default: return nil
-    }
-    switch right {
-    case .array(let elements): rightElements = elements
-    default: return nil
-    }
-    // Index, do not iterate: copying each element
-    // retains its payload (slice 132). The two sides
-    // are walked in place: collecting them into a
-    // two-element array of arrays allocated (and
-    // retained both buffers) per comparison, which
-    // GameOfLife's CHOOSE/set-difference recursion
-    // pays per neighbour point (slice 137).
-    func scalarLeaves(_ elements: [Value]) -> Bool {
-        for index in elements.indices {
-            switch elements[index] {
-            case .int, .bool:
-                break
-            default:
-                return false
+    case .array(let leftElements):
+        switch right {
+        case .array(let rightElements):
+            if leftElements.count != rightElements.count {
+                for index in leftElements.indices
+                where !isScalarLeaf(leftElements[index]) {
+                    return nil
+                }
+                for index in rightElements.indices
+                where !isScalarLeaf(rightElements[index]) {
+                    return nil
+                }
+                return leftElements.count
+                    < rightElements.count ? -1 : 1
             }
-        }
-        return true
-    }
-    guard scalarLeaves(leftElements),
-          scalarLeaves(rightElements)
-    else { return nil }
-    if leftElements.count != rightElements.count {
-        return leftElements.count < rightElements.count
-            ? -1 : 1
-    }
-    for index in leftElements.indices {
-        switch (leftElements[index], rightElements[index]) {
-        case (.bool(let a), .bool(let b)):
-            if a != b {
-                return a ? 1 : -1
+            var decided = 0
+            for index in leftElements.indices {
+                switch leftElements[index] {
+                case .bool(let a):
+                    switch rightElements[index] {
+                    case .bool(let b):
+                        if decided == 0, a != b {
+                            decided = a ? 1 : -1
+                        }
+                    case .int:
+                        if decided == 0 { decided = -1 }
+                    default:
+                        return nil
+                    }
+                case .int(let a):
+                    switch rightElements[index] {
+                    case .bool:
+                        if decided == 0 { decided = 1 }
+                    case .int(let b):
+                        if decided == 0, a != b {
+                            decided = a < b ? -1 : 1
+                        }
+                    default:
+                        return nil
+                    }
+                default:
+                    return nil
+                }
             }
-        case (.int(let a), .int(let b)):
-            if a != b {
-                return a < b
-                    ? -1 : 1
-            }
-        case (.bool, .int):
-            return -1
-        case (.int, .bool):
-            return 1
+            return decided
         default:
             return nil
         }
+    default:
+        return nil
     }
-    return 0
+}
+
+private func isScalarLeaf(
+    _ value: borrowing Value
+) -> Bool {
+    switch value {
+    case .int, .bool:
+        return true
+    default:
+        return false
+    }
+}
+
+/// Whether a value is a tuple of int/bool scalars:
+/// the `scalarTupleOrder(value, value) != nil`
+/// test without walking the leaves twice
+/// (slice 144).
+func isScalarTuple(_ value: borrowing Value) -> Bool {
+    switch value {
+    case .array(let elements):
+        for index in elements.indices
+        where !isScalarLeaf(elements[index]) {
+            return false
+        }
+        return true
+    default:
+        return false
+    }
 }
 
 /// Whether every element is a scalar tuple and the list
@@ -1574,15 +1610,22 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
     // sort are the only duplicates, as distinct tuples are
     // not `valuesEqual`.
     if elements.count > 1,
-       elements.allSatisfy({ scalarTupleOrder($0, $0) != nil }) {
+       elements.indices.allSatisfy({
+           isScalarTuple(elements[$0])
+       }) {
+        // Sort indices, not elements: the element
+        // sort copied every tuple (retaining its
+        // buffer) into the comparator per
+        // comparison (slice 144).
         var unique: [Value] = []
         unique.reserveCapacity(elements.count)
-        for element in elements.sorted(by: {
-            scalarTupleOrder($0, $1) == -1
+        for index in elements.indices.sorted(by: {
+            scalarTupleOrder(
+                elements[$0], elements[$1]) == -1
         }) where unique.last.map({
-            scalarTupleOrder($0, element) != 0
+            scalarTupleOrder($0, elements[index]) != 0
         }) ?? true {
-            unique.append(element)
+            unique.append(elements[index])
         }
         return unique
     }
@@ -1627,35 +1670,50 @@ func sameValueBuffer(
     _ left: borrowing Value, _ right: borrowing Value
 ) -> Bool {
     // Nested cases, not a tuple switch: the tuple
-    // would consume the borrowed values (slice 131).
+    // would consume the borrowed values (slice 131),
+    // and not `copy right`: the copy retained the
+    // right buffer on every comparison that asked
+    // (slice 144).
     switch left {
     case .array(let leftElements):
-        guard case .array(let rightElements) = copy right
-        else { return false }
-        return leftElements.count == rightElements.count
-            && leftElements.withUnsafeBufferPointer {
-                $0.baseAddress
-            } == rightElements.withUnsafeBufferPointer {
-                $0.baseAddress
-            }
+        switch right {
+        case .array(let rightElements):
+            return leftElements.count
+                == rightElements.count
+                && leftElements.withUnsafeBufferPointer {
+                    $0.baseAddress
+                } == rightElements.withUnsafeBufferPointer {
+                    $0.baseAddress
+                }
+        default:
+            return false
+        }
     case .set(let leftElements):
-        guard case .set(let rightElements) = copy right
-        else { return false }
-        return leftElements.count == rightElements.count
-            && leftElements.withUnsafeBufferPointer {
-                $0.baseAddress
-            } == rightElements.withUnsafeBufferPointer {
-                $0.baseAddress
-            }
+        switch right {
+        case .set(let rightElements):
+            return leftElements.count
+                == rightElements.count
+                && leftElements.withUnsafeBufferPointer {
+                    $0.baseAddress
+                } == rightElements.withUnsafeBufferPointer {
+                    $0.baseAddress
+                }
+        default:
+            return false
+        }
     case .dictionary(let leftEntries):
-        guard case .dictionary(let rightEntries) = copy right
-        else { return false }
-        return leftEntries.count == rightEntries.count
-            && leftEntries.withUnsafeBufferPointer {
-                $0.baseAddress
-            } == rightEntries.withUnsafeBufferPointer {
-                $0.baseAddress
-            }
+        switch right {
+        case .dictionary(let rightEntries):
+            return leftEntries.count
+                == rightEntries.count
+                && leftEntries.withUnsafeBufferPointer {
+                    $0.baseAddress
+                } == rightEntries.withUnsafeBufferPointer {
+                    $0.baseAddress
+                }
+        default:
+            return false
+        }
     default:
         return false
     }
@@ -1696,49 +1754,69 @@ private func fixedSortKeyOrder(
     if leftRank != rightRank {
         return leftRank < rightRank ? -1 : 1
     }
+    // Nested cases over the borrowed operands:
+    // `copy right` retained the right container's
+    // buffer at every recursion level (slice 144).
     switch left {
     case .bool(let a):
-        guard case .bool(let b) = copy right else { return nil }
-        return a == b ? 0 : (a ? 1 : -1)
+        switch right {
+        case .bool(let b):
+            return a == b ? 0 : (a ? 1 : -1)
+        default:
+            return nil
+        }
     case .int(let a):
-        guard case .int(let b) = copy right else { return nil }
-        return a == b ? 0 : (a < b ? -1 : 1)
+        switch right {
+        case .int(let b):
+            return a == b ? 0 : (a < b ? -1 : 1)
+        default:
+            return nil
+        }
     case .array(let leftElements):
-        guard case .array(let rightElements) = copy right
-        else { return nil }
-        if leftElements.count != rightElements.count {
-            return leftElements.count < rightElements.count
-                ? -1 : 1
+        switch right {
+        case .array(let rightElements):
+            if leftElements.count != rightElements.count {
+                return leftElements.count
+                    < rightElements.count ? -1 : 1
+            }
+            for index in leftElements.indices {
+                guard let order = fixedSortKeyOrder(
+                    leftElements[index],
+                    rightElements[index])
+                else { return nil }
+                if order != 0 { return order }
+            }
+            return 0
+        default:
+            return nil
         }
-        for index in leftElements.indices {
-            guard let order = fixedSortKeyOrder(
-                leftElements[index], rightElements[index])
-            else { return nil }
-            if order != 0 { return order }
-        }
-        return 0
     case .dictionary(let leftEntries):
-        guard case .dictionary(let rightEntries) = copy right
-        else { return nil }
-        if leftEntries.count != rightEntries.count {
-            return leftEntries.count < rightEntries.count
-                ? -1 : 1
+        switch right {
+        case .dictionary(let rightEntries):
+            if leftEntries.count != rightEntries.count {
+                return leftEntries.count
+                    < rightEntries.count ? -1 : 1
+            }
+            // Entries are in key order:
+            // `isFixedShape` validated that before
+            // this order is used to canonicalise,
+            // as function values store them.
+            for index in leftEntries.indices {
+                guard let keyOrder = fixedSortKeyOrder(
+                    leftEntries[index].key,
+                    rightEntries[index].key)
+                else { return nil }
+                if keyOrder != 0 { return keyOrder }
+                guard let valueOrder = fixedSortKeyOrder(
+                    leftEntries[index].value,
+                    rightEntries[index].value)
+                else { return nil }
+                if valueOrder != 0 { return valueOrder }
+            }
+            return 0
+        default:
+            return nil
         }
-        // Entries are in key order: `isFixedShape`
-        // validated that before this order is used to
-        // canonicalise, as function values store them.
-        for index in leftEntries.indices {
-            guard let keyOrder = fixedSortKeyOrder(
-                leftEntries[index].key, rightEntries[index].key)
-            else { return nil }
-            if keyOrder != 0 { return keyOrder }
-            guard let valueOrder = fixedSortKeyOrder(
-                leftEntries[index].value,
-                rightEntries[index].value)
-            else { return nil }
-            if valueOrder != 0 { return valueOrder }
-        }
-        return 0
     default:
         return nil
     }
@@ -1810,88 +1888,125 @@ func scalarContainerOrder(
     if leftRank != rightRank {
         return leftRank < rightRank ? -1 : 1
     }
+    // Nested cases over the borrowed operands, as
+    // in `fixedSortKeyOrder`: `copy right`
+    // retained the right container's buffer at
+    // every recursion level of GameOfLife's
+    // CHOOSE-order checks (slice 144).
     switch left {
     case .bool(let a):
-        guard case .bool(let b) = copy right else { return nil }
-        return a == b ? 0 : (a ? 1 : -1)
+        switch right {
+        case .bool(let b):
+            return a == b ? 0 : (a ? 1 : -1)
+        default:
+            return nil
+        }
     case .int(let a):
-        guard case .int(let b) = copy right else { return nil }
-        return a == b ? 0 : (a < b ? -1 : 1)
+        switch right {
+        case .int(let b):
+            return a == b ? 0 : (a < b ? -1 : 1)
+        default:
+            return nil
+        }
     case .optional(let wrapped):
-        guard case .optional(let other) = copy right
-        else { return nil }
-        switch (wrapped, other) {
-        case (nil, nil): return 0
-        case (nil, .some): return -1
-        case (.some, nil): return 1
-        case (.some(let a), .some(let b)):
-            return scalarContainerOrder(a, b)
-        }
-    case .set(let leftElements):
-        guard case .set(let rightElements) = copy right
-        else { return nil }
-        if leftElements.count != rightElements.count {
-            return leftElements.count < rightElements.count
-                ? -1 : 1
-        }
-        for index in leftElements.indices {
-            guard let order = scalarContainerOrder(
-                leftElements[index], rightElements[index])
-            else { return nil }
-            if order != 0 { return order }
-        }
-        return 0
-    case .array(let leftElements):
-        guard case .array(let rightElements) = copy right
-        else { return nil }
-        if leftElements.count != rightElements.count {
-            return leftElements.count < rightElements.count
-                ? -1 : 1
-        }
-        for index in leftElements.indices {
-            guard let order = scalarContainerOrder(
-                leftElements[index], rightElements[index])
-            else { return nil }
-            if order != 0 { return order }
-        }
-        return 0
-    case .dictionary(let leftEntries):
-        guard case .dictionary(let rightEntries) = copy right
-        else { return nil }
-        if leftEntries.count != rightEntries.count {
-            return leftEntries.count < rightEntries.count
-                ? -1 : 1
-        }
-        // Entries are in key order, as the built key
-        // sorts them; an unsorted dictionary falls
-        // back to the built key.
-        func entriesInKeyOrder(
-            _ entries: [DictionaryEntry]
-        ) -> Bool {
-            for index in entries.indices.dropFirst() {
-                let order = scalarContainerOrder(
-                    entries[index - 1].key, entries[index].key)
-                if order == nil || order == 1 {
-                    return false
+        switch right {
+        case .optional(let other):
+            switch wrapped {
+            case nil:
+                switch other {
+                case nil: return 0
+                case .some: return -1
+                }
+            case .some(let a):
+                switch other {
+                case nil: return 1
+                case .some(let b):
+                    return scalarContainerOrder(a, b)
                 }
             }
-            return true
+        default:
+            return nil
         }
-        guard entriesInKeyOrder(leftEntries),
-              entriesInKeyOrder(rightEntries)
-        else { return nil }
-        for index in leftEntries.indices {
-            guard let keyOrder = scalarContainerOrder(
-                leftEntries[index].key, rightEntries[index].key)
-            else { return nil }
-            if keyOrder != 0 { return keyOrder }
-            guard let valueOrder = scalarContainerOrder(
-                leftEntries[index].value,
-                rightEntries[index].value)
-            else { return nil }
-            if valueOrder != 0 { return valueOrder }
+    case .set(let leftElements):
+        switch right {
+        case .set(let rightElements):
+            if leftElements.count != rightElements.count {
+                return leftElements.count
+                    < rightElements.count ? -1 : 1
+            }
+            for index in leftElements.indices {
+                guard let order = scalarContainerOrder(
+                    leftElements[index],
+                    rightElements[index])
+                else { return nil }
+                if order != 0 { return order }
+            }
+            return 0
+        default:
+            return nil
         }
-        return 0
+    case .array(let leftElements):
+        switch right {
+        case .array(let rightElements):
+            if leftElements.count != rightElements.count {
+                return leftElements.count
+                    < rightElements.count ? -1 : 1
+            }
+            for index in leftElements.indices {
+                guard let order = scalarContainerOrder(
+                    leftElements[index],
+                    rightElements[index])
+                else { return nil }
+                if order != 0 { return order }
+            }
+            return 0
+        default:
+            return nil
+        }
+    case .dictionary(let leftEntries):
+        switch right {
+        case .dictionary(let rightEntries):
+            if leftEntries.count != rightEntries.count {
+                return leftEntries.count
+                    < rightEntries.count ? -1 : 1
+            }
+            // Entries are in key order, as the
+            // built key sorts them; an unsorted
+            // dictionary falls back to the built
+            // key.
+            func entriesInKeyOrder(
+                _ entries: borrowing [DictionaryEntry]
+            ) -> Bool {
+                for index in entries.indices.dropFirst() {
+                    let order = scalarContainerOrder(
+                        entries[index - 1].key,
+                        entries[index].key)
+                    if order == nil || order == 1 {
+                        return false
+                    }
+                }
+                return true
+            }
+            guard entriesInKeyOrder(leftEntries),
+                  entriesInKeyOrder(rightEntries)
+            else { return nil }
+            for index in leftEntries.indices {
+                guard let keyOrder = scalarContainerOrder(
+                    leftEntries[index].key,
+                    rightEntries[index].key)
+                else { return nil }
+                if keyOrder != 0 { return keyOrder }
+                guard let valueOrder =
+                    scalarContainerOrder(
+                        leftEntries[index].value,
+                        rightEntries[index].value)
+                else { return nil }
+                if valueOrder != 0 { return valueOrder }
+            }
+            return 0
+        default:
+            return nil
+        }
     default:
         return nil
     }
@@ -1908,7 +2023,12 @@ func isScalarContainer(_ value: borrowing Value) -> Bool {
     case .bool, .int:
         return true
     case .optional(let wrapped):
-        return wrapped.map { isScalarContainer($0) } ?? true
+        switch wrapped {
+        case nil:
+            return true
+        case .some(let inner):
+            return isScalarContainer(inner)
+        }
     case .array(let elements):
         for index in elements.indices
         where !isScalarContainer(elements[index]) {
@@ -2544,22 +2664,22 @@ func sortedDictionaryEntries(
     // and an already sorted domain returns as-is.
     // Building a sort key per tuple key per dictionary
     // comparison was GameOfLife's largest single cost.
-    if entries.allSatisfy({
-        scalarTupleOrder($0.key, $0.key) != nil
+    if entries.indices.allSatisfy({
+        isScalarTuple(entries[$0].key)
     }) {
         var sorted = true
-        for (left, right) in zip(entries, entries.dropFirst()) {
-            if scalarTupleOrder(left.key, right.key)
-                == 1 {
-                sorted = false
-                break
-            }
+        for index in entries.indices.dropFirst()
+        where scalarTupleOrder(
+            entries[index - 1].key,
+            entries[index].key) == 1 {
+            sorted = false
+            break
         }
         if sorted { return entries }
-        return entries.sorted {
-            scalarTupleOrder($0.key, $1.key)
-                == -1
-        }
+        return entries.indices.sorted {
+            scalarTupleOrder(
+                entries[$0].key, entries[$1].key) == -1
+        }.map { entries[$0] }
     }
     return entries
         .map { (key: setElementSortKey($0.key), entry: $0) }
