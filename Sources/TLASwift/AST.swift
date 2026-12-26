@@ -1394,6 +1394,106 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
     return result
 }
 
+/// Sort-key order decided structurally, without building
+/// either key, for values whose keys are fixed-shape:
+/// Bool/Int leaves under arrays and dictionaries
+/// (GameOfLife's `[Pos -> BOOLEAN]` functions, tuple
+/// keys with Bool values). The encoding's tag order,
+/// count-first array/dictionary order, and sorted-entry
+/// order are mirrored exactly, and order 0 holds
+/// exactly when the keys are equal, so canonicalising
+/// by this order gives the sort-key canonical form.
+/// Nil when a part's key is variable-shape (a string,
+/// model value, enumeration, optional, set, or infinite
+/// part), where the built key still decides.
+private func fixedSortKeyOrder(
+    _ left: Value, _ right: Value
+) -> Int? {
+    func rank(_ value: Value) -> Int? {
+        switch value {
+        case .bool: return 0
+        case .int: return 1
+        case .array: return 6
+        case .dictionary: return 7
+        default: return nil
+        }
+    }
+    guard let leftRank = rank(left), let rightRank = rank(right)
+    else { return nil }
+    if leftRank != rightRank {
+        return leftRank < rightRank ? -1 : 1
+    }
+    switch (left, right) {
+    case (.bool(let a), .bool(let b)):
+        return a == b ? 0 : (a ? 1 : -1)
+    case (.int(let a), .int(let b)):
+        return a == b ? 0 : (a < b ? -1 : 1)
+    case (.array(let leftElements), .array(let rightElements)):
+        if leftElements.count != rightElements.count {
+            return leftElements.count < rightElements.count
+                ? -1 : 1
+        }
+        for (leftElement, rightElement)
+            in zip(leftElements, rightElements) {
+            guard let order = fixedSortKeyOrder(
+                leftElement, rightElement)
+            else { return nil }
+            if order != 0 { return order }
+        }
+        return 0
+    case (.dictionary(let leftEntries),
+          .dictionary(let rightEntries)):
+        if leftEntries.count != rightEntries.count {
+            return leftEntries.count < rightEntries.count
+                ? -1 : 1
+        }
+        // Entries are in key order: `isFixedShape`
+        // validated that before this order is used to
+        // canonicalise, as function values store them.
+        for (leftEntry, rightEntry)
+            in zip(leftEntries, rightEntries) {
+            guard let keyOrder = fixedSortKeyOrder(
+                leftEntry.key, rightEntry.key)
+            else { return nil }
+            if keyOrder != 0 { return keyOrder }
+            guard let valueOrder = fixedSortKeyOrder(
+                leftEntry.value, rightEntry.value)
+            else { return nil }
+            if valueOrder != 0 { return valueOrder }
+        }
+        return 0
+    default:
+        return nil
+    }
+}
+
+/// Whether a value is fixed-shape with dictionary
+/// entries already in key order, the precondition for
+/// deciding its sort-key order structurally. A
+/// dictionary with unsorted entries falls back to the
+/// built key, which sorts them.
+private func isFixedShape(_ value: Value) -> Bool {
+    switch value {
+    case .bool, .int:
+        return true
+    case .array(let elements):
+        return elements.allSatisfy(isFixedShape)
+    case .dictionary(let entries):
+        for entry in entries
+        where !isFixedShape(entry.key)
+            || !isFixedShape(entry.value) {
+            return false
+        }
+        for (left, right) in zip(entries, entries.dropFirst()) {
+            let order = fixedSortKeyOrder(left.key, right.key)
+            if order == nil || order == 1 { return false }
+        }
+        return true
+    default:
+        return false
+    }
+}
+
 private func canonicalSetElementsUncached(
     _ elements: [Value]
 ) -> [Value] {
@@ -1519,6 +1619,44 @@ private func canonicalSetElementsUncached(
         default:
             break
         }
+    }
+    // Fixed-shape dictionaries/arrays (GameOfLife's
+    // 65,536 functions over tuple keys) canonicalise by
+    // the structural fixed sort-key order: building a
+    // key per function only to discover the domain
+    // enumeration was already canonical dominated that
+    // profile (slice 127). The order mirrors the key
+    // exactly, so the canonical form is unchanged.
+    if elements.count > 1, isMergeSafeSet(elements),
+       elements.allSatisfy(isFixedShape) {
+        var canonical = true
+        for (left, right) in zip(elements, elements.dropFirst())
+        where fixedSortKeyOrder(left, right) != -1 {
+            canonical = false
+            break
+        }
+        if canonical { return elements }
+        var unique: [Value] = []
+        unique.reserveCapacity(elements.count)
+        var keptWithOrder: [Value] = []
+        var lastOrderZero: Value?
+        for element in elements.sorted(by: {
+            fixedSortKeyOrder($0, $1) == -1
+        }) {
+            if let last = lastOrderZero,
+               fixedSortKeyOrder(last, element) != 0 {
+                keptWithOrder = []
+            }
+            lastOrderZero = element
+            if keptWithOrder.contains(where: {
+                valuesEqual($0, element)
+            }) {
+                continue
+            }
+            unique.append(element)
+            keptWithOrder.append(element)
+        }
+        return unique
     }
     // Decorate-sort: each sort key is a built string, so compute
     // it once per element, not once per comparison. A large

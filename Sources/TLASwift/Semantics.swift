@@ -6583,7 +6583,7 @@ func substituting(
             expression, assignments: relevant,
             renaming: renaming,
             valueNames: hasBinder
-                ? relevant.map { namesAppearing(in: $0.value) }
+                ? relevant.map { freeNamesAppearing(in: $0.value) }
                 : Array(
                     repeating: Set<String>(),
                     count: relevant.count),
@@ -6878,7 +6878,7 @@ func substituting(
                 where parameters.count == arguments.count:
                 let argumentNames = substitutedArguments.reduce(
                     into: Set<String>()
-                ) { $0.formUnion(namesAppearing(in: $1.value)) }
+                ) { $0.formUnion(freeNamesAppearing(in: $1.value)) }
                 var taken = argumentNames
                     .union(namesAppearing(in: body))
                     .union(parameters)
@@ -7367,6 +7367,109 @@ func namesAppearing(in expression: Expr) -> Set<String> {
     return names
 }
 
+/// The names an expression reads from its enclosing
+/// scope: identifiers, call names, and member-access
+/// bases that no binder, LET binding, lambda parameter,
+/// or `$0` inside the expression binds. Capture
+/// avoidance only needs these: a name bound inside a
+/// substituted value cannot be captured by a binder in
+/// the target, but `namesAppearing` counted it, so
+/// substituting YoYo's LET `downMsgs == {msg \in
+/// mailbox[n] : ...}` renamed every `msg` binder in
+/// the body (and rebuilt it) per successor
+/// (slice 127).
+func freeNamesAppearing(in expression: Expr) -> Set<String> {
+    var names: Set<String> = []
+    var bound: [String] = []
+    collectFreeNames(in: expression, bound: &bound, into: &names)
+    return names
+}
+
+// `bound` is a stack, not a set union per binder: this
+// scan runs per successor, and copying a name set at
+// every binder node cost more than the renames it
+// saved on models without the YoYo shape (slice 127).
+private func collectFreeNames(
+    in expression: Expr, bound: inout [String],
+    into names: inout Set<String>
+) {
+    switch expression.kind {
+    case .identifier(let name), .functionCall(let name, _):
+        if !bound.contains(name) { names.insert(name) }
+    case .memberAccess(let typeName, _):
+        if let typeName, !bound.contains(typeName) {
+            names.insert(typeName)
+        }
+        return
+    case .quantified(_, let binders, let body),
+         .functionConstructor(let binders, let body):
+        // Binder lists are sequential: a later domain
+        // may read an earlier binder.
+        var pushed = 0
+        for binder in binders {
+            collectFreeNames(
+                in: binder.domain, bound: &bound, into: &names)
+            bound.append(contentsOf: binder.boundNames)
+            pushed += binder.boundNames.count
+        }
+        collectFreeNames(in: body, bound: &bound, into: &names)
+        bound.removeLast(pushed)
+        return
+    case .setBuilder(let element, let binders, let predicate):
+        var pushed = 0
+        for binder in binders {
+            collectFreeNames(
+                in: binder.domain, bound: &bound, into: &names)
+            bound.append(contentsOf: binder.boundNames)
+            pushed += binder.boundNames.count
+        }
+        collectFreeNames(
+            in: element, bound: &bound, into: &names)
+        if let predicate {
+            collectFreeNames(
+                in: predicate, bound: &bound, into: &names)
+        }
+        bound.removeLast(pushed)
+        return
+    case .choose(let binder, let body):
+        collectFreeNames(
+            in: binder.domain, bound: &bound, into: &names)
+        bound.append(contentsOf: binder.boundNames)
+        collectFreeNames(in: body, bound: &bound, into: &names)
+        bound.removeLast(binder.boundNames.count)
+        return
+    case .letIn(let bindings, let body):
+        for binding in bindings { bound.append(binding.name) }
+        for binding in bindings {
+            bound.append(contentsOf: binding.parameters)
+            collectFreeNames(
+                in: binding.value, bound: &bound, into: &names)
+            bound.removeLast(binding.parameters.count)
+        }
+        collectFreeNames(in: body, bound: &bound, into: &names)
+        bound.removeLast(bindings.count)
+        return
+    case .lambda(let parameters, let body):
+        bound.append(contentsOf: parameters)
+        collectFreeNames(in: body, bound: &bound, into: &names)
+        bound.removeLast(parameters.count)
+        return
+    case .allSatisfy(let base, let predicate):
+        collectFreeNames(in: base, bound: &bound, into: &names)
+        bound.append("$0")
+        collectFreeNames(
+            in: predicate, bound: &bound, into: &names)
+        bound.removeLast()
+        return
+    default:
+        break
+    }
+    forEachExpressionChild(of: expression) { child in
+        collectFreeNames(in: child, bound: &bound, into: &names)
+        return true
+    }
+}
+
 private func collectAppearingNames(
     in expression: Expr, into names: inout Set<String>
 ) {
@@ -7494,6 +7597,13 @@ func alphaRenamingBinders(
         return (result, earlier)
     }
     func rename(_ expr: Expr) -> Expr {
+        // A subtree with no binder has nothing to
+        // rename: free occurrences are renamed by the
+        // `occurrences` substitution under the binder
+        // that binds them, not here. Rebuilding such
+        // subtrees per successor was part of the
+        // remaining-timeout profiles (slice 127).
+        guard expr.containsBinder else { return expr }
         let line = expr.line
         let column = expr.column
         switch expr.kind {
@@ -12869,7 +12979,7 @@ func subexpressionBody(
                 message: "subexpression base '\(name)' is not a definition")
         }
         let argumentNames = arguments.reduce(into: Set<String>()) {
-            $0.formUnion(namesAppearing(in: $1.value))
+            $0.formUnion(freeNamesAppearing(in: $1.value))
         }
         var taken = argumentNames
             .union(namesAppearing(in: referenced.expression))
@@ -13094,7 +13204,7 @@ private func instantiateQuantified(
             alphaRenamingBinders(
                 inner,
                 avoiding: arguments.reduce(into: Set<String>()) {
-                    $0.formUnion(namesAppearing(in: $1))
+                    $0.formUnion(freeNamesAppearing(in: $1))
                 }
             ) { "\($0)__subexpr" },
             assignments: zip(parameters, arguments).map {
@@ -13155,7 +13265,7 @@ private func substitutingBinders(
                 + "\(arguments.count)")
     }
     let argumentNames = arguments.reduce(into: Set<String>()) {
-        $0.formUnion(namesAppearing(in: $1))
+        $0.formUnion(freeNamesAppearing(in: $1))
     }
     var taken = argumentNames.union(namesAppearing(in: inner))
     var counter = 0
@@ -14794,6 +14904,128 @@ func streamSetElements(
     }
 }
 
+/// The index of a scalar key in a dictionary's entries,
+/// decided by direct scalar comparison instead of the
+/// generic comparability/equality walk per entry
+/// (MCCRDT's function lookups over model-value and
+/// string domains, per successor; slice 127). The
+/// linear-search failure order is preserved: with
+/// `checkComparability`, an incomparable scalar key
+/// reached before the match throws through
+/// `checkComparable`, as the generic search did.
+/// `handled` is false when a non-scalar entry key is
+/// reached first, leaving the generic search to decide.
+private func scalarKeyIndex(
+    _ entries: [DictionaryEntry], key: Value,
+    checkComparability: Bool
+) throws(TLAError) -> (handled: Bool, index: Int?) {
+    // The probe is unpacked once and entries are read by
+    // index: matching a tuple of both values per entry
+    // copied (retained) both on every step, which cost
+    // more than the generic walk it replaced on MCCRDT
+    // (slice 127).
+    enum ScalarKey {
+        case bool(Bool)
+        case int(Int)
+        case string(String)
+        case modelValue(String)
+    }
+    let probe: ScalarKey
+    switch key {
+    case .bool(let value): probe = .bool(value)
+    case .int(let value): probe = .int(value)
+    case .string(let value): probe = .string(value)
+    case .modelValue(let name): probe = .modelValue(name)
+    default: return (false, nil)
+    }
+    let probeTyped: Bool
+    if case .modelValue(let name) = probe {
+        probeTyped = isTypedModelValue(name)
+    } else {
+        probeTyped = false
+    }
+    for index in entries.indices {
+        switch entries[index].key {
+        case .bool(let value):
+            switch probe {
+            case .bool(let other):
+                if value == other { return (true, index) }
+            case .modelValue:
+                if checkComparability, probeTyped {
+                    try checkComparable(entries[index].key, key)
+                }
+            case .int, .string:
+                if checkComparability {
+                    try checkComparable(entries[index].key, key)
+                }
+            }
+        case .int(let value):
+            switch probe {
+            case .int(let other):
+                if value == other { return (true, index) }
+            case .modelValue:
+                if checkComparability, probeTyped {
+                    try checkComparable(entries[index].key, key)
+                }
+            case .bool, .string:
+                if checkComparability {
+                    try checkComparable(entries[index].key, key)
+                }
+            }
+        case .string(let value):
+            switch probe {
+            case .string(let other):
+                if value == other { return (true, index) }
+            case .modelValue:
+                if checkComparability, probeTyped {
+                    try checkComparable(entries[index].key, key)
+                }
+            case .bool, .int:
+                if checkComparability {
+                    try checkComparable(entries[index].key, key)
+                }
+            }
+        case .modelValue(let name):
+            switch probe {
+            case .modelValue(let other):
+                if name == other { return (true, index) }
+                if checkComparability, probeTyped,
+                   isTypedModelValue(name), name.first != other.first {
+                    try checkComparable(entries[index].key, key)
+                }
+            case .bool, .int, .string:
+                if checkComparability, isTypedModelValue(name) {
+                    try checkComparable(entries[index].key, key)
+                }
+            }
+        case .enumeration:
+            switch probe {
+            case .string:
+                break  // Comparable, never equal.
+            case .modelValue:
+                if checkComparability, probeTyped {
+                    try checkComparable(entries[index].key, key)
+                }
+            case .bool, .int:
+                return (false, nil)
+            }
+        default:
+            // A structured entry key against a model-value
+            // probe is decided here, as checkComparable
+            // decides it; against any other scalar probe
+            // the generic search decides.
+            if case .modelValue = probe {
+                if checkComparability, probeTyped {
+                    try checkComparable(entries[index].key, key)
+                }
+            } else {
+                return (false, nil)
+            }
+        }
+    }
+    return (true, nil)
+}
+
 /// TLA+ function application `f[x]`: a record/function lookup by
 /// key, or a sequence index (1-based).
 func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
@@ -14831,6 +15063,18 @@ func tlaApply(_ base: Value, key: Value) throws(TLAError) -> Value {
                }) {
                 return entries[offset].value
             }
+        }
+        // Scalar keys search by direct comparison, with
+        // the same failure order (slice 127).
+        let scalar = try scalarKeyIndex(
+            entries, key: key, checkComparability: true)
+        if scalar.handled {
+            guard let index = scalar.index else {
+                throw TLAError.evaluation(
+                    message: "function has no value for key \(key) (outside its domain)"
+                )
+            }
+            return entries[index].value
         }
         // TLC searches a function's domain linearly, comparing
         // each key: an incomparable key reached before the match
@@ -14920,8 +15164,15 @@ private func applyingExcept(
                 directIndex = offset
             }
         }
-        guard let index = directIndex
-            ?? entries.firstIndex(where: { valuesEqual($0.key, key) }) else {
+        // Scalar keys search by direct comparison; EXCEPT
+        // never fails on an incomparable key, it only
+        // searches by equality (slice 127).
+        let scalar = try scalarKeyIndex(
+            entries, key: key, checkComparability: false)
+        let searchedIndex = scalar.handled
+            ? scalar.index
+            : entries.firstIndex(where: { valuesEqual($0.key, key) })
+        guard let index = directIndex ?? searchedIndex else {
             // TLC warns and leaves the value unchanged.
             return base
         }
