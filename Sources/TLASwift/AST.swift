@@ -850,23 +850,42 @@ struct TLABinder: Equatable, Hashable, Sendable {
     let domain: Expr
     /// `<<a, b>> \in S`: the component names, when the binder
     /// destructures a tuple. `name` is then a display spelling.
-    var tupleNames: [String]? = nil
+    /// The component ids are interned once, when the names
+    /// are set: reading them per binder evaluation (a lock
+    /// plus a string hash per component) showed in the
+    /// remaining-timeout profiles (slice 128).
+    private var storedTupleNames: [String]?
+    private var storedTupleNameIDs: [Int]?
+
+    var tupleNames: [String]? {
+        get { storedTupleNames }
+        set {
+            storedTupleNames = newValue
+            storedTupleNameIDs = newValue?.map {
+                NameInterner.id(for: $0)
+            }
+        }
+    }
 
     init(name: String, domain: Expr, tupleNames: [String]? = nil) {
         self.name = name
         nameID = NameInterner.id(for: name)
         self.domain = domain
-        self.tupleNames = tupleNames
+        storedTupleNames = tupleNames
+        storedTupleNameIDs = tupleNames?.map {
+            NameInterner.id(for: $0)
+        }
     }
 
     private init(
         name: String, nameID: Int, domain: Expr,
-        tupleNames: [String]?
+        tupleNames: [String]?, tupleNameIDs: [Int]?
     ) {
         self.name = name
         self.nameID = nameID
         self.domain = domain
-        self.tupleNames = tupleNames
+        storedTupleNames = tupleNames
+        storedTupleNameIDs = tupleNameIDs
     }
 
     /// This binder over a rewritten domain, keeping the
@@ -878,14 +897,15 @@ struct TLABinder: Equatable, Hashable, Sendable {
     func withDomain(_ domain: Expr) -> TLABinder {
         TLABinder(
             name: name, nameID: nameID, domain: domain,
-            tupleNames: tupleNames)
+            tupleNames: tupleNames,
+            tupleNameIDs: storedTupleNameIDs)
     }
 
     var boundNames: [String] { tupleNames ?? [name] }
 
     /// The interned ids of `boundNames`, in the same order.
     var boundNameIDs: [Int] {
-        tupleNames?.map { NameInterner.id(for: $0) } ?? [nameID]
+        storedTupleNameIDs ?? [nameID]
     }
 }
 
@@ -1394,6 +1414,39 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
     return result
 }
 
+/// Whether two values are the same array/set/dictionary
+/// buffer, so their contents are identical without a
+/// structural walk. Function values built from one
+/// domain enumeration share their key buffers
+/// (GameOfLife's grids), and comparing those keys
+/// entry by entry per canonicalisation pair was the
+/// remaining-timeout profile's largest routine
+/// (slice 128). Both buffers are alive for the call, so
+/// equal base addresses with equal counts are the same
+/// elements; distinct buffers fall back to the walk.
+func sameValueBuffer(_ left: Value, _ right: Value) -> Bool {
+    switch (left, right) {
+    case (.array(let leftElements), .array(let rightElements)),
+         (.set(let leftElements), .set(let rightElements)):
+        return leftElements.count == rightElements.count
+            && leftElements.withUnsafeBufferPointer {
+                $0.baseAddress
+            } == rightElements.withUnsafeBufferPointer {
+                $0.baseAddress
+            }
+    case (.dictionary(let leftEntries),
+          .dictionary(let rightEntries)):
+        return leftEntries.count == rightEntries.count
+            && leftEntries.withUnsafeBufferPointer {
+                $0.baseAddress
+            } == rightEntries.withUnsafeBufferPointer {
+                $0.baseAddress
+            }
+    default:
+        return false
+    }
+}
+
 /// Sort-key order decided structurally, without building
 /// either key, for values whose keys are fixed-shape:
 /// Bool/Int leaves under arrays and dictionaries
@@ -1409,6 +1462,12 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
 private func fixedSortKeyOrder(
     _ left: Value, _ right: Value
 ) -> Int? {
+    // Identical buffers order equal; callers validate
+    // the fixed shape (leaf kinds, entry key order)
+    // before trusting this order to canonicalise, so
+    // the shortcut cannot turn a variable-shape pair
+    // the built key would decide into a tie.
+    if sameValueBuffer(left, right) { return 0 }
     func rank(_ value: Value) -> Int? {
         switch value {
         case .bool: return 0

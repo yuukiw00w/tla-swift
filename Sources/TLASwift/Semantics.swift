@@ -11378,9 +11378,14 @@ private func evaluateCallAndSet(
                 ($0.id, $0.binding)
             }
         // Pure operator calls memoise by argument values
-        // (TransitiveClosure's TC1(R) per relation).
+        // (TransitiveClosure's TC1(R) per relation). An
+        // operator already known ineligible (it reads
+        // state, the common case) collects no argument
+        // array at all (slice 128).
         var callCacheArguments: [Value]? =
-            box.value.parameters.isEmpty ? nil : []
+            box.value.parameters.isEmpty
+                || box.callEligibilityValue() == false
+            ? nil : []
         for (parameter, argument) in zip(box.value.parameters, arguments) {
             if let arity = box.value.operatorParameters[parameter.name] {
                 // An operator argument is bound, not evaluated: a
@@ -11490,9 +11495,9 @@ private func evaluateCallAndSet(
             }
         }
         let savedEnvironment = environment.savedValues(
-            forIDs: environmentBindings.map(\.id))
+            forBindings: environmentBindings)
         let savedOperators = operators.savedOperators(
-            forIDs: operatorBindings.map(\.id))
+            forBindings: operatorBindings)
         for binding in environmentBindings {
             environment.set(binding.value, forID: binding.id)
         }
@@ -11505,24 +11510,31 @@ private func evaluateCallAndSet(
         }
         let cacheArguments = callCacheArguments.flatMap {
             arguments -> [Value]? in
-            func nodeCount(_ value: Value, cap: Int) -> Int {
-                switch value {
-                case .dictionary(let entries):
-                    return 1 + entries.reduce(0) {
-                        $0 + nodeCount($1.key, cap: cap)
-                            + nodeCount($1.value, cap: cap)
+            // Counted with an early stop at the cap: the
+            // walk used to visit every node of a large
+            // argument only to reject it (slice 128).
+            func withinNodeCap(_ arguments: [Value]) -> Bool {
+                var remaining = 64
+                var stack = arguments
+                while let value = stack.popLast() {
+                    remaining -= 1
+                    if remaining < 0 { return false }
+                    switch value {
+                    case .dictionary(let entries):
+                        for entry in entries {
+                            stack.append(entry.key)
+                            stack.append(entry.value)
+                        }
+                    case .array(let elements),
+                         .set(let elements):
+                        stack.append(contentsOf: elements)
+                    default:
+                        break
                     }
-                case .array(let elements), .set(let elements):
-                    return 1 + elements.reduce(0) {
-                        $0 + nodeCount($1, cap: cap)
-                    }
-                default:
-                    return 1
                 }
+                return true
             }
-            guard arguments.reduce(0, {
-                $0 + nodeCount($1, cap: 64)
-            }) <= 64,
+            guard withinNodeCap(arguments),
                   isPureOperatorCall(
                       box, operators: operators,
                       variables: copy variables),
@@ -15166,13 +15178,22 @@ private func applyingExcept(
         }
         // Scalar keys search by direct comparison; EXCEPT
         // never fails on an incomparable key, it only
-        // searches by equality (slice 127).
-        let scalar = try scalarKeyIndex(
-            entries, key: key, checkComparability: false)
-        let searchedIndex = scalar.handled
-            ? scalar.index
-            : entries.firstIndex(where: { valuesEqual($0.key, key) })
-        guard let index = directIndex ?? searchedIndex else {
+        // searches by equality (slice 127). A direct
+        // index hit already decided the search, so the
+        // linear scan does not run again (slice 128).
+        let searchedIndex: Int?
+        if let directIndex {
+            searchedIndex = directIndex
+        } else {
+            let scalar = try scalarKeyIndex(
+                entries, key: key, checkComparability: false)
+            searchedIndex = scalar.handled
+                ? scalar.index
+                : entries.firstIndex(where: {
+                    valuesEqual($0.key, key)
+                })
+        }
+        guard let index = searchedIndex else {
             // TLC warns and leaves the value unchanged.
             return base
         }
@@ -18186,7 +18207,7 @@ func areTriviallyComparable(_ left: Value, _ right: Value) -> Bool {
         // same way): values decide. Otherwise the sorted
         // walk in checkComparable still decides.
         return zip(leftEntries, rightEntries).allSatisfy {
-            $0.key == $1.key
+            (sameValueBuffer($0.key, $1.key) || $0.key == $1.key)
                 && areTriviallyComparable($0.value, $1.value)
         }
     case (.set(let leftElements), .set(let rightElements)):
@@ -18407,6 +18428,9 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
 /// compare against the wrapped value / nil. Dictionaries compare as
 /// functions, independent of entry order.
 func valuesEqual(_ left: Value, _ right: Value) -> Bool {
+    // The same buffer is the same value, without the
+    // derived-equality walk over every entry (slice 128).
+    if sameValueBuffer(left, right) { return true }
     if left == right { return true }
     // Two plain scalars that are not structurally equal are
     // not equal under any of the readings below (optional

@@ -92,14 +92,20 @@ struct Environment: Equatable, Sendable {
     }
 
     func value(forID id: Int) -> Value? {
-        for entry in entries where entry.id == id {
+        // Ids are unique in the list (`set` replaces), so
+        // scan order is not semantic; the most recent
+        // bindings (binders, parameters) sit at the end
+        // and are the reads successor generation repeats
+        // (slice 128).
+        for entry in entries.reversed() where entry.id == id {
             return entry.value
         }
         return nil
     }
 
     mutating func set(_ value: Value?, forID id: Int) {
-        for index in entries.indices where entries[index].id == id {
+        for index in entries.indices.reversed()
+        where entries[index].id == id {
             if let value {
                 entries[index].value = value
             } else {
@@ -124,6 +130,16 @@ struct Environment: Equatable, Sendable {
     /// a throw restores too.
     func savedValues(forIDs ids: [Int]) -> [(id: Int, value: Value?)] {
         ids.map { (id: $0, value: value(forID: $0)) }
+    }
+
+    /// `savedValues` for bindings about to be installed,
+    /// without mapping them to an id array first: an
+    /// operator call built two such arrays per call
+    /// (slice 128).
+    func savedValues(
+        forBindings bindings: [(id: Int, value: Value)]
+    ) -> [(id: Int, value: Value?)] {
+        bindings.map { (id: $0.id, value: value(forID: $0.id)) }
     }
 
     mutating func restore(_ saved: [(id: Int, value: Value?)]) {
@@ -347,6 +363,14 @@ struct OperatorTable: Sendable {
         forIDs ids: [Int]
     ) -> [(id: Int, value: OperatorBox?)] {
         ids.map { (id: $0, value: byID[$0]) }
+    }
+
+    /// `savedOperators` for bindings about to be
+    /// installed, as `Environment.savedValues(forBindings:)`.
+    func savedOperators(
+        forBindings bindings: [(id: Int, value: AnalyzedOperator)]
+    ) -> [(id: Int, value: OperatorBox?)] {
+        bindings.map { (id: $0.id, value: byID[$0.id]) }
     }
 
     mutating func restore(
