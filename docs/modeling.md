@@ -6179,3 +6179,62 @@ than claimed. The Examples batch this session
 measured 115/120, as in the previous sessions under
 load; the recorded 116/120 stands on the earlier
 session. Corpus 900 batch stays 895/900.
+
+## Slice 132: remaining timeout performance
+
+Profiling the four remaining Examples timeouts
+(gprofng, bounded runs) showed retain/release
+throughout: GameOfLife's TypeOK membership scanning
+its domain per entry through copying comparisons,
+SlidingPuzzles' CHOOSE building intern-aware sort
+keys for sets of scalar tuples, YoYoAllGraphs'
+substitution and name-set traffic, and MCCRDT's
+EXCEPT, function-constructor, and environment
+binding traffic. Environment and operator-table
+bindings are now tokens located once: a binder loop
+rebinds through its token instead of rescanning the
+entries per element, an operator call installs its
+captured and parameter bindings in the same pass
+that saves the previous ones, and a captured
+operator installs its existing box, so no fresh box
+is allocated per call and its memoised value
+survives. LET bindings carry their interned ids,
+and captured-name collection works in id arrays
+rather than hashed name sets. The structured
+comparisons (`valuesEqual`,
+`areTriviallyComparable`) take values borrowing and
+index elements, without derived equality or zip
+copies. Values whose leaves are Bool/Int under
+sets, arrays, dictionaries, and optionals have
+their sort-key order decided structurally, so
+CHOOSE over sets of scalar tuples returns an
+already-canonical input untouched and a
+scalar-container function set enumerates in
+canonical order without a canonicalisation walk;
+function and record sets enumerate by backtracking
+instead of flatMap prefix copies, each record field
+domain evaluated once. Function-set membership
+whose entries are already in domain order skips the
+per-entry domain scan, but only where every key
+compares with every domain element (one scalar
+kind, scalar containers, or model values of one
+typed type), so an incomparable domain element
+still fails in the linear search, in TLC's order.
+Membership pre-checks skip the size estimate for a
+set already materialised, EXCEPT's `@` id is
+interned once, and constructor keys accumulate by
+append/pop. Same-session interleaved A/B (release,
+bounded runs, two pairs): GameOfLife 8,000 states
+1.16/1.08 s to 0.67/0.63 s and 40,000 states
+2.17/2.09 s to 1.04/0.96 s; SlidingPuzzles 1,000
+states 6.32/6.67 s to 4.43/4.17 s; MCCRDT 2,000
+states 9.06/9.04 s to 7.99/8.07 s; YoYoAllGraphs
+1,000 states 12.13/12.08 s to 11.65/11.64 s.
+Verdicts and explored counts unchanged; none of
+the four reaches the 60 s cap yet, honestly
+recorded rather than claimed. The Examples batch
+this session measured 115/120 (the four timeouts
+plus SimplifiedFastPaxos/Paxos under load), as in
+the previous sessions; the recorded 116/120 stands
+on the earlier session. Corpus 900 batch stays
+895/900, the same 5 verdict-differences.

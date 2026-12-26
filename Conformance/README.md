@@ -1757,3 +1757,37 @@ earlier session, and none of the four remaining
 timeouts reaches the 60 s cap yet. No new
 intentional deviation; the corpus 900 batch stays
 895/900 (99.4%).
+
+Slice 132 (2026-12-26) profiled the four remaining
+timeouts: retain/release throughout --
+GameOfLife's TypeOK scanning its domain per entry
+through copying comparisons, SlidingPuzzles'
+CHOOSE building intern-aware sort keys for sets of
+scalar tuples, YoYoAllGraphs' substitution and
+name sets, MCCRDT's EXCEPT / constructor / binding
+traffic. Binding tokens locate a binder's entries
+once and install an operator call's bindings in
+the saving pass, captured operators keep their
+box, LET bindings carry interned ids, structured
+comparisons borrow, scalar-container order is
+decided structurally (CHOOSE and function-set
+enumeration skip sort keys and canonicalisation),
+function/record sets enumerate by backtracking,
+and exact-domain function-set membership skips
+the per-entry domain scan only where no
+incomparable element can be skipped. Same-session
+interleaved A/B (release, bounded runs, two
+pairs): GameOfLife 8,000 states 1.16/1.08 s to
+0.67/0.63 s, 40,000 states 2.17/2.09 s to
+1.04/0.96 s; SlidingPuzzles 1,000 states
+6.32/6.67 s to 4.43/4.17 s; MCCRDT 2,000 states
+9.06/9.04 s to 7.99/8.07 s; YoYoAllGraphs 1,000
+states 12.13/12.08 s to 11.65/11.64 s. The batch
+this session measured **115/120** (the four
+timeouts plus SimplifiedFastPaxos/Paxos under
+load), as in the previous sessions; the recorded
+116/120 stands on the earlier session, and none
+of the four remaining timeouts reaches the 60 s
+cap yet. No new intentional deviation; the corpus
+900 batch stays 895/900 (99.4%), the same 5
+verdict-differences.

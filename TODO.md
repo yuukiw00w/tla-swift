@@ -5495,3 +5495,64 @@ then implement smallest-first:
       permission; slices 92-131 pending)
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release)
+
+## Slice 132: remaining timeout performance (2026-12-26)
+
+- [x] Profiled the four remaining timeouts (gprofng,
+      bounded runs): retain/release throughout --
+      GameOfLife's TypeOK scanning its 16-element
+      domain per entry through copying comparisons,
+      SlidingPuzzles' CHOOSE building intern-aware
+      sort keys for sets of tuples, YoYoAllGraphs'
+      substitution and name sets, MCCRDT's EXCEPT /
+      constructor / binding traffic
+- [x] Environment and operator-table binding tokens:
+      a binder loop rebinds through one located
+      token, an operator call installs captured and
+      parameter bindings in the pass that saves the
+      previous ones, and captured operators install
+      their existing box (no fresh box, memoised
+      value kept). LET bindings carry interned ids;
+      captured-name collection is id arrays, not
+      hashed name sets
+- [x] Borrowing structured comparisons
+      (`valuesEqual`, `areTriviallyComparable`)
+      without derived equality or zip copies;
+      scalar-container order decided structurally,
+      so CHOOSE over sets of scalar tuples and
+      function-set enumeration skip sort keys and
+      canonicalisation walks; function/record sets
+      enumerate by backtracking, each field domain
+      evaluated once
+- [x] Function-set membership with entries already
+      in domain order skips the per-entry domain
+      scan, only where every key compares with
+      every domain element, so an incomparable
+      domain still fails in TLC's order; membership
+      pre-checks skip size estimates for values
+      already materialised; EXCEPT's `@` id is
+      interned once; constructor keys accumulate
+      append/pop
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: GameOfLife 8,000 states
+      1.16/1.08 s -> 0.67/0.63 s, 40,000 states
+      2.17/2.09 s -> 1.04/0.96 s; SlidingPuzzles
+      1,000 states 6.32/6.67 s -> 4.43/4.17 s;
+      MCCRDT 2,000 states 9.06/9.04 s ->
+      7.99/8.07 s; YoYoAllGraphs 1,000 states
+      12.13/12.08 s -> 11.65/11.64 s. Verdicts and
+      explored counts unchanged; none of the four
+      reaches the 60 s cap yet, honestly recorded
+      rather than claimed
+- [x] Slice132Tests, 10 tests. VM full suite 1282
+      tests pass (1272 + 10); corpus 900 batch
+      895/900 (99.4%) unchanged, failures the same
+      5 verdict-differences. Examples batch this
+      session 115/120 (the four timeouts plus
+      SimplifiedFastPaxos/Paxos under load), as in
+      the previous sessions; the recorded 116/120
+      stands on the earlier session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-132 pending)
+- [ ] Next candidates: remaining timeout performance
+      (YoYoAllGraphs substitution walks)
