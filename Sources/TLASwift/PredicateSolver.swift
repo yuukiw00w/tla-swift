@@ -363,6 +363,45 @@ struct PredicateSolver {
             letEligibility[key] = (retained, eligible)
         }
 
+        /// Whole-expression target mentions by
+        /// expression identity (slice 138): the solver
+        /// asks which targets a conjunct mentions at
+        /// every successor, and the conjuncts of the
+        /// cached rewritten predicate are the same
+        /// nodes each time, yet the walk -- expanding
+        /// definitions and allocating its bound,
+        /// expanding, used, and referenced sets --
+        /// reran per ask. The answer is a pure
+        /// function of the expression, the bound set,
+        /// the variables, the primed mode, and the
+        /// operator table, which is exactly the
+        /// `ExpansionKey`; entries retain the keyed
+        /// expression, as the expansion caches do.
+        private var targetMentions:
+            [ExpansionKey: (retained: Expr,
+                            mentions: Set<String>)] = [:]
+
+        func targetMentions(
+            for key: ExpansionKey
+        ) -> Set<String>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return targetMentions[key]?.mentions
+        }
+
+        func storeTargetMentions(
+            _ mentions: Set<String>, retained: Expr,
+            for key: ExpansionKey
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if targetMentions.count >= 65_536 {
+                targetMentions.removeAll(
+                    keepingCapacity: true)
+            }
+            targetMentions[key] = (retained, mentions)
+        }
+
         /// Per-variable-list tables, computed once each:
         /// the mention and rewrite walks tested
         /// `variables.contains(name)` (a string hash per
@@ -555,15 +594,22 @@ struct PredicateSolver {
             )
         }
         operatorFingerprint = operators.fingerprint()
-        variablesFingerprint = variables.reduce(
-            into: UInt64(0xcbf2_9ce4_8422_2325)
-        ) {
-            $0 = ($0 ^ UInt64(bitPattern: Int64(
-                NameInterner.id(for: $1))))
-                &* 0x0000_0100_0000_01b3
+        // `variables` never changes over a solver's
+        // life, so its fingerprint (an interner lookup
+        // per name) and mention tables (a dictionary
+        // hash of the name array) are resolved once
+        // per solver, not once per solve (slice 138).
+        if mentionTables == nil {
+            variablesFingerprint = variables.reduce(
+                into: UInt64(0xcbf2_9ce4_8422_2325)
+            ) {
+                $0 = ($0 ^ UInt64(bitPattern: Int64(
+                    NameInterner.id(for: $1))))
+                    &* 0x0000_0100_0000_01b3
+            }
+            mentionTables = mentionsCache.mentionTables(
+                for: variables)
         }
-        mentionTables = mentionsCache.mentionTables(
-            for: variables)
         // The target rewrite of the whole predicate is
         // state-independent and was rebuilt at every
         // successor (slice 136).
@@ -1871,12 +1917,47 @@ struct PredicateSolver {
 
     /// Target variables mentioned, expanding operator definitions
     /// (a definition body may mention primed variables the call
-    /// site does not spell).
+    /// site does not spell). Top-level asks (depth 0, the
+    /// only depth callers outside this walk use) are
+    /// cached by expression identity on the shared
+    /// mentions cache (slice 138); the recursive
+    /// expansion ask below starts from a depth the
+    /// answer depends on, so it walks as before.
     private func mentionsTargets(
         _ expression: borrowing Expr,
         bound: borrowing Set<String>, depth: Int = 0
     ) -> Set<String> {
         guard depth < 100 else { return [] }
+        if depth == 0 {
+            let key = MentionsCache.ExpansionKey(
+                expression: expression.identityToken,
+                boundIDs: bound.map {
+                    NameInterner.id(for: $0)
+                }.sorted(),
+                variablesFingerprint: variablesFingerprint,
+                primed: primed,
+                fingerprintFirst: operatorFingerprint.0,
+                fingerprintSecond: operatorFingerprint.1)
+            if let cached = mentionsCache.targetMentions(
+                for: key)
+            {
+                return cached
+            }
+            let mentions = mentionsTargetsUncached(
+                expression, bound: bound, depth: depth)
+            mentionsCache.storeTargetMentions(
+                mentions, retained: copy expression,
+                for: key)
+            return mentions
+        }
+        return mentionsTargetsUncached(
+            expression, bound: bound, depth: depth)
+    }
+
+    private func mentionsTargetsUncached(
+        _ expression: borrowing Expr,
+        bound: borrowing Set<String>, depth: Int
+    ) -> Set<String> {
         // Definition references and calls are handled by
         // the walk itself, through the per-definition
         // cache; the other expandable shapes (LET, label,

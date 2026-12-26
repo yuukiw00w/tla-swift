@@ -673,7 +673,18 @@ struct Expr: Equatable, Hashable, Sendable,
 
     private let box: Box
 
-    var kind: Kind { box.kind }
+    /// Borrowed read (slice 138): a plain computed
+    /// property copied the kind payload -- child
+    /// expressions, strings, and arrays, retaining
+    /// each -- at every one of the evaluator's
+    /// switches over a node, and retain/release is
+    /// the remaining-timeout profiles' largest cost.
+    /// Yielding the box's stored kind lets a switch
+    /// match in place; code that stores the kind
+    /// still copies it, as before.
+    var kind: Kind {
+        _read { yield box.kind }
+    }
     var line: Int { box.line }
     /// 1-based source column, 0 when the frontend does
     /// know one (DSL-built expressions, desugared forms).

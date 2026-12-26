@@ -520,22 +520,56 @@ struct OperatorTable: Sendable {
     /// fingerprint resolve every definition reference
     /// to the same box, up to the same collision risk
     /// the state fingerprint store documents.
+    /// Maintained incrementally (slice 138): the
+    /// solver asked for it at every solve and the
+    /// rescan of every slot was a visible slice of
+    /// the remaining-timeout profiles. Each binding
+    /// contributes an entry mix XORed in on install
+    /// and out on removal or replacement, so the
+    /// value depends only on the bindings -- not on
+    /// insertion order, slot layout, or growth --
+    /// and trail restore returns to the saved value.
+    private var fingerprintFirst: UInt64 = 0xcbf2_9ce4_8422_2325
+    private var fingerprintSecond: UInt64 = 0x8422_2325_cbf2_9ce4
+
     func fingerprint() -> (UInt64, UInt64) {
-        var first: UInt64 = 0xcbf2_9ce4_8422_2325
-        var second: UInt64 = 0x8422_2325_cbf2_9ce4
-        for slot in slots where slot.id >= 0 {
-            let boxHash = UInt64(bitPattern: Int64(
-                slot.box.map { ObjectIdentifier($0).hashValue }
-                    ?? 0))
-            first = (first ^ UInt64(bitPattern: Int64(slot.id)))
-                &* 0x0000_0100_0000_01b3
-            first = (first ^ boxHash) &* 0x0000_0100_0000_01b3
-            second = (second ^ boxHash &<< 17 | boxHash &>> 47)
-                &* 0x0000_0100_0000_01b3
-            second = (second ^ UInt64(bitPattern: Int64(slot.id))
-                &<< 29) &* 0x0000_0100_0000_01b3
-        }
-        return (first, second)
+        (fingerprintFirst, fingerprintSecond)
+    }
+
+    private static func entryMix(
+        id: Int, box: OperatorBox
+    ) -> (UInt64, UInt64) {
+        // splitmix64 finalisers over the id and the
+        // box identity, in two independent lanes.
+        var first = UInt64(bitPattern: Int64(id))
+            &+ 0x9e37_79b9_7f4a_7c15
+        first = (first ^ (first >> 30))
+            &* 0xbf58_476d_1ce4_e5b9
+        first = (first ^ (first >> 27))
+            &* 0x94d0_49bb_1331_11eb
+        first ^= first >> 31
+        var second = UInt64(bitPattern: Int64(
+            ObjectIdentifier(box).hashValue))
+            &+ 0x9e37_79b9_7f4a_7c15
+        second = (second ^ (second >> 30))
+            &* 0xbf58_476d_1ce4_e5b9
+        second = (second ^ (second >> 27))
+            &* 0x94d0_49bb_1331_11eb
+        second ^= second >> 31
+        // Cross the lanes so a binding's mix depends
+        // on the name and the box together: swapping
+        // two names' boxes changes the fingerprint.
+        return (
+            first ^ (second &<< 17 | second &>> 47),
+            second ^ (first &<< 29 | first &>> 35))
+    }
+
+    private mutating func toggleFingerprint(
+        id: Int, box: OperatorBox
+    ) {
+        let mix = OperatorTable.entryMix(id: id, box: box)
+        fingerprintFirst ^= mix.0
+        fingerprintSecond ^= mix.1
     }
 
     init() {}
@@ -587,11 +621,15 @@ struct OperatorTable: Sendable {
             reserveCapacity(forCount: 1)
         }
         if let index = slotIndex(forID: id) {
+            if let previous = slots[index].box {
+                toggleFingerprint(id: id, box: previous)
+            }
             if box == nil {
                 slots[index] = (id: -2, box: nil)
                 count -= 1
             } else {
                 slots[index].box = box
+                toggleFingerprint(id: id, box: box!)
             }
             return
         }
@@ -610,6 +648,7 @@ struct OperatorTable: Sendable {
             usedSlots += 1
         }
         slots[index] = (id: id, box: box)
+        toggleFingerprint(id: id, box: box)
         count += 1
     }
 
@@ -620,6 +659,11 @@ struct OperatorTable: Sendable {
             count: max(16, old.count * 2))
         usedSlots = 0
         count = 0
+        // Reinsertion toggles each binding back in;
+        // reset to the seeds so growth alone does not
+        // change the fingerprint.
+        fingerprintFirst = 0xcbf2_9ce4_8422_2325
+        fingerprintSecond = 0x8422_2325_cbf2_9ce4
         for slot in old where slot.id >= 0 {
             setBox(slot.box, forID: slot.id)
         }
