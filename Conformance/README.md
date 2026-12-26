@@ -2049,3 +2049,38 @@ same 5 verdict-differences. Examples batch
 this session 117/120, matching the recorded
 count, and MCCRDT and GameOfLife still time
 out.
+
+Slice 144 (2026-12-27): the structural order
+walks (scalarTupleOrder, scalarContainerOrder,
+fixedSortKeyOrder, sameValueBuffer) borrow
+their operands through nested cases instead of
+copying arrays out of them per recursion level,
+scalarTupleOrder validates and compares in one
+fused walk (the nil shapes unchanged),
+`isScalarTuple` replaces the
+`scalarTupleOrder(x, x)` tests, set and
+dictionary-entry sorts sort indices, and
+chooseOrdered decides scalar-container and
+adjacent order in one borrowed index pass.
+OperatorBox caches parameters, captured
+bindings, and cacheFirstValue beside the
+slice-143 fields so the call, lazy-application,
+and identifier paths stop copying the operator
+struct through `box.value`, and LET evaluation
+builds its binding-id list once. Same-session
+interleaved A/B, with load variance recorded
+honestly: GameOfLife full before-first pairs
+99.07 -> 101.91 s and 100.44 -> 102.20 s, the
+reversed pair 93.34 s (after) vs 100.04 s
+(before), and GameOfLife N=3 (512 states, 10
+runs per side, three rounds) about -5%;
+MCCRDT 6,000 states flat in one session and
+faster in the next (11.35/10.55 ->
+10.25/10.04 s). Verdicts and explored counts
+unchanged. The corpus 900 batch stays 895/900
+(99.4%), the same 5 verdict-differences.
+Examples batch this session 118/120
+(SlidingPuzzles inside the cap is the load
+effect of slices 140-141, so the recorded
+117/120 stands), and MCCRDT and GameOfLife
+still time out.

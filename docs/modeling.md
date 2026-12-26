@@ -6651,3 +6651,54 @@ GameOfLife still exceed the 60 s cap. VM full
 suite 1355 tests pass; corpus 900 batch
 895/900 unchanged; Examples 117/120 this
 session, matching the recorded count.
+
+Slice 144 removed copy traffic the profiles
+attributed to retain/release rather than to any
+one routine. The structural order walks --
+scalarTupleOrder, scalarContainerOrder,
+fixedSortKeyOrder, sameValueBuffer -- copied
+both operands' arrays out of the borrowed
+values, `copy right` retaining the right
+container's buffer at every recursion level of
+GameOfLife's CHOOSE-order and grid-lookup
+checks; they now nest cases over the borrowed
+operands, and scalarTupleOrder validates and
+compares in one fused walk with the nil shapes
+unchanged (a non-scalar leaf past a decided
+prefix is still nil, so callers reading nil as
+"not a scalar tuple" see no change).
+`isScalarTuple` replaces the
+`scalarTupleOrder(x, x)` tests that walked the
+leaves twice, set and dictionary-entry sorts
+sort indices instead of copying elements into
+the comparator, and chooseOrdered decides
+scalar-container and adjacent order in one
+borrowed index pass instead of traversing the
+domain twice. OperatorBox caches parameters,
+captured bindings, and cacheFirstValue beside
+the slice-143 fields, so the general call path,
+the lazy-constructor application, and
+identifier reads stop copying the whole
+operator struct through `box.value` -- the
+AnalyzedOperator copy witness was among the
+GameOfLife profile's retain callers. LET
+evaluation builds its binding-id list once
+instead of mapping it per use.
+
+Same-session interleaved A/B (release), with
+load variance recorded honestly: the long
+GameOfLife full runs disagreed by run order
+(before-first pairs 99.07 -> 101.91 s and
+100.44 -> 102.20 s; the reversed pair 93.34 s
+after vs 100.04 s before), while GameOfLife
+N=3 (512 states, 10 runs per side, three
+rounds) improved about 5% and MCCRDT 6,000
+states was flat in one session and faster in
+the next (11.35/10.55 -> 10.25/10.04 s).
+Verdicts and explored counts unchanged;
+MCCRDT and GameOfLife still exceed the 60 s
+cap. VM full suite 1362 tests pass; corpus
+900 batch 895/900 unchanged; Examples 118/120
+this session (SlidingPuzzles inside the cap
+is the load effect of slices 140-141), so the
+recorded count stays 117/120.

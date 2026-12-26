@@ -6239,3 +6239,81 @@ then implement smallest-first:
       (MCCRDT's EXCEPT evaluation and GameOfLife's
       successor generation; retain/release still
       dominates both)
+
+## Slice 144: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- EXCEPT evaluation 65%
+      inclusive, retain/release about 31%
+      combined; GameOfLife full run (65,536
+      states) -- function application 89%
+      inclusive, retain/release about 32%
+      combined, the AnalyzedOperator copy
+      witness among the retain callers, and the
+      structural order walks re-walking tuple
+      leaves per neighbour point. The order
+      walks copied both operands' arrays out of
+      the borrowed values (`copy right` per
+      recursion level), scalarTupleOrder
+      validated every leaf before comparing,
+      chooseOrdered traversed the domain twice
+      (adjacent order, then an `allSatisfy`
+      scalar-container walk that copied each
+      element), the general call path and lazy
+      application read captures and parameters
+      through `box.value` (copying the whole
+      operator struct per read), and LET
+      evaluation mapped its binding ids three
+      times
+- [x] The order walks (scalarTupleOrder,
+      scalarContainerOrder, fixedSortKeyOrder,
+      sameValueBuffer) nest cases over the
+      borrowed operands with one fused walk;
+      the nil shapes are unchanged (a
+      non-scalar leaf past a decided prefix is
+      still nil). `isScalarTuple` replaces the
+      `scalarTupleOrder(x, x)` tests, set and
+      dictionary-entry sorts sort indices
+      instead of copying elements into the
+      comparator, and chooseOrdered decides
+      scalar-container and adjacent order in
+      one borrowed index pass. OperatorBox
+      caches parameters, captured bindings, and
+      cacheFirstValue beside the slice-143
+      fields, and the call, lazy-application,
+      and identifier paths read the cache.
+      LET evaluation builds its binding-id
+      list once
+- [x] Same-session interleaved A/B (release):
+      load variance dominated the long runs
+      and is recorded as such. GameOfLife full
+      before-first pairs 99.07 -> 101.91 s and
+      100.44 -> 102.20 s, but the reversed
+      pair 93.34 s (after) vs 100.04 s
+      (before); GameOfLife N=3 (512 states,
+      10 runs per side, three rounds)
+      4.68/4.74/4.57 s -> 4.34/4.39/4.52 s
+      (about -5%). MCCRDT 6,000 states flat
+      in one session (10.27/10.23 ->
+      10.26/10.91 s), faster in the next
+      (11.35/10.55 -> 10.25/10.04 s).
+      Verdicts and explored counts unchanged;
+      MCCRDT and GameOfLife still exceed the
+      60 s cap
+- [x] Slice144Tests, 7 tests. VM full suite
+      1362 tests pass (1355 + 7). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap, the load
+      effect of slices 140-141, so the
+      recorded count stays 117/120); MCCRDT
+      and GameOfLife still time out. Website
+      builds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-144
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)
