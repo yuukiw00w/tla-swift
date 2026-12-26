@@ -5932,3 +5932,63 @@ then implement smallest-first:
       dominate all three remaining timeouts;
       MCCRDT's EXCEPT evaluation and Environment
       reads are its largest named costs)
+
+## Slice 139: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 30%
+      combined, evaluateExceptAndControl 67.6%
+      inclusive, Environment reads 8.5% inclusive.
+      The call path also re-interned every
+      identifier argument's name (lock plus string
+      hash) and copied the whole operator to ask
+      whether its definition is a function
+      constructor, took the memoisation lock twice
+      per call, and regrew both binding arrays per
+      call; an indexed identifier copied the whole
+      bound function out of the environment per
+      lookup; a multi-update EXCEPT copy-on-wrote
+      the entry array per update
+- [x] The operator box decides
+      isFunctionConstructorDefinition once, and the
+      lazy-constructor argument check asks the box
+      by the argument's interned id, reading the
+      definition only when it is a constructor.
+      Both memoisation eligibility answers come
+      under one lock acquisition; binding arrays
+      are sized once. An indexed plain identifier
+      applies borrowed in place (entry index
+      revalidated after the key evaluates, deferred
+      errors rethrow before the key, the lazy
+      marker still applies its constructor), and
+      Environment scans read ids through the buffer
+      pointer. EXCEPT consumes its base, so a
+      multi-update result's entry buffer is uniquely
+      referenced and later updates mutate in place;
+      a no-op leaf (same buffer or equal scalar)
+      keeps the original buffer instead of
+      copy-on-writing identical entries
+- [x] Same-session interleaved A/B, release,
+      bounded runs, two pairs: MCCRDT 6,000 states
+      11.18/11.26 s -> 10.28/10.43 s (about -8%);
+      YoYoAllGraphs 3,000 states 4.57/4.57 s ->
+      4.59/4.59 s (flat, recorded honestly);
+      GameOfLife 8,000 states within noise.
+      Verdicts and explored counts unchanged;
+      MCCRDT, GameOfLife, and YoYoAllGraphs still
+      exceed the 60 s cap
+- [x] Slice139Tests, 7 tests. VM full suite 1329
+      tests pass (1322 + 7). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 117/120, as in slices 136-138:
+      SlidingPuzzles inside the cap is the same
+      load effect, not a slice gain, and the
+      recorded 116/120 stands; the three timeouts
+      are MCCRDT, GameOfLife, and YoYoAllGraphs.
+      Site generation succeeds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-139 pending)
+- [ ] Next candidates: remaining timeout performance
+      (retain/release and evaluation itself still
+      dominate all three remaining timeouts)

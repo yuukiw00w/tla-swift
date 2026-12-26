@@ -1929,3 +1929,26 @@ Examples batch this session 117/120, as in slices
 load effect, not a slice gain, the recorded
 116/120 stands, and MCCRDT, GameOfLife, and
 YoYoAllGraphs still time out.
+
+Slice 139 (2026-12-27): the operator box decides
+whether its definition is a function constructor
+once, so the lazy-constructor argument check asks
+by interned id instead of re-interning the name and
+copying the operator per identifier argument; both
+memoisation eligibility answers come under one lock
+acquisition; an indexed plain identifier applies
+borrowed in place instead of copying the bound
+function out of the environment per lookup; EXCEPT
+consumes its base, so multi-update results mutate
+their entry buffer in place, and a no-op leaf keeps
+the original buffer. Same-session interleaved A/B:
+MCCRDT 6,000 states 11.18/11.26 s -> 10.28/10.43 s
+(about -8%), YoYoAllGraphs 3,000 states flat,
+GameOfLife 8,000 states within noise; verdicts and
+explored counts unchanged. The corpus 900 batch
+stays 895/900 (99.4%), the same 5
+verdict-differences. Examples batch this session
+117/120, as in slices 136-138: SlidingPuzzles
+inside the cap is the same load effect, not a slice
+gain, the recorded 116/120 stands, and MCCRDT,
+GameOfLife, and YoYoAllGraphs still time out.

@@ -6451,3 +6451,39 @@ unchanged; Examples 117/120 this session, as in
 slices 136-137 -- SlidingPuzzles inside the cap is
 the same load effect, not a slice gain, and the
 recorded 116/120 stands.
+
+Slice 139 attacked MCCRDT's named costs. The
+operator box now decides whether its definition is
+a function constructor once, so the lazy-constructor
+argument check asks the box by the argument's
+interned id instead of re-interning the name and
+copying the operator per identifier argument; both
+memoisation eligibility answers come under one lock
+acquisition, and the call's binding arrays are sized
+once. An indexed plain identifier applies borrowed
+in place -- the entry index is revalidated after the
+key evaluates, a deferred argument error still
+rethrows before the key, and the lazy-function
+marker still applies its constructor at the point --
+instead of copying the bound function out of the
+environment per lookup, and Environment scans read
+ids through the buffer pointer. EXCEPT consumes its
+base, so in a multi-update EXCEPT each result's entry
+buffer is uniquely referenced and later updates
+mutate in place rather than copy-on-writing the
+entries per update; a no-op leaf (same buffer or
+equal scalar) keeps the original buffer. A base
+still shared with the state copies exactly as
+before, so no state is ever mutated.
+
+Same-session interleaved A/B (release, bounded, two
+pairs): MCCRDT 6,000 states 11.18/11.26 s ->
+10.28/10.43 s (about -8%), YoYoAllGraphs 3,000
+states flat, GameOfLife 8,000 states within noise.
+Verdicts and explored counts unchanged; MCCRDT,
+GameOfLife, and YoYoAllGraphs still exceed the 60 s
+cap. VM full suite 1329 tests pass; corpus 900
+batch 895/900 unchanged; Examples 117/120 this
+session, as in slices 136-138 -- SlidingPuzzles
+inside the cap is the same load effect, not a slice
+gain, and the recorded 116/120 stands.
