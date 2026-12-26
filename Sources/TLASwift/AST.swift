@@ -480,7 +480,9 @@ enum UnaryOperator: Equatable, Hashable, Sendable {
     case unionSet
 }
 
-struct Expr: Equatable, Hashable, Sendable {
+struct Expr: Equatable, Hashable, Sendable,
+    CustomStringConvertible
+{
     enum Kind: Equatable, Hashable, Sendable {
         case literal(Value)
         case identifier(String)
@@ -639,19 +641,51 @@ struct Expr: Equatable, Hashable, Sendable {
         indirect case actionCompose(left: Expr, right: Expr)
     }
 
-    let kind: Kind
-    let line: Int
-    /// 1-based source column, 0 when the frontend does not
+    /// The payload, boxed once at construction: copying
+    /// an `Expr` used to copy its whole kind payload
+    /// (the indirect box, strings, and child arrays),
+    /// and the remaining-timeout profiles are dominated
+    /// by that retain/release traffic -- every switch
+    /// over a kind, assignment tuple, and expression
+    /// array paid it per successor (slice 134). The box
+    /// is immutable, so a copy is one retain and shares
+    /// the tree; identity then decides equality for the
+    /// unchanged tree a rebuild walk hands back, where
+    /// derived equality walked the whole subtree.
+    private final class Box: @unchecked Sendable {
+        let kind: Kind
+        let line: Int
+        let column: Int
+        let nameID: Int
+        let nameBloom: UInt64
+
+        init(
+            kind: Kind, line: Int, column: Int,
+            nameID: Int, nameBloom: UInt64
+        ) {
+            self.kind = kind
+            self.line = line
+            self.column = column
+            self.nameID = nameID
+            self.nameBloom = nameBloom
+        }
+    }
+
+    private let box: Box
+
+    var kind: Kind { box.kind }
+    var line: Int { box.line }
+    /// 1-based source column, 0 when the frontend does
     /// know one (DSL-built expressions, desugared forms).
     /// Diagnostics only, as `line` is.
-    let column: Int
+    var column: Int { box.column }
     /// The interned id of the name this expression reads, for
     /// `.identifier` and `.functionCall`; -1 otherwise.
     /// Computed once at construction so evaluation looks the
     /// name up by integer id and never hashes the string
     /// (see Interning.swift). Derived from the name alone, so
     /// equality is unaffected: equal names intern to equal ids.
-    let nameID: Int
+    var nameID: Int { box.nameID }
     /// A bloom summary of the names this subtree reads as
     /// an identifier, an operator call, or a member-access
     /// base: the three places substitution can replace or
@@ -665,7 +699,50 @@ struct Expr: Equatable, Hashable, Sendable {
     /// rebuilding it per successor (slice 122); a bloom
     /// false positive only costs the rebuild, never a
     /// missed replacement.
-    let nameBloom: UInt64
+    var nameBloom: UInt64 { box.nameBloom }
+
+    /// Whether two expressions are the very same node,
+    /// not merely equal trees: a rebuild walk that
+    /// changes nothing hands back the node it was
+    /// given, and its parent can then keep itself
+    /// instead of allocating a fresh node per successor.
+    func isIdentical(to other: Expr) -> Bool {
+        box === other.box
+    }
+
+    /// The structural description the stored-property
+    /// form synthesized. It must keep distinguishing
+    /// trees: the prover keys fresh abstract variables
+    /// by the interpolated kind, whose description
+    /// embeds child expressions, and the boxed form's
+    /// synthesized description (`Expr(box: ...)`)
+    /// collapsed every child to the same text, merging
+    /// distinct conditional terms into one proof
+    /// variable and proving a drain theorem no variant
+    /// discharges (caught by
+    /// `theoremWithoutVariantStaysUnproven`).
+    var description: String {
+        "Expr(kind: \(kind), line: \(line), "
+            + "column: \(column), nameID: \(nameID), "
+            + "nameBloom: \(nameBloom))"
+    }
+
+    static func == (left: Expr, right: Expr) -> Bool {
+        if left.box === right.box { return true }
+        return left.line == right.line
+            && left.column == right.column
+            && left.nameID == right.nameID
+            && left.nameBloom == right.nameBloom
+            && left.kind == right.kind
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(line)
+        hasher.combine(column)
+        hasher.combine(nameID)
+        hasher.combine(nameBloom)
+    }
 
     static let primeFlag: UInt64 = 1 << 56
     static let binderFlag: UInt64 = 1 << 57
@@ -695,16 +772,17 @@ struct Expr: Equatable, Hashable, Sendable {
     }
 
     init(_ kind: Kind, line: Int, column: Int = 0) {
-        self.kind = kind
-        self.line = line
-        self.column = column
+        let nameID: Int
         switch kind {
         case .identifier(let name), .functionCall(let name, _):
             nameID = NameInterner.id(for: name)
         default:
             nameID = -1
         }
-        nameBloom = Expr.nameBloom(of: kind, nameID: nameID)
+        box = Box(
+            kind: kind, line: line, column: column,
+            nameID: nameID,
+            nameBloom: Expr.nameBloom(of: kind, nameID: nameID))
     }
 
     /// Rebuilding an identifier/call expression whose name is
@@ -714,11 +792,10 @@ struct Expr: Equatable, Hashable, Sendable {
     /// must pass the id of the kind's name, or -1 for other
     /// kinds, exactly as the designated init derives it.
     init(_ kind: Kind, line: Int, column: Int, nameID: Int) {
-        self.kind = kind
-        self.line = line
-        self.column = column
-        self.nameID = nameID
-        nameBloom = Expr.nameBloom(of: kind, nameID: nameID)
+        box = Box(
+            kind: kind, line: line, column: column,
+            nameID: nameID,
+            nameBloom: Expr.nameBloom(of: kind, nameID: nameID))
     }
 
     /// The bloom summary of a kind: its own read name, if

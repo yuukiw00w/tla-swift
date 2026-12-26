@@ -6920,12 +6920,18 @@ private func substitutingByID(
             line: expression.line, column: expression.column
         )
     case .conditional(let condition, let thenExpr, let elseExpr):
+        let newCondition = substitutingByID(condition, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
+        let newThen = substitutingByID(thenExpr, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
+        let newElse = substitutingByID(elseExpr, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
+        if newCondition.isIdentical(to: condition),
+           newThen.isIdentical(to: thenExpr),
+           newElse.isIdentical(to: elseExpr) {
+            return copy expression
+        }
         return Expr(
             .conditional(
-                condition: substitutingByID(condition, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
-                then: substitutingByID(thenExpr, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
-                else: substitutingByID(elseExpr, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
-            ),
+                condition: newCondition, then: newThen,
+                else: newElse),
             line: expression.line, column: expression.column
         )
     case .functionCall(let name, let arguments):
@@ -6992,6 +6998,11 @@ private func substitutingByID(
                     arguments: substitutedArguments),
                 line: expression.line, column: expression.column)
         }
+        if zip(substitutedArguments, arguments).allSatisfy({
+            $0.value.isIdentical(to: $1.value)
+        }) {
+            return copy expression
+        }
         return Expr(
             .functionCall(
                 name: name, arguments: substitutedArguments),
@@ -7004,14 +7015,25 @@ private func substitutingByID(
         }
         return copy expression
     case .unary(let unaryOperator, let inner):
-        return Expr(.unary(unaryOperator, substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)), line: expression.line, column: expression.column)
+        let newInner = substitutingByID(inner, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
+        if newInner.isIdentical(to: inner) {
+            return copy expression
+        }
+        return Expr(.unary(unaryOperator, newInner), line: expression.line, column: expression.column)
     case .binary(let binaryOperator, let left, let right):
+        // Children that come back identical are
+        // unchanged (the bloom prune, a shadowed
+        // occurrence): a node with no changed child
+        // keeps itself instead of allocating a fresh
+        // node per successor (slice 134).
+        let newLeft = substitutingByID(left, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
+        let newRight = substitutingByID(right, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
+        if newLeft.isIdentical(to: left),
+           newRight.isIdentical(to: right) {
+            return copy expression
+        }
         return Expr(
-            .binary(
-                binaryOperator,
-                substitutingByID(left, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom),
-                substitutingByID(right, assignments: assignments, renamingIDs: renamingIDs, valueNameIDs: valueNameIDs, candidateBloom: candidateBloom)
-            ),
+            .binary(binaryOperator, newLeft, newRight),
             line: expression.line, column: expression.column
         )
     case .quantified(let isUniversal, let binders, let body):
@@ -7282,158 +7304,369 @@ func rebuildingExpression(
     _ expression: borrowing Expr,
     _ transform: (borrowing Expr) -> Expr
 ) -> Expr {
+    // A child the transform hands back identical is
+    // unchanged, and a node whose children are all
+    // unchanged keeps itself: the walks that prune by
+    // summary (target rewriting, alpha renaming,
+    // lowering) return unchanged subtrees, and
+    // rebuilding their parents anyway allocated a
+    // fresh node per successor (slice 134).
+    func changed(_ child: borrowing Expr) -> Expr? {
+        let transformed = transform(child)
+        return transformed.isIdentical(to: child)
+            ? nil : transformed
+    }
+    func changedList(
+        _ children: [Expr]
+    ) -> [Expr]? {
+        var anyChanged = false
+        let mapped = children.map { child in
+            let transformed = transform(child)
+            if !transformed.isIdentical(to: child) {
+                anyChanged = true
+            }
+            return transformed
+        }
+        return anyChanged ? mapped : nil
+    }
+    func changedArguments(
+        _ arguments: [CallArgument]
+    ) -> [CallArgument]? {
+        var anyChanged = false
+        let mapped = arguments.map { argument in
+            let transformed = transform(argument.value)
+            if !transformed.isIdentical(to: argument.value) {
+                anyChanged = true
+            }
+            return CallArgument(
+                label: argument.label, value: transformed)
+        }
+        return anyChanged ? mapped : nil
+    }
     let line = expression.line
     let column = expression.column
     switch expression.kind {
     case .literal, .identifier, .memberAccess, .nilLiteral, .trap:
         return copy expression
     case .unary(let unaryOperator, let inner):
-        return Expr(.unary(unaryOperator, transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.unary(unaryOperator, inner), line: line, column: column)
     case .binary(let binaryOperator, let left, let right):
+        let newLeft = changed(left)
+        let newRight = changed(right)
+        guard newLeft != nil || newRight != nil else {
+            return copy expression
+        }
         return Expr(
-            .binary(binaryOperator, transform(left), transform(right)),
+            .binary(
+                binaryOperator, newLeft ?? left,
+                newRight ?? right),
             line: line, column: column
         )
     case .dictionaryLiteral(let entries):
-        return Expr(.dictionaryLiteral(entries.map {
-            DictionaryLiteralEntry(
-                key: transform($0.key), value: transform($0.value)
-            )
-        }), line: line, column: column)
-    case .index(let base, let key):
+        var anyChanged = false
+        let mapped = entries.map { entry in
+            let key = changed(entry.key)
+            let value = changed(entry.value)
+            if key != nil || value != nil {
+                anyChanged = true
+            }
+            return DictionaryLiteralEntry(
+                key: key ?? entry.key,
+                value: value ?? entry.value)
+        }
+        guard anyChanged else { return copy expression }
         return Expr(
-            .index(base: transform(base), key: transform(key)), line: line, column: column
+            .dictionaryLiteral(mapped), line: line, column: column)
+    case .index(let base, let key):
+        let newBase = changed(base)
+        let newKey = changed(key)
+        guard newBase != nil || newKey != nil else {
+            return copy expression
+        }
+        return Expr(
+            .index(base: newBase ?? base, key: newKey ?? key),
+            line: line, column: column
         )
     case .dictionaryUpdate(let base, let key, let value):
+        let newBase = changed(base)
+        let newKey = changed(key)
+        let newValue = changed(value)
+        guard newBase != nil || newKey != nil
+            || newValue != nil else {
+            return copy expression
+        }
         return Expr(.dictionaryUpdate(
-            base: transform(base), key: transform(key),
-            value: transform(value)
+            base: newBase ?? base, key: newKey ?? key,
+            value: newValue ?? value
         ), line: line, column: column)
     case .coalesce(let left, let right):
+        let newLeft = changed(left)
+        let newRight = changed(right)
+        guard newLeft != nil || newRight != nil else {
+            return copy expression
+        }
         return Expr(
-            .coalesce(transform(left), transform(right)), line: line, column: column
+            .coalesce(newLeft ?? left, newRight ?? right),
+            line: line, column: column
         )
     case .unwrap(let inner):
-        return Expr(.unwrap(transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.unwrap(inner), line: line, column: column)
     case .arrayLiteral(let elements):
-        return Expr(.arrayLiteral(elements.map(transform)), line: line, column: column)
+        guard let elements = changedList(elements) else {
+            return copy expression
+        }
+        return Expr(.arrayLiteral(elements), line: line, column: column)
     case .setLiteral(let elements):
-        return Expr(.setLiteral(elements.map(transform)), line: line, column: column)
+        guard let elements = changedList(elements) else {
+            return copy expression
+        }
+        return Expr(.setLiteral(elements), line: line, column: column)
     case .tupleLiteral(let elements):
-        return Expr(.tupleLiteral(elements.map {
-            CallArgument(label: $0.label, value: transform($0.value))
-        }), line: line, column: column)
+        guard let elements = changedArguments(elements) else {
+            return copy expression
+        }
+        return Expr(.tupleLiteral(elements), line: line, column: column)
     case .member(let base, let name):
+        guard let base = changed(base) else {
+            return copy expression
+        }
         return Expr(
-            .member(base: transform(base), name: name), line: line, column: column
+            .member(base: base, name: name), line: line, column: column
         )
     case .call(let base, let method, let arguments):
+        let newBase = changed(base)
+        let newArguments = changedList(arguments)
+        guard newBase != nil || newArguments != nil else {
+            return copy expression
+        }
         return Expr(.call(
-            base: transform(base), method: method,
-            arguments: arguments.map(transform)
+            base: newBase ?? base, method: method,
+            arguments: newArguments ?? arguments
         ), line: line, column: column)
     case .allSatisfy(let base, let predicate):
+        let newBase = changed(base)
+        let newPredicate = changed(predicate)
+        guard newBase != nil || newPredicate != nil else {
+            return copy expression
+        }
         return Expr(.allSatisfy(
-            base: transform(base),
-            predicate: transform(predicate)
+            base: newBase ?? base,
+            predicate: newPredicate ?? predicate
         ), line: line, column: column)
     case .append(let base, let element):
+        let newBase = changed(base)
+        let newElement = changed(element)
+        guard newBase != nil || newElement != nil else {
+            return copy expression
+        }
         return Expr(
-            .append(base: transform(base), element: transform(element)),
+            .append(
+                base: newBase ?? base,
+                element: newElement ?? element),
             line: line, column: column
         )
     case .tail(let base):
-        return Expr(.tail(base: transform(base)), line: line, column: column)
+        guard let base = changed(base) else {
+            return copy expression
+        }
+        return Expr(.tail(base: base), line: line, column: column)
     case .arrayUpdate(let base, let index, let value):
+        let newBase = changed(base)
+        let newIndex = changed(index)
+        let newValue = changed(value)
+        guard newBase != nil || newIndex != nil
+            || newValue != nil else {
+            return copy expression
+        }
         return Expr(.arrayUpdate(
-            base: transform(base), index: transform(index),
-            value: transform(value)
+            base: newBase ?? base, index: newIndex ?? index,
+            value: newValue ?? value
         ), line: line, column: column)
     case .setInsert(let base, let element):
-        return Expr(.setInsert(
-            base: transform(base), element: transform(element)
-        ), line: line, column: column)
+        let newBase = changed(base)
+        let newElement = changed(element)
+        guard newBase != nil || newElement != nil else {
+            return copy expression
+        }
+        return Expr(
+            .setInsert(
+                base: newBase ?? base,
+                element: newElement ?? element),
+            line: line, column: column
+        )
     case .setRemove(let base, let element):
-        return Expr(.setRemove(
-            base: transform(base), element: transform(element)
-        ), line: line, column: column)
+        let newBase = changed(base)
+        let newElement = changed(element)
+        guard newBase != nil || newElement != nil else {
+            return copy expression
+        }
+        return Expr(
+            .setRemove(
+                base: newBase ?? base,
+                element: newElement ?? element),
+            line: line, column: column
+        )
     case .conditional(let condition, let thenExpr, let elseExpr):
+        let newCondition = changed(condition)
+        let newThen = changed(thenExpr)
+        let newElse = changed(elseExpr)
+        guard newCondition != nil || newThen != nil
+            || newElse != nil else {
+            return copy expression
+        }
         return Expr(.conditional(
-            condition: transform(condition), then: transform(thenExpr),
-            else: transform(elseExpr)
+            condition: newCondition ?? condition,
+            then: newThen ?? thenExpr,
+            else: newElse ?? elseExpr
         ), line: line, column: column)
     case .functionCall(let name, let arguments):
+        guard let arguments = changedArguments(arguments)
+        else {
+            return copy expression
+        }
         return Expr(.functionCall(
-            name: name,
-            arguments: arguments.map {
-                CallArgument(label: $0.label, value: transform($0.value))
-            }
-        ), line: line, column: column)
+            name: name, arguments: arguments
+        ), line: line, column: column,
+            nameID: expression.nameID)
     case .functionSet(let domain, let codomain):
+        let newDomain = changed(domain)
+        let newCodomain = changed(codomain)
+        guard newDomain != nil || newCodomain != nil else {
+            return copy expression
+        }
         return Expr(.functionSet(
-            domain: transform(domain), codomain: transform(codomain)
+            domain: newDomain ?? domain,
+            codomain: newCodomain ?? codomain
         ), line: line, column: column)
     case .recordSet(let fields):
-        return Expr(.recordSet(fields: fields.map {
-            TLARecordField(name: $0.name, domain: transform($0.domain))
-        }), line: line, column: column)
+        var anyChanged = false
+        let mapped = fields.map { field in
+            let domain = changed(field.domain)
+            if domain != nil { anyChanged = true }
+            return TLARecordField(
+                name: field.name,
+                domain: domain ?? field.domain)
+        }
+        guard anyChanged else { return copy expression }
+        return Expr(
+            .recordSet(fields: mapped), line: line, column: column)
     case .except(let base, let updates):
-        return Expr(.except(
-            base: transform(base),
-            updates: updates.map { update in
-                TLAExceptUpdate(
-                    path: update.path.map { component in
-                        switch component {
-                        case .key(let key): return .key(transform(key))
-                        case .field: return component
-                        }
-                    },
-                    value: transform(update.value)
-                )
+        let newBase = changed(base)
+        var anyChanged = newBase != nil
+        let mapped = updates.map { update in
+            let path = update.path.map { component in
+                switch component {
+                case .key(let key):
+                    if let key = changed(key) {
+                        anyChanged = true
+                        return TLAExceptUpdate.Component.key(key)
+                    }
+                    return component
+                case .field:
+                    return component
+                }
             }
+            let value = changed(update.value)
+            if value != nil { anyChanged = true }
+            return TLAExceptUpdate(
+                path: path, value: value ?? update.value)
+        }
+        guard anyChanged else { return copy expression }
+        return Expr(.except(
+            base: newBase ?? base, updates: mapped
         ), line: line, column: column)
     case .tlaIndex(let base, let key):
+        let newBase = changed(base)
+        let newKey = changed(key)
+        guard newBase != nil || newKey != nil else {
+            return copy expression
+        }
         return Expr(
-            .tlaIndex(base: transform(base), key: transform(key)),
+            .tlaIndex(
+                base: newBase ?? base, key: newKey ?? key),
             line: line, column: column
         )
     case .prime(let inner):
-        return Expr(.prime(transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.prime(inner), line: line, column: column)
     case .unchanged(let inner):
-        return Expr(.unchanged(transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.unchanged(inner), line: line, column: column)
     case .always(let inner):
-        return Expr(.always(transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.always(inner), line: line, column: column)
     case .eventually(let inner):
-        return Expr(.eventually(transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.eventually(inner), line: line, column: column)
     case .leadsTo(let left, let right):
+        let newLeft = changed(left)
+        let newRight = changed(right)
+        guard newLeft != nil || newRight != nil else {
+            return copy expression
+        }
         return Expr(
-            .leadsTo(transform(left), transform(right)), line: line, column: column
+            .leadsTo(newLeft ?? left, newRight ?? right),
+            line: line, column: column
         )
     case .enabled(let inner):
-        return Expr(.enabled(transform(inner)), line: line, column: column)
+        guard let inner = changed(inner) else {
+            return copy expression
+        }
+        return Expr(.enabled(inner), line: line, column: column)
     case .enumCase(let typeName, let caseName, let arguments):
+        guard let arguments = changedArguments(arguments)
+        else {
+            return copy expression
+        }
         return Expr(.enumCase(
             typeName: typeName, caseName: caseName,
-            arguments: arguments.map {
-                CallArgument(
-                    label: $0.label, value: transform($0.value))
-            }), line: line, column: column)
+            arguments: arguments), line: line, column: column)
     case .enumPayload(let base, let caseName, let index):
+        guard let base = changed(base) else {
+            return copy expression
+        }
         return Expr(.enumPayload(
-            base: transform(base), caseName: caseName,
+            base: base, caseName: caseName,
             index: index), line: line, column: column)
     case .enumCaseMatch(let subject, let typeName, let caseName):
+        guard let subject = changed(subject) else {
+            return copy expression
+        }
         return Expr(.enumCaseMatch(
-            subject: transform(subject), typeName: typeName,
+            subject: subject, typeName: typeName,
             caseName: caseName), line: line, column: column)
     case .subexpressionApply(let base, let arguments):
+        let newBase = changed(base)
+        let newArguments = changedList(arguments)
+        guard newBase != nil || newArguments != nil else {
+            return copy expression
+        }
         return Expr(.subexpressionApply(
-            base: transform(base),
-            arguments: arguments.map(transform)
+            base: newBase ?? base,
+            arguments: newArguments ?? arguments
         ), line: line, column: column)
     case .actionCompose(let left, let right):
+        let newLeft = changed(left)
+        let newRight = changed(right)
+        guard newLeft != nil || newRight != nil else {
+            return copy expression
+        }
         return Expr(.actionCompose(
-            left: transform(left), right: transform(right)
+            left: newLeft ?? left, right: newRight ?? right
         ), line: line, column: column)
     case .quantified, .setBuilder, .functionConstructor, .choose,
          .letIn, .lambda, .actionBox, .actionDiamond, .fairness,

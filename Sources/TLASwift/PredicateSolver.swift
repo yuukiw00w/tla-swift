@@ -2332,96 +2332,172 @@ struct PredicateSolver {
                 return expr
             case .enabled(let inner):
                 if primed { return expr }
+                let rewritten = rewrite(inner, bound)
+                if rewritten.isIdentical(to: inner) {
+                    return expr
+                }
                 return Expr(
-                    .enabled(rewrite(inner, bound)), line: expr.line, column: expr.column
+                    .enabled(rewritten), line: expr.line, column: expr.column
                 )
             case .quantified(let isUniversal, let binders, let body):
+                // A node whose children all come back
+                // identical keeps itself instead of
+                // allocating a fresh node (slice 134).
+                let domains = binders.map {
+                    rewrite($0.domain, bound)
+                }
+                let rewrittenBody = rewrite(
+                    body,
+                    bound.union(binders.flatMap(\.boundNameIDs)))
+                if rewrittenBody.isIdentical(to: body),
+                   zip(domains, binders).allSatisfy({
+                       $0.isIdentical(to: $1.domain)
+                   }) {
+                    return expr
+                }
                 return Expr(.quantified(
                     isUniversal: isUniversal,
-                    binders: binders.map { binder in
-                        return binder.withDomain(
-                            rewrite(binder.domain, bound))
+                    binders: zip(binders, domains).map {
+                        $0.withDomain($1)
                     },
-                    body: rewrite(
-                        body, bound.union(binders.flatMap(\.boundNameIDs))
-                    )
+                    body: rewrittenBody
                 ), line: expr.line, column: expr.column)
             case .setBuilder(let element, let binders, let predicate):
                 let inner = bound.union(binders.flatMap(\.boundNameIDs))
+                let domains = binders.map {
+                    rewrite($0.domain, bound)
+                }
+                let rewrittenElement = rewrite(element, inner)
+                let rewrittenPredicate = predicate.map {
+                    rewrite($0, inner)
+                }
+                if rewrittenElement.isIdentical(to: element),
+                   zip(domains, binders).allSatisfy({
+                       $0.isIdentical(to: $1.domain)
+                   }),
+                   rewrittenPredicate?.isIdentical(
+                       to: predicate ?? element) ?? true {
+                    return expr
+                }
                 return Expr(.setBuilder(
-                    element: rewrite(element, inner),
-                    binders: binders.map { binder in
-                        return binder.withDomain(
-                            rewrite(binder.domain, bound))
+                    element: rewrittenElement,
+                    binders: zip(binders, domains).map {
+                        $0.withDomain($1)
                     },
-                    predicate: predicate.map { rewrite($0, inner) }
+                    predicate: rewrittenPredicate
                 ), line: expr.line, column: expr.column)
             case .functionConstructor(let binders, let body):
+                let domains = binders.map {
+                    rewrite($0.domain, bound)
+                }
+                let rewrittenBody = rewrite(
+                    body,
+                    bound.union(binders.flatMap(\.boundNameIDs)))
+                if rewrittenBody.isIdentical(to: body),
+                   zip(domains, binders).allSatisfy({
+                       $0.isIdentical(to: $1.domain)
+                   }) {
+                    return expr
+                }
                 return Expr(.functionConstructor(
-                    binders: binders.map { binder in
-                        return binder.withDomain(
-                            rewrite(binder.domain, bound))
+                    binders: zip(binders, domains).map {
+                        $0.withDomain($1)
                     },
-                    body: rewrite(
-                        body, bound.union(binders.flatMap(\.boundNameIDs))
-                    )
+                    body: rewrittenBody
                 ), line: expr.line, column: expr.column)
             case .choose(let binder, let body):
-                let copy = binder.withDomain(
-                    rewrite(binder.domain, bound))
+                let domain = rewrite(binder.domain, bound)
+                let rewrittenBody = rewrite(
+                    body, bound.union(binder.boundNameIDs))
+                if domain.isIdentical(to: binder.domain),
+                   rewrittenBody.isIdentical(to: body) {
+                    return expr
+                }
                 return Expr(.choose(
-                    binder: copy,
-                    body: rewrite(body, bound.union(binder.boundNameIDs))
+                    binder: binder.withDomain(domain),
+                    body: rewrittenBody
                 ), line: expr.line, column: expr.column)
             case .letIn(let bindings, let body):
                 let names = bound.union(bindings.map(\.nameID))
+                let values = bindings.map { binding in
+                    rewrite(
+                        binding.value,
+                        names.union(binding.parameterIDs))
+                }
+                let rewrittenBody = rewrite(body, names)
+                if rewrittenBody.isIdentical(to: body),
+                   zip(values, bindings).allSatisfy({
+                       $0.isIdentical(to: $1.value)
+                   }) {
+                    return expr
+                }
                 return Expr(.letIn(
-                    bindings: bindings.map { binding in
+                    bindings: zip(bindings, values).map {
+                        binding, value in
                         var copy = TLALetBinding(
                             name: binding.name,
                             parameters: binding.parameters,
-                            value: rewrite(
-                                binding.value,
-                                names.union(binding.parameterIDs)
-                            )
-                        )
-                        copy.operatorParameters = binding.operatorParameters
+                            value: value)
+                        copy.operatorParameters =
+                            binding.operatorParameters
                         return copy
                     },
-                    body: rewrite(body, names)
+                    body: rewrittenBody
                 ), line: expr.line, column: expr.column)
             case .lambda(let parameters, let body):
-                return Expr(.lambda(
-                    parameters: parameters,
-                    body: rewrite(
+                let rewrittenBody = rewrite(
                     body,
                     bound.union(parameters.map {
                         NameInterner.id(for: $0)
                     }))
+                if rewrittenBody.isIdentical(to: body) {
+                    return expr
+                }
+                return Expr(.lambda(
+                    parameters: parameters,
+                    body: rewrittenBody
                 ), line: expr.line, column: expr.column)
             case .allSatisfy(let base, let predicate):
                 // The element `$0` is bound by the closure;
                 // the bound expression beside it is read in
                 // the enclosing scope.
+                let rewrittenBase = rewrite(base, bound)
+                let rewrittenPredicate = rewrite(
+                    predicate, bound.union([dollarZero]))
+                if rewrittenBase.isIdentical(to: base),
+                   rewrittenPredicate.isIdentical(to: predicate) {
+                    return expr
+                }
                 return Expr(.allSatisfy(
-                    base: rewrite(base, bound),
-                    predicate: rewrite(
-                        predicate, bound.union([dollarZero]))
+                    base: rewrittenBase,
+                    predicate: rewrittenPredicate
                 ), line: expr.line, column: expr.column)
             case .actionBox(let body, let subscriptExpression, let isAlways):
+                let rewrittenBody = rewrite(body, bound)
+                if rewrittenBody.isIdentical(to: body) {
+                    return expr
+                }
                 return Expr(.actionBox(
-                    body: rewrite(body, bound),
+                    body: rewrittenBody,
                     subscript: subscriptExpression, isAlways: isAlways
                 ), line: expr.line, column: expr.column)
             case .actionDiamond(let body, let subscriptExpression):
+                let rewrittenBody = rewrite(body, bound)
+                if rewrittenBody.isIdentical(to: body) {
+                    return expr
+                }
                 return Expr(.actionDiamond(
-                    body: rewrite(body, bound),
+                    body: rewrittenBody,
                     subscript: subscriptExpression
                 ), line: expr.line, column: expr.column)
             case .fairness(let isStrong, let subscriptExpression, let action):
+                let rewrittenAction = rewrite(action, bound)
+                if rewrittenAction.isIdentical(to: action) {
+                    return expr
+                }
                 return Expr(.fairness(
                     isStrong: isStrong, subscript: subscriptExpression,
-                    action: rewrite(action, bound)
+                    action: rewrittenAction
                 ), line: expr.line, column: expr.column)
             case .unchanged:
                 // The operand lists variables; it is not a value
