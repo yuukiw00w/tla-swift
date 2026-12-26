@@ -371,6 +371,18 @@ final class OperatorBox: @unchecked Sendable {
     /// names dynamic, so passing it as an argument
     /// still captures them at the passing scope.
     let isLazyConstructorArgument: Bool
+    /// Call-path fields decided once: reading them
+    /// through `value` copies the operator struct
+    /// (its strings, parameter array, and expression
+    /// tree) at every call, and the remaining-timeout
+    /// profiles put that copy traffic beside
+    /// retain/release (slice 143). The boxed value
+    /// is immutable, so these never go stale.
+    let expression: Expr
+    let returnType: ValueType
+    let parameterIDs: [Int]
+    let parameterTypes: [ValueType]
+    let hasCaptures: Bool
     /// Memoised value of a closed constant operator
     /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
     /// functions, read repeatedly while solving Init):
@@ -386,6 +398,23 @@ final class OperatorBox: @unchecked Sendable {
     /// one R), with eligibility decided once.
     private var callCache: [[Value]: Value] = [:]
     private var callEligibility: Bool?
+    /// Adaptive memoisation (slice 143): a cache
+    /// whose lookups only miss costs its key
+    /// hashing / fingerprinting on every call and
+    /// saves nothing -- GameOfLife's `score(p)`
+    /// runs once per cell per state, so its state
+    /// memo fingerprinted the whole grid per call
+    /// and never hit. After a run of misses with
+    /// no hit the box disables that cache for
+    /// good; a hit resets the run, so the temporal
+    /// pattern the caches were built for (the
+    /// second call in the same state) never
+    /// accumulates one. Correctness never depends
+    /// on either cache, so disabling is always
+    /// safe.
+    private var callMissesSinceHit = 0
+    private var stateMemoMissesSinceHit = 0
+    private static let memoMissLimit = 512
     /// Free names the memoised value depends on, with
     /// the constant value each must read as (nil for a
     /// definition name, which must be unbound in the
@@ -401,8 +430,7 @@ final class OperatorBox: @unchecked Sendable {
     private var callRelevantNames: [(id: Int, constant: Value?)]?
     /// State-dependent memoisation (slice 136): a
     /// parameterised pure operator whose body reads
-    /// state (GameOfLife's `score(p)`, called twice per
-    /// cell in every state) memoises by argument values
+    /// state memoises by argument values
     /// plus the environment values of every free name
     /// the body transitively reads. The plan is those
     /// names with the definition box each resolved to
@@ -436,6 +464,12 @@ final class OperatorBox: @unchecked Sendable {
             uniqueKeysWithValues: value.operatorParameters.map {
                 (NameInterner.id(for: $0.key), $0.value)
             })
+        expression = value.expression
+        returnType = value.returnType
+        parameterIDs = value.parameters.map(\.nameID)
+        parameterTypes = value.parameters.map(\.type)
+        hasCaptures = !value.capturedOperators.isEmpty
+            || !value.capturedEnvironment.isEmpty
     }
 
     func cachedValue() -> Value? {
@@ -465,12 +499,22 @@ final class OperatorBox: @unchecked Sendable {
     func cachedCallValue(arguments: [Value]) -> Value? {
         lock.lock()
         defer { lock.unlock() }
-        return callCache[arguments]
+        if let cached = callCache[arguments] {
+            callMissesSinceHit = 0
+            return cached
+        }
+        callMissesSinceHit += 1
+        if callMissesSinceHit >= OperatorBox.memoMissLimit {
+            callEligibility = false
+            callCache.removeAll()
+        }
+        return nil
     }
 
     func storeCallValue(arguments: [Value], value: Value) {
         lock.lock()
         defer { lock.unlock() }
+        if callEligibility == false { return }
         if callCache.count < 100_000 {
             callCache[arguments] = value
         }
@@ -549,7 +593,18 @@ final class OperatorBox: @unchecked Sendable {
     ) -> Value? {
         lock.lock()
         defer { lock.unlock() }
-        return stateMemoCache[fingerprint]
+        if let cached = stateMemoCache[fingerprint] {
+            stateMemoMissesSinceHit = 0
+            return cached
+        }
+        stateMemoMissesSinceHit += 1
+        if stateMemoMissesSinceHit
+            >= OperatorBox.memoMissLimit
+        {
+            stateMemoPlan = .some(nil)
+            stateMemoCache.removeAll()
+        }
+        return nil
     }
 
     func storeStateMemoValue(
@@ -557,6 +612,7 @@ final class OperatorBox: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
+        if case .some(nil) = stateMemoPlan { return }
         if stateMemoCache.count >= 16_384 {
             stateMemoCache.removeAll(keepingCapacity: true)
         }
