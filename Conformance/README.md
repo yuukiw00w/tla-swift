@@ -1804,3 +1804,26 @@ Examples batch this session 115/120; the recorded
 the four remaining timeouts reaches the 60 s cap yet.
 No new intentional deviation; the corpus 900 batch
 stays 895/900 (99.4%), the same 5 verdict-differences.
+
+Slice 134 (2026-12-26): `Expr`'s payload is boxed once
+at construction, so a copy is one retain instead of a
+kind-payload copy, and the rebuild/substitution/target
+walks keep the original node when no child changed.
+Same-session interleaved A/B: YoYoAllGraphs 1,000
+states 12.27/11.70 s -> 10.21/10.47 s, SlidingPuzzles
+1,000 states 4.29/4.24 s -> 3.97/3.89 s, MCCRDT 2,000
+states 8.13/8.28 s -> 7.55/7.54 s, GameOfLife within
+noise; verdicts and explored counts unchanged, and
+none of the four remaining timeouts reaches the 60 s
+cap yet. The full suite caught a real regression on
+the way: the boxed form's synthesized description
+collapsed child expressions to one text, merging
+distinct conditional terms in the prover's
+fresh-variable keys and proving a theorem no variant
+discharges; `Expr` carries its structural description
+again, pinned by a test. No new intentional
+deviation; the corpus 900 batch stays 895/900
+(99.4%), the same 5 verdict-differences.
+Examples batch this session 115/120 (the four
+timeouts plus SimplifiedFastPaxos/Paxos under load);
+the recorded 116/120 stands on the earlier session.

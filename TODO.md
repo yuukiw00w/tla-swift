@@ -5614,3 +5614,65 @@ then implement smallest-first:
 - [ ] Next candidates: remaining timeout performance
       (retain/release and Expr copying now dominate;
       YoYoAllGraphs successor generation)
+
+## Slice 134: remaining timeout performance (2026-12-26)
+
+- [x] Profile first (gprofng, release): YoYoAllGraphs
+      1,000 states 12.14 s -- swift_release 8.4%,
+      swift_retain 7.8%, Expr copy witness inclusive
+      5.5%, substitutingByID 15.2%, mentionsWalk
+      9.4%; MCCRDT 2,000 states 8.02 s --
+      retain/release about 20% combined. Copying an
+      `Expr` copied its whole kind payload (the
+      indirect box, strings, child arrays), and the
+      rebuild walks reconstructed every node on a
+      spine even when no child changed
+- [x] `Expr` payload boxed once at construction: a
+      copy is one retain and shares the immutable
+      tree; identity decides equality for the
+      unchanged tree a walk hands back, and the
+      generic rebuild, substitution (binary/unary/
+      conditional/call), and target rewriting keep
+      the original node when every child comes back
+      identical. Structural equality and hashing
+      (line/column/nameID/bloom/kind) unchanged
+- [x] Regression caught by the full suite and fixed:
+      the boxed form's synthesized description
+      collapsed every child expression to the same
+      text, and the prover keys fresh abstract
+      variables by the interpolated kind, so distinct
+      conditional terms merged into one proof
+      variable and a drain theorem no variant
+      discharges was "proved"
+      (`theoremWithoutVariantStaysUnproven`).
+      `Expr` now carries the structural description
+      the stored-property form synthesized, pinned
+      by `descriptionStillDistinguishesTrees`
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      12.27/11.70 s -> 10.21/10.47 s;
+      SlidingPuzzles 1,000 states 4.29/4.24 s ->
+      3.97/3.89 s; MCCRDT 2,000 states
+      8.13/8.28 s -> 7.55/7.54 s; GameOfLife 8,000
+      states 0.78/0.65 s -> 0.66/0.76 s (noise).
+      Verdicts and explored counts unchanged; none
+      of the four reaches the 60 s cap yet
+- [x] Slice134Tests, 7 tests. VM full suite 1296
+      tests with 1 issue identified this time:
+      `proveTemporalWithNoPropertiesIsEmpty`
+      exceeded its 10 s elapsed bound under
+      full-suite parallel load (675 s wall); isolated
+      it passes in 2.6 s. This is the likely identity
+      of slice 133's unidentified issue too. Corpus
+      900 batch 895/900 (99.4%) unchanged, the same
+      5 verdict-differences. Examples batch this
+      session 115/120 (the four timeouts plus
+      SimplifiedFastPaxos/Paxos under load), as in
+      the previous sessions; the recorded 116/120
+      stands on the earlier session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-134 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluate/EXCEPT traffic and successor
+      generation now dominate; YoYoAllGraphs still
+      about 10 ms per state)
