@@ -101,22 +101,28 @@ struct Environment: Equatable, Sendable {
         // copying each scanned `Entry` retains its value,
         // and identifier reads scan past most entries
         // (slice 130).
-        for index in entries.indices.reversed()
-        where entries[index].id == id {
-            return entries[index].value
+        var index = entries.count - 1
+        while index >= 0 {
+            if entries[index].id == id {
+                return entries[index].value
+            }
+            index -= 1
         }
         return nil
     }
 
     mutating func set(_ value: Value?, forID id: Int) {
-        for index in entries.indices.reversed()
-        where entries[index].id == id {
-            if let value {
-                entries[index].value = value
-            } else {
-                entries.remove(at: index)
+        var index = entries.count - 1
+        while index >= 0 {
+            if entries[index].id == id {
+                if let value {
+                    entries[index].value = value
+                } else {
+                    entries.remove(at: index)
+                }
+                return
             }
-            return
+            index -= 1
         }
         if let value {
             entries.append(Entry(id: id, value: value))
@@ -314,7 +320,18 @@ final class OperatorBox: @unchecked Sendable {
 }
 
 struct OperatorTable: Sendable {
-    private var byID: [Int: OperatorBox] = [:]
+    /// Open-addressing slots keyed by interned id: a
+    /// dictionary lookup SipHashes the id on every
+    /// operator call, and Hasher seeding/finalising was
+    /// a visible slice of every remaining-timeout
+    /// profile (slice 131). Ids are small non-negative
+    /// integers, so a multiplicative scramble and
+    /// linear probing over a power-of-two slot array
+    /// decide the same lookups without hashing.
+    /// Slot id -1 is empty, -2 a removal tombstone.
+    private var slots: [(id: Int, box: OperatorBox?)] = []
+    private var count = 0
+    private var usedSlots = 0
     /// Names bound to constant values in the evaluation
     /// environment, for closed-constant memoisation.
     /// Nil where the table's creator did not say, which
@@ -328,39 +345,115 @@ struct OperatorTable: Sendable {
     init() {}
 
     init(_ operators: [AnalyzedOperator]) {
-        byID = Dictionary(uniqueKeysWithValues: operators.map {
-            (NameInterner.id(for: $0.name), OperatorBox($0))
-        })
+        reserveCapacity(forCount: operators.count)
+        for analyzedOperator in operators {
+            setBox(
+                OperatorBox(analyzedOperator),
+                forID: NameInterner.id(for: analyzedOperator.name))
+        }
     }
 
     init(_ dictionary: [String: AnalyzedOperator]) {
-        byID = Dictionary(uniqueKeysWithValues: dictionary.map {
-            (NameInterner.id(for: $0.key), OperatorBox($0.value))
-        })
+        reserveCapacity(forCount: dictionary.count)
+        for (name, analyzedOperator) in dictionary {
+            setBox(
+                OperatorBox(analyzedOperator),
+                forID: NameInterner.id(for: name))
+        }
+    }
+
+    private mutating func reserveCapacity(forCount expected: Int) {
+        var capacity = 16
+        while expected * 10 > capacity * 7 {
+            capacity *= 2
+        }
+        slots = Array(repeating: (id: -1, box: nil), count: capacity)
+    }
+
+    private func slotIndex(forID id: Int) -> Int? {
+        guard !slots.isEmpty else { return nil }
+        let mask = slots.count - 1
+        var index = Int(
+            (UInt64(bitPattern: Int64(id))
+                &* 0x9e37_79b9_7f4a_7c15) >> 32) & mask
+        while true {
+            let slotID = slots[index].id
+            if slotID == id { return index }
+            if slotID == -1 { return nil }
+            index = (index + 1) & mask
+        }
+    }
+
+    private mutating func setBox(
+        _ box: OperatorBox?, forID id: Int
+    ) {
+        if slots.isEmpty {
+            reserveCapacity(forCount: 1)
+        }
+        if let index = slotIndex(forID: id) {
+            if box == nil {
+                slots[index] = (id: -2, box: nil)
+                count -= 1
+            } else {
+                slots[index].box = box
+            }
+            return
+        }
+        guard let box else { return }
+        if (usedSlots + 1) * 10 > slots.count * 7 {
+            grow()
+        }
+        let mask = slots.count - 1
+        var index = Int(
+            (UInt64(bitPattern: Int64(id))
+                &* 0x9e37_79b9_7f4a_7c15) >> 32) & mask
+        while slots[index].id >= 0 {
+            index = (index + 1) & mask
+        }
+        if slots[index].id == -1 {
+            usedSlots += 1
+        }
+        slots[index] = (id: id, box: box)
+        count += 1
+    }
+
+    private mutating func grow() {
+        let old = slots
+        slots = Array(
+            repeating: (id: -1, box: nil),
+            count: max(16, old.count * 2))
+        usedSlots = 0
+        count = 0
+        for slot in old where slot.id >= 0 {
+            setBox(slot.box, forID: slot.id)
+        }
     }
 
     /// Presence without copying the operator out of the table:
     /// the identifier path asks this per read, and an
     /// `AnalyzedOperator` copy retains its strings, parameter
     /// array, and expression tree.
-    func contains(id: Int) -> Bool { byID.index(forKey: id) != nil }
+    func contains(id: Int) -> Bool { slotIndex(forID: id) != nil }
 
     func contains(name: String) -> Bool {
-        byID.index(forKey: NameInterner.id(for: name)) != nil
+        contains(id: NameInterner.id(for: name))
     }
 
     /// The boxed operator for `id`: one retain, no field
     /// copies. The evaluator's call and identifier paths use
     /// this; colder code reads through the subscript.
-    func box(id: Int) -> OperatorBox? { byID[id] }
+    func box(id: Int) -> OperatorBox? {
+        guard let index = slotIndex(forID: id) else { return nil }
+        return slots[index].box
+    }
 
     func box(name: String) -> OperatorBox? {
-        byID[NameInterner.id(for: name)]
+        box(id: NameInterner.id(for: name))
     }
 
     subscript(id: Int) -> AnalyzedOperator? {
-        get { byID[id]?.value }
-        set { byID[id] = newValue.map(OperatorBox.init) }
+        get { box(id: id)?.value }
+        set { setBox(newValue.map(OperatorBox.init), forID: id) }
     }
 
     /// Trail-based scoping, as on `Environment`: snapshot
@@ -368,7 +461,7 @@ struct OperatorTable: Sendable {
     func savedOperators(
         forIDs ids: [Int]
     ) -> [(id: Int, value: OperatorBox?)] {
-        ids.map { (id: $0, value: byID[$0]) }
+        ids.map { (id: $0, value: box(id: $0)) }
     }
 
     /// `savedOperators` for bindings about to be
@@ -376,22 +469,23 @@ struct OperatorTable: Sendable {
     func savedOperators(
         forBindings bindings: [(id: Int, value: AnalyzedOperator)]
     ) -> [(id: Int, value: OperatorBox?)] {
-        bindings.map { (id: $0.id, value: byID[$0.id]) }
+        bindings.map { (id: $0.id, value: box(id: $0.id)) }
     }
 
     mutating func restore(
         _ saved: [(id: Int, value: OperatorBox?)]
     ) {
         for entry in saved {
-            byID[entry.id] = entry.value
+            setBox(entry.value, forID: entry.id)
         }
     }
 
     subscript(name: String) -> AnalyzedOperator? {
-        get { byID[NameInterner.id(for: name)]?.value }
+        get { box(name: name)?.value }
         set {
-            byID[NameInterner.id(for: name)] =
-                newValue.map(OperatorBox.init)
+            setBox(
+                newValue.map(OperatorBox.init),
+                forID: NameInterner.id(for: name))
         }
     }
 }

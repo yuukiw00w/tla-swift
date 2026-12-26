@@ -1424,18 +1424,33 @@ func canonicalSetElements(_ elements: [Value]) -> [Value] {
 /// (slice 128). Both buffers are alive for the call, so
 /// equal base addresses with equal counts are the same
 /// elements; distinct buffers fall back to the walk.
-func sameValueBuffer(_ left: Value, _ right: Value) -> Bool {
-    switch (left, right) {
-    case (.array(let leftElements), .array(let rightElements)),
-         (.set(let leftElements), .set(let rightElements)):
+func sameValueBuffer(
+    _ left: borrowing Value, _ right: borrowing Value
+) -> Bool {
+    // Nested cases, not a tuple switch: the tuple
+    // would consume the borrowed values (slice 131).
+    switch left {
+    case .array(let leftElements):
+        guard case .array(let rightElements) = copy right
+        else { return false }
         return leftElements.count == rightElements.count
             && leftElements.withUnsafeBufferPointer {
                 $0.baseAddress
             } == rightElements.withUnsafeBufferPointer {
                 $0.baseAddress
             }
-    case (.dictionary(let leftEntries),
-          .dictionary(let rightEntries)):
+    case .set(let leftElements):
+        guard case .set(let rightElements) = copy right
+        else { return false }
+        return leftElements.count == rightElements.count
+            && leftElements.withUnsafeBufferPointer {
+                $0.baseAddress
+            } == rightElements.withUnsafeBufferPointer {
+                $0.baseAddress
+            }
+    case .dictionary(let leftEntries):
+        guard case .dictionary(let rightEntries) = copy right
+        else { return false }
         return leftEntries.count == rightEntries.count
             && leftEntries.withUnsafeBufferPointer {
                 $0.baseAddress
@@ -1460,7 +1475,7 @@ func sameValueBuffer(_ left: Value, _ right: Value) -> Bool {
 /// model value, enumeration, optional, set, or infinite
 /// part), where the built key still decides.
 private func fixedSortKeyOrder(
-    _ left: Value, _ right: Value
+    _ left: borrowing Value, _ right: borrowing Value
 ) -> Int? {
     // Identical buffers order equal; callers validate
     // the fixed shape (leaf kinds, entry key order)
@@ -1468,7 +1483,7 @@ private func fixedSortKeyOrder(
     // the shortcut cannot turn a variable-shape pair
     // the built key would decide into a tie.
     if sameValueBuffer(left, right) { return 0 }
-    func rank(_ value: Value) -> Int? {
+    func rank(_ value: borrowing Value) -> Int? {
         switch value {
         case .bool: return 0
         case .int: return 1
@@ -1482,26 +1497,30 @@ private func fixedSortKeyOrder(
     if leftRank != rightRank {
         return leftRank < rightRank ? -1 : 1
     }
-    switch (left, right) {
-    case (.bool(let a), .bool(let b)):
+    switch left {
+    case .bool(let a):
+        guard case .bool(let b) = copy right else { return nil }
         return a == b ? 0 : (a ? 1 : -1)
-    case (.int(let a), .int(let b)):
+    case .int(let a):
+        guard case .int(let b) = copy right else { return nil }
         return a == b ? 0 : (a < b ? -1 : 1)
-    case (.array(let leftElements), .array(let rightElements)):
+    case .array(let leftElements):
+        guard case .array(let rightElements) = copy right
+        else { return nil }
         if leftElements.count != rightElements.count {
             return leftElements.count < rightElements.count
                 ? -1 : 1
         }
-        for (leftElement, rightElement)
-            in zip(leftElements, rightElements) {
+        for index in leftElements.indices {
             guard let order = fixedSortKeyOrder(
-                leftElement, rightElement)
+                leftElements[index], rightElements[index])
             else { return nil }
             if order != 0 { return order }
         }
         return 0
-    case (.dictionary(let leftEntries),
-          .dictionary(let rightEntries)):
+    case .dictionary(let leftEntries):
+        guard case .dictionary(let rightEntries) = copy right
+        else { return nil }
         if leftEntries.count != rightEntries.count {
             return leftEntries.count < rightEntries.count
                 ? -1 : 1
@@ -1509,14 +1528,14 @@ private func fixedSortKeyOrder(
         // Entries are in key order: `isFixedShape`
         // validated that before this order is used to
         // canonicalise, as function values store them.
-        for (leftEntry, rightEntry)
-            in zip(leftEntries, rightEntries) {
+        for index in leftEntries.indices {
             guard let keyOrder = fixedSortKeyOrder(
-                leftEntry.key, rightEntry.key)
+                leftEntries[index].key, rightEntries[index].key)
             else { return nil }
             if keyOrder != 0 { return keyOrder }
             guard let valueOrder = fixedSortKeyOrder(
-                leftEntry.value, rightEntry.value)
+                leftEntries[index].value,
+                rightEntries[index].value)
             else { return nil }
             if valueOrder != 0 { return valueOrder }
         }
@@ -1531,26 +1550,57 @@ private func fixedSortKeyOrder(
 /// deciding its sort-key order structurally. A
 /// dictionary with unsorted entries falls back to the
 /// built key, which sorts them.
-private func isFixedShape(_ value: Value) -> Bool {
+private func isFixedShape(_ value: borrowing Value) -> Bool {
     switch value {
     case .bool, .int:
         return true
     case .array(let elements):
-        return elements.allSatisfy(isFixedShape)
-    case .dictionary(let entries):
-        for entry in entries
-        where !isFixedShape(entry.key)
-            || !isFixedShape(entry.value) {
+        for index in elements.indices
+        where !isFixedShape(elements[index]) {
             return false
         }
-        for (left, right) in zip(entries, entries.dropFirst()) {
-            let order = fixedSortKeyOrder(left.key, right.key)
+        return true
+    case .dictionary(let entries):
+        for index in entries.indices
+        where !isFixedShape(entries[index].key)
+            || !isFixedShape(entries[index].value) {
+            return false
+        }
+        for index in entries.indices.dropFirst() {
+            let order = fixedSortKeyOrder(
+                entries[index - 1].key, entries[index].key)
             if order == nil || order == 1 { return false }
         }
         return true
     default:
         return false
     }
+}
+
+/// Every element fixed-shape and the same container
+/// kind (all dictionaries or all arrays), the
+/// precondition for canonicalising by the structural
+/// fixed sort-key order.
+private func isFixedShapeSet(_ elements: [Value]) -> Bool {
+    guard let first = elements.first else { return false }
+    let dictionaries: Bool
+    switch first {
+    case .dictionary: dictionaries = true
+    case .array: dictionaries = false
+    default: return false
+    }
+    for index in elements.indices {
+        switch elements[index] {
+        case .dictionary where dictionaries,
+             .array where !dictionaries:
+            if !isFixedShape(elements[index]) {
+                return false
+            }
+        default:
+            return false
+        }
+    }
+    return true
 }
 
 private func canonicalSetElementsUncached(
@@ -1686,11 +1736,20 @@ private func canonicalSetElementsUncached(
     // enumeration was already canonical dominated that
     // profile (slice 127). The order mirrors the key
     // exactly, so the canonical form is unchanged.
-    if elements.count > 1, isMergeSafeSet(elements),
-       elements.allSatisfy(isFixedShape) {
+    // One validation walk, not two: a fixed-shape
+    // element is key-faithful by construction (Bool/Int
+    // leaves under arrays and dictionaries), so the
+    // merge-safety walk only had to add that every
+    // element is the same container kind as the first
+    // (slice 131). A set that fails here falls through
+    // to the keyed path, which re-decides merge safety
+    // for its own form.
+    if elements.count > 1,
+       isFixedShapeSet(elements) {
         var canonical = true
-        for (left, right) in zip(elements, elements.dropFirst())
-        where fixedSortKeyOrder(left, right) != -1 {
+        for index in elements.indices.dropFirst()
+        where fixedSortKeyOrder(
+            elements[index - 1], elements[index]) != -1 {
             canonical = false
             break
         }

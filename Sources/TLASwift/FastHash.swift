@@ -132,8 +132,8 @@ private func mixValue(
         if let elements = sequenceDictionaryElements(entries) {
             mix(8, into: &hash)
             mix(UInt64(elements.count), into: &hash)
-            for element in elements {
-                mixValue(element, into: &hash)
+            for index in elements.indices {
+                mixValue(elements[index], into: &hash)
             }
         } else {
             // Entry order is not part of the value: combine
@@ -161,14 +161,14 @@ private func mixValue(
     case .array(let elements):
         mix(8, into: &hash)
         mix(UInt64(elements.count), into: &hash)
-        for element in elements {
-            mixValue(element, into: &hash)
+        for index in elements.indices {
+            mixValue(elements[index], into: &hash)
         }
     case .set(let elements):
         mix(9, into: &hash)
         mix(UInt64(elements.count), into: &hash)
-        for element in elements {
-            mixValue(element, into: &hash)
+        for index in elements.indices {
+            mixValue(elements[index], into: &hash)
         }
     case .modelValue(let name):
         mix(10, into: &hash)
@@ -317,8 +317,8 @@ private struct FingerprintMixer {
             if let elements = sequenceDictionaryElements(entries) {
                 mix(8)
                 mix(UInt64(elements.count))
-                for element in elements {
-                    mixValue(element)
+                for index in elements.indices {
+                    mixValue(elements[index])
                 }
             } else {
                 mix(6)
@@ -348,14 +348,14 @@ private struct FingerprintMixer {
         case .array(let elements):
             mix(8)
             mix(UInt64(elements.count))
-            for element in elements {
-                mixValue(element)
+            for index in elements.indices {
+                mixValue(elements[index])
             }
         case .set(let elements):
             mix(9)
             mix(UInt64(elements.count))
-            for element in elements {
-                mixValue(element)
+            for index in elements.indices {
+                mixValue(elements[index])
             }
         case .modelValue(let name):
             mix(10)
