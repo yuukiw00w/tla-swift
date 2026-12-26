@@ -1996,3 +1996,26 @@ verdict-differences. Examples batch this session
 cap remains the load effect of slices 136-139, so
 the recorded count stays 117/120, and MCCRDT and
 GameOfLife still time out.
+
+Slice 142 (2026-12-27): a closed-constant set
+construction memoises its value on the expression
+node (a hit requires every relevant name to still
+resolve to the same definition box and read clean
+in the environment, so a shadowing binder or LET
+never reads it; domain-sized values are not
+retained), scalar-tuple dictionary keys search by
+one structural order walk per entry in function
+application and EXCEPT (generic fallback per
+non-tuple entry keeps TLC's linear failure order),
+range membership decides from its bounds, and
+operator bindings reserve capacity only when
+captures exist. Same-session interleaved A/B:
+GameOfLife full (65,536 states) 128.78/131.29 s ->
+127.38/128.79 s (about -1.5%, under load), MCCRDT
+6,000 states flat; verdicts and explored counts
+unchanged. The corpus 900 batch stays 895/900
+(99.4%), the same 5 verdict-differences. Examples
+batch this session 117/120 (SlidingPuzzles timing
+out under load as well), so the recorded count
+stays 117/120, and MCCRDT and GameOfLife still
+time out.

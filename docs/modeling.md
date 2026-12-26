@@ -6554,3 +6554,43 @@ pass; corpus 900 batch 895/900 unchanged; Examples
 118/120 this session, of which SlidingPuzzles
 inside the cap remains the load effect of slices
 136-139, so the recorded count stays 117/120.
+
+Slice 142 attacked GameOfLife's per-neighbour
+set work. Every neighbour point re-evaluated the
+closed-constant set expressions in `score` (the
+neighbour-offset product, `{2, 3}`), materialised
+each range of the constructor's product domain to
+test membership, and looked `grid[<<x, y>>]` up by
+a generic comparability-plus-equality walk per
+entry. A closed-constant set construction now
+memoises its value on the expression node:
+eligibility is the closed-constant check the
+operator memo uses, and a hit requires every
+relevant name to still resolve to the same
+definition box and read clean in the environment,
+so a shadowing binder or LET never reads the
+cached value; domain-sized values are not
+retained. The candidate flag is decided at node
+construction and the cache lock is shared --
+asking the kind per evaluation and a lock object
+per node each regressed MCCRDT about 7% before
+being removed. Scalar-tuple dictionary keys
+search by one structural order walk per entry in
+function application and EXCEPT, with the generic
+fallback per non-tuple entry keeping TLC's linear
+failure order; range membership decides from its
+bounds with the empty-range and
+incomparable-probe failure shapes of the
+materialised search; operator bindings reserve
+capacity only when captures exist.
+
+Same-session interleaved A/B (release, two pairs):
+GameOfLife full (65,536 states) 128.78/131.29 s ->
+127.38/128.79 s (about -1.5%, under load), MCCRDT
+6,000 states flat. Verdicts and explored counts
+unchanged; MCCRDT and GameOfLife still exceed the
+60 s cap. VM full suite 1347 tests pass; corpus
+900 batch 895/900 unchanged; Examples 117/120
+this session (SlidingPuzzles timing out under
+load as well), so the recorded count stays
+117/120.

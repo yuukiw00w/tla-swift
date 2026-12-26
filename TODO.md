@@ -6095,3 +6095,67 @@ then implement smallest-first:
       (MCCRDT's EXCEPT evaluation and GameOfLife's
       successor generation; retain/release still
       dominates both)
+
+## Slice 142: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 31%
+      combined, EXCEPT evaluation 67% inclusive;
+      GameOfLife full run -- retain/release about
+      31% combined, function application 92%
+      inclusive. Every neighbour point
+      re-evaluated the closed-constant set
+      expressions in `score` (the neighbour-offset
+      product, `{2, 3}`), materialised each range
+      of the constructor's product domain to test
+      membership, and looked `grid[<<x, y>>]` up
+      by a generic comparability-plus-equality
+      walk per entry
+- [x] A closed-constant set construction
+      (set literal/builder, function/record set,
+      product/range/union/intersect/set-minus,
+      DOMAIN/SUBSET/UNION) memoises its value on
+      the expression node: eligibility is the
+      closed-constant check the operator memo
+      uses, and a hit requires every relevant
+      name to still resolve to the same
+      definition box and read clean in the
+      environment, so a shadowing binder or LET
+      never reads the cached value. Domain-sized
+      values are not retained. The candidate flag
+      is decided at node construction and the
+      cache lock is shared: asking the kind per
+      evaluation and a lock object per node each
+      regressed MCCRDT about 7% before being
+      removed. Scalar-tuple dictionary keys
+      search by one structural order walk per
+      entry (generic fallback per non-tuple entry
+      keeps TLC's linear failure order), in both
+      function application and EXCEPT. Range
+      membership decides from its bounds, with
+      the empty-range and incomparable-probe
+      failure shapes of the materialised search.
+      Operator bindings reserve capacity only
+      when captures exist
+- [x] Same-session interleaved A/B, release, two
+      pairs: GameOfLife full (65,536 states)
+      128.78/131.29 s -> 127.38/128.79 s (about
+      -1.5%, under load); MCCRDT 6,000 states
+      flat (13.22/12.78 s -> 13.11/12.97 s,
+      recorded honestly). Verdicts and explored
+      counts unchanged; MCCRDT and GameOfLife
+      still exceed the 60 s cap
+- [x] Slice142Tests, 7 tests. VM full suite 1347
+      tests pass (1340 + 7). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 117/120 (MCCRDT, GameOfLife, and
+      SlidingPuzzles under load timeout; the
+      recorded count stays 117/120). Website
+      builds (9 pages + llms.txt)
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-142 pending)
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT's EXCEPT evaluation and GameOfLife's
+      successor generation; retain/release still
+      dominates both)
