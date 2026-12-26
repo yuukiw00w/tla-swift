@@ -1875,3 +1875,30 @@ SlidingPuzzles is inside the 60 s cap both before
 (36.2 s) and after (32.8 s) the slice, so that is a
 load effect, not a slice gain; MCCRDT, GameOfLife,
 and YoYoAllGraphs still time out.
+
+Slice 137 (2026-12-27): a plain-binder CHOOSE
+iterates its domain directly instead of
+materialising binder combinations (GameOfLife's
+Sum, about a fifth of the N=3 profile), removing
+one scalar tuple from a canonical scalar-tuple set
+is decided in place, scalar key search is one loop
+per probe kind instead of a nested switch through
+a throwing closure (MCCRDT's EXCEPT/lookups),
+one-kind scalar and scalar-tuple domains validate
+without the generic walk or cache hash, LET and
+lazy-constructor capture name ids cache by
+expression identity, and the scalar order walks
+drop their two-element array of arrays per
+comparison. Same-session interleaved A/B:
+GameOfLife N=3 full 1.00/0.81 s -> 0.66/0.58 s
+(about -30%), MCCRDT 2,000 states 3.30/3.40 s ->
+3.04/3.09 s (about -9%), YoYoAllGraphs 1,000
+states 2.33/2.27 s -> 2.22/2.24 s; verdicts and
+explored counts unchanged. No new intentional
+deviation; the corpus 900 batch stays 895/900
+(99.4%), the same 5 verdict-differences. Examples
+batch this session 117/120, as in slice 136's
+session: SlidingPuzzles inside the 60 s cap is
+the same load effect, not a slice gain, the
+recorded 116/120 stands, and MCCRDT, GameOfLife,
+and YoYoAllGraphs still time out.

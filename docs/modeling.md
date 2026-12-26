@@ -6349,3 +6349,48 @@ session, with SlidingPuzzles inside the cap both
 before and after the slice (a load effect) and
 MCCRDT, GameOfLife, and YoYoAllGraphs still timing
 out.
+
+## Slice 137: remaining timeout performance
+
+GameOfLife's `Sum` reaches `CHOOSE x \in S : TRUE`
+once per neighbour point per cell per state, and
+the plain-binder CHOOSE materialised one binding
+array per candidate before testing the first
+witness (about a fifth of the N=3 profile). It now
+iterates the domain directly, keeping domain
+evaluation, normalisation failure, CHOOSE order,
+and the enumeration cap, and removing one scalar
+tuple from a canonical scalar-tuple set (`S \ {x}`
+in the same recursion) is decided in place instead
+of through equality canonicalisation, per-element
+membership, and re-canonicalisation.
+
+MCCRDT's EXCEPT and function lookups scanned
+model-value keys through a nested probe/entry
+switch in a throwing closure per entry; scalar key
+search is now one loop per probe kind, keeping the
+linear-search failure order and the unhandled
+structured-entry fallback to the generic search.
+One-kind scalar domains and scalar-tuple domains
+validate without the generic comparability walk or
+the validated-elements cache hash. LET and
+lazy-constructor capture name ids cache by
+expression identity on the shared mentions cache
+(only names, never captured values), and the
+scalar-tuple/scalar-container order walks no
+longer collect their two sides into an array of
+arrays per comparison.
+
+Same-session interleaved A/B (release, bounded,
+two pairs): GameOfLife N=3 full (512 states)
+1.00/0.81 s -> 0.66/0.58 s (about -30%), MCCRDT
+2,000 states 3.30/3.40 s -> 3.04/3.09 s (about
+-9%), YoYoAllGraphs 1,000 states 2.33/2.27 s ->
+2.22/2.24 s. Verdicts and explored counts
+unchanged; MCCRDT, GameOfLife, and YoYoAllGraphs
+still exceed the 60 s cap. VM full suite 1315
+tests pass; corpus 900 batch 895/900 unchanged;
+Examples 117/120 this session, as in slice 136's
+session -- SlidingPuzzles inside the cap is the
+same load effect, not a slice gain, and the
+recorded 116/120 stands.

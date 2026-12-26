@@ -5803,3 +5803,68 @@ then implement smallest-first:
       (GameOfLife's Sum/CHOOSE binder combinations,
       MCCRDT's EXCEPT evaluation, YoYoAllGraphs
       evaluation itself)
+
+## Slice 137: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): GameOfLife
+      N=3 full (512 states) -- binderCombinations
+      22.0% inclusive through Sum's CHOOSE,
+      retain/release about 38% combined; MCCRDT
+      2,000 states -- retain/release about 31%
+      combined, scalarKeyIndex 3.5% exclusive,
+      validateComparableElements 3.5% inclusive
+- [x] A plain-binder CHOOSE iterates its domain
+      directly instead of materialising one binding
+      array per candidate before the first witness
+      test (Sum's `CHOOSE x \in S : TRUE` per
+      neighbour point per cell per state), keeping
+      domain evaluation, normalisation failure,
+      CHOOSE order, and the enumeration cap.
+      Removing one scalar tuple from a canonical
+      scalar-tuple set (`S \ {x}` in the same
+      recursion) is decided in place, returning the
+      set itself when the tuple is absent, instead
+      of equality canonicalisation, per-element
+      membership, and re-canonicalisation
+- [x] Scalar key search (EXCEPT and function
+      application) is one loop per probe kind
+      instead of a nested probe/entry switch through
+      a throwing closure per entry, keeping the
+      linear-search failure order and the unhandled
+      structured-entry fallback. One-kind scalar
+      domains (MCCRDT's Node) and scalar-tuple
+      domains (GameOfLife's positions) validate
+      without the generic comparability walk or the
+      validated-elements cache hash; a typed
+      model-value type change still falls through
+      to the generic failure
+- [x] LET and lazy-constructor capture name ids
+      cache by expression identity on the shared
+      mentions cache (retaining the keyed tree;
+      only names, never captured values), instead
+      of walking the binding body at every
+      evaluation. Scalar-tuple and scalar-container
+      order walks no longer collect their two sides
+      into an array of arrays per comparison
+- [x] Same-session interleaved A/B, release,
+      bounded runs, two pairs: GameOfLife N=3 full
+      (512 states) 1.00/0.81 s -> 0.66/0.58 s
+      (about -30%); MCCRDT 2,000 states
+      3.30/3.40 s -> 3.04/3.09 s (about -9%);
+      YoYoAllGraphs 1,000 states 2.33/2.27 s ->
+      2.22/2.24 s. Verdicts and explored counts
+      unchanged; MCCRDT, GameOfLife, and
+      YoYoAllGraphs still exceed the 60 s cap
+- [x] Slice137Tests, 7 tests. VM full suite 1315
+      tests pass (1308 + 7). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 117/120, as in slice 136's session:
+      SlidingPuzzles inside the cap is the same
+      load effect, not a slice gain, and the
+      recorded 116/120 stands
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-137 pending)
+- [ ] Next candidates: remaining timeout performance
+      (retain/release and evaluation itself now
+      dominate all three remaining timeouts)
