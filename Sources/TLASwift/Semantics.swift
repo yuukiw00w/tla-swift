@@ -13325,27 +13325,48 @@ private func evaluateExceptAndControl(
                 message: "CHOOSE has no witness in its domain "
                     + "(undefined in TLA+)")
         }
-        let combinations = try binderCombinations(
-            [binder], environment: &environment, operators: &operators, depth: depth, variables: variables,
-            chooseOrder: true
-        )
-        let saved = environment.savedValues(forIDs: binder.boundNameIDs)
-        defer { environment.restore(saved) }
-        for binding in combinations {
-            for entry in binding {
-                environment.set(entry.value, forID: entry.id)
-            }
+        // A plain binder iterates its domain directly:
+        // binderCombinations materialised one binding
+        // array per candidate before the first witness
+        // test, and GameOfLife's Sum reaches
+        // `CHOOSE x \in S : TRUE` once per neighbour
+        // point per cell per state, where the first
+        // candidate always wins (slice 137; the
+        // profile put binderCombinations at about a
+        // fifth of that run). Domain evaluation,
+        // normalisation failure, CHOOSE order, and the
+        // enumeration cap match binderCombinations.
+        if case .identifier(let name) = binder.domain.kind,
+           ["Nat", "Int", "STRING"].contains(name),
+           environment.value(forID: binder.domain.nameID) == nil,
+           !operators.contains(id: binder.domain.nameID) {
+            throw TLAError.evaluation(
+                message: "cannot enumerate the infinite set \(name) "
+                    + "for binder '\(binder.name)'; bound it with a finite set"
+            )
+        }
+        let domain = try setElements(
+            of: evaluate(
+                binder.domain, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables),
+            context: "domain of binder '\(binder.name)'")
+        try validateComparableElements(domain)
+        guard domain.count <= 1_000_000 else {
+            throw TLAError.evaluation(
+                message: "binder domains are too large to enumerate")
+        }
+        let token = environment.binding(forID: binder.nameID)
+        defer { environment.restore(token) }
+        for element in chooseOrdered(domain) {
+            environment.set(element, for: token)
             let value = try evaluate(
                 body, environment: &environment, operators: &operators, depth: depth, variables: variables
             )
             guard case .bool(let holds) = value else {
                 throw TLAError.evaluation(message: "CHOOSE body did not evaluate to Bool")
             }
-            if holds {
-                return binder.tupleNames == nil
-                    ? binding[0].value
-                    : .array(binding.map(\.value))
-            }
+            if holds { return element }
         }
         throw TLAError.evaluation(
             message: "CHOOSE has no witness in its domain (undefined in TLA+)"
@@ -14589,6 +14610,33 @@ private func evaluateBinary(
             }
             return .infiniteSet(.intersection([leftValue, rightValue]))
         case .setMinus:
+            // Removing one scalar tuple from a canonical
+            // scalar-tuple set (GameOfLife's Sum recursion,
+            // `S \ {x}` per neighbour point) keeps the
+            // canonical order, so it needs neither the
+            // equality canonicalisation, the per-element
+            // membership search, nor re-canonicalising the
+            // result; an absent tuple returns the set
+            // itself (slice 137). Scalar tuples all
+            // compare, so no failure order changes.
+            if case .set(let elements) = leftValue,
+               case .set(let removed) = rightValue,
+               removed.count == 1,
+               scalarTupleOrder(removed[0], removed[0]) != nil,
+               elements.count <= 1
+                ? elements.allSatisfy({
+                    scalarTupleOrder($0, $0) != nil
+                })
+                : isCanonicalScalarTupleSet(elements) {
+                for index in elements.indices
+                where scalarTupleOrder(
+                    elements[index], removed[0]) == 0 {
+                    var remaining = elements
+                    remaining.remove(at: index)
+                    return .set(remaining)
+                }
+                return leftValue
+            }
             // Nat \ Nat stays a difference value for the same
             // reason as \cap above.
             if valuesEqual(leftValue, rightValue),
@@ -15817,124 +15865,112 @@ private func scalarKeyIndex(
     key: borrowing Value,
     checkComparability: Bool
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
-    // The probe is unpacked once and entry keys are
-    // read borrowed: matching a tuple of both values
-    // per entry copied (retained) both on every step,
-    // which cost more than the generic walk it
-    // replaced on MCCRDT (slice 127), and switching on
-    // `entries[index].key` still copied each scanned
-    // key (slice 135).
-    enum ScalarKey {
-        case bool(Bool)
-        case int(Int)
-        case string(String)
-        case modelValue(String)
-    }
-    let probe: ScalarKey
+    // One loop per probe kind, entry keys read
+    // borrowed by index: the nested probe/entry
+    // switch through a throwing closure per entry
+    // was MCCRDT's EXCEPT/lookup profile (slice 137;
+    // slices 127/135 removed the copies). Each loop
+    // keeps the linear-search failure order: an
+    // incomparable entry reached before the match
+    // throws through `checkComparable` when
+    // `checkComparability` is set, and a structured
+    // entry the scalar reading cannot decide returns
+    // unhandled for the generic search.
     switch key {
-    case .bool(let value): probe = .bool(value)
-    case .int(let value): probe = .int(value)
-    case .string(let value): probe = .string(value)
-    case .modelValue(let name): probe = .modelValue(name)
-    default: return (false, nil)
-    }
-    let probeTyped: Bool
-    if case .modelValue(let name) = probe {
-        probeTyped = isTypedModelValue(name)
-    } else {
-        probeTyped = false
-    }
-    // 0: keep scanning, 1: this entry matches,
-    // 2: not decided here (generic search decides).
-    func scan(_ entryKey: borrowing Value) throws(TLAError) -> Int {
-        switch entryKey {
-        case .bool(let value):
-            switch probe {
-            case .bool(let other):
-                if value == other { return 1 }
-            case .modelValue:
-                if checkComparability, probeTyped {
-                    try checkComparable(copy entryKey, copy key)
-                }
+    case .bool(let probe):
+        for index in entries.indices {
+            switch entries[index].key {
+            case .bool(let value):
+                if value == probe { return (true, index) }
             case .int, .string:
                 if checkComparability {
-                    try checkComparable(copy entryKey, copy key)
+                    try checkComparable(
+                        entries[index].key, copy key)
                 }
+            case .modelValue(let name):
+                if checkComparability,
+                   isTypedModelValue(name) {
+                    try checkComparable(
+                        entries[index].key, copy key)
+                }
+            default:
+                return (false, nil)
             }
-        case .int(let value):
-            switch probe {
-            case .int(let other):
-                if value == other { return 1 }
-            case .modelValue:
-                if checkComparability, probeTyped {
-                    try checkComparable(copy entryKey, copy key)
-                }
+        }
+        return (true, nil)
+    case .int(let probe):
+        for index in entries.indices {
+            switch entries[index].key {
+            case .int(let value):
+                if value == probe { return (true, index) }
             case .bool, .string:
                 if checkComparability {
-                    try checkComparable(copy entryKey, copy key)
+                    try checkComparable(
+                        entries[index].key, copy key)
                 }
+            case .modelValue(let name):
+                if checkComparability,
+                   isTypedModelValue(name) {
+                    try checkComparable(
+                        entries[index].key, copy key)
+                }
+            default:
+                return (false, nil)
             }
-        case .string(let value):
-            switch probe {
-            case .string(let other):
-                if value == other { return 1 }
-            case .modelValue:
-                if checkComparability, probeTyped {
-                    try checkComparable(copy entryKey, copy key)
-                }
+        }
+        return (true, nil)
+    case .string(let probe):
+        for index in entries.indices {
+            switch entries[index].key {
+            case .string(let value):
+                if value == probe { return (true, index) }
+            case .enumeration:
+                break  // Comparable, never equal.
             case .bool, .int:
                 if checkComparability {
-                    try checkComparable(copy entryKey, copy key)
+                    try checkComparable(
+                        entries[index].key, copy key)
                 }
+            case .modelValue(let name):
+                if checkComparability,
+                   isTypedModelValue(name) {
+                    try checkComparable(
+                        entries[index].key, copy key)
+                }
+            default:
+                return (false, nil)
             }
-        case .modelValue(let name):
-            switch probe {
-            case .modelValue(let other):
-                if name == other { return 1 }
+        }
+        return (true, nil)
+    case .modelValue(let probe):
+        // A model-value probe decides every entry
+        // kind here, as checkComparable does: an
+        // untyped probe compares unequal to everything
+        // but itself, a typed probe rejects every
+        // non-model entry and typed entries of another
+        // type, in scan order.
+        let probeTyped = isTypedModelValue(probe)
+        for index in entries.indices {
+            switch entries[index].key {
+            case .modelValue(let name):
+                if name == probe { return (true, index) }
                 if checkComparability, probeTyped,
                    isTypedModelValue(name),
-                   name.first != other.first {
-                    try checkComparable(copy entryKey, copy key)
+                   name.first != probe.first {
+                    try checkComparable(
+                        entries[index].key, copy key)
                 }
-            case .bool, .int, .string:
-                if checkComparability, isTypedModelValue(name) {
-                    try checkComparable(copy entryKey, copy key)
-                }
-            }
-        case .enumeration:
-            switch probe {
-            case .string:
-                break  // Comparable, never equal.
-            case .modelValue:
+            default:
                 if checkComparability, probeTyped {
-                    try checkComparable(copy entryKey, copy key)
+                    try checkComparable(
+                        entries[index].key, copy key)
                 }
-            case .bool, .int:
-                return 2
-            }
-        default:
-            // A structured entry key against a model-value
-            // probe is decided here, as checkComparable
-            // decides it; against any other scalar probe
-            // the generic search decides.
-            if case .modelValue = probe {
-                if checkComparability, probeTyped {
-                    try checkComparable(copy entryKey, copy key)
-                }
-            } else {
-                return 2
             }
         }
-        return 0
+        return (true, nil)
+    default:
+        return (false, nil)
     }
-    for index in entries.indices {
-        switch try scan(entries[index].key) {
-        case 1: return (true, index)
-        case 2: return (false, nil)
-        default: continue
-        }
-    }
-    return (true, nil)
 }
 
 /// TLA+ function application `f[x]`: a record/function lookup by
@@ -16152,6 +16188,28 @@ func applyOperatorArgument(
         operators: &operators, depth: depth, variables: variables)
 }
 
+/// The syntactic call/identifier name ids of a body,
+/// cached by expression identity on the operator
+/// table's shared cache (slice 137): the walk is a
+/// pure function of the tree, while the captured
+/// values and boxes are still read fresh at every
+/// capture.
+private func collectedNameIDs(
+    in body: Expr, operators: borrowing OperatorTable
+) -> (calls: [Int], identifiers: [Int]) {
+    if let cached = operators.mentionsCache
+        .collectedNames(for: body) {
+        return cached
+    }
+    var calls: [Int] = []
+    var identifiers: [Int] = []
+    collectNameIDs(
+        in: body, calls: &calls, identifiers: &identifiers)
+    operators.mentionsCache.storeCollectedNames(
+        calls: calls, identifiers: identifiers, for: body)
+    return (calls, identifiers)
+}
+
 /// The operator bindings in scope at an operator argument,
 /// for the names its body references (see
 /// `AnalyzedOperator.capturedOperators`). Names the operator
@@ -16161,9 +16219,8 @@ private func capturedOperators(
     forBody body: Expr, excludingIDs excluded: [Int],
     operators: borrowing OperatorTable
 ) -> [CapturedOperator] {
-    var calls: [Int] = []
-    var identifiers: [Int] = []
-    collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    let (calls, identifiers) = collectedNameIDs(
+        in: body, operators: operators)
     var captured: [CapturedOperator] = []
     for id in calls + identifiers.filter({ !calls.contains($0) })
     where !excluded.contains(id) {
@@ -16186,9 +16243,8 @@ func capturedBindings(
     operators: borrowing OperatorTable
 ) -> (environment: [CapturedValue],
       operators: [CapturedOperator]) {
-    var calls: [Int] = []
-    var identifiers: [Int] = []
-    collectNameIDs(in: body, calls: &calls, identifiers: &identifiers)
+    let (calls, identifiers) = collectedNameIDs(
+        in: body, operators: operators)
     var capturedEnvironment: [CapturedValue] = []
     for id in identifiers where !excluded.contains(id) {
         if let value = environment.value(forID: id) {
@@ -19324,6 +19380,55 @@ private enum ValidatedElementsCache {
 /// incomparable values fails there even though constructing it
 /// did not.
 func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) {
+    // One-kind scalar domains (MCCRDT's Node model
+    // values, revalidated at every binder per
+    // successor) and scalar-tuple domains
+    // (GameOfLife's positions) compare pairwise by
+    // construction, so they need neither the generic
+    // comparability walk nor hashing the list into
+    // the cache below (slice 137). Model values
+    // still fail across typed spellings, so a typed
+    // type change falls through to the generic walk
+    // and its exact failure.
+    if elements.count > 1 {
+        var kind: Int?
+        var typedType: Character?
+        var oneKind = true
+        var scalarTuples = true
+        for index in elements.indices {
+            if !oneKind, !scalarTuples { break }
+            if scalarTuples,
+               scalarTupleOrder(
+                elements[index], elements[index]) == nil {
+                scalarTuples = false
+            }
+            if !oneKind { continue }
+            let elementKind: Int
+            switch elements[index] {
+            case .bool: elementKind = 0
+            case .int: elementKind = 1
+            case .string: elementKind = 2
+            case .enumeration: elementKind = 3
+            case .modelValue(let name):
+                elementKind = 4
+                if isTypedModelValue(name) {
+                    if let typedType,
+                       typedType != name.first {
+                        oneKind = false
+                    }
+                    typedType = name.first
+                }
+            default:
+                oneKind = false
+                continue
+            }
+            if let kind, kind != elementKind {
+                oneKind = false
+            }
+            kind = elementKind
+        }
+        if oneKind || scalarTuples { return }
+    }
     // Scalar domains validate in one adjacent pass already;
     // the cache is for structured elements, where the walk
     // recurses. The copy is the cache key. A domain-sized

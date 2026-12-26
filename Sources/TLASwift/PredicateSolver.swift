@@ -245,6 +245,46 @@ struct PredicateSolver {
         private var letEligibility:
             [LetEligibilityKey: (retained: [Expr], eligible: Bool)]
             = [:]
+        /// Syntactic call/identifier name ids by
+        /// expression identity (slice 137): LET and
+        /// lazy-constructor capture walked the binding
+        /// body at every evaluation (GameOfLife's
+        /// `score` LETs and `sc` constructor per cell
+        /// per state) to collect names that are a pure
+        /// function of the tree. Entries retain the
+        /// keyed expression, as the expansion caches
+        /// do; only the names are cached, never the
+        /// captured values.
+        private var collectedNames:
+            [ObjectIdentifier: (retained: Expr,
+                                calls: [Int],
+                                identifiers: [Int])] = [:]
+
+        func collectedNames(
+            for expression: Expr
+        ) -> (calls: [Int], identifiers: [Int])? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = collectedNames[
+                expression.identityToken]
+            else { return nil }
+            return (entry.calls, entry.identifiers)
+        }
+
+        func storeCollectedNames(
+            calls: [Int], identifiers: [Int],
+            for expression: Expr
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if collectedNames.count >= 65_536 {
+                collectedNames.removeAll(
+                    keepingCapacity: true)
+            }
+            collectedNames[expression.identityToken] = (
+                retained: expression, calls: calls,
+                identifiers: identifiers)
+        }
 
         func rewrittenPredicate(
             for key: ExpansionKey

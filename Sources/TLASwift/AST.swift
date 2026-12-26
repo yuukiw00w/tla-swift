@@ -1417,18 +1417,26 @@ func scalarTupleOrder(
     default: return nil
     }
     // Index, do not iterate: copying each element
-    // retains its payload, and the two-element array
-    // of arrays allocated per comparison (slice 132).
-    for elements in [leftElements, rightElements] {
+    // retains its payload (slice 132). The two sides
+    // are walked in place: collecting them into a
+    // two-element array of arrays allocated (and
+    // retained both buffers) per comparison, which
+    // GameOfLife's CHOOSE/set-difference recursion
+    // pays per neighbour point (slice 137).
+    func scalarLeaves(_ elements: [Value]) -> Bool {
         for index in elements.indices {
             switch elements[index] {
             case .int, .bool:
                 break
             default:
-                return nil
+                return false
             }
         }
+        return true
     }
+    guard scalarLeaves(leftElements),
+          scalarLeaves(rightElements)
+    else { return nil }
     if leftElements.count != rightElements.count {
         return leftElements.count < rightElements.count
             ? -1 : 1
@@ -1462,9 +1470,10 @@ func scalarTupleOrder(
 /// duplicate being a function, not a tuple).
 func isCanonicalScalarTupleSet(_ elements: [Value]) -> Bool {
     guard elements.count > 1 else { return false }
-    for (left, right) in zip(elements, elements.dropFirst()) {
-        guard scalarTupleOrder(left, right)
-            == -1 else { return false }
+    for index in elements.indices.dropFirst() {
+        guard scalarTupleOrder(
+            elements[index - 1], elements[index]) == -1
+        else { return false }
     }
     return true
 }
@@ -1770,13 +1779,21 @@ func scalarContainerOrder(
         // Entries are in key order, as the built key
         // sorts them; an unsorted dictionary falls
         // back to the built key.
-        for entries in [leftEntries, rightEntries] {
+        func entriesInKeyOrder(
+            _ entries: [DictionaryEntry]
+        ) -> Bool {
             for index in entries.indices.dropFirst() {
                 let order = scalarContainerOrder(
                     entries[index - 1].key, entries[index].key)
-                if order == nil || order == 1 { return nil }
+                if order == nil || order == 1 {
+                    return false
+                }
             }
+            return true
         }
+        guard entriesInKeyOrder(leftEntries),
+              entriesInKeyOrder(rightEntries)
+        else { return nil }
         for index in leftEntries.indices {
             guard let keyOrder = scalarContainerOrder(
                 leftEntries[index].key, rightEntries[index].key)
