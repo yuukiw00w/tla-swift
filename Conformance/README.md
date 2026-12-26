@@ -1613,3 +1613,39 @@ SlidingPuzzles, and YoYoAllGraphs (26,731) still
 exceed the 60 s per-model cap. No new intentional
 deviation; the corpus 900 batch stays 895/900
 (99.4%).
+
+Slice 127 (2026-12-26) profiled the four remaining
+timeouts again (gprofng, bounded runs):
+`substituting` 30% of YoYoAllGraphs inclusive with
+alpha-renaming and captured-name unions prominent,
+GameOfLife canonicalisation 47% building a sort key
+per `[Pos -> BOOLEAN]` function, MCCRDT function
+application/EXCEPT paying the generic
+comparability/equality walk per entry, and
+retain/release prominent throughout. Capture
+avoidance now uses the substituted value's free
+names: a name bound inside the value (YoYo's LET
+`downMsgs == {msg \in mailbox[n] : ...}`) no longer
+renames same-named binders in the target, and alpha
+renaming prunes binder-free subtrees. Fixed-shape
+dictionaries/arrays canonicalise by a structural
+order mirroring the sort key exactly, without a key
+per function. Scalar dictionary keys search by
+direct comparison, preserving TLC's linear-search
+failure order. Same-session interleaved A/B
+(release, bounded runs, two pairs): YoYoAllGraphs
+1,000 states 13.10/12.85 s to 11.86/11.62 s,
+SlidingPuzzles 1,000 states 6.67/6.62 s to
+6.44/6.41 s, GameOfLife 8,000 states 2.23/2.07 s
+to 1.52/1.78 s, MCCRDT 2,000 states 9.39/9.40 s to
+8.82/8.66 s. The batch this session measured
+**115/120**: MCCRDT (25,000 states), GameOfLife
+(65,536), SlidingPuzzles, and YoYoAllGraphs
+(26,731) still exceed the 60 s per-model cap, plus
+SimplifiedFastPaxos/Paxos, which also exceeds the
+cap with the pre-slice binary this session
+(88.14/87.64 s before, 89.04/89.94 s after, 1,207
+states both) -- session load, not a slice
+regression; the recorded 116/120 stands on the
+earlier session. No new intentional deviation; the
+corpus 900 batch stays 895/900 (99.4%).

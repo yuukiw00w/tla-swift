@@ -5270,3 +5270,57 @@ then implement smallest-first:
       permission; slices 92-126 pending)
 - [ ] Next candidates: remaining timeout performance
       (evaluator retain/release)
+
+## Slice 127: remaining timeout performance
+
+- [x] Profiled the four remaining 60 s Examples
+      timeouts (gprofng, bounded runs): YoYoAllGraphs
+      `substituting` 30% inclusive with alpha-renaming
+      and captured-name unions prominent, GameOfLife
+      canonicalisation 47% building a sort key per
+      `[Pos -> BOOLEAN]` function, MCCRDT function
+      application/EXCEPT paying the generic
+      comparability/equality walk per entry, and
+      retain/release prominent throughout
+- [x] Capture avoidance now uses the substituted
+      value's free names, not every appearing name: a
+      name bound inside the value (YoYo's LET
+      `downMsgs == {msg \in mailbox[n] : ...}`) no
+      longer renames same-named binders in the target
+      or rebuilds the body per successor. Alpha
+      renaming prunes binder-free subtrees untouched
+      (source column preserved)
+- [x] Fixed-shape dictionaries/arrays (Bool/Int leaves,
+      entries already in key order) canonicalise by a
+      structural order mirroring the sort key exactly,
+      without building a key per function; unsorted or
+      variable-shape parts keep the built-key path
+- [x] Scalar dictionary keys (Bool/Int/String/model
+      value) search by direct comparison in function
+      application and EXCEPT, preserving TLC's
+      linear-search failure order (an incomparable
+      typed model value reached before the match still
+      fails; EXCEPT still only searches by equality)
+- [x] Same-session interleaved A/B, release, bounded
+      runs, two pairs: YoYoAllGraphs 1,000 states
+      13.10/12.85 s -> 11.86/11.62 s, SlidingPuzzles
+      1,000 states 6.67/6.62 s -> 6.44/6.41 s,
+      GameOfLife 8,000 states 2.23/2.07 s ->
+      1.52/1.78 s, MCCRDT 2,000 states 9.39/9.40 s ->
+      8.82/8.66 s. Verdicts and explored counts
+      unchanged; none of the four reaches the 60 s cap
+      yet, honestly recorded rather than claimed
+- [x] Slice127Tests, 6 tests. VM full suite 1248 tests
+      pass (1242 + 6); corpus 900 batch 895/900
+      (99.4%) unchanged. Examples batch this session
+      115/120: the same four 60 s timeouts plus
+      SimplifiedFastPaxos/Paxos, which also exceeds
+      the cap with the pre-slice binary this session
+      (88.14/87.64 s before, 89.04/89.94 s after,
+      1,207 states both), so the fifth timeout is
+      session load, not a slice regression; the
+      recorded 116/120 stands on the earlier session
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-127 pending)
+- [ ] Next candidates: remaining timeout performance
+      (evaluator retain/release)
