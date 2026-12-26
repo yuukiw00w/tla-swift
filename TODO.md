@@ -5992,3 +5992,54 @@ then implement smallest-first:
 - [ ] Next candidates: remaining timeout performance
       (retain/release and evaluation itself still
       dominate all three remaining timeouts)
+
+## Slice 140: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): YoYoAllGraphs
+      3,000 states -- collectDomains 30.7% inclusive,
+      retain/release about 28% combined, Hasher about
+      5%; MCCRDT 6,000 states -- EXCEPT evaluation
+      64.1% inclusive, retain/release about 28%
+      combined. collectDomains rebuilt a substituted
+      tree per conjunct and re-walked its target
+      mentions (a fresh tree misses the mentions
+      cache), evaluated a singleton equality's
+      right-hand side twice, and deduplication hashed
+      the single common assignment per conjunct
+- [x] Substituting singletons into a target-free
+      expression is the identity, decided through the
+      original tree's cached mentions; a singleton
+      equality records the value already evaluated
+      for that conjunct instead of evaluating again;
+      deduplication returns a lone assignment as-is
+      and only sorts extras when a name outside the
+      variables is present; interval-domain direct
+      index (application and EXCEPT) reads earlier
+      keys borrowed by index instead of copying each
+      scanned entry through a slice closure
+- [x] Same-session interleaved A/B, release,
+      bounded runs, two pairs: YoYoAllGraphs 3,000
+      states 4.74/4.43 s -> 3.78/3.57 s (about -20%);
+      MCCRDT 6,000 states flat (10.38/10.33 s ->
+      10.28/10.37 s, recorded honestly); GameOfLife
+      8,000 states 0.41/0.45 s -> 0.38/0.35 s.
+      Verdicts and explored counts unchanged.
+      YoYoAllGraphs full run, same session: before
+      binary over 75 s, after 55.8 s exhausted
+      (26,731 states), so it is inside the 60 s cap
+      as a slice gain, not a load effect
+- [x] Slice140Tests, 7 tests. VM full suite 1336
+      tests pass (1329 + 7). Corpus 900 batch
+      895/900 (99.4%) unchanged, the same 5
+      verdict-differences. Examples batch this
+      session 118/120: YoYoAllGraphs inside the cap
+      is the slice gain above, SlidingPuzzles inside
+      the cap remains the load effect of slices
+      136-139, so the recorded count rises to
+      117/120; MCCRDT and GameOfLife still time out
+- [ ] macOS verification of this slice (next build-Mac
+      permission; slices 92-140 pending)
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT's EXCEPT evaluation and GameOfLife's
+      successor generation; retain/release still
+      dominates both)

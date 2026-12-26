@@ -1952,3 +1952,27 @@ verdict-differences. Examples batch this session
 inside the cap is the same load effect, not a slice
 gain, the recorded 116/120 stands, and MCCRDT,
 GameOfLife, and YoYoAllGraphs still time out.
+
+Slice 140 (2026-12-27): collectDomains no longer
+rebuilds a singleton-substituted tree (and re-walks
+its uncached target mentions) for target-free
+conjunct expressions, a singleton equality records
+the value already evaluated for that conjunct
+instead of evaluating its right-hand side again,
+assignment deduplication returns a lone assignment
+without hashing it, and the interval-domain direct
+index reads earlier keys borrowed by index.
+Same-session interleaved A/B: YoYoAllGraphs 3,000
+states 4.74/4.43 s -> 3.78/3.57 s (about -20%),
+MCCRDT 6,000 states flat, GameOfLife 8,000 states
+0.41/0.45 s -> 0.38/0.35 s; verdicts and explored
+counts unchanged. YoYoAllGraphs full run, same
+session: before binary over 75 s, after 55.8 s
+exhausted (26,731 states) -- inside the 60 s cap as
+a slice gain, not a load effect. The corpus 900
+batch stays 895/900 (99.4%), the same 5
+verdict-differences. Examples batch this session
+118/120; SlidingPuzzles inside the cap remains the
+load effect of slices 136-139, so the recorded
+count rises to 117/120, and MCCRDT and GameOfLife
+still time out.

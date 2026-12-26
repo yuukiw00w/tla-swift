@@ -6487,3 +6487,39 @@ batch 895/900 unchanged; Examples 117/120 this
 session, as in slices 136-138 -- SlidingPuzzles
 inside the cap is the same load effect, not a slice
 gain, and the recorded 116/120 stands.
+
+Slice 140 attacked YoYoAllGraphs' solver costs.
+`collectDomains` rebuilt a singleton-substituted
+tree for every conjunct at every successor and
+re-walked its target mentions -- a fresh tree misses
+the identity-keyed mentions cache -- and evaluated a
+singleton equality's right-hand side twice, once to
+learn the singleton and once to record its domain.
+Substituting into a target-free expression is now
+the identity, decided through the original tree's
+cached mentions (a bound name equal to a target key
+keeps the substituted tree), and the equality case
+records the value already evaluated for that
+conjunct. Assignment deduplication returns a lone
+assignment without hashing it, and the
+interval-domain direct index shared by function
+application and EXCEPT reads earlier keys borrowed
+by index instead of copying each scanned entry
+through a slice closure, keeping TLC's
+linear-search failure order.
+
+Same-session interleaved A/B (release, bounded, two
+pairs): YoYoAllGraphs 3,000 states 4.74/4.43 s ->
+3.78/3.57 s (about -20%), MCCRDT 6,000 states flat,
+GameOfLife 8,000 states 0.41/0.45 s -> 0.38/0.35 s.
+Verdicts and explored counts unchanged.
+YoYoAllGraphs' full run in the same session went
+from over 75 s (before binary) to 55.8 s exhausted
+(26,731 states), inside the 60 s cap as a slice
+gain rather than a load effect; MCCRDT and
+GameOfLife still exceed the cap. VM full suite 1336
+tests pass; corpus 900 batch 895/900 unchanged;
+Examples 118/120 this session, of which
+SlidingPuzzles inside the cap remains the load
+effect of slices 136-139, so the recorded count
+rises to 117/120.
