@@ -16056,6 +16056,35 @@ private func scalarKeyIndex(
     }
 }
 
+/// Direct index for the common function-over-an-
+/// interval shape (entries in domain order): the
+/// candidate entry is checked, and every earlier key
+/// must be an integer below the probe (comparable
+/// with it, and not the match TLC's linear search
+/// would have stopped at) for the jump to preserve
+/// the linear-search failure semantics. Earlier keys
+/// are read borrowed by index: the slice closure
+/// copied each scanned entry, retaining its key and
+/// value (slice 140).
+private func intervalDirectIndex(
+    _ entries: borrowing [DictionaryEntry], key: borrowing Value
+) -> Int? {
+    guard case .int(let probe) = copy key,
+          !entries.isEmpty,
+          case .int(let firstKey) = entries[0].key
+    else { return nil }
+    let offset = probe - firstKey
+    guard entries.indices.contains(offset),
+          entries[offset].key == key
+    else { return nil }
+    for index in 0..<offset {
+        guard case .int(let earlier) = entries[index].key,
+              earlier < probe
+        else { return nil }
+    }
+    return offset
+}
+
 /// TLA+ function application `f[x]`: a record/function lookup by
 /// key, or a sequence index (1-based).
 func tlaApply(
@@ -16073,28 +16102,8 @@ func tlaApply(
         }
         return elements[position - 1]
     case .dictionary(let entries):
-        // Direct index for the common function-over-an-interval
-        // shape (entries in domain order): the candidate entry
-        // is checked, and every earlier key must be an integer
-        // (comparable with the probe) for the jump to preserve
-        // TLC's linear-search failure semantics below.
-        if case .int(let probe) = copy key,
-           let first = entries.first,
-           case .int(let firstKey) = first.key {
-            let offset = probe - firstKey
-            if entries.indices.contains(offset),
-               entries[offset].key == key,
-               entries[..<offset].allSatisfy({
-                   // Earlier keys are comparable integers below
-                   // the probe, so none of them is the match
-                   // TLC's linear search would have stopped at.
-                   if case .int(let earlier) = $0.key {
-                       return earlier < probe
-                   }
-                   return false
-               }) {
-                return entries[offset].value
-            }
+        if let offset = intervalDirectIndex(entries, key: key) {
+            return entries[offset].value
         }
         // Scalar keys search by direct comparison, with
         // the same failure order (slice 127).
@@ -16210,22 +16219,7 @@ private func applyingExcept(
     case .dictionary(var entries):
         // Direct index for interval-domain functions, as in
         // tlaApply; the linear search is the fallback.
-        var directIndex: Int?
-        if case .int(let probe) = key,
-           let first = entries.first,
-           case .int(let firstKey) = first.key {
-            let offset = probe - firstKey
-            if entries.indices.contains(offset),
-               entries[offset].key == key,
-               entries[..<offset].allSatisfy({
-                   if case .int(let earlier) = $0.key {
-                       return earlier < probe
-                   }
-                   return false
-               }) {
-                directIndex = offset
-            }
-        }
+        let directIndex = intervalDirectIndex(entries, key: key)
         // Scalar keys search by direct comparison; EXCEPT
         // never fails on an incomparable key, it only
         // searches by equality (slice 127). A direct

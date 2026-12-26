@@ -989,6 +989,13 @@ struct PredicateSolver {
         // be substituted into other conjuncts' domains and bounds
         // (`x' = x + 1 /\ y' >= x' /\ y' <= x' + 1` bounds y').
         var singletons: [String: Value] = [:]
+        // Which conjunct each singleton came from, so
+        // the equality case below reuses a value only
+        // for the conjunct that produced it (a second
+        // equality for the same target overwrites the
+        // singleton, and the first still records its
+        // own value).
+        var singletonSources: [String: ObjectIdentifier] = [:]
         for conjunct in conjuncts {
             guard case .binary(.equal, let left, let right) = conjunct.kind
             else { continue }
@@ -1008,9 +1015,33 @@ struct PredicateSolver {
                       variables: variables
                   ) else { continue }
             singletons[pair.0] = value
+            singletonSources[pair.0] = conjunct.identityToken
         }
+        // Substituting the singletons into an
+        // expression that mentions no target is the
+        // identity, and asking so through the cached
+        // mentions of the original tree avoids
+        // building a fresh tree whose mentions then
+        // miss the cache and re-walk at every
+        // successor (YoYoAllGraphs' collectDomains
+        // profile, slice 140). A bound name equal to
+        // a target key would shadow the occurrence
+        // the mentions walk skipped, so that shape
+        // keeps the substituted tree.
+        let substitutionIsIdentityWhenTargetFree =
+            singletons.keys.allSatisfy {
+                !bound.contains(targetKey($0))
+            }
         func substituted(_ expr: Expr) -> Expr {
-            substitutingTargets(expr, assignment: singletons)
+            if singletons.isEmpty
+                || (substitutionIsIdentityWhenTargetFree
+                    && mentionsTargets(expr, bound: bound)
+                        .isEmpty)
+            {
+                return expr
+            }
+            return substitutingTargets(
+                expr, assignment: singletons)
         }
         func evaluatedDomain(
             _ setExpression: Expr, context: String
@@ -1100,7 +1131,22 @@ struct PredicateSolver {
                     }
                 }
             case .equal:
+                // A singleton's value is already the
+                // evaluation of this equality's other
+                // side (which mentions no target, so
+                // substitution is the identity on it):
+                // evaluating it again per successor
+                // rebuilt function constructors and
+                // EXCEPT results the spine had just
+                // built (slice 140).
                 if let name = leftTarget,
+                   singletonSources[name]
+                       == conjunct.identityToken,
+                   let value = singletons[name],
+                   substitutionIsIdentityWhenTargetFree,
+                   mentionsTargets(right, bound: bound).isEmpty {
+                    record(name, .values([value]))
+                } else if let name = leftTarget,
                    mentionsTargets(substituted(right), bound: bound).isEmpty {
                     do throws(TLAError) {
                         record(name, .values([try evaluate(
@@ -1111,6 +1157,13 @@ struct PredicateSolver {
                     } catch {
                         record(name, .failure(error))
                     }
+                } else if let name = rightTarget,
+                   singletonSources[name]
+                       == conjunct.identityToken,
+                   let value = singletons[name],
+                   substitutionIsIdentityWhenTargetFree,
+                   mentionsTargets(left, bound: bound).isEmpty {
+                    record(name, .values([value]))
                 } else if let name = rightTarget,
                           mentionsTargets(substituted(left), bound: bound).isEmpty {
                     do throws(TLAError) {
@@ -1879,13 +1932,30 @@ struct PredicateSolver {
     private func deduplicated(
         _ assignments: [[String: Value]]
     ) -> [[String: Value]] {
+        // The common conjunction step carries one
+        // assignment: hashing its values into a set
+        // (and sorting its keys) per conjunct per
+        // successor was YoYoAllGraphs' Hasher profile
+        // (slice 140). The extras are only sorted
+        // when the assignment actually holds a name
+        // outside the variables.
+        if assignments.count <= 1 { return assignments }
         var seen: Set<[Value]> = []
         var result: [[String: Value]] = []
         for assignment in assignments {
-            let key = variables.map { assignment[$0] ?? .modelValue("\u{1}unassigned") }
-                + assignment.keys.sorted()
+            var present = 0
+            var key = variables.map { name -> Value in
+                if let value = assignment[name] {
+                    present += 1
+                    return value
+                }
+                return .modelValue("\u{1}unassigned")
+            }
+            if present < assignment.count {
+                key += assignment.keys.sorted()
                     .filter { !variables.contains($0) }
                     .map { assignment[$0]! }
+            }
             if seen.insert(key).inserted { result.append(assignment) }
         }
         return result
