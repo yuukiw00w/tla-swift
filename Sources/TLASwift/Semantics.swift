@@ -15539,11 +15539,13 @@ private func scalarKeyIndex(
     key: borrowing Value,
     checkComparability: Bool
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
-    // The probe is unpacked once and entries are read by
-    // index: matching a tuple of both values per entry
-    // copied (retained) both on every step, which cost
-    // more than the generic walk it replaced on MCCRDT
-    // (slice 127).
+    // The probe is unpacked once and entry keys are
+    // read borrowed: matching a tuple of both values
+    // per entry copied (retained) both on every step,
+    // which cost more than the generic walk it
+    // replaced on MCCRDT (slice 127), and switching on
+    // `entries[index].key` still copied each scanned
+    // key (slice 135).
     enum ScalarKey {
         case bool(Bool)
         case int(Int)
@@ -15564,58 +15566,61 @@ private func scalarKeyIndex(
     } else {
         probeTyped = false
     }
-    for index in entries.indices {
-        switch entries[index].key {
+    // 0: keep scanning, 1: this entry matches,
+    // 2: not decided here (generic search decides).
+    func scan(_ entryKey: borrowing Value) throws(TLAError) -> Int {
+        switch entryKey {
         case .bool(let value):
             switch probe {
             case .bool(let other):
-                if value == other { return (true, index) }
+                if value == other { return 1 }
             case .modelValue:
                 if checkComparability, probeTyped {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             case .int, .string:
                 if checkComparability {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             }
         case .int(let value):
             switch probe {
             case .int(let other):
-                if value == other { return (true, index) }
+                if value == other { return 1 }
             case .modelValue:
                 if checkComparability, probeTyped {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             case .bool, .string:
                 if checkComparability {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             }
         case .string(let value):
             switch probe {
             case .string(let other):
-                if value == other { return (true, index) }
+                if value == other { return 1 }
             case .modelValue:
                 if checkComparability, probeTyped {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             case .bool, .int:
                 if checkComparability {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             }
         case .modelValue(let name):
             switch probe {
             case .modelValue(let other):
-                if name == other { return (true, index) }
+                if name == other { return 1 }
                 if checkComparability, probeTyped,
-                   isTypedModelValue(name), name.first != other.first {
-                    try checkComparable(entries[index].key, key)
+                   isTypedModelValue(name),
+                   name.first != other.first {
+                    try checkComparable(copy entryKey, copy key)
                 }
             case .bool, .int, .string:
                 if checkComparability, isTypedModelValue(name) {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             }
         case .enumeration:
@@ -15624,10 +15629,10 @@ private func scalarKeyIndex(
                 break  // Comparable, never equal.
             case .modelValue:
                 if checkComparability, probeTyped {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             case .bool, .int:
-                return (false, nil)
+                return 2
             }
         default:
             // A structured entry key against a model-value
@@ -15636,11 +15641,19 @@ private func scalarKeyIndex(
             // the generic search decides.
             if case .modelValue = probe {
                 if checkComparability, probeTyped {
-                    try checkComparable(entries[index].key, key)
+                    try checkComparable(copy entryKey, copy key)
                 }
             } else {
-                return (false, nil)
+                return 2
             }
+        }
+        return 0
+    }
+    for index in entries.indices {
+        switch try scan(entries[index].key) {
+        case 1: return (true, index)
+        case 2: return (false, nil)
+        default: continue
         }
     }
     return (true, nil)

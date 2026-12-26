@@ -710,6 +710,11 @@ struct Expr: Equatable, Hashable, Sendable,
         box === other.box
     }
 
+    /// This node's identity as a cache key (slice 135).
+    var identityToken: ObjectIdentifier {
+        ObjectIdentifier(box)
+    }
+
     /// The structural description the stored-property
     /// form synthesized. It must keep distinguishing
     /// trees: the prover keys fresh abstract variables

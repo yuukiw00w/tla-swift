@@ -312,6 +312,11 @@ final class OperatorBox: @unchecked Sendable {
     /// that is usually empty (slice 132). The boxed
     /// value is immutable, so this is decided once.
     let operatorParameterArities: [Int: Int]
+    /// Parameter count, decided once: the mention walk
+    /// asked `value.parameters.count` per definition
+    /// node, copying the operator out of the table
+    /// (slice 135).
+    let parameterCount: Int
     /// Memoised value of a closed constant operator
     /// (EWD998ChanID's RingOfNodes, a CHOOSE over 3,125
     /// functions, read repeatedly while solving Init):
@@ -343,6 +348,7 @@ final class OperatorBox: @unchecked Sendable {
 
     init(_ value: AnalyzedOperator) {
         self.value = value
+        parameterCount = value.parameters.count
         operatorParameterArities = Dictionary(
             uniqueKeysWithValues: value.operatorParameters.map {
                 (NameInterner.id(for: $0.key), $0.value)
@@ -442,6 +448,39 @@ struct OperatorTable: Sendable {
     /// memoisation can tell a constant read from a
     /// binder shadowing the constant's name.
     var constantValues: [String: TLASwift.Value]?
+    /// The predicate solver's mention cache, shared by
+    /// every copy of this table: a solver is built per
+    /// successor, and its per-solver cache recomputed
+    /// every definition's target mentions from scratch
+    /// in every state (slice 135). Entries are keyed
+    /// by definition box, variables, primed mode, and
+    /// this table's fingerprint, so a copy whose
+    /// bindings diverge (LET registration, captured
+    /// operators) never reads another copy's entries.
+    let mentionsCache = PredicateSolver.MentionsCache()
+
+    /// A 128-bit mix of the bound names and their
+    /// operator boxes: two tables with the same
+    /// fingerprint resolve every definition reference
+    /// to the same box, up to the same collision risk
+    /// the state fingerprint store documents.
+    func fingerprint() -> (UInt64, UInt64) {
+        var first: UInt64 = 0xcbf2_9ce4_8422_2325
+        var second: UInt64 = 0x8422_2325_cbf2_9ce4
+        for slot in slots where slot.id >= 0 {
+            let boxHash = UInt64(bitPattern: Int64(
+                slot.box.map { ObjectIdentifier($0).hashValue }
+                    ?? 0))
+            first = (first ^ UInt64(bitPattern: Int64(slot.id)))
+                &* 0x0000_0100_0000_01b3
+            first = (first ^ boxHash) &* 0x0000_0100_0000_01b3
+            second = (second ^ boxHash &<< 17 | boxHash &>> 47)
+                &* 0x0000_0100_0000_01b3
+            second = (second ^ UInt64(bitPattern: Int64(slot.id))
+                &<< 29) &* 0x0000_0100_0000_01b3
+        }
+        return (first, second)
+    }
 
     init() {}
 
