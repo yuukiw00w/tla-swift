@@ -12385,14 +12385,17 @@ private func evaluateOperatorCallBody(
     if let stateMemoFingerprint,
        let cached = box.cachedStateMemoValue(
            fingerprint: stateMemoFingerprint) {
-        return normalized(cached, as: box.returnType)
+        return box.returnTypeIsScalar
+            ? cached
+            : normalized(cached, as: box.returnType)
     }
     let rawResult = try evaluate(
         box.expression, environment: &environment,
         operators: &operators, depth: depth + 1,
         variables: variables)
-    let result = normalized(
-        rawResult, as: box.returnType)
+    let result = box.returnTypeIsScalar
+        ? rawResult
+        : normalized(rawResult, as: box.returnType)
     if let cacheArguments {
         box.storeCallValue(
             arguments: cacheArguments, value: result)
@@ -14656,6 +14659,28 @@ private func evaluateExceptAndControl(
             throw TLAError.evaluation(
                 message: "binder domains are too large to enumerate")
         }
+        // A literal body decides every candidate
+        // the same way (GameOfLife's Sum reaches
+        // `CHOOSE x \in S : TRUE` once per
+        // neighbour point): the first candidate
+        // in CHOOSE order is the witness, and
+        // binding it to evaluate the literal
+        // bought nothing. Domain evaluation,
+        // validation, and the cap above keep
+        // their order, so an incomparable or
+        // over-cap domain still fails first
+        // (slice 153).
+        if case .literal(.bool(let holds)) = body.kind {
+            if holds,
+               let first = (canonicalIntPairs
+                   ? domain
+                   : chooseOrdered(domain)).first {
+                return first
+            }
+            throw TLAError.evaluation(
+                message: "CHOOSE has no witness in its domain (undefined in TLA+)"
+            )
+        }
         let token = environment.binding(forID: binder.nameID)
         defer { environment.restore(token) }
         for element in canonicalIntPairs
@@ -14673,11 +14698,12 @@ private func evaluateExceptAndControl(
             message: "CHOOSE has no witness in its domain (undefined in TLA+)"
         )
     case .letIn(let bindings, let body):
-        // The binding ids once: mapping them per
-        // use allocated three arrays per LET
-        // evaluation (GameOfLife's score LET per
-        // cell per state; slice 144).
-        let bindingIDs = bindings.map(\.nameID)
+        // The binding ids once, on the node:
+        // mapping them per use allocated arrays
+        // per LET evaluation (GameOfLife's
+        // score LET per cell per state; slices
+        // 144, 153).
+        let bindingIDs = expression.letBindingIDs
         // A LET binding shadows an environment entry of the
         // same name (a state variable, a parameter, a binder):
         // identifier reads consult the environment first, so
@@ -14693,9 +14719,9 @@ private func evaluateExceptAndControl(
         // state (slice 145).
         var markerTokens: [Environment.Binding] = []
         markerTokens.reserveCapacity(bindings.count)
-        for binding in bindings {
+        for index in bindings.indices {
             let token = environment.binding(
-                forID: binding.nameID)
+                forID: bindingIDs[index])
             markerTokens.append(token)
             environment.set(lazyFunctionMarker, for: token)
         }
@@ -16241,21 +16267,18 @@ private func evaluateBooleanChain(
     // recursion down the left nesting, which is
     // the same order and short-circuit. A long
     // chain keeps the array form, so its stack
-    // depth stays bounded (slice 143).
-    var spineLength = 0
-    var spine = copy expression
-    while case .binary(let spineOperator, let left, _) = spine.kind,
-          spineOperator == chainOperator {
-        spineLength += 1
-        spine = left
-    }
-    if spineLength <= 64 {
+    // depth stays bounded (slice 143). The
+    // spine length is decided on the node at
+    // construction: re-walking it copied every
+    // spine node before any operand evaluated
+    // (slice 153).
+    if expression.booleanSpineLength < 31 {
         func evaluateOperand(
             _ operand: borrowing Expr,
             environment: inout Environment,
             operators: inout OperatorTable
         ) throws(TLAError) -> Bool {
-            if case .binary(let spineOperator, let left, let right)
+            if case .binary(let spineOperator, let left, _)
                 = operand.kind,
                spineOperator == chainOperator
             {
@@ -16267,6 +16290,17 @@ private func evaluateBooleanChain(
                 }
                 if chainOperator == .or, leftValue {
                     return true
+                }
+                // The right operand is bound only
+                // once the left has not decided:
+                // binding both up front retained
+                // the right node on every
+                // short-circuit (slice 153).
+                guard case .binary(_, _, let right)
+                    = operand.kind
+                else {
+                    throw TLAError.evaluation(
+                        message: "unreachable")
                 }
                 return try evaluateOperand(
                     right, environment: &environment,
@@ -16288,7 +16322,7 @@ private func evaluateBooleanChain(
                 operators: &operators))
     }
     var operands: [Expr] = []
-    spine = copy expression
+    var spine = copy expression
     while case .binary(let spineOperator, let left, let right) = spine.kind,
           spineOperator == chainOperator {
         operands.append(right)

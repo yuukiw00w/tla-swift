@@ -398,6 +398,13 @@ final class OperatorBox: @unchecked Sendable {
     /// is immutable, so these never go stale.
     let expression: Expr
     let returnType: ValueType
+    /// Whether `normalized(_:as:)` returns a
+    /// result of this return type unchanged
+    /// (the scalar types), decided once: every
+    /// operator call normalised through the
+    /// declared type, copying the result value
+    /// and the type per call (slice 153).
+    let returnTypeIsScalar: Bool
     let parameterIDs: [Int]
     let parameterTypes: [ValueType]
     let hasCaptures: Bool
@@ -567,6 +574,12 @@ final class OperatorBox: @unchecked Sendable {
                     })
         expression = value.expression
         returnType = value.returnType
+        switch value.returnType {
+        case .int, .bool, .string, .enumeration:
+            returnTypeIsScalar = true
+        default:
+            returnTypeIsScalar = false
+        }
         parameterIDs = value.parameters.isEmpty
             ? [] : value.parameters.map(\.nameID)
         parameterTypes = value.parameters.isEmpty

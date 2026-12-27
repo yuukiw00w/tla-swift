@@ -775,6 +775,18 @@ struct Expr: Equatable, Hashable, Sendable,
         /// (child expressions retained) per node and
         /// regressed MCCRDT (slice 142).
         let isClosedConstantCandidate: Bool
+        /// A LET node's binding ids, decided at
+        /// construction: LET evaluation rebuilt
+        /// the array per evaluation
+        /// (GameOfLife's `score` LET per cell
+        /// per state; slice 153). Empty for
+        /// every other node. The boolean-chain
+        /// spine length rides in the bloom's
+        /// free top bits instead of a field:
+        /// growing the box regressed MCCRDT,
+        /// whose solver rebuilds expression
+        /// trees per successor (slice 153).
+        let letBindingIDs: [Int]
 
         init(
             kind: Kind, line: Int, column: Int,
@@ -784,7 +796,6 @@ struct Expr: Equatable, Hashable, Sendable,
             self.line = line
             self.column = column
             self.nameID = nameID
-            self.nameBloom = nameBloom
             switch kind {
             case .setLiteral, .setBuilder, .functionSet,
                  .recordSet:
@@ -806,6 +817,39 @@ struct Expr: Equatable, Hashable, Sendable,
                 }
             default:
                 isClosedConstantCandidate = false
+            }
+            // The left spine length of one
+            // boolean operator, capped at 31,
+            // in the bloom's free top bits
+            // (59...63; names use 0...55 and
+            // the flags 56...58): chain
+            // evaluation re-walked the spine
+            // copying every node before
+            // evaluating any operand, per
+            // successor (slice 153). The
+            // `nameBloom` accessor masks the
+            // bits back out, so summaries and
+            // equality are unaffected.
+            var spineLength = 0
+            if case .binary(let binaryOperator, let left, _)
+                = kind,
+               binaryOperator == .and
+                || binaryOperator == .or {
+                spineLength = 1
+                if case .binary(let leftOperator, _, _)
+                    = left.kind,
+                   leftOperator == binaryOperator {
+                    spineLength = min(
+                        Int(left.box.nameBloom >> 59) + 1,
+                        31)
+                }
+            }
+            self.nameBloom = nameBloom
+                | (UInt64(spineLength) << 59)
+            if case .letIn(let bindings, _) = kind {
+                letBindingIDs = bindings.map(\.nameID)
+            } else {
+                letBindingIDs = []
             }
         }
     }
@@ -849,7 +893,17 @@ struct Expr: Equatable, Hashable, Sendable,
     /// rebuilding it per successor (slice 122); a bloom
     /// false positive only costs the rebuild, never a
     /// missed replacement.
-    var nameBloom: UInt64 { box.nameBloom }
+    var nameBloom: UInt64 {
+        box.nameBloom & ((1 << 59) - 1)
+    }
+    /// The capped boolean-chain spine length
+    /// in the bloom's top bits (see `Box`):
+    /// 31 means 31 or more.
+    var booleanSpineLength: Int {
+        Int(box.nameBloom >> 59)
+    }
+    /// See `Box.letBindingIDs`.
+    var letBindingIDs: [Int] { box.letBindingIDs }
 
     /// Whether two expressions are the very same node,
     /// not merely equal trees: a rebuild walk that
