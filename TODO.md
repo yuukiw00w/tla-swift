@@ -6672,3 +6672,70 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 150: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 20%
+      combined plus the deinit slow path, with
+      `evaluateExceptAndControl` the caller of
+      about 43% of the retain time and 40% of
+      the release time; GameOfLife N=3 repeated
+      -- retain/release about 34% combined,
+      spread over the same evaluation paths.
+      The nested index `counter[n][o]`
+      evaluated the inner index generically,
+      copying the inner function value out
+      (retaining its entry buffer) only to apply
+      the outer key and release it, and every
+      identifier read if-case matched the bound
+      value, copying a bound model value's name
+- [x] A plain bound function at a nested index
+      decides the inner entry index in the
+      borrowed bound value (`tlaApplyIndex`,
+      extracted from `tlaApply`) and applies
+      the outer key to that entry borrowed in
+      place, with the generic evaluation order
+      kept (inner lookup fails before the outer
+      key evaluates; the outer key evaluates
+      before a non-function inner value fails)
+      and a reshaped-environment fallback;
+      identifier reads classify the bound value
+      borrowing; the model-value key search
+      switches borrowed instead of if-case
+      matching each scanned key, and the
+      interval candidate key is read borrowed
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly (load
+      average above 1.3 during the session, the
+      VM restarted mid-slice and the before
+      binary was rebuilt from a HEAD worktree):
+      an intermediate build measured MCCRDT
+      about 1-3% slower, which the scalar
+      revalidation and borrowed identifier
+      classification then reversed to flat
+      (9.04/9.01/8.72 -> 8.73/9.04/8.89 s);
+      GameOfLife N=3 x10 flat (3.75/3.94/3.80
+      -> 4.06/3.88/3.87 s, the first after-run
+      a load spike). Verdicts and explored
+      counts unchanged; MCCRDT and GameOfLife
+      still exceed the 60 s cap
+- [x] Slice150Tests, 8 tests. VM full suite
+      1400 tests pass on rerun (1392 + 8; the
+      first full run reported 1 uncaptured
+      issue, the rerun was clean). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-150
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

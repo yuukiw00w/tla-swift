@@ -6905,3 +6905,35 @@ cap. VM full suite 1392 tests pass; corpus
 118/120 this session (SlidingPuzzles inside
 the cap remains the load effect), so the
 recorded count stays 117/120.
+
+Slice 150 applies a plain bound function at a
+nested index borrowed in place: the inner
+lookup decides an entry index in the borrowed
+bound value (`tlaApplyIndex`, extracted from
+`tlaApply`) and the outer key applies to that
+entry without copying the inner function value
+out (MCCRDT's `counter[n][o]` per successor),
+keeping the generic evaluation order and a
+reshaped-environment fallback. Identifier reads
+classify the bound value borrowing instead of
+if-case matching a copy of a bound model
+value's name, the model-value key search
+switches borrowed, and the interval candidate
+key is read borrowed.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states flat (9.04/9.01/8.72 -> 8.73/9.04/8.89
+s; an intermediate build measured about 1-3%
+slower, reversed by the scalar revalidation
+and borrowed identifier classification);
+GameOfLife N=3 x10 flat (3.75/3.94/3.80 ->
+4.06/3.88/3.87 s). Verdicts and explored
+counts unchanged; MCCRDT and GameOfLife still
+exceed the 60 s cap. VM full suite 1400 tests
+pass on rerun (the first full run reported 1
+uncaptured issue); corpus 900 batch 895/900
+unchanged; Examples 118/120 this session
+(SlidingPuzzles inside the cap remains the
+load effect), so the recorded count stays
+117/120.

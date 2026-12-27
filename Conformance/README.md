@@ -2244,3 +2244,37 @@ this session 118/120 (SlidingPuzzles inside
 the cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+Slice 150 (2026-12-27): a plain bound
+function at a nested index applies borrowed
+in place -- the inner lookup decides an entry
+index in the borrowed bound value
+(`tlaApplyIndex`, extracted from `tlaApply`)
+and the outer key applies to that entry
+without copying the inner function value out
+(MCCRDT's `counter[n][o]` per successor),
+keeping the generic evaluation order (inner
+lookup fails before the outer key evaluates;
+the outer key evaluates before a non-function
+inner value fails) and a
+reshaped-environment fallback. Identifier
+reads classify the bound value borrowing
+instead of if-case matching a copy of a bound
+model value's name, the model-value key
+search switches borrowed, and the interval
+candidate key is read borrowed. Same-session
+interleaved A/B, load variance recorded
+honestly: MCCRDT 6,000 states flat
+(9.04/9.01/8.72 -> 8.73/9.04/8.89 s; an
+intermediate build measured about 1-3%
+slower, reversed by the scalar revalidation
+and borrowed identifier classification),
+GameOfLife N=3 x10 flat (3.75/3.94/3.80 ->
+4.06/3.88/3.87 s); verdicts and explored
+counts unchanged. The corpus 900 batch stays
+895/900 (99.4%), the same 5
+verdict-differences. Examples batch this
+session 118/120 (SlidingPuzzles inside the
+cap remains the load effect, so the recorded
+117/120 stands), and MCCRDT and GameOfLife
+still time out.
