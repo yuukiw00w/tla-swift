@@ -10682,6 +10682,19 @@ private func evaluateClosedConstantCandidate(
     depth: Int,
     variables: borrowing [String]
 ) throws(TLAError) -> Value {
+    // Lock-free hints first (slice 148): an
+    // ineligible plan never changes, and a
+    // ready value's plan has no relevant
+    // names to revalidate.
+    if expression.isClosedIneligible {
+        return try evaluateDispatch(
+            expression, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
+    }
+    if let ready = expression.closedReadyValueIfReady() {
+        return ready
+    }
     if let cache = expression.closedConstantCache() {
         guard cache.eligible else {
             return try evaluateDispatch(
@@ -11374,18 +11387,16 @@ func letValueCacheEligible(
           !binding.value.kind.isLazyFunctionForm
     else { return false }
     let fingerprint = operators.fingerprint()
+    // The guard above already decided the
+    // binding takes no parameters and no
+    // operator parameters, so the key does
+    // not carry (and hash) those empty lists
+    // per LET evaluation (slice 148).
     let key = PredicateSolver.MentionsCache
         .LetEligibilityKey(
             value: binding.value.identityToken,
             body: body.identityToken,
             nameID: binding.nameID,
-            parameterIDs: binding.parameterIDs,
-            operatorParameters: binding.operatorParameters
-                .map {
-                    NameInterner.id(for: $0.key) * 1024
-                        + $0.value
-                }
-                .sorted(),
             fingerprintFirst: fingerprint.0,
             fingerprintSecond: fingerprint.1)
     if let cached = operators.mentionsCache.letEligibility(
@@ -12414,35 +12425,44 @@ private func evaluateCallAndSet(
         if !box.hasCaptures,
            box.operatorParameterArities.isEmpty,
            arguments.allSatisfy({ argument in
+               // The box shape decides without
+               // retaining the box, and a plain
+               // identifier's environment value is
+               // read only where a lazy-constructor
+               // argument is actually possible
+               // (slice 148): `score(p)` copied the
+               // point tuple and retained a box
+               // lookup per cell per state to
+               // decide `p` was not lazy. The
+               // conditions are the general path's,
+               // in the same combination.
                switch argument.value.kind {
                case .functionConstructor:
                    return false
                case .identifier:
-                   if environment.value(
-                       forID: argument.value.nameID)
-                       == lazyFunctionMarker,
-                      let boundBox = operators.box(
-                          id: argument.value.nameID),
-                      boundBox.parameterCount == 0,
-                      boundBox.isLazyConstructorArgument
+                   guard let shape = operators.boxShape(
+                       id: argument.value.nameID),
+                       shape.parameterCount == 0
+                   else { return true }
+                   if shape
+                       .isFunctionConstructorDefinition
                    {
                        return false
                    }
-                   if let definitionBox = operators.box(
-                       id: argument.value.nameID),
-                      definitionBox.parameterCount == 0,
-                      definitionBox
-                          .isFunctionConstructorDefinition
+                   if shape.isLazyConstructorArgument,
+                      environment.value(
+                          forID: argument.value.nameID)
+                          == lazyFunctionMarker
                    {
                        return false
                    }
                    return true
                case .functionCall(_, let callArguments):
-                   if let definitionBox = operators.box(
+                   if let shape = operators.boxShape(
                        id: argument.value.nameID),
-                      definitionBox.parameterCount
+                      shape.parameterCount
                           == callArguments.count,
-                      definitionBox
+                      shape
                           .isFunctionConstructorDefinition
                    {
                        return false
@@ -16166,14 +16186,7 @@ func chooseOrdered(_ elements: [Value]) -> [Value] {
     // scalar-container walk over the same
     // leaves was a second traversal per
     // element (slice 146).
-    var tuplesOrdered = true
-    for index in elements.indices.dropFirst()
-    where scalarTupleOrder(
-        elements[index - 1], elements[index]) != -1 {
-        tuplesOrdered = false
-        break
-    }
-    if tuplesOrdered {
+    if isCanonicalScalarTupleSet(elements) {
         return elements
     }
     // One index pass deciding both, borrowed:
@@ -17058,6 +17071,45 @@ private func scalarTupleKeyIndex(
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
     guard isScalarTuple(key) else {
         return (false, nil)
+    }
+    // An int-pair probe (GameOfLife's
+    // `grid[<<x, y>>]` per neighbour point)
+    // scans int-pair entries by equality
+    // alone: comparable by construction, and
+    // the order walk's leaf extraction and
+    // tail validation per entry bought
+    // nothing once equality is the question.
+    // A non-pair entry keeps the general
+    // per-entry decision below, so the
+    // linear failure order is unchanged
+    // (slice 148).
+    if let probe = intPair(key) {
+        for index in entries.indices {
+            if let entry = intPair(entries[index].key) {
+                if entry.0 == probe.0,
+                   entry.1 == probe.1
+                {
+                    return (true, index)
+                }
+                continue
+            }
+            if let order = scalarTupleOrder(
+                entries[index].key, key)
+            {
+                if order == 0 { return (true, index) }
+                continue
+            }
+            if checkComparability,
+               !areTriviallyComparable(
+                   entries[index].key, key) {
+                try checkComparable(
+                    entries[index].key, copy key)
+            }
+            if valuesEqual(entries[index].key, key) {
+                return (true, index)
+            }
+        }
+        return (true, nil)
     }
     for index in entries.indices {
         if let order = scalarTupleOrder(
@@ -20293,11 +20345,17 @@ func isTypedModelValue(_ name: String) -> Bool {
     // grapheme is one ASCII character; with an all-ASCII name
     // the byte count is the grapheme count. Anything else
     // falls back to the grapheme reading.
+    // The second byte by index (slice 148):
+    // the view iterator and its per-byte
+    // next() showed in MCCRDT's profile
+    // beside the comparability walks that
+    // ask this per model-value pair.
     let utf8 = name.utf8
     guard utf8.count > 2 else { return false }
-    var iterator = utf8.makeIterator()
-    _ = iterator.next()
-    guard iterator.next() == UInt8(ascii: "_") else { return false }
+    guard utf8[utf8.index(
+        utf8.startIndex, offsetBy: 1)]
+        == UInt8(ascii: "_")
+    else { return false }
     if utf8.allSatisfy({ $0 < 128 }) { return true }
     return name.count > 2
         && name[name.index(name.startIndex, offsetBy: 1)] == "_"

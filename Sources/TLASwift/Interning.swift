@@ -375,6 +375,10 @@ final class OperatorBox: @unchecked Sendable {
     /// the table after re-interning the argument's
     /// name (slice 139).
     let isFunctionConstructorDefinition: Bool
+    /// Whether the definition body is a lazy
+    /// function form, decided once for the
+    /// slot shape below (slice 148).
+    let isLazyFunctionForm: Bool
     /// This box binds a lazy function-constructor
     /// argument, with the captures from where the
     /// constructor was written already inside: the
@@ -474,6 +478,23 @@ final class OperatorBox: @unchecked Sendable {
     private var memoDisabled = false
     #endif
 
+    /// A cached constant value has been
+    /// stored, readable without the box lock
+    /// (slice 148): `cachedValue()` is asked
+    /// at every parameterless identifier read,
+    /// and a definition that never caches
+    /// (its value depends on state) paid the
+    /// lock round trip per read for a nil.
+    /// The flag is only a hint: a stale false
+    /// reads as no cache and the caller
+    /// evaluates and stores again, as a
+    /// parallel first read already could.
+    #if canImport(Synchronization) && !os(WASI)
+    private let hasCachedValue = Atomic<Bool>(false)
+    #else
+    private var hasCachedValue = false
+    #endif
+
     private func memoIsDisabled() -> Bool {
         #if canImport(Synchronization) && !os(WASI)
         memoDisabled.load(ordering: .relaxed)
@@ -534,6 +555,8 @@ final class OperatorBox: @unchecked Sendable {
         } else {
             isFunctionConstructorDefinition = false
         }
+        isLazyFunctionForm =
+            value.expression.kind.isLazyFunctionForm
         operatorParameterArities =
             value.operatorParameters.isEmpty
             ? [:]
@@ -578,6 +601,12 @@ final class OperatorBox: @unchecked Sendable {
     }
 
     func cachedValue() -> Value? {
+        #if canImport(Synchronization) && !os(WASI)
+        guard hasCachedValue.load(ordering: .relaxed)
+        else { return nil }
+        #else
+        guard hasCachedValue else { return nil }
+        #endif
         lockBox()
         defer { unlockBox() }
         return cachedConstantValue
@@ -585,8 +614,13 @@ final class OperatorBox: @unchecked Sendable {
 
     func storeCachedValue(_ value: Value) {
         lockBox()
-        defer { unlockBox() }
         cachedConstantValue = value
+        #if canImport(Synchronization) && !os(WASI)
+        hasCachedValue.store(true, ordering: .relaxed)
+        #else
+        hasCachedValue = true
+        #endif
+        unlockBox()
     }
 
     func eligibility() -> Bool? {
@@ -757,7 +791,28 @@ struct OperatorTable: Sendable {
     /// linear probing over a power-of-two slot array
     /// decide the same lookups without hashing.
     /// Slot id -1 is empty, -2 a removal tombstone.
-    private var slots: [(id: Int, box: OperatorBox?)] = []
+    /// Each slot also carries the box's shape
+    /// fields (slice 148): the call-argument
+    /// and index paths asked them of every
+    /// identifier/call argument, retaining the
+    /// box (and, for a plain identifier,
+    /// copying its environment value) only to
+    /// decide the argument was not a lazy
+    /// constructor. Reading the shape through
+    /// the buffer retains nothing.
+    private var slots: [(
+        id: Int, box: OperatorBox?, shape: Int
+    )] = []
+
+    /// The packed slot shape: parameter count
+    /// above three flag bits.
+    private static func shape(of box: OperatorBox) -> Int {
+        (box.parameterCount << 3)
+            | (box.isFunctionConstructorDefinition
+                ? 4 : 0)
+            | (box.isLazyConstructorArgument ? 2 : 0)
+            | (box.isLazyFunctionForm ? 1 : 0)
+    }
     private var count = 0
     private var usedSlots = 0
     /// Names bound to constant values in the evaluation
@@ -874,7 +929,9 @@ struct OperatorTable: Sendable {
         while expected * 10 > capacity * 7 {
             capacity *= 2
         }
-        slots = Array(repeating: (id: -1, box: nil), count: capacity)
+        slots = Array(
+            repeating: (id: -1, box: nil, shape: 0),
+            count: capacity)
     }
 
     private func slotIndex(forID id: Int) -> Int? {
@@ -921,10 +978,13 @@ struct OperatorTable: Sendable {
                 toggleFingerprint(id: id, box: previous)
             }
             if box == nil {
-                slots[index] = (id: -2, box: nil)
+                slots[index] = (
+                    id: -2, box: nil, shape: 0)
                 count -= 1
             } else {
                 slots[index].box = box
+                slots[index].shape =
+                    OperatorTable.shape(of: box!)
                 toggleFingerprint(id: id, box: box!)
             }
             return previous
@@ -943,7 +1003,9 @@ struct OperatorTable: Sendable {
         if slots[index].id == -1 {
             usedSlots += 1
         }
-        slots[index] = (id: id, box: box)
+        slots[index] = (
+            id: id, box: box,
+            shape: OperatorTable.shape(of: box))
         toggleFingerprint(id: id, box: box)
         count += 1
         return nil
@@ -952,7 +1014,7 @@ struct OperatorTable: Sendable {
     private mutating func grow() {
         let old = slots
         slots = Array(
-            repeating: (id: -1, box: nil),
+            repeating: (id: -1, box: nil, shape: 0),
             count: max(16, old.count * 2))
         usedSlots = 0
         count = 0
@@ -999,6 +1061,29 @@ struct OperatorTable: Sendable {
 
     func box(name: String) -> OperatorBox? {
         box(id: NameInterner.id(for: name))
+    }
+
+    /// The shape fields of the box bound to
+    /// `id`, without retaining it (slice 148):
+    /// nil where no operator is bound.
+    func boxShape(id: Int) -> (
+        parameterCount: Int,
+        isFunctionConstructorDefinition: Bool,
+        isLazyConstructorArgument: Bool,
+        isLazyFunctionForm: Bool
+    )? {
+        guard let index = slotIndex(forID: id)
+        else { return nil }
+        return slots.withUnsafeBufferPointer { buffer in
+            let shape = buffer[index].shape
+            return (
+                parameterCount: shape >> 3,
+                isFunctionConstructorDefinition:
+                    shape & 4 != 0,
+                isLazyConstructorArgument:
+                    shape & 2 != 0,
+                isLazyFunctionForm: shape & 1 != 0)
+        }
     }
 
     subscript(id: Int) -> AnalyzedOperator? {

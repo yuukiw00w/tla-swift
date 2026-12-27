@@ -229,8 +229,6 @@ struct PredicateSolver {
             let value: ObjectIdentifier
             let body: ObjectIdentifier
             let nameID: Int
-            let parameterIDs: [Int]
-            let operatorParameters: [Int]
             let fingerprintFirst: UInt64
             let fingerprintSecond: UInt64
         }

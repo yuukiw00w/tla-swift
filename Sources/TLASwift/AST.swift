@@ -1,3 +1,7 @@
+#if canImport(Synchronization) && !os(WASI)
+import Synchronization
+#endif
+
 /// One field of a record view's type, in declaration order.
 struct RecordFieldType: Equatable, Sendable {
     let name: String
@@ -720,6 +724,33 @@ struct Expr: Equatable, Hashable, Sendable,
         /// allocated on every expression construction
         /// and regressed MCCRDT (slice 142).
         var closedCache: ClosedConstantCache?
+        /// Lock-free hints for the closed-constant
+        /// slot (slice 148): candidate evaluations
+        /// took the shared lock per cell per state
+        /// (GameOfLife's `points` set builder is
+        /// ineligible, its `{2, 3}` and neighbour
+        /// product are closed with no relevant
+        /// names). `closedIneligible` mirrors a
+        /// stored ineligible plan, which never
+        /// changes; `closedReady` is stored
+        /// (releasing) only after
+        /// `closedReadyValue` holds the value of
+        /// an eligible plan with no relevant
+        /// names, whose plan and cleanliness
+        /// checks are trivially true and whose
+        /// value never changes once stored, so an
+        /// acquiring reader may take it without
+        /// the lock. A stale false takes the
+        /// locked path, as before. WASI has one
+        /// thread, so there they are plain Bools.
+        #if canImport(Synchronization) && !os(WASI)
+        let closedIneligible = Atomic<Bool>(false)
+        let closedReady = Atomic<Bool>(false)
+        #else
+        var closedIneligible = false
+        var closedReady = false
+        #endif
+        var closedReadyValue: Value?
         /// Reusable LET binding boxes (slice 145),
         /// guarded by the same shared lock. Only
         /// LET nodes ever fill it, and the
@@ -850,12 +881,59 @@ struct Expr: Equatable, Hashable, Sendable,
         return box.closedCache
     }
 
+    /// Whether a stored plan already decided
+    /// this candidate ineligible (slice 148).
+    var isClosedIneligible: Bool {
+        #if canImport(Synchronization) && !os(WASI)
+        box.closedIneligible.load(ordering: .relaxed)
+        #else
+        box.closedIneligible
+        #endif
+    }
+
+    /// The stored value of an eligible plan
+    /// with no relevant names, read without
+    /// the lock once the ready hint is set
+    /// (slice 148); nil before that.
+    func closedReadyValueIfReady() -> Value? {
+        #if canImport(Synchronization) && !os(WASI)
+        guard box.closedReady.load(
+            ordering: .acquiring)
+        else { return nil }
+        #else
+        guard box.closedReady else { return nil }
+        #endif
+        return box.closedReadyValue
+    }
+
     func storeClosedConstantCache(
         _ cache: ClosedConstantCache
     ) {
         Expr.closedCacheLock.lock()
-        defer { Expr.closedCacheLock.unlock() }
         box.closedCache = cache
+        if !cache.eligible {
+            #if canImport(Synchronization) && !os(WASI)
+            box.closedIneligible.store(
+                true, ordering: .relaxed)
+            #else
+            box.closedIneligible = true
+            #endif
+        } else if cache.relevant.isEmpty,
+                  let value = cache.value,
+                  box.closedReadyValue == nil {
+            // First ready value wins: lock-free
+            // readers may already hold it, and a
+            // closed value with no relevant names
+            // is the same on every evaluation.
+            box.closedReadyValue = value
+            #if canImport(Synchronization) && !os(WASI)
+            box.closedReady.store(
+                true, ordering: .releasing)
+            #else
+            box.closedReady = true
+            #endif
+        }
+        Expr.closedCacheLock.unlock()
     }
 
     /// The collected call/identifier name ids
@@ -1751,8 +1829,55 @@ func isScalarTuple(_ value: borrowing Value) -> Bool {
 /// it is its own canonical form (no duplicates: distinct
 /// tuples are not `valuesEqual`, the cross-representation
 /// duplicate being a function, not a tuple).
+/// The two int leaves of an int-pair tuple
+/// (GameOfLife's positions and neighbour
+/// points), read borrowed: the order and
+/// lookup walks below extracted both sides'
+/// leaves through `scalarTupleOrder` per
+/// adjacent pair / per entry (slice 148).
+func intPair(
+    _ value: borrowing Value
+) -> (Int, Int)? {
+    switch value {
+    case .array(let elements):
+        guard elements.count == 2,
+              case .int(let first) = elements[0],
+              case .int(let second) = elements[1]
+        else { return nil }
+        return (first, second)
+    default:
+        return nil
+    }
+}
+
 func isCanonicalScalarTupleSet(_ elements: [Value]) -> Bool {
     guard elements.count > 1 else { return false }
+    // Int pairs compare lexicographically, the
+    // scalar-tuple order at equal length with
+    // int leaves on both sides; each element's
+    // leaves are read once instead of twice
+    // (as the right side of one adjacent pair
+    // and the left of the next). A disordered
+    // adjacent pair decides false whatever
+    // follows; a non-pair element falls back
+    // to the general adjacent walk.
+    if let first = intPair(elements[0]) {
+        var previous = first
+        var allPairs = true
+        for index in elements.indices.dropFirst() {
+            guard let current = intPair(elements[index])
+            else {
+                allPairs = false
+                break
+            }
+            guard previous.0 < current.0
+                || (previous.0 == current.0
+                    && previous.1 < current.1)
+            else { return false }
+            previous = current
+        }
+        if allPairs { return true }
+    }
     for index in elements.indices.dropFirst() {
         guard scalarTupleOrder(
             elements[index - 1], elements[index]) == -1
