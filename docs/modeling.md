@@ -7099,3 +7099,17 @@ recorded outcomes predate those two TLC changes. Examples
 verification of slices 92-155 is still pending: the sync
 bundle failed an execution-risk check and was not
 transferred, so nothing ran on the Mac this slice.
+
+Slice 156 closed macOS verification for slices 92-155
+(2026-12-27). The sync bundle was not used; instead the VM
+pushed over SSH directly to a temporary branch on the build
+Mac and fast-forwarded its `main` from 6265053 to c548f9c
+(the user pushes to GitHub from the Mac later; no GitHub
+push was made here). Full parallel `swift test` on the Mac
+(macOS 27.2.1, Xcode 27.3, Apple Swift 6.4.4) passed 1439
+tests in 72 suites; the VM runs 1440, the difference being
+the Linux-only Slice125Tests test. Release CLI smoke on the
+Mac covered check (exit 0), a counterexample (exit 1),
+`--json`, lint, prove (exit 0), and `prove --smt` (exit 3
+undecided; no z3/cvc5 on the Mac, so real solvers remain
+unverified there).

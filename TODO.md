@@ -7056,15 +7056,11 @@ only an initial commit; nothing was pushed from here).
       effect, recorded 117/120 stands); MCCRDT and
       GameOfLife still time out. Website builds (9 pages +
       llms.txt).
-- [ ] macOS verification of slices 92-155: NOT done this
-      slice. The Mac is reachable (macOS 27.2.1, Xcode 27.3,
-      Swift 6.4.4; its checkout is still at slice 90,
-      6265053, with origin yuukiw00w/tla-swift added), but
-      the git bundle prepared for sync failed an
-      execution-risk check, so it was not transferred or
-      applied. Needs the user's explicit go-ahead to use the
-      bundle (or another transfer route) on a Mac-permission
-      day. No push was made.
+- [x] macOS verification of slices 92-155: NOT done this
+      slice (the git bundle prepared for sync failed an
+      execution-risk check and was not transferred), closed
+      in slice 156 below via SSH direct push instead. No
+      push to GitHub was made.
 - [ ] Next candidates: ambiguous-precedence rejection
       (SANY rejects `x % 2 + 1`, `8 \div 2 * 2`, chained
       relations; this parser groups them -- tla-ts #3180
@@ -7072,3 +7068,32 @@ only an initial commit; nothing was pushed from here).
       wants its own slice), remaining timeout performance
       (MCCRDT, GameOfLife), CI/Pages first run after the
       user's push.
+
+## Slice 156: macOS verification of slices 92-155 (2026-12-27)
+
+- [x] Mac repository updated without a git bundle: the user
+      chose SSH direct push instead (2026-12-27 23:46 JST).
+      The VM pushed HEAD to a temporary branch
+      `vm-sync-slice156` on the build Mac
+      (erikamac-mini-1, ~/Developer/tla-swift, clean tree,
+      6265053), fast-forwarded `main` to c548f9c there, and
+      deleted the temporary branch. No push to GitHub was
+      made; the user pushes from the Mac later. Origin
+      `yuukiw00w/tla-swift` was already added on the Mac.
+- [x] macOS verification closed for slices 92-155: full
+      parallel `swift test` on the Mac (macOS 27.2.1,
+      Xcode 27.3, Apple Swift 6.4.4) passed 1439 tests in
+      72 suites (79.3 s). The VM count is 1440; the one-test
+      difference is the Linux-only test in Slice125Tests.
+      Release CLI smoke on the Mac: `--help` exit 0,
+      bounded-counter check exit 0 (4 states), `--json`
+      exit 0, bank-transfer counterexample exit 1,
+      bank-transfer-guarded exit 0, while-loops exit 0
+      (68 states), multi-file exit 0 (5 states),
+      payload-enum exit 0 (72 states), lint exit 0,
+      prove exit 0, `prove --smt` exit 3 undecided (no z3
+      or cvc5 on the Mac, so real solvers remain
+      unverified there).
+- [ ] Next candidates: ambiguous-precedence rejection,
+      remaining timeout performance (MCCRDT, GameOfLife),
+      CI/Pages first run after the user's push.
