@@ -12438,6 +12438,50 @@ private func evaluateBinderDomain(
     return domain
 }
 
+/// The two domains of a two-binder form, evaluated
+/// up front in binder order with the general
+/// multi-binder paths' combination cap decided
+/// after each domain (an over-cap first domain
+/// throws before the second evaluates; an empty
+/// domain on either side lifts the cap, as the
+/// combination count never materialises). The
+/// two-plain-binder forms repeat per successor in
+/// both remaining-timeout models (MCCRDT's
+/// `\A n, o \in Node` and Min set-builder,
+/// GameOfLife's `Pos`), and the general paths
+/// allocated a domains array, binding-token
+/// arrays per binder node, and recursed through
+/// a capturing closure per node (slice 151).
+private func evaluateBinderPairDomains(
+    _ first: TLABinder, _ second: TLABinder,
+    combinationCap: Int,
+    environment: inout Environment,
+    operators: inout OperatorTable,
+    depth: Int,
+    variables: borrowing [String]
+) throws(TLAError) -> ([Value], [Value]) {
+    let firstDomain = try evaluateBinderDomain(
+        first, environment: &environment,
+        operators: &operators, depth: depth,
+        variables: variables)
+    if !firstDomain.isEmpty,
+       firstDomain.count > combinationCap {
+        throw TLAError.evaluation(
+            message: "binder domains are too large to enumerate")
+    }
+    let secondDomain = try evaluateBinderDomain(
+        second, environment: &environment,
+        operators: &operators, depth: depth,
+        variables: variables)
+    if !firstDomain.isEmpty, !secondDomain.isEmpty,
+       firstDomain.count > combinationCap
+           / secondDomain.count {
+        throw TLAError.evaluation(
+            message: "binder domains are too large to enumerate")
+    }
+    return (firstDomain, secondDomain)
+}
+
 private func evaluateCallAndSet(
     _ expression: borrowing Expr,
     environment: inout Environment,
@@ -13007,6 +13051,57 @@ private func evaluateCallAndSet(
             }
             return .bool(isUniversal)
         }
+        if binders.count == 2,
+           binders[0].tupleNames == nil,
+           binders[1].tupleNames == nil {
+            // Two plain binders (MCCRDT's
+            // `\A n, o \in Node` per successor):
+            // nested loops over tokens located
+            // once, instead of the recursive
+            // search below allocating token
+            // arrays per binder node (slice 151).
+            // Domains evaluate up front in binder
+            // order, the first binder varies
+            // slowest, and short-circuiting is
+            // the general path's.
+            let (firstDomain, secondDomain) =
+                try evaluateBinderPairDomains(
+                    binders[0], binders[1],
+                    combinationCap: 2_000_000,
+                    environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+            let firstToken = environment.binding(
+                forID: binders[0].nameID)
+            let secondToken = environment.binding(
+                forID: binders[1].nameID)
+            defer {
+                environment.restore(secondToken)
+                environment.restore(firstToken)
+            }
+            for first in firstDomain {
+                environment.set(first, for: firstToken)
+                for second in secondDomain {
+                    environment.set(second, for: secondToken)
+                    guard case .bool(let holds) = try evaluate(
+                        body, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables
+                    ) else {
+                        throw TLAError.evaluation(
+                            message: "quantifier body did not "
+                                + "evaluate to Bool")
+                    }
+                    if isUniversal, !holds {
+                        return .bool(false)
+                    }
+                    if !isUniversal, holds {
+                        return .bool(true)
+                    }
+                }
+            }
+            return .bool(isUniversal)
+        }
         // Iterate binder domains recursively instead of
         // materialising the combinations array-of-arrays per
         // evaluation (\\A first, second \\in Participants in an
@@ -13260,6 +13355,66 @@ private func evaluateCallAndSet(
             }
             return .set(canonicalSetElements(elements))
         }
+        if binders.count == 2,
+           binders[0].tupleNames == nil,
+           binders[1].tupleNames == nil {
+            // Two plain binders (MCCRDT's Min
+            // set-builder, GameOfLife's `Pos`):
+            // nested loops over tokens located
+            // once, as the quantifier path above
+            // (slice 151).
+            let (firstDomain, secondDomain) =
+                try evaluateBinderPairDomains(
+                    binders[0], binders[1],
+                    combinationCap: 1_000_000,
+                    environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+            var elements: [Value] = []
+            elements.reserveCapacity(min(
+                firstDomain.count * secondDomain.count,
+                100_000))
+            let firstToken = environment.binding(
+                forID: binders[0].nameID)
+            let secondToken = environment.binding(
+                forID: binders[1].nameID)
+            defer {
+                environment.restore(secondToken)
+                environment.restore(firstToken)
+            }
+            for first in firstDomain {
+                environment.set(first, for: firstToken)
+                for second in secondDomain {
+                    environment.set(second, for: secondToken)
+                    if let predicate {
+                        let value = try evaluate(
+                            predicate,
+                            environment: &environment,
+                            operators: &operators,
+                            depth: depth,
+                            variables: variables)
+                        guard case .bool(let holds) = value
+                        else {
+                            throw TLAError.evaluation(
+                                message: "set-builder "
+                                    + "predicate did not "
+                                    + "evaluate to Bool")
+                        }
+                        guard holds else { continue }
+                    }
+                    elements.append(try evaluate(
+                        element, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables))
+                    guard elements.count <= 100_000 else {
+                        throw TLAError.evaluation(
+                            message: "set builder is too large "
+                                + "to enumerate")
+                    }
+                }
+            }
+            return .set(canonicalSetElements(elements))
+        }
         // Iterate binder domains recursively instead of
         // materialising combinations (MCCRDT's Min
         // set-builder and result function constructor
@@ -13408,6 +13563,56 @@ private func evaluateCallAndSet(
                     throw TLAError.evaluation(
                         message: "function constructor domain "
                             + "is too large to enumerate")
+                }
+            }
+            return .dictionary(entries)
+        }
+        if binders.count == 2,
+           binders[0].tupleNames == nil,
+           binders[1].tupleNames == nil {
+            // Two plain binders: nested loops
+            // over tokens located once, as the
+            // quantifier and set-builder paths
+            // above (slice 151). The key is the
+            // pair tuple the general path builds
+            // from its key-component array.
+            let (firstDomain, secondDomain) =
+                try evaluateBinderPairDomains(
+                    binders[0], binders[1],
+                    combinationCap: 1_000_000,
+                    environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+            var entries: [DictionaryEntry] = []
+            entries.reserveCapacity(min(
+                firstDomain.count * secondDomain.count,
+                100_000))
+            let firstToken = environment.binding(
+                forID: binders[0].nameID)
+            let secondToken = environment.binding(
+                forID: binders[1].nameID)
+            defer {
+                environment.restore(secondToken)
+                environment.restore(firstToken)
+            }
+            for first in firstDomain {
+                environment.set(first, for: firstToken)
+                for second in secondDomain {
+                    environment.set(second, for: secondToken)
+                    entries.append(DictionaryEntry(
+                        key: .array([first, second]),
+                        value: try evaluate(
+                            body,
+                            environment: &environment,
+                            operators: &operators,
+                            depth: depth,
+                            variables: variables)))
+                    guard entries.count <= 100_000 else {
+                        throw TLAError.evaluation(
+                            message: "function constructor "
+                                + "domain is too large "
+                                + "to enumerate")
+                    }
                 }
             }
             return .dictionary(entries)
