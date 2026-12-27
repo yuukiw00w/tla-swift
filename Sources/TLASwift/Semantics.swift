@@ -16075,6 +16075,31 @@ func chooseOrdered(_ elements: [Value]) -> [Value] {
     // comparisons, with no key strings and no
     // canonicalisation cache hash of the input
     // (slice 132).
+    // One element is its own order, whatever
+    // its kind: the key path below rebuilt a
+    // sort key to discover that (slice 146).
+    if elements.count <= 1 {
+        return elements
+    }
+    // An already-ordered scalar-tuple set
+    // (GameOfLife's neighbour points, one
+    // CHOOSE per point per cell per state) is
+    // decided by the fused tuple walk alone:
+    // it validates every leaf even past a
+    // decided prefix, so the separate
+    // scalar-container walk over the same
+    // leaves was a second traversal per
+    // element (slice 146).
+    var tuplesOrdered = true
+    for index in elements.indices.dropFirst()
+    where scalarTupleOrder(
+        elements[index - 1], elements[index]) != -1 {
+        tuplesOrdered = false
+        break
+    }
+    if tuplesOrdered {
+        return elements
+    }
     // One index pass deciding both, borrowed:
     // the adjacent-order loop and the
     // `allSatisfy` scalar-container walk each
@@ -16129,6 +16154,47 @@ func chooseOrdered(_ elements: [Value]) -> [Value] {
         scalarTuple(elements[$0])
     }) {
         return canonicalSetElements(elements)
+    }
+    // Strings, payload-free enumerations, and
+    // model values order by the key prefix
+    // ("2" / "3" / "45") then the padded
+    // intern rank: decorating with the rank
+    // itself decides the same order without
+    // building a padded key string per element
+    // per CHOOSE over a node set (slice 146).
+    // Ranks are taken in element order, as the
+    // key path took them, so first-use rank
+    // assignment is unchanged.
+    var named: [(kind: Int, rank: Int, index: Int)] = []
+    named.reserveCapacity(elements.count)
+    var allNamed = true
+    for index in elements.indices {
+        switch elements[index] {
+        case .string(let name):
+            named.append((
+                0, TLCRuntime.shared.internRank(name),
+                index))
+        case .enumeration(_, let caseName, let payloads)
+            where payloads.isEmpty:
+            named.append((
+                1, TLCRuntime.shared.internRank(caseName),
+                index))
+        case .modelValue(let name):
+            named.append((
+                2, TLCRuntime.shared.internRank(name),
+                index))
+        default:
+            allNamed = false
+        }
+        if !allNamed { break }
+    }
+    if allNamed {
+        return named
+            .sorted {
+                ($0.kind, $0.rank, $0.index)
+                    < ($1.kind, $1.rank, $1.index)
+            }
+            .map { elements[$0.index] }
     }
     return elements
         .map { (key: internAwareSortKey($0), value: $0) }
@@ -17204,16 +17270,19 @@ func applyOperatorArgument(
 private func collectedNameIDs(
     in body: Expr, operators: borrowing OperatorTable
 ) -> (calls: [Int], identifiers: [Int]) {
-    if let cached = operators.mentionsCache
-        .collectedNames(for: body) {
+    // Cached on the node itself (slice 146):
+    // the mentions-cache dictionary hashed the
+    // node identity under its lock at every
+    // LET / lazy-constructor capture.
+    if let cached = body.cachedCollectedNames() {
         return cached
     }
     var calls: [Int] = []
     var identifiers: [Int] = []
     collectNameIDs(
         in: body, calls: &calls, identifiers: &identifiers)
-    operators.mentionsCache.storeCollectedNames(
-        calls: calls, identifiers: identifiers, for: body)
+    body.storeCollectedNames(
+        calls: calls, identifiers: identifiers)
     return (calls, identifiers)
 }
 

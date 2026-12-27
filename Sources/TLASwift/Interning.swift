@@ -683,6 +683,22 @@ final class OperatorBox: @unchecked Sendable {
     }
 }
 
+/// A box's address as a word, for the
+/// fingerprint and cache hashes that key on
+/// box identity within the process:
+/// `ObjectIdentifier.hashValue` runs the
+/// seeded identity hash per install/restore
+/// and per LET-box lookup, and both profiles
+/// put that beside retain/release
+/// (slice 146). The address is only ever
+/// mixed, never dereferenced, and entries
+/// retain their boxes, so a live entry's
+/// word cannot be recycled by another box.
+func boxAddressWord(_ box: OperatorBox) -> UInt64 {
+    UInt64(bitPattern: Int64(Int(bitPattern:
+        Unmanaged.passUnretained(box).toOpaque())))
+}
+
 struct OperatorTable: Sendable {
     /// Open-addressing slots keyed by interned id: a
     /// dictionary lookup SipHashes the id on every
@@ -754,17 +770,24 @@ struct OperatorTable: Sendable {
         first = (first ^ (first >> 27))
             &* 0x94d0_49bb_1331_11eb
         first ^= first >> 31
-        var second = UInt64(bitPattern: Int64(
-            ObjectIdentifier(box).hashValue))
+        // The box lane is seeded with the id lane
+        // before finalising, so a binding's mix
+        // depends on the name and the box
+        // together: crossing the lanes after two
+        // independent finalisers left the XOR over
+        // bindings unchanged when two names
+        // swapped boxes, which Slice146Tests
+        // caught -- the mentions cache keyed on
+        // this fingerprint could have served one
+        // binding arrangement's entries to the
+        // swapped one (slice 146).
+        var second = (boxAddressWord(box) ^ first)
             &+ 0x9e37_79b9_7f4a_7c15
         second = (second ^ (second >> 30))
             &* 0xbf58_476d_1ce4_e5b9
         second = (second ^ (second >> 27))
             &* 0x94d0_49bb_1331_11eb
         second ^= second >> 31
-        // Cross the lanes so a binding's mix depends
-        // on the name and the box together: swapping
-        // two names' boxes changes the fingerprint.
         return (
             first ^ (second &<< 17 | second &>> 47),
             second ^ (first &<< 29 | first &>> 35))
@@ -808,15 +831,22 @@ struct OperatorTable: Sendable {
 
     private func slotIndex(forID id: Int) -> Int? {
         guard !slots.isEmpty else { return nil }
-        let mask = slots.count - 1
-        var index = Int(
-            (UInt64(bitPattern: Int64(id))
-                &* 0x9e37_79b9_7f4a_7c15) >> 32) & mask
-        while true {
-            let slotID = slots[index].id
-            if slotID == id { return index }
-            if slotID == -1 { return nil }
-            index = (index + 1) & mask
+        // Through the buffer pointer: the bounds
+        // check and tuple projection per probe
+        // were part of every operator call's
+        // lookup (slice 146), as on
+        // `Environment.index` (slice 139).
+        return slots.withUnsafeBufferPointer { buffer in
+            let mask = buffer.count - 1
+            var index = Int(
+                (UInt64(bitPattern: Int64(id))
+                    &* 0x9e37_79b9_7f4a_7c15) >> 32) & mask
+            while true {
+                let slotID = buffer[index].id
+                if slotID == id { return index }
+                if slotID == -1 { return nil }
+                index = (index + 1) & mask
+            }
         }
     }
 

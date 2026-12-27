@@ -725,6 +725,18 @@ struct Expr: Equatable, Hashable, Sendable,
         /// LET nodes ever fill it, and the
         /// evaluator caps it, clearing whole.
         var letBoxCache: [LetBoxCacheEntry] = []
+        /// The call/identifier name ids this
+        /// subtree mentions, for capture
+        /// collection (slice 146): syntactic, so
+        /// context-free, and read at every LET /
+        /// lazy-constructor capture per successor.
+        /// It lived in a locked dictionary keyed
+        /// by node identity, hashing the identity
+        /// per capture; the slot keeps the shared
+        /// lock but drops the hash and the entry
+        /// retain. Guarded by the same lock.
+        var collectedNames:
+            (calls: [Int], identifiers: [Int])?
         /// Whether this node is a set construction
         /// worth memoising when closed-constant,
         /// decided at construction: asking the kind
@@ -846,6 +858,25 @@ struct Expr: Equatable, Hashable, Sendable,
         box.closedCache = cache
     }
 
+    /// The collected call/identifier name ids
+    /// cached on this node (slice 146), or nil
+    /// before the first capture collection.
+    func cachedCollectedNames()
+        -> (calls: [Int], identifiers: [Int])?
+    {
+        Expr.closedCacheLock.lock()
+        defer { Expr.closedCacheLock.unlock() }
+        return box.collectedNames
+    }
+
+    func storeCollectedNames(
+        calls: [Int], identifiers: [Int]
+    ) {
+        Expr.closedCacheLock.lock()
+        defer { Expr.closedCacheLock.unlock() }
+        box.collectedNames = (calls, identifiers)
+    }
+
     /// The reusable LET box for one binding whose
     /// captures match exactly (slice 145), or nil.
     private static func letBoxHash(
@@ -869,13 +900,11 @@ struct Expr: Equatable, Hashable, Sendable,
         }
         for captured in capturedOperators {
             mix(UInt64(bitPattern: Int64(captured.id)))
-            mix(UInt64(bitPattern: Int64(
-                ObjectIdentifier(captured.box).hashValue)))
+            mix(boxAddressWord(captured.box))
         }
         for sibling in siblings {
             mix(UInt64(bitPattern: Int64(sibling.id)))
-            mix(UInt64(bitPattern: Int64(
-                ObjectIdentifier(sibling.box).hashValue)))
+            mix(boxAddressWord(sibling.box))
         }
         return hash
     }
