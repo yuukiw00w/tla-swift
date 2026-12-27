@@ -6515,3 +6515,73 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 148: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 26%
+      combined plus the deinit slow path,
+      EXCEPT evaluation 68% inclusive;
+      GameOfLife N=3 repeated -- retain/release
+      about 36% combined plus the deinit slow
+      path, the scalar-tuple order walks, the
+      shared cache locks (closed-constant
+      candidates, LET eligibility, operator
+      cached values), and the operator-table
+      box/replace paths among the callers. The
+      direct-call lazy-argument check copied a
+      plain identifier's environment value and
+      retained two box lookups per identifier
+      argument (`score(p)` per cell), and
+      `grid[<<x, y>>]` paid the scalar-tuple
+      order walk per entry
+- [x] Int-pair tuple keys scan by equality
+      alone (a non-pair entry keeps the general
+      per-entry decision, so TLC's linear
+      failure order is unchanged), canonical /
+      CHOOSE order of int-pair sets reads each
+      element's leaves once, closed-constant
+      candidates answer from lock-free hints
+      (a stored ineligible plan, and a ready
+      value whose plan has no relevant names;
+      plain Bools on WASI), an operator box
+      that never cached a value answers
+      `cachedValue()` without its lock, the
+      operator-table slot carries the box's
+      packed shape so the direct-call check
+      retains no box and reads a plain
+      identifier's value only where a
+      lazy-constructor argument is possible,
+      the LET-eligibility key drops the
+      parameter lists the guard already
+      decided empty, and the typed-model-value
+      test reads its second byte by index
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly:
+      GameOfLife N=3 x10 faster after in most
+      pairs across two sessions
+      (4.14/4.26/4.16 -> 3.98/4.00/3.94 s;
+      4.18/4.08/4.16 -> 3.97/3.98/4.21 s, the
+      last pair a load spike); MCCRDT 6,000
+      states flat (9.18/9.11/9.02 ->
+      10.01/9.02/9.03 s, the first after-run a
+      load spike). Verdicts and explored
+      counts unchanged; MCCRDT and GameOfLife
+      still exceed the 60 s cap
+- [x] Slice148Tests, 5 tests. VM full suite
+      1384 tests pass (1379 + 5). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-148
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

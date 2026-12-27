@@ -6826,3 +6826,42 @@ unchanged; Examples 118/120 this session
 (SlidingPuzzles inside the cap remains the
 load effect), so the recorded count stays
 117/120.
+
+Slice 148 scans int-pair tuple keys by
+equality alone in function lookup
+(GameOfLife's `grid[<<x, y>>]` per neighbour
+point; a non-pair entry keeps the general
+per-entry decision, so TLC's linear failure
+order is unchanged), reads each element's
+leaves once for canonical / CHOOSE order of
+int-pair sets, answers closed-constant
+candidates from lock-free hints (a stored
+ineligible plan, and a ready value whose
+plan has no relevant names to revalidate;
+plain Bools on WASI, and a stale hint takes
+the locked path), answers an operator box's
+`cachedValue()` without its lock while no
+value has been stored, carries each
+operator box's packed shape in its table
+slot so the direct-call lazy-argument check
+retains no box and reads a plain
+identifier's environment value only where a
+lazy-constructor argument is possible, drops
+the already-decided-empty parameter lists
+from the LET-eligibility key, and reads a
+model value's second byte by index for the
+typed test.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: GameOfLife N=3
+x10 faster after in most pairs across two
+sessions (4.14/4.26/4.16 -> 3.98/4.00/3.94 s;
+4.18/4.08/4.16 -> 3.97/3.98/4.21 s); MCCRDT
+6,000 states flat. Verdicts and explored
+counts unchanged; MCCRDT and GameOfLife
+still exceed the 60 s cap. VM full suite
+1384 tests pass; corpus 900 batch 895/900
+unchanged; Examples 118/120 this session
+(SlidingPuzzles inside the cap remains the
+load effect), so the recorded count stays
+117/120.

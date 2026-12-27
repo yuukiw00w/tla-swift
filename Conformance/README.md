@@ -2166,3 +2166,40 @@ session 118/120 (SlidingPuzzles inside the
 cap remains the load effect, so the recorded
 117/120 stands), and MCCRDT and GameOfLife
 still time out.
+
+Slice 148 (2026-12-27): int-pair tuple keys
+scan by equality alone in function lookup
+(GameOfLife's `grid[<<x, y>>]` per neighbour
+point; a non-pair entry keeps the general
+per-entry decision, so the linear failure
+order is unchanged), canonical / CHOOSE
+order of int-pair sets reads each element's
+leaves once, closed-constant candidates
+answer from lock-free hints (a stored
+ineligible plan -- GameOfLife's `points` set
+builder per cell -- and a ready value whose
+plan has no relevant names, such as `{2, 3}`;
+plain Bools on WASI), an operator box that
+never cached a value answers `cachedValue()`
+without its lock, the operator-table slot
+carries the box's packed shape so the
+direct-call lazy-argument check retains no
+box and reads a plain identifier's value
+only where a lazy-constructor argument is
+possible (`score(p)` per cell), the
+LET-eligibility key drops the parameter
+lists the guard already decided empty, and
+the typed-model-value test reads its second
+byte by index. Same-session interleaved A/B,
+load variance recorded honestly: GameOfLife
+N=3 x10 faster after in most pairs across
+two sessions (4.14/4.26/4.16 ->
+3.98/4.00/3.94 s; 4.18/4.08/4.16 ->
+3.97/3.98/4.21 s), MCCRDT 6,000 states flat;
+verdicts and explored counts unchanged. The
+corpus 900 batch stays 895/900 (99.4%), the
+same 5 verdict-differences. Examples batch
+this session 118/120 (SlidingPuzzles inside
+the cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.
