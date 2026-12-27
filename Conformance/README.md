@@ -2426,3 +2426,15 @@ interleaved A/B was flat (MCCRDT 6,000 states median
 +0.3%, GameOfLife N=3 x10 median +0.2%); borrowed
 child accessors on `Expr` were measured about +12% on
 MCCRDT and reverted.
+
+Slice 160 (2026-12-28) is performance-only
+existential-disjunct memoisation in the predicate
+solver: corpus 900 batch unchanged at 889/900
+(98.8%), Examples batch 118/120 this session
+(SlidingPuzzles inside the cap is the load effect;
+recorded 117/120 stands; MCCRDT and GameOfLife
+still time out at the 60 s cap). The interleaved
+A/B was MCCRDT 6,000 states median -0.7% and
+GameOfLife N=3 x10 median -1.3%, inside load noise;
+captured-environment LET box reuse was re-measured
+about +1% on GameOfLife and reverted.

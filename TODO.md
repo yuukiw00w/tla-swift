@@ -7332,3 +7332,60 @@ only an initial commit; nothing was pushed from here).
       (MCCRDT EXCEPT evaluation, GameOfLife successor
       generation), CI/Pages first run after the user's
       push.
+
+## Slice 160: existential disjunct memoisation (2026-12-28)
+
+- [x] Remaining-timeout performance, structural this
+      time: MCCRDT's `ReductionNext` binds `n, o`
+      existentially and disjoins four actions, two
+      of which (`Increment(n)`,
+      `IncrementAndReduction(n)`) never read `o`, so
+      the solver re-solved them for every `o`. The
+      existential solver now memoises each disjunct's
+      solutions on the binder values it actually
+      reads -- transitively through operator
+      definitions and LET bindings, respecting
+      shadowing, and never for a disjunct mentioning
+      an impure name -- within one existential solve.
+      Combinations are still enumerated in full, so
+      an empty or failing unused domain behaves as
+      before, and solution order is the
+      combination-then-disjunct order. The disjunct
+      plan itself is cached on the shared mentions
+      cache by body identity. GameOfLife's LET
+      `points` box reuse for captured-environment
+      bindings was re-enabled and re-measured with
+      the capture hash and multi-entry cache: still
+      slower (N=3 x10 about +1%), reverted in the
+      same slice. Same-session interleaved A/B
+      (release, verdicts and explored counts
+      unchanged): MCCRDT 6,000 states median
+      8.921 -> 8.856 s (-0.7%, 3 pairs, inside load
+      noise -- the Gossip attempts dominate what is
+      left); GameOfLife N=3 x10 median 3.532 ->
+      3.486 s (-1.3%, 3 pairs). Neither reaches the
+      60 s Examples cap; both still time out there.
+- [x] Verification: Slice160Tests (7) pin the
+      disjunct shapes (binder-ignoring disjunct,
+      empty and failing unused domains, LET reading
+      the binder, inner binder, order/dedup, LET
+      capturing a varying parameter). VM full suite
+      1472 tests in 76 suites pass. Corpus 900 batch
+      unchanged at 889/900 (98.8%). Examples batch
+      118/120 this session (SlidingPuzzles inside
+      the cap is the load effect; recorded 117/120
+      stands; MCCRDT and GameOfLife still time out
+      at 60 s). Website builds (9 pages + llms.txt).
+      Mac repository updated by SSH direct push to a
+      temporary branch `vm-sync-slice160`,
+      fast-forwarded `main` to 45fed82, temporary
+      branch deleted; full parallel `swift test` on
+      the Mac (macOS 27.2.1, Xcode 27.3, Apple Swift
+      6.4.4) passed 1471 tests in 76 suites (76.8 s;
+      the one-test difference from the VM is the
+      Linux-only Slice125Tests test). No push to
+      GitHub was made; the user pushes from the Mac.
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT EXCEPT evaluation, GameOfLife successor
+      generation), CI/Pages first run after the user's
+      push.

@@ -7225,3 +7225,31 @@ builds. The Mac was synced by SSH direct push
 (temporary branch, fast-forward to b0c7cf5, branch
 deleted; no GitHub push) and its full parallel
 `swift test` passed 1464 tests in 75 suites.
+
+Slice 160 (2026-12-28) memoises existential
+disjuncts on the binder values they read.
+MCCRDT's `ReductionNext` binds `n, o` and disjoins
+four actions, two of which never read `o`; the
+solver re-solved those for every `o`. A disjunct
+whose transitive binder reads (through operator
+definitions and LET bindings, shadowing respected,
+impure names excluded) are a proper subset of the
+bound names now memoises its solutions on those
+values within one existential solve, with the plan
+cached on the shared mentions cache. Combinations
+are still enumerated in full, so empty/failing
+unused domains and solution order are unchanged.
+GameOfLife's captured-environment LET box reuse was
+re-measured with the capture hash and multi-entry
+cache and reverted again (about +1%). Interleaved
+A/B, verdicts and counts unchanged: MCCRDT 6,000
+states median 8.921 -> 8.856 s (-0.7%, inside load
+noise), GameOfLife N=3 x10 median 3.532 -> 3.486 s
+(-1.3%); neither reaches the 60 s Examples cap. VM
+full suite 1472 tests pass; corpus 889/900
+unchanged; Examples 118/120 this session (recorded
+117/120); website builds. The Mac was synced by SSH
+direct push (temporary branch, fast-forward to
+45fed82, branch deleted; no GitHub push) and its
+full parallel `swift test` passed 1471 tests in 76
+suites.
