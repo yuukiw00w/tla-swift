@@ -2415,3 +2415,14 @@ corpus change in the window (RECURSIVE operator parameter,
 5f61a42ed) is followed and its two files pass. Examples
 batch 118/120 this session (recorded 117/120; MCCRDT and
 GameOfLife still time out).
+
+Slice 159 (2026-12-28) is performance-only borrowing on
+the EXCEPT/constructor paths: corpus 900 batch
+unchanged at 889/900 (98.8%), Examples batch 118/120
+this session (SlidingPuzzles inside the cap is the
+load effect; recorded 117/120 stands; MCCRDT and
+GameOfLife still time out at the 60 s cap). The
+interleaved A/B was flat (MCCRDT 6,000 states median
++0.3%, GameOfLife N=3 x10 median +0.2%); borrowed
+child accessors on `Expr` were measured about +12% on
+MCCRDT and reverted.

@@ -7264,3 +7264,71 @@ only an initial commit; nothing was pushed from here).
       (MCCRDT EXCEPT evaluation, GameOfLife successor
       generation), CI/Pages first run after the user's
       push.
+
+## Slice 159: EXCEPT/constructor borrowing (2026-12-28)
+
+- [x] Remaining-timeout performance, profile-led, no
+      improvement claimed. Profiles (gprofng, release):
+      MCCRDT 6,000 states 8.8 s with `swift_release`
+      14.2% / `swift_retain` 11.5% / deinit slow path
+      5.7%, `evaluateExceptAndControl` inclusive 68%
+      and the caller of roughly 53-60% of retain/release
+      time, `applyingExcept` inclusive 36.9%;
+      GameOfLife N=3 x20 6.8 s with retain 23.5% /
+      release 13.8%, `evaluateExceptAndControl`
+      inclusive 96%, `applyFunctionConstructor`
+      inclusive 22%. Kept changes borrow on those
+      paths: constructor binders/body, binder domains,
+      LET-cache eligibility inputs, and the
+      runtime-marker test no longer copy their
+      arguments; multi-binder loops walk by index
+      instead of zipping binder copies; EXCEPT writes
+      a dictionary entry's value in place instead of
+      rebuilding the entry and copying its key per
+      update (`DictionaryEntry.value` gains an internal
+      setter; external readers still see a let).
+      Measured and reverted in the same session:
+      borrowed child accessors on `Expr` (a `_read`
+      yield of the kind payload, dispatch switching on
+      the tag alone) made MCCRDT about +12% and
+      GameOfLife about +5% despite winning a
+      microbenchmark -- the accessor switch/coroutine
+      per child read costs more in the real dispatch
+      than the pattern-binding retains removed, and
+      `@inline(__always)` on the accessors was worse
+      again; borrowing `isMember`'s element/set
+      expression made GameOfLife about +3%. Final
+      same-session interleaved A/B (release, verdicts
+      and explored counts unchanged): MCCRDT 6,000
+      states median 8.820 -> 8.843 s (+0.3%, 3 pairs);
+      GameOfLife N=3 x10 median 3.503 -> 3.511 s
+      (+0.2%, 3 pairs) -- flat inside load noise.
+      Neither model reaches the 60 s Examples cap;
+      both still time out there. The dominant cost
+      remains evaluator retain/release on child-node
+      pattern bindings; the accessor experiment shows
+      the obvious borrowed-read spelling does not pay
+      in this dispatch shape.
+- [x] Verification: Slice159Tests (5) pin nested
+      EXCEPT/`@`, tuple-key index, LET/lazy-constructor
+      index bases, CHOOSE/quantifiers, and
+      binary/conditional shapes. VM full suite 1465
+      tests in 75 suites pass. Corpus 900 batch
+      unchanged at 889/900 (98.8%). Examples batch
+      118/120 this session (SlidingPuzzles inside the
+      cap is the load effect; recorded 117/120 stands;
+      MCCRDT and GameOfLife still time out at 60 s).
+      Website builds (9 pages + llms.txt). Mac
+      repository updated by SSH direct push to a
+      temporary branch `vm-sync-slice159`,
+      fast-forwarded `main` to b0c7cf5, temporary
+      branch deleted; full parallel `swift test` on
+      the Mac (macOS 27.2.1, Xcode 27.3, Apple Swift
+      6.4.4) passed 1464 tests in 75 suites (79.0 s;
+      the one-test difference from the VM is the
+      Linux-only Slice125Tests test). No push to
+      GitHub was made; the user pushes from the Mac.
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT EXCEPT evaluation, GameOfLife successor
+      generation), CI/Pages first run after the user's
+      push.

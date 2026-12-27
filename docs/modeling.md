@@ -7189,3 +7189,39 @@ unchanged; Examples 118/120 this session (recorded
 direct push (temporary branch, fast-forward to
 1e8b4fb, branch deleted; no GitHub push) and its full
 parallel `swift test` passed 1459 tests in 74 suites.
+
+Slice 159 (2026-12-28) borrows on the EXCEPT and
+function-constructor paths and records another flat
+performance result. The profiles stay retain/release
+bound: MCCRDT 6,000 states has `swift_release` 14.2% /
+`swift_retain` 11.5% of samples with
+`evaluateExceptAndControl` inclusive 68% and the caller
+of roughly 53-60% of retain/release time; GameOfLife
+N=3 has retain 23.5% / release 13.8% with
+`applyFunctionConstructor` inclusive 22%. Constructor
+binders/body, binder domains, LET-cache eligibility
+inputs, and the runtime-marker test now borrow their
+arguments, multi-binder loops walk by index instead of
+zipping binder copies, and EXCEPT writes a dictionary
+entry's value in place instead of rebuilding the entry
+and copying its key per update. Borrowed child
+accessors on `Expr` -- a `_read` yield of the kind
+payload so dispatch switches on the tag alone -- were
+measured and reverted: MCCRDT about +12%, GameOfLife
+about +5%, despite winning a microbenchmark, because
+the accessor switch/coroutine per child read costs more
+in the real dispatch than the pattern-binding retains
+it removes; forcing the accessors inline was worse
+again, and borrowing `isMember`'s element/set
+expression made GameOfLife about +3%. Final
+interleaved A/B, verdicts and counts unchanged: MCCRDT
+6,000 states median 8.820 -> 8.843 s (+0.3%),
+GameOfLife N=3 x10 median 3.503 -> 3.511 s (+0.2%) --
+flat inside load noise, no improvement claimed, and
+neither reaches the 60 s Examples cap. VM full suite
+1465 tests pass; corpus 889/900 unchanged; Examples
+118/120 this session (recorded 117/120); website
+builds. The Mac was synced by SSH direct push
+(temporary branch, fast-forward to b0c7cf5, branch
+deleted; no GitHub push) and its full parallel
+`swift test` passed 1464 tests in 75 suites.
