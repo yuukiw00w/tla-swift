@@ -1314,6 +1314,24 @@ struct TLABinder: Equatable, Hashable, Sendable {
     var boundNameIDs: [Int] {
         storedTupleNameIDs ?? [nameID]
     }
+
+    /// The first two bound ids without building
+    /// the id array: a plain binder's
+    /// `boundNameIDs` allocated `[nameID]` per
+    /// evaluation, and the single-binder forms
+    /// located their tokens through it plus a
+    /// token array per successor in both
+    /// remaining-timeout models (slice 152).
+    var firstBoundNameID: Int {
+        storedTupleNameIDs?.first ?? nameID
+    }
+
+    var secondBoundNameID: Int? {
+        guard let storedTupleNameIDs,
+              storedTupleNameIDs.count > 1
+        else { return nil }
+        return storedTupleNameIDs[1]
+    }
 }
 
 struct TLARecordField: Equatable, Hashable, Sendable {

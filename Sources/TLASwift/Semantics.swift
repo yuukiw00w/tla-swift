@@ -12989,10 +12989,25 @@ private func evaluateCallAndSet(
                     variables: variables),
                 context: "domain of binder '\(binders[0].name)'")
             try validateComparableElements(domain)
-            // Trail scoping: bind in place, restore on exit.
-            let tokens = environment.bindings(
-                forIDs: binders[0].boundNameIDs)
-            defer { environment.restoreBindings(tokens) }
+            // Trail scoping through token locals,
+            // as the set-builder path below
+            // (slice 152).
+            let firstToken = environment.binding(
+                forID: binders[0].firstBoundNameID)
+            let secondToken = binders[0].secondBoundNameID
+                .map { environment.binding(forID: $0) }
+            let extraTokens = tupleNames.count > 2
+                ? environment.bindings(
+                    forIDs: Array(
+                        binders[0].boundNameIDs.dropFirst(2)))
+                : []
+            defer {
+                environment.restoreBindings(extraTokens)
+                if let secondToken {
+                    environment.restore(secondToken)
+                }
+                environment.restore(firstToken)
+            }
             for element in canonicalSetElements(domain) {
                 guard let components = sequenceElements(of: element),
                       components.count == tupleNames.count else {
@@ -13000,8 +13015,16 @@ private func evaluateCallAndSet(
                         message: "tuple binder '\(binders[0].name)' "
                             + "cannot destructure \(element)")
                 }
+                if !components.isEmpty {
+                    environment.set(
+                        components[0], for: firstToken)
+                }
+                if let secondToken {
+                    environment.set(
+                        components[1], for: secondToken)
+                }
                 for (token, component) in zip(
-                    tokens, components
+                    extraTokens, components.dropFirst(2)
                 ) {
                     environment.set(component, for: token)
                 }
@@ -13309,9 +13332,32 @@ private func evaluateCallAndSet(
             var elements: [Value] = []
             elements.reserveCapacity(
                 min(domain.count, 100_000))
-            let tokens = environment.bindings(
-                forIDs: binder.boundNameIDs)
-            defer { environment.restoreBindings(tokens) }
+            // Token locals instead of a token
+            // array (and the plain binder's id
+            // array behind it) per evaluation:
+            // GameOfLife's neighbour points and
+            // MCCRDT's single-binder builders
+            // repeat this per successor
+            // (slice 152). A tuple binder past
+            // two components keeps tokens for
+            // the rest, restored first.
+            let firstToken = environment.binding(
+                forID: binder.firstBoundNameID)
+            let secondToken = binder.secondBoundNameID
+                .map { environment.binding(forID: $0) }
+            let extraTokens =
+                (binder.tupleNames?.count ?? 1) > 2
+                ? environment.bindings(
+                    forIDs: Array(
+                        binder.boundNameIDs.dropFirst(2)))
+                : []
+            defer {
+                environment.restoreBindings(extraTokens)
+                if let secondToken {
+                    environment.restore(secondToken)
+                }
+                environment.restore(firstToken)
+            }
             for entry in domain {
                 if let tupleNames = binder.tupleNames {
                     guard let components = sequenceElements(
@@ -13323,13 +13369,21 @@ private func evaluateCallAndSet(
                                 + "'\(binder.name)' cannot "
                                 + "destructure \(entry)")
                     }
+                    if !components.isEmpty {
+                        environment.set(
+                            components[0], for: firstToken)
+                    }
+                    if let secondToken {
+                        environment.set(
+                            components[1], for: secondToken)
+                    }
                     for (token, component) in zip(
-                        tokens, components)
+                        extraTokens, components.dropFirst(2))
                     {
                         environment.set(component, for: token)
                     }
                 } else {
-                    environment.set(entry, for: tokens[0])
+                    environment.set(entry, for: firstToken)
                 }
                 if let predicate {
                     let value = try evaluate(
@@ -13528,9 +13582,28 @@ private func evaluateCallAndSet(
             var entries: [DictionaryEntry] = []
             entries.reserveCapacity(
                 min(domain.count, 100_000))
-            let tokens = environment.bindings(
-                forIDs: binder.boundNameIDs)
-            defer { environment.restoreBindings(tokens) }
+            // Token locals, as the set-builder
+            // path above (slice 152): MCCRDT's
+            // gossip view and result constructors
+            // and GameOfLife's next grid repeat
+            // this per successor.
+            let firstToken = environment.binding(
+                forID: binder.firstBoundNameID)
+            let secondToken = binder.secondBoundNameID
+                .map { environment.binding(forID: $0) }
+            let extraTokens =
+                (binder.tupleNames?.count ?? 1) > 2
+                ? environment.bindings(
+                    forIDs: Array(
+                        binder.boundNameIDs.dropFirst(2)))
+                : []
+            defer {
+                environment.restoreBindings(extraTokens)
+                if let secondToken {
+                    environment.restore(secondToken)
+                }
+                environment.restore(firstToken)
+            }
             for entry in domain {
                 let key: Value
                 if let tupleNames = binder.tupleNames {
@@ -13543,14 +13616,22 @@ private func evaluateCallAndSet(
                                 + "'\(binder.name)' cannot "
                                 + "destructure \(entry)")
                     }
+                    if !components.isEmpty {
+                        environment.set(
+                            components[0], for: firstToken)
+                    }
+                    if let secondToken {
+                        environment.set(
+                            components[1], for: secondToken)
+                    }
                     for (token, component) in zip(
-                        tokens, components)
+                        extraTokens, components.dropFirst(2))
                     {
                         environment.set(component, for: token)
                     }
                     key = .array(components)
                 } else {
-                    environment.set(entry, for: tokens[0])
+                    environment.set(entry, for: firstToken)
                     key = entry
                 }
                 entries.append(DictionaryEntry(
@@ -13897,12 +13978,39 @@ private func applyFunctionConstructor(
         // did against the unbound environment. The
         // single-binder form (GameOfLife's `sc[point]`
         // per neighbour point) builds no flatMap /
-        // saved-values arrays (slice 143).
-        let tokens = environment.bindings(
-            forIDs: binders.count == 1
-                ? binders[0].boundNameIDs
-                : binders.flatMap(\.boundNameIDs))
-        defer { environment.restoreBindings(tokens) }
+        // saved-values arrays (slice 143), and its
+        // tokens are locals instead of a token array
+        // per application (slice 152); the
+        // multi-binder form keeps its token array.
+        let firstToken = binders.count == 1
+            ? environment.binding(
+                forID: binders[0].firstBoundNameID)
+            : nil
+        let secondToken = binders.count == 1
+            ? binders[0].secondBoundNameID.map {
+                environment.binding(forID: $0)
+            }
+            : nil
+        let extraTokens = binders.count == 1
+            && (binders[0].tupleNames?.count ?? 1) > 2
+            ? environment.bindings(
+                forIDs: Array(
+                    binders[0].boundNameIDs.dropFirst(2)))
+            : []
+        let tokens = binders.count == 1
+            ? []
+            : environment.bindings(
+                forIDs: binders.flatMap(\.boundNameIDs))
+        defer {
+            environment.restoreBindings(tokens)
+            environment.restoreBindings(extraTokens)
+            if let secondToken {
+                environment.restore(secondToken)
+            }
+            if let firstToken {
+                environment.restore(firstToken)
+            }
+        }
         if binders.count == 1, let tupleNames = binders[0].tupleNames {
             // A function over 1..n converts to the tuple, as
             // in TLC's toTuple.
@@ -13923,8 +14031,16 @@ private func applyFunctionConstructor(
                         + "at \(keyValue)"
                 )
             }
+            if !components.isEmpty, let firstToken {
+                environment.set(
+                    components[0], for: firstToken)
+            }
+            if let secondToken {
+                environment.set(
+                    components[1], for: secondToken)
+            }
             for (token, component) in zip(
-                tokens, components
+                extraTokens, components.dropFirst(2)
             ) {
                 environment.set(component, for: token)
             }
@@ -13939,7 +14055,9 @@ private func applyFunctionConstructor(
                         + "at \(keyValue)"
                 )
             }
-            environment.set(keyValue, for: tokens[0])
+            if let firstToken {
+                environment.set(keyValue, for: firstToken)
+            }
         } else {
             guard case .array(let components) = keyValue,
                   components.count == binders.count else {
