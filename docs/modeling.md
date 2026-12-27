@@ -7113,3 +7113,45 @@ Mac covered check (exit 0), a counterexample (exit 1),
 `--json`, lint, prove (exit 0), and `prove --smt` (exit 3
 undecided; no z3/cvc5 on the Mac, so real solvers remain
 unverified there).
+
+Slice 157 (2026-12-28) rejects ambiguous precedence as
+SANY does and borrows on the call path. TLA+ operators
+carry precedence ranges; adjacent infix operators whose
+ranges overlap are a parse error unless they are the
+same associative operator, so `x % 2 + 1` (% 10-11
+against + 10-10), `8 \div 2 * 2` (both 13-13), chained
+relations (5-5), mixed `/\` with `\/` (3-3), and
+`2 * -3` (prefix minus is 12) all need parentheses.
+The parser keeps its single grouping precedence for
+accepted forms and checks conflicts against a SANY
+range table in the precedence-climbing loop (`=>` and
+`^` stopped being right-associative there so a chained
+second operator is seen by the loop); codegen
+parenthesises by the same ranges against the parent
+operator, so generated TLA+ round-trips (`count * -1`
+prints as `count * (-1)`). User infix symbols off the
+table fall back to the grouping precedence mapped onto
+SANY's scale, and prefix-operator/prime conflicts are
+not yet checked. Two older tests that wrote ambiguous
+forms now parenthesise them to their original grouping.
+
+The MCCRDT/GameOfLife profiles are retain/release
+bound around EXCEPT evaluation and operator calls, so
+`Environment.set`/`installOne` and the operator-call
+helpers now borrow their values/box instead of copying
+them into parameters (the entry store makes the one
+necessary copy), and single-entry capture lists skip
+their sort. Same-session interleaved A/B, verdicts and
+counts unchanged: MCCRDT 6,000 states median
+8.824 -> 8.555 s (-3.0%); GameOfLife N=3 x20 median
+7.053 -> 7.100 s (+0.7%, inside load noise, recorded
+flat). Neither reaches the 60 s Examples cap. VM full
+suite 1453 tests pass (one parallel run flaked on the
+process-global intern ranks behind Slice123Tests'
+dictionary sort key; targeted and full reruns green);
+corpus 889/900 unchanged; Examples 118/120 this
+session (recorded 117/120); website builds. The Mac
+was synced by SSH direct push (temporary branch,
+fast-forward to cd59353, branch deleted; no GitHub
+push) and its full parallel `swift test` passed 1452
+tests in 73 suites.

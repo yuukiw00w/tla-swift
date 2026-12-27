@@ -7097,3 +7097,84 @@ only an initial commit; nothing was pushed from here).
 - [ ] Next candidates: ambiguous-precedence rejection,
       remaining timeout performance (MCCRDT, GameOfLife),
       CI/Pages first run after the user's push.
+
+## Slice 157: ambiguous-precedence rejection and borrowing (2026-12-28)
+
+- [x] Ambiguous precedence is now rejected as SANY rejects
+      it, test-first (Slice157Tests, 13 tests; the rejection
+      cases were red before the parser change). TLA+
+      operators carry precedence ranges, and adjacent infix
+      operators whose ranges overlap are a parse error
+      unless they are the same associative operator:
+      `x % 2 + 1` (% 10-11 against + 10-10),
+      `8 \div 2 * 2` (both 13-13), chained relations
+      (5-5), mixed `/\` with `\/` (3-3), `\cup` with
+      `\cap` (8-8), chained `^` / `..` / `=>` / `<=>`,
+      and a negated right operand after an operator
+      binding tighter than prefix minus (12), as in
+      `2 * -3`. The parser keeps its single grouping
+      precedence for the forms SANY accepts and checks
+      conflicts against a SANY range table in the
+      precedence-climbing loop; `=>` and `^` are no
+      longer right-associative in the table so a chained
+      second operator returns to the loop and is seen.
+      Codegen parenthesises against the parent operator
+      by the same ranges, so generated TLA+ never emits
+      a form the parser (or SANY) rejects -- `count * -1`
+      is now `count * (-1)`, pinned by a round-trip test.
+      Two existing tests wrote the ambiguous forms
+      (`TRUE /\ FALSE \/ TRUE`, `a * (a - 1) \div 2`);
+      their inputs are parenthesised to the grouping they
+      always meant, with the reason recorded in place --
+      no assertion was weakened. Known approximation,
+      unchanged in kind: user-defined infix symbols off
+      the SANY table fall back to the grouping precedence
+      mapped onto SANY's scale, and prefix-operator /
+      prime conflicts (`ENABLED x'`) are not yet checked.
+- [x] Remaining-timeout performance, profile-led:
+      MCCRDT (6,000 states, deadlock on) and GameOfLife
+      (N=3) profiles are dominated by evaluator
+      retain/release (`swift_retain`/`swift_release`
+      roughly 27% / 40% of samples) around
+      `evaluateExceptAndControl` and the operator-call
+      path. The call/binder path now borrows instead of
+      copying: `Environment.set` / `installOne` take
+      borrowed values (the entry store makes the one
+      necessary copy), the operator-call helpers take a
+      borrowed `OperatorBox`, the call-cache argument
+      check no longer captures the box in a flatMap
+      closure, and capture lists of at most one entry
+      skip their sort. Same-session interleaved A/B
+      (release, verdicts and explored counts unchanged):
+      MCCRDT 6,000 states median 8.824 -> 8.555 s
+      (-3.0%, 5 pairs); GameOfLife N=3 x20 median
+      7.053 -> 7.100 s (+0.7%, 6 pairs, inside load
+      noise -- recorded as flat, not an improvement).
+      Neither model reaches the 60 s Examples cap;
+      both still time out there.
+- [x] Verification: VM full suite 1453 tests in 73
+      suites pass (1440 + 13; one parallel run flaked
+      on Slice123Tests' dictionary sort key, whose
+      intern ranks are process-global and can be reset
+      by a concurrent test -- targeted reruns and the
+      full rerun are green). Corpus 900 batch unchanged
+      at 889/900 (98.8%; the 5 deliberate
+      verdict-differences plus 6 recordings predating
+      the slice-155 TLC changes). Examples batch
+      118/120 this session (SlidingPuzzles inside the
+      cap is the load effect; recorded 117/120 stands;
+      MCCRDT and GameOfLife still time out). Website
+      builds (9 pages + llms.txt). Mac repository
+      updated by SSH direct push to a temporary branch
+      `vm-sync-slice157`, fast-forwarded `main` to
+      cd59353, temporary branch deleted; full parallel
+      `swift test` on the Mac (macOS 27.2.1, Xcode 27.3,
+      Apple Swift 6.4.4) passed 1452 tests in 73 suites
+      (79.8 s; the one-test difference from the VM is
+      the Linux-only Slice125Tests test). No push to
+      GitHub was made; the user pushes from the Mac.
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT EXCEPT evaluation, GameOfLife successor
+      generation), prefix-operator/prime precedence
+      conflicts, CI/Pages first run after the user's
+      push.

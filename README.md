@@ -1248,7 +1248,12 @@ how the generated `CONSTANTS Null` works); a constant used as a set
 needs a `.cfg` assignment. Deadlock is off unless `-checkDeadlock` or
 `CHECK_DEADLOCK TRUE`, matching the Swift-input default rather than
 TLC's. Diagnostics carry line numbers but are not SANY's wording, and
-there is no level checking (proofs) yet. `EXTENDS` and `INSTANCE`
+there is no level checking (proofs) yet. Ambiguous operator
+precedence is rejected as SANY rejects it: adjacent infix
+operators whose precedence ranges overlap (`x % 2 + 1`,
+`8 \div 2 * 2`, chained relations, mixed `/\` with `\/`)
+need parentheses, and generated TLA+ is parenthesised by the
+same rule so it round-trips. `EXTENDS` and `INSTANCE`
 load sibling `.tla` modules beside the checked file, and TLC's CLI
 flags are accepted: `-config`, `-continue`, `-dfid N`, `-simulate` /
 `-generate` with `-depth` and `-seed`, `-deadlock`, `-Dkey=value`,
@@ -1281,9 +1286,11 @@ counts in the regular test run; the full models are opt-in
 tla-ts's wider conformance corpus (not vendored; the harness in
 [Conformance/run_corpus.py](Conformance/run_corpus.py) takes an
 external checkout), a 900-test batch over expressions / standard /
-checker currently matches the declared outcome on 895 tests
-(99.4%, no skips), and the full eligible corpus of 3280 tests
-on 3263 (99.5%);
+checker currently matches the declared outcome on 889 tests
+(98.8%, no skips; six recordings predate TLC's 2026-12-27
+BagIn and negative-divisor changes, which this checker
+follows), and the full eligible corpus of 3280 tests
+on 3263 (99.5%) as last run in full;
 the ranked gaps are recorded in
 [Conformance/README.md](Conformance/README.md).
 
@@ -1345,8 +1352,9 @@ test` on Linux (the `swift:6.4` container) and macOS, a Linux
 release build with CLI smoke checks (check and lint exit codes
 on the examples), and a website build. The workflow's YAML and
 its Linux commands are validated locally; it has not run on
-GitHub yet — the repository does not exist there — and the
-macOS job's toolchain setup in particular is unverified.
+GitHub yet — the repository exists but the first push is
+still pending — and the macOS job's toolchain setup in
+particular is unverified.
 
 The documentation site lives in [website/](website/README.md):
 Markdown sources under `website/content/`, built by the
@@ -1374,8 +1382,8 @@ shipped examples, each broken twin with its counterexample trace
 and each fixed twin with its exhausted state space, likewise
 pre-generated from real runs and pinned by tests.
 [.github/workflows/pages.yml](.github/workflows/pages.yml)
-deploys it to GitHub Pages once the repository exists and Pages
-is enabled.
+deploys it to GitHub Pages once the first push lands and
+Pages is enabled.
 
 ## Credit and license
 
