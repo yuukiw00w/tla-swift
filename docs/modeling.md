@@ -6997,3 +6997,40 @@ cap. VM full suite 1418 tests pass; corpus
 118/120 this session (SlidingPuzzles inside
 the cap remains the load effect), so the
 recorded count stays 117/120.
+
+Slice 153 decides the boolean-chain spine
+length on the node at construction (capped
+at 31, packed into the name bloom's free top
+bits -- growing the expression box with
+fields for it regressed MCCRDT in an
+intermediate build, whose solver rebuilds
+expression trees per successor) instead of
+re-walking the spine copying every node
+before evaluating, and binds a chain's right
+operand only once the left has not decided.
+A plain-binder CHOOSE with a literal Bool
+body (GameOfLife's Sum, `CHOOSE x \in S :
+TRUE` per neighbour point) returns the first
+candidate in CHOOSE order, or the no-witness
+failure, after domain evaluation,
+validation, and the enumeration cap, in that
+order. LET binding ids are decided on the
+node at construction instead of rebuilt per
+evaluation, and a scalar declared return
+type skips result normalisation, decided
+once on the operator box.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states faster or equal after in every pair
+(9.48/8.90/9.25 -> 9.10/8.90/9.01 s, the
+first before-run a load spike); GameOfLife
+N=3 x10 faster after in every pair
+(3.93/3.98/4.09 -> 3.83/3.70/3.72 s).
+Verdicts and explored counts unchanged;
+MCCRDT and GameOfLife still exceed the 60 s
+cap. VM full suite 1426 tests pass; corpus
+900 batch 895/900 unchanged; Examples
+118/120 this session (SlidingPuzzles inside
+the cap remains the load effect), so the
+recorded count stays 117/120.

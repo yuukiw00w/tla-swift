@@ -6856,3 +6856,73 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 153: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 24%
+      combined plus the deinit slow path,
+      EXCEPT/control evaluation 65% inclusive;
+      GameOfLife N=3 repeated --
+      retain/release about 34% combined, with
+      the boolean-chain, LET-install, and
+      operator-call paths among the retain
+      callers. The boolean chain re-walked its
+      left spine copying every node before
+      evaluating, and bound both operands
+      before a short-circuit could spare the
+      right one; `CHOOSE x \in S : TRUE`
+      (GameOfLife's Sum, once per neighbour
+      point) bound the first candidate and
+      evaluated the literal body through the
+      general path; LET evaluation rebuilt its
+      binding-id array per evaluation; and
+      every operator call normalised its
+      result through the declared return type
+      even where that type is a scalar the
+      normaliser returns unchanged
+- [x] The chain spine length (capped at 31)
+      rides in the name bloom's free top bits,
+      decided at construction -- growing the
+      expression box with fields for it
+      regressed MCCRDT in an intermediate
+      build, whose solver rebuilds expression
+      trees per successor, so the packed form
+      is what landed -- and the right operand
+      binds only once the left has not
+      decided; a plain-binder CHOOSE with a
+      literal Bool body returns the first
+      candidate in CHOOSE order (or the
+      no-witness failure) after domain
+      evaluation, validation, and the cap, in
+      that order; LET binding ids are decided
+      on the node at construction; a scalar
+      return type skips normalisation, decided
+      once on the operator box
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly: MCCRDT
+      6,000 states faster or equal after in
+      every pair (9.48/8.90/9.25 -> 9.10/8.90/
+      9.01 s, the first before-run a load
+      spike); GameOfLife N=3 x10 faster after
+      in every pair (3.93/3.98/4.09 -> 3.83/
+      3.70/3.72 s). Verdicts and explored
+      counts unchanged; MCCRDT and GameOfLife
+      still exceed the 60 s cap
+- [x] Slice153Tests, 8 tests. VM full suite
+      1426 tests pass (1418 + 8). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-153
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

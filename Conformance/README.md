@@ -2333,3 +2333,35 @@ this session 118/120 (SlidingPuzzles inside
 the cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+Slice 153 (2026-12-27): the boolean-chain
+spine length is decided on the node at
+construction (capped at 31, packed into the
+name bloom's free top bits -- growing the
+expression box with fields for it regressed
+MCCRDT in an intermediate build) instead of
+re-walked copying every node before
+evaluating, and a chain's right operand
+binds only once the left has not decided; a
+plain-binder CHOOSE with a literal Bool body
+(GameOfLife's Sum per neighbour point)
+returns the first candidate in CHOOSE order
+after domain evaluation, validation, and
+the cap, in that order; LET binding ids are
+decided on the node instead of rebuilt per
+evaluation; and a scalar declared return
+type skips result normalisation, decided
+once on the operator box. Same-session
+interleaved A/B, load variance recorded
+honestly: MCCRDT 6,000 states faster or
+equal after in every pair (9.48/8.90/9.25
+-> 9.10/8.90/9.01 s); GameOfLife N=3 x10
+faster after in every pair (3.93/3.98/4.09
+-> 3.83/3.70/3.72 s); verdicts and explored
+counts unchanged. The corpus 900 batch
+stays 895/900 (99.4%), the same 5
+verdict-differences. Examples batch this
+session 118/120 (SlidingPuzzles inside the
+cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.
