@@ -359,6 +359,41 @@ struct PredicateSolver {
             targetMentions[key] = (retained, mentions)
         }
 
+        /// Existential disjunct plans by body identity
+        /// (slice 160): deciding which binders each
+        /// disjunct reads expands operator definitions,
+        /// and the same body is solved at every
+        /// successor. The plan is a pure function of
+        /// the body, the bound names, and the operator
+        /// table, which the `ExpansionKey` carries
+        /// (bound ids include the binder ids); a stored
+        /// nil marks a body with no memoising
+        /// disjunct.
+        private var disjunctPlans:
+            [ExpansionKey: (retained: Expr,
+                            plans: [DisjunctPlan]?)] = [:]
+
+        func disjunctPlans(
+            for key: ExpansionKey
+        ) -> [DisjunctPlan]?? {
+            lock.lock()
+            defer { lock.unlock() }
+            return disjunctPlans[key]?.plans
+        }
+
+        func storeDisjunctPlans(
+            _ plans: [DisjunctPlan]?, retained: Expr,
+            for key: ExpansionKey
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if disjunctPlans.count >= 65_536 {
+                disjunctPlans.removeAll(
+                    keepingCapacity: true)
+            }
+            disjunctPlans[key] = (retained, plans)
+        }
+
         /// Per-variable-list tables, computed once each:
         /// the mention and rewrite walks tested
         /// `variables.contains(name)` (a string hash per
@@ -1299,6 +1334,65 @@ struct PredicateSolver {
                     if assignments.isEmpty { break }
                 }
                 result += assignments
+            } else if let disjuncts = disjunctPlan(
+                body, binders: binders, bound: bound),
+                combinations.count > 1 {
+                // A disjunct that does not read every
+                // binder (MCCRDT's `Increment(n)` under
+                // `\\E n, o`, re-solved for each `o`)
+                // memoises its solutions on the binder
+                // values it does read, within this
+                // existential solve: the seed, the
+                // assignment, and the operator table
+                // are fixed here, and combinations are
+                // still enumerated in full, so an empty
+                // or failing unused domain behaves as
+                // before and solution order is the
+                // combination-then-disjunct order the
+                // disjunction produced (slice 160).
+                var cache: [DisjunctKey: [[String: Value]]] = [:]
+                for combination in combinations {
+                    var inner = seedEnvironment
+                    for entry in combination {
+                        inner.set(entry.value, forID: entry.id)
+                    }
+                    for (index, disjunct) in
+                        disjuncts.enumerated() {
+                        guard let relevantIDs =
+                            disjunct.relevantIDs
+                        else {
+                            result += try solveRewritten(
+                                disjunct.expression,
+                                environment: inner,
+                                bound: innerBound,
+                                assignment: seed,
+                                domains: domains,
+                                depth: depth + 1)
+                            continue
+                        }
+                        let key = DisjunctKey(
+                            index: index,
+                            values: relevantIDs.map { id in
+                                combination.first {
+                                    $0.id == id
+                                }!.value
+                            })
+                        if let cached = cache[key] {
+                            result += cached
+                        } else {
+                            let solutions =
+                                try solveRewritten(
+                                    disjunct.expression,
+                                    environment: inner,
+                                    bound: innerBound,
+                                    assignment: seed,
+                                    domains: domains,
+                                    depth: depth + 1)
+                            cache[key] = solutions
+                            result += solutions
+                        }
+                    }
+                }
             } else {
                 for combination in combinations {
                     var inner = seedEnvironment
@@ -1315,6 +1409,243 @@ struct PredicateSolver {
             try spend(result.count)
         }
         return deduplicated(result)
+    }
+
+
+    /// One disjunct of an existential body and the
+    /// binder ids it reads, when it reads fewer than
+    /// all of them and is pure enough to memoise.
+    struct DisjunctPlan {
+        let expression: Expr
+        let relevantIDs: [Int]?
+    }
+
+    private struct DisjunctKey: Hashable {
+        let index: Int
+        let values: [Value]
+    }
+
+    /// The disjuncts of an existential body, or nil
+    /// when the body is not a plain disjunction or
+    /// no disjunct can memoise. A disjunct memoises
+    /// only when the binder names it reads --
+    /// transitively, through operator definitions
+    /// and LET bindings, respecting shadowing --
+    /// are a proper subset of the bound names, and
+    /// it mentions no impure name whose repeated
+    /// evaluation is observable (slice 160).
+    private func disjunctPlan(
+        _ body: Expr, binders: [TLABinder],
+        bound: Set<String>
+    ) -> [DisjunctPlan]? {
+        guard case .binary(.or, _, _) = body.kind else {
+            return nil
+        }
+        let cacheKey = MentionsCache.ExpansionKey(
+            expression: body.identityToken,
+            boundIDs: (bound.map {
+                NameInterner.id(for: $0)
+            } + binders.flatMap(\.boundNameIDs)).sorted(),
+            variablesFingerprint: variablesFingerprint,
+            primed: primed,
+            fingerprintFirst: operatorFingerprint.0,
+            fingerprintSecond: operatorFingerprint.1)
+        if let cached = mentionsCache.disjunctPlans(
+            for: cacheKey) {
+            return cached
+        }
+        let plans = computeDisjunctPlan(
+            body, binders: binders, bound: bound)
+        mentionsCache.storeDisjunctPlans(
+            plans, retained: body, for: cacheKey)
+        return plans
+    }
+
+    private func computeDisjunctPlan(
+        _ body: Expr, binders: [TLABinder],
+        bound: Set<String>
+    ) -> [DisjunctPlan]? {
+        var flattened: [Expr] = []
+        func flatten(_ expr: Expr) {
+            if case .binary(.or, let left, let right) =
+                expr.kind {
+                flatten(left)
+                flatten(right)
+            } else {
+                flattened.append(expr)
+            }
+        }
+        flatten(body)
+        let binderNames = binders.flatMap(\.boundNames)
+        let binderNameSet = Set(binderNames)
+        var anyMemoisable = false
+        let plans = flattened.map { disjunct -> DisjunctPlan in
+            let read = binderNamesRead(
+                in: disjunct, candidates: binderNameSet,
+                bound: bound.subtracting(binderNameSet))
+            guard let read,
+                  read.count < binderNameSet.count
+            else {
+                return DisjunctPlan(
+                    expression: disjunct, relevantIDs: nil)
+            }
+            anyMemoisable = true
+            return DisjunctPlan(
+                expression: disjunct,
+                relevantIDs: binderNames
+                    .filter { read.contains($0) }
+                    .map { NameInterner.id(for: $0) })
+        }
+        return anyMemoisable ? plans : nil
+    }
+
+    /// The candidate names an expression reads,
+    /// expanding operator definitions and LET
+    /// bindings, or nil when it mentions an impure
+    /// name (whose evaluation must not be skipped)
+    /// or expands too deep to decide. Bound names
+    /// shadow candidates; definition parameters
+    /// shadow too, and their arguments are walked
+    /// at the call site.
+    private func binderNamesRead(
+        in expression: Expr, candidates: Set<String>,
+        bound: Set<String>
+    ) -> Set<String>? {
+        let impure: Set<String> = [
+            "PrintT", "Print", "TLCGet", "TLCSet",
+            "TLCGetOrDefault", "TLCGetAndSet",
+            "TLCCache", "PickSuccessor", "Trace",
+            "CounterExample", "ToTrace", "_Counts",
+            "_PrintCounts", "_Track", "_CheckName",
+            "_JsonTrace", "JsonSerialize",
+            "ndJsonSerialize", "JsonDeserialize",
+            "ndJsonDeserialize", "Serialize",
+            "Deserialize", "Assert", "AssertEq",
+            "AssertError", "RandomElement",
+            "RandomSubset", "RandomSetOfSubsets",
+            "RandomSubsetSet",
+            "TestRandomSetOfSubsets",
+            "TLCEvalDefinition",
+        ]
+        var result: Set<String> = []
+        var visited: Set<String> = []
+        var impureFound = false
+        func plain(_ name: String) -> String {
+            name.split(separator: "!").last
+                .map(String.init) ?? name
+        }
+        func walk(
+            _ expr: Expr, bound: Set<String>, depth: Int
+        ) {
+            guard depth < 100, !impureFound else {
+                if depth >= 100 { impureFound = true }
+                return
+            }
+            switch expr.kind {
+            case .identifier(let name):
+                if impure.contains(plain(name)),
+                   !bound.contains(name) {
+                    impureFound = true
+                    return
+                }
+                if candidates.contains(name),
+                   !bound.contains(name) {
+                    result.insert(name)
+                    return
+                }
+                if !bound.contains(name),
+                   let definition = operators[name],
+                   definition.parameters.isEmpty,
+                   visited.insert(name).inserted {
+                    walk(
+                        definition.expression, bound: bound,
+                        depth: depth + 1)
+                }
+            case .functionCall(let name, let arguments):
+                if impure.contains(plain(name)),
+                   !bound.contains(name) {
+                    impureFound = true
+                    return
+                }
+                if candidates.contains(name),
+                   !bound.contains(name) {
+                    // A binder used as an operator:
+                    // its value decides the call.
+                    result.insert(name)
+                }
+                for argument in arguments {
+                    walk(
+                        argument.value, bound: bound,
+                        depth: depth + 1)
+                }
+                if !bound.contains(name),
+                   let definition = operators[name],
+                   definition.parameters.count
+                       == arguments.count,
+                   visited.insert(name).inserted {
+                    walk(
+                        definition.expression,
+                        bound: bound.union(
+                            definition.parameters
+                                .map(\.name)),
+                        depth: depth + 1)
+                }
+            case .quantified(_, let binders, let body),
+                 .functionConstructor(let binders, let body):
+                for binder in binders {
+                    walk(
+                        binder.domain, bound: bound,
+                        depth: depth + 1)
+                }
+                walk(
+                    body,
+                    bound: bound.union(
+                        binders.flatMap(\.boundNames)),
+                    depth: depth + 1)
+            case .setBuilder(
+                let element, let binders, let predicate):
+                var inner = bound
+                for binder in binders {
+                    walk(
+                        binder.domain, bound: inner,
+                        depth: depth + 1)
+                    inner.formUnion(binder.boundNames)
+                }
+                walk(element, bound: inner, depth: depth + 1)
+                if let predicate {
+                    walk(
+                        predicate, bound: inner,
+                        depth: depth + 1)
+                }
+            case .choose(let binder, let body):
+                walk(
+                    binder.domain, bound: bound,
+                    depth: depth + 1)
+                walk(
+                    body,
+                    bound: bound.union(binder.boundNames),
+                    depth: depth + 1)
+            case .letIn(let bindings, let body):
+                let names = bound.union(bindings.map(\.name))
+                for binding in bindings {
+                    walk(
+                        binding.value,
+                        bound: names.union(binding.parameters),
+                        depth: depth + 1)
+                }
+                walk(body, bound: names, depth: depth + 1)
+            case .lambda(let parameters, let body):
+                walk(
+                    body, bound: bound.union(parameters),
+                    depth: depth + 1)
+            default:
+                for child in expressionChildren(of: expr) {
+                    walk(child, bound: bound, depth: depth + 1)
+                }
+            }
+        }
+        walk(expression, bound: bound, depth: 0)
+        return impureFound ? nil : result
     }
 
     private mutating func solveConditional(

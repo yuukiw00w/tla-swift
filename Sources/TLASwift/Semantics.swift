@@ -14842,10 +14842,15 @@ private func evaluateExceptAndControl(
             // the box and value saved (GameOfLife's
             // `points`, keyed on the cell, measured
             // flat-to-slower with reuse and faster
-            // without; slice 145). Capture-free
-            // bindings -- `nbrs`, MCCRDT's `Max` --
-            // reuse unconditionally on the sibling
-            // identities above.
+            // without; slice 145). Re-measured in
+            // slice 160 with the capture hash and
+            // the multi-entry cache: still slower
+            // (GameOfLife N=3 x10 about +1%), so
+            // capture-free bindings -- `nbrs`,
+            // MCCRDT's `Max` -- reuse
+            // unconditionally on the sibling
+            // identities above, and capturing
+            // bindings do not reuse.
             if !captured.environment.isEmpty {
                 reusable = false
             }
