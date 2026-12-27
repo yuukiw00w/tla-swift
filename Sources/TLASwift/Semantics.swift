@@ -12460,6 +12460,77 @@ private func evaluateCallAndSet(
                         && memoEligibility
                             .stateMemoIneligible)
                 ? nil : []
+            // Small arity (score(p), Max(a, b),
+            // Min(...)): the argument values and
+            // binding tokens live in locals instead
+            // of two heap arrays per call (slice
+            // 147). Argument evaluation order, the
+            // deferred-error shape, install order
+            // (a later parameter of the same name
+            // wins), and restore are the general
+            // direct path's below.
+            if box.parameterCount <= 2 {
+                let evaluatedCount = min(
+                    arguments.count, box.parameterCount)
+                var firstValue: Value?
+                var secondValue: Value?
+                for index in 0..<evaluatedCount {
+                    let argumentValue: Value
+                    do {
+                        argumentValue = normalized(
+                            try evaluate(
+                                arguments[index].value,
+                                environment: &environment,
+                                operators: &operators,
+                                depth: depth,
+                                variables: variables),
+                            as: box.parameterTypes[index])
+                        callCacheArguments?.append(
+                            argumentValue)
+                    } catch let error {
+                        if case .evaluation(let message)
+                            = error
+                        {
+                            callCacheArguments = nil
+                            argumentValue = .modelValue(
+                                "\u{1}deferred:" + message)
+                        } else {
+                            throw error
+                        }
+                    }
+                    if index == 0 {
+                        firstValue = argumentValue
+                    } else {
+                        secondValue = argumentValue
+                    }
+                }
+                var firstToken: Environment.Binding?
+                var secondToken: Environment.Binding?
+                if let firstValue {
+                    firstToken = environment.installOne(
+                        id: box.parameterIDs[0],
+                        value: firstValue)
+                }
+                if let secondValue {
+                    secondToken = environment.installOne(
+                        id: box.parameterIDs[1],
+                        value: secondValue)
+                }
+                defer {
+                    if let secondToken {
+                        environment.restore(secondToken)
+                    }
+                    if let firstToken {
+                        environment.restore(firstToken)
+                    }
+                }
+                return try evaluateOperatorCallBody(
+                    box: box,
+                    callCacheArguments: callCacheArguments,
+                    environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables)
+            }
             var argumentValues: [Value] = []
             argumentValues.reserveCapacity(
                 min(arguments.count, box.parameterCount))
@@ -13643,9 +13714,14 @@ private func evaluateExceptAndControl(
         var result = try evaluate(
             base, environment: &environment, operators: &operators, depth: depth, variables: variables
         )
-        for update in updates {
+        // Updates are read by index and borrowed
+        // into `applyingExcept`: iterating copied
+        // each update (its path array and value
+        // expression) per EXCEPT, and the recursion
+        // copied it again per path level (slice 147).
+        for index in updates.indices {
             result = try applyingExcept(
-                update, to: consume result,
+                updates[index], to: consume result,
                 environment: &environment, operators: &operators, depth: depth, variables: variables
             )
         }
@@ -13694,10 +13770,10 @@ private func evaluateExceptAndControl(
                 environment: &environment, operators: &operators,
                 depth: depth, variables: variables
             )
-            for update in updates {
-                guard let component = update.path.first else {
+            for index in updates.indices {
+                guard let component = updates[index].path.first else {
                     result = try applyingExcept(
-                        update, to: consume result,
+                        updates[index], to: consume result,
                         environment: &environment, operators: &operators,
                         depth: depth, variables: variables)
                     continue
@@ -13714,7 +13790,7 @@ private func evaluateExceptAndControl(
                 }
                 guard valuesEqual(componentKey, keyValue) else { continue }
                 result = try applyingExcept(
-                    update, pathIndex: 1, to: consume result,
+                    updates[index], pathIndex: 1, to: consume result,
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
             }
@@ -16923,6 +16999,21 @@ private func scalarKeyIndex(
         // non-model entry and typed entries of another
         // type, in scan order.
         let probeTyped = isTypedModelValue(probe)
+        if !probeTyped {
+            // Nothing scanned can fail: the search is
+            // the name comparison alone, without
+            // asking whether each entry key is typed
+            // (MCCRDT's node lookups per successor;
+            // slice 147).
+            for index in entries.indices {
+                if case .modelValue(let name)
+                    = entries[index].key, name == probe
+                {
+                    return (true, index)
+                }
+            }
+            return (true, nil)
+        }
         for index in entries.indices {
             switch entries[index].key {
             case .modelValue(let name):
@@ -17103,7 +17194,7 @@ private func exceptLeafUnchanged(
 }
 
 private func applyingExcept(
-    _ update: TLAExceptUpdate,
+    _ update: borrowing TLAExceptUpdate,
     pathIndex: Int = 0,
     to base: consuming Value,
     environment: inout Environment,

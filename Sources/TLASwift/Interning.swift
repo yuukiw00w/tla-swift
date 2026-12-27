@@ -5,6 +5,9 @@ import Darwin
 #elseif canImport(WASILibc)
 import WASILibc
 #endif
+#if canImport(Synchronization) && !os(WASI)
+import Synchronization
+#endif
 
 /// Name interning for the evaluator hot path (thirty-second
 /// slice). Profiling the philosophers benchmark showed string
@@ -244,8 +247,11 @@ struct Environment: Equatable, Sendable {
     /// was just located, so a present entry is
     /// replaced at its index and an absent one
     /// appended, without `set(_:for:)` rescanning
-    /// to confirm the absence (slice 141).
-    private mutating func installOne(
+    /// to confirm the absence (slice 141). The
+    /// small-arity direct call path installs its
+    /// one or two parameters through here without
+    /// building token/value arrays (slice 147).
+    mutating func installOne(
         id: Int, value: Value
     ) -> Binding {
         let token = binding(forID: id)
@@ -447,6 +453,42 @@ final class OperatorBox: @unchecked Sendable {
     private var callMissesSinceHit = 0
     private var stateMemoMissesSinceHit = 0
     private static let memoMissLimit = 512
+    /// Both memoisation caches are known disabled
+    /// (call eligibility false and the state-memo
+    /// plan ineligible), readable without the box
+    /// lock: `memoEligibility()` is asked at every
+    /// operator call, and once adaptive
+    /// memoisation has disabled both caches -- the
+    /// steady state of GameOfLife's `score(p)` and
+    /// MCCRDT's `Max`/`Min` -- the lock round trip
+    /// per call bought nothing (slice 147). The
+    /// flag is only an optimisation hint: a stale
+    /// false takes the locked path, and true is
+    /// stored under the lock only after both
+    /// fields say disabled, so a reader that sees
+    /// true needs no field. WASI has one thread,
+    /// so there it is a plain Bool.
+    #if canImport(Synchronization) && !os(WASI)
+    private let memoDisabled = Atomic<Bool>(false)
+    #else
+    private var memoDisabled = false
+    #endif
+
+    private func memoIsDisabled() -> Bool {
+        #if canImport(Synchronization) && !os(WASI)
+        memoDisabled.load(ordering: .relaxed)
+        #else
+        memoDisabled
+        #endif
+    }
+
+    private func markMemoDisabled() {
+        #if canImport(Synchronization) && !os(WASI)
+        memoDisabled.store(true, ordering: .relaxed)
+        #else
+        memoDisabled = true
+        #endif
+    }
     /// Free names the memoised value depends on, with
     /// the constant value each must read as (nil for a
     /// definition name, which must be unbound in the
@@ -590,6 +632,9 @@ final class OperatorBox: @unchecked Sendable {
     func memoEligibility()
         -> (call: Bool?, stateMemoIneligible: Bool)
     {
+        if memoIsDisabled() {
+            return (false, true)
+        }
         lockBox()
         defer { unlockBox() }
         let ineligible: Bool =
@@ -598,6 +643,9 @@ final class OperatorBox: @unchecked Sendable {
             } else {
                 false
             }
+        if callEligibility == false, ineligible {
+            markMemoDisabled()
+        }
         return (callEligibility, ineligible)
     }
 
