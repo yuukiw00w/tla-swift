@@ -6585,3 +6585,90 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 149: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- EXCEPT evaluation 63%
+      inclusive, retain/release about 25%
+      combined plus the deinit slow path,
+      scalar-key search about 5%, the
+      environment index scan and the
+      typed-model-value tests among the
+      callers; GameOfLife N=3 repeated --
+      retain/release about 34% combined plus
+      the deinit slow path, with
+      canonicalisation, CHOOSE ordering, and
+      comparability validation walking the
+      same neighbour-point tuples per cell
+      per state. The comparison walks
+      (`areTriviallyComparable`, `valuesEqual`)
+      matched the borrowed right value with
+      if-case, which consumes it, so a copy
+      retained the right buffer per candidate;
+      binder domains asked Nat/Int/STRING by
+      string comparison and copied the bound
+      value out only to test it for nil; typed
+      model values compared by first grapheme;
+      a binder shadowing a constructor
+      operator at a nested index read the
+      operator's body instead of the bound
+      function
+- [x] The comparison walks switch the borrowed
+      right value instead of if-case matching a
+      copy, as do the identifier-binding
+      classification and the interval/sequence
+      index probes; binder domains (and the
+      other infinite-set sites) decide an
+      unbound Nat/Int/STRING by interned id
+      and an environment index probe that
+      copies no value; typed model values
+      compare by type byte, the model-value
+      comparison splits only after an
+      underscore byte test, and an EXCEPT
+      model-value probe skips the typed test
+      entirely; a canonical int-pair domain
+      decides CHOOSE validation and order in
+      one fused pass, and removing one int
+      pair from such a set verifies order and
+      finds the pair in the same pass; a
+      nested index applies a constructor
+      operator lazily only where no plain or
+      deferred binding shadows it (the slot
+      shape decides first, so a plain state
+      function pays no environment scan), and
+      the lazy-application path no longer
+      rescans the environment for a bound
+      value the earlier classification already
+      decided
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly: MCCRDT
+      6,000 states faster after in every pair
+      (10.31/9.04/8.94 -> 9.18/8.86/8.67 s, the
+      first before-run a load spike, about
+      -2-3% on the rest); GameOfLife N=3 x10
+      faster after in every pair
+      (3.92/4.00/3.93 -> 3.90/3.83/3.90 s).
+      An intermediate build measured MCCRDT
+      about 1.5% slower, which the slot-shape
+      probe order and the EXCEPT typed-test
+      skip then reversed. Verdicts and
+      explored counts unchanged; MCCRDT and
+      GameOfLife still exceed the 60 s cap
+- [x] Slice149Tests, 8 tests. VM full suite
+      1392 tests pass (1384 + 8). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-149
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

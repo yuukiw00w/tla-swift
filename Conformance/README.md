@@ -2203,3 +2203,44 @@ this session 118/120 (SlidingPuzzles inside
 the cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+Slice 149 (2026-12-27): the comparison walks
+(`areTriviallyComparable`, `valuesEqual`)
+switch the borrowed right value instead of
+if-case matching a copy that retained its
+buffer per candidate, as do the
+identifier-binding classification and the
+interval/sequence index probes; binder
+domains decide an unbound Nat/Int/STRING by
+interned id and an environment index probe
+that copies no value; typed model values
+compare by type byte instead of first
+grapheme, the model-value comparison splits
+only after an underscore byte test, and an
+EXCEPT model-value probe skips the typed
+test; a canonical int-pair domain decides
+CHOOSE validation and order in one fused
+pass, and removing one int pair from such a
+set verifies order and finds the pair in the
+same pass (GameOfLife's Sum recursion); a
+nested index applies a constructor operator
+lazily only where no plain or deferred
+binding shadows it -- a binder shadowing the
+operator previously read its body instead of
+the bound function -- with the slot shape
+deciding first so a plain state function
+(MCCRDT's `counter[n][o]`) pays no
+environment scan. Same-session interleaved
+A/B, load variance recorded honestly: MCCRDT
+6,000 states faster after in every pair
+(10.31/9.04/8.94 -> 9.18/8.86/8.67 s, the
+first before-run a load spike), GameOfLife
+N=3 x10 faster after in every pair
+(3.92/4.00/3.93 -> 3.90/3.83/3.90 s);
+verdicts and explored counts unchanged. The
+corpus 900 batch stays 895/900 (99.4%), the
+same 5 verdict-differences. Examples batch
+this session 118/120 (SlidingPuzzles inside
+the cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.

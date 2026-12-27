@@ -6865,3 +6865,43 @@ unchanged; Examples 118/120 this session
 (SlidingPuzzles inside the cap remains the
 load effect), so the recorded count stays
 117/120.
+
+Slice 149 switches the borrowed right value
+in the comparison walks
+(`areTriviallyComparable`, `valuesEqual`)
+instead of if-case matching a copy that
+retained its buffer per candidate, and does
+the same for the identifier-binding
+classification and the interval/sequence
+index probes. Binder domains decide an
+unbound Nat/Int/STRING by interned id and an
+environment index probe that copies no
+value. Typed model values compare by type
+byte instead of first grapheme, the
+model-value comparison splits only after an
+underscore byte test, and an EXCEPT
+model-value probe skips the typed test. A
+canonical int-pair domain decides CHOOSE
+validation and order in one fused pass, and
+removing one int pair from such a set
+verifies order and finds the pair in the
+same pass. A nested index applies a
+constructor operator lazily only where no
+plain or deferred binding shadows it, with
+the slot shape deciding first so a plain
+state function pays no environment scan.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states faster after in every pair
+(10.31/9.04/8.94 -> 9.18/8.86/8.67 s, the
+first before-run a load spike); GameOfLife
+N=3 x10 faster after in every pair
+(3.92/4.00/3.93 -> 3.90/3.83/3.90 s).
+Verdicts and explored counts unchanged;
+MCCRDT and GameOfLife still exceed the 60 s
+cap. VM full suite 1392 tests pass; corpus
+900 batch 895/900 unchanged; Examples
+118/120 this session (SlidingPuzzles inside
+the cap remains the load effect), so the
+recorded count stays 117/120.
