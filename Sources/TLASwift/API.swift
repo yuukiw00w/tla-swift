@@ -2,7 +2,11 @@
 /// One entry of a dictionary value, in declaration order.
 public struct DictionaryEntry: Equatable, Hashable, Sendable {
     public let key: Value
-    public let value: Value
+    // Internal setter: EXCEPT writes the updated
+    // value in place instead of rebuilding the
+    // entry (and copying its key) per update
+    // (slice 159). External readers see a let.
+    public internal(set) var value: Value
 
     public init(key: Value, value: Value) {
         self.key = key

@@ -11422,8 +11422,9 @@ private func memoisationRelevantNames(
 /// variable or constant the value reads) and the value
 /// observes nothing impure (letValueCacheSafe).
 func letValueCacheEligible(
-    _ binding: TLALetBinding,
-    body: Expr, operators: OperatorTable
+    _ binding: borrowing TLALetBinding,
+    body: borrowing Expr,
+    operators: borrowing OperatorTable
 ) -> Bool {
     // Reading a sibling binding does not block caching:
     // the sibling's value is fixed for the scope too
@@ -11470,7 +11471,8 @@ func letValueCacheEligible(
         && letValueCacheSafe(
             binding.value, body: body, operators: operators)
     operators.mentionsCache.storeLetEligibility(
-        eligible, retained: [binding.value, body], for: key)
+        eligible, retained: [binding.value, copy body],
+            for: key)
     return eligible
 }
 
@@ -12456,7 +12458,7 @@ private func boundSetDomainElements(
 /// their failure shapes cannot drift from the
 /// general paths'.
 private func evaluateBinderDomain(
-    _ binder: TLABinder,
+    _ binder: borrowing TLABinder,
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
@@ -13984,9 +13986,16 @@ extension Expr.Kind {
 /// (GameOfLife's `sc[point]`) share it, so the
 /// named form builds no synthetic index/literal
 /// expression per application (slice 143).
+// Binders and body are borrowed (slice 159):
+// GameOfLife applies its grid constructor per
+// cell per successor, and copying the binder
+// array and body expression retained both per
+// application. The multi-binder loops walk by
+// index for the same reason (zip copied each
+// binder).
 private func applyFunctionConstructor(
-    binders: [TLABinder],
-    body: Expr,
+    binders: borrowing [TLABinder],
+    body: borrowing Expr,
     keyValue: Value,
     environment: inout Environment,
     operators: inout OperatorTable,
@@ -14086,9 +14095,11 @@ private func applyFunctionConstructor(
                         + "outside its domain"
                 )
             }
-            for (binder, component) in zip(binders, components) {
+            for position in binders.indices {
+                let component = components[position]
                 guard try isMember(
-                    component, ofSetExpression: binder.domain,
+                    component,
+                    ofSetExpression: binders[position].domain,
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables
                 ) else {
@@ -14098,8 +14109,9 @@ private func applyFunctionConstructor(
                     )
                 }
             }
-            for (binder, component) in zip(binders, components) {
-                if let tupleNames = binder.tupleNames {
+            for position in binders.indices {
+                let component = components[position]
+                if let tupleNames = binders[position].tupleNames {
                     // A tuple binder among plain binders
                     // destructures its component (a function
                     // over 1..n converts, as in toTuple).
@@ -14112,11 +14124,13 @@ private func applyFunctionConstructor(
                                 + "tuple domain")
                     }
                     for (id, part) in zip(
-                        binder.boundNameIDs, parts) {
+                        binders[position].boundNameIDs, parts) {
                         environment.set(part, forID: id)
                     }
                 } else {
-                    environment.set(component, forID: binder.nameID)
+                    environment.set(
+                        component,
+                        forID: binders[position].nameID)
                 }
             }
         }
@@ -16656,9 +16670,12 @@ func structuredSetMembership(
     case .recordSet(let fields):
         if element == .array([]) { return false }
         guard case .dictionary(let entries) = element else {
-            if case .modelValue(let name) = element,
-               !isTypedModelValue(name) {
+            switch element {
+            case .modelValue(let name)
+                where !isTypedModelValue(name):
                 return false
+            default:
+                break
             }
             throw TLAError.evaluation(
                 message: "Attempted to check if non-record "
@@ -18066,8 +18083,7 @@ private func applyingExcept(
         if exceptLeafUnchanged(updated, entries[index].value) {
             return .dictionary(entries)
         }
-        entries[index] = DictionaryEntry(
-            key: entries[index].key, value: updated)
+        entries[index].value = updated
         return .dictionary(entries)
     case let other:
         throw TLAError.evaluation(message: "EXCEPT on a non-function value \(other)")
@@ -18469,11 +18485,14 @@ func isMember(
     if let name = unboundInfiniteSetName(
         setExpression, environment: environment,
         operators: operators) {
-        switch (name, element) {
-        case ("Nat", .int(let value)): return value >= 0
-        case ("Int", .int): return true
-        case ("STRING", .string): return true
-        case (_, .modelValue(let modelName))
+        switch element {
+        case .int(let value) where name == "Nat":
+            return value >= 0
+        case .int where name == "Int":
+            return true
+        case .string where name == "STRING":
+            return true
+        case .modelValue(let modelName)
             where !isTypedModelValue(modelName):
             return false
         default:
@@ -18486,15 +18505,21 @@ func isMember(
     if case .functionCall(let name, let arguments) = setExpression.kind,
        name == "Seq", arguments.count == 1,
        !operators.contains(id: setExpression.nameID) {
-        if case .string = element {
+        switch element {
+        case .string:
             throw TLAError.evaluation(
                 message: "a string is not a member of Seq(S) in TLC"
             )
+        default:
+            break
         }
         guard let sequence = sequenceElements(of: element) else {
-            if case .modelValue(let name) = element,
-               !isTypedModelValue(name) {
+            switch element {
+            case .modelValue(let name)
+                where !isTypedModelValue(name):
                 return false
+            default:
+                break
             }
             throw TLAError.evaluation(
                 message: "Attempted to check if non-sequence "
@@ -18559,7 +18584,7 @@ func isMember(
                 message: "'..' requires Int operands")
         }
         guard low <= high else { return false }
-        var probe = element
+        var probe = copy element
         while case .optional(let wrapped) = probe {
             guard let wrapped else { return false }
             probe = wrapped
@@ -18579,9 +18604,10 @@ func isMember(
         }
         let parts = productParts(setExpression)
         let components: [Value]
-        if case .array(let tuple) = element {
+        switch element {
+        case .array(let tuple):
             components = tuple
-        } else if case .dictionary(let entries) = element {
+        case .dictionary(let entries):
             if let sequence = sequenceElements(of: element) {
                 components = sequence
             } else if entries.allSatisfy({
@@ -18594,10 +18620,10 @@ func isMember(
             } else {
                 return false
             }
-        } else if case .modelValue(let name) = element,
-                  !isTypedModelValue(name) {
+        case .modelValue(let name)
+            where !isTypedModelValue(name):
             return false
-        } else {
+        default:
             throw TLAError.evaluation(
                 message: "Attempted to check if non-tuple \(element) "
                     + "is in a set of tuples")
@@ -18691,7 +18717,7 @@ func isMember(
     // A set defined by an operator (S == {x \in Nat : P}, or
     // H(k) == {y \in Nat : y > k}): membership substitutes into
     // the builder instead of enumerating it.
-    var resolvedSet = setExpression
+    var resolvedSet = copy setExpression
     var didResolve = false
     if case .identifier = setExpression.kind,
        environment.index(ofID: setExpression.nameID) == nil,
@@ -18844,11 +18870,14 @@ func isMember(
         }
         let components: [Value]
         if binders.count == 1, binders[0].tupleNames == nil {
-            components = [element]
-        } else if case .array(let tuple) = element {
-            components = tuple
+            components = [copy element]
         } else {
-            return false
+            switch element {
+            case .array(let tuple):
+                components = tuple
+            default:
+                return false
+            }
         }
         guard components.count == names.count else { return false }
         if binders.count == 1 {
@@ -21137,11 +21166,13 @@ func typedModelValueTypeByte(
 /// as model values with a control-character prefix; reading the
 /// identifier rethrows or applies them, so a fast path that
 /// reads the binding directly must not treat one as a value.
-func isRuntimeMarker(_ value: Value) -> Bool {
-    if case .modelValue(let name) = value {
+func isRuntimeMarker(_ value: borrowing Value) -> Bool {
+    switch value {
+    case .modelValue(let name):
         return name.hasPrefix("\u{1}")
+    default:
+        return false
     }
-    return false
 }
 
 /// Deep normalization, as PrintT performs on its copy: every
