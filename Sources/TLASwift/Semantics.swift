@@ -11708,14 +11708,16 @@ private func evaluatePrimary(
             // when the parameter is used. The marker check is a
             // single byte test: every identifier read pays it,
             // and a model value is the common queue element.
-            if case .modelValue(let marker) = value,
-               marker.utf8.first == 1 {
-                if marker.hasPrefix("\u{1}deferred:") {
-                    throw TLAError.evaluation(
-                        message: String(marker.dropFirst(10)))
-                }
-                if marker == "\u{1}lazyFunction",
-                   let box = operators.box(id: expression.nameID) {
+            // Classified borrowing: the if-case match
+            // copied a bound model value's name string
+            // at every binder read (MCCRDT's node
+            // binders per successor; slice 150).
+            switch identifierBinding(of: value) {
+            case .deferred(let message):
+                throw TLAError.evaluation(message: message)
+            case .lazyFunction:
+                if let box = operators.box(
+                    id: expression.nameID) {
                     if let cached = box.cachedValue() {
                         return cached
                     }
@@ -11728,8 +11730,10 @@ private func evaluatePrimary(
                     }
                     return value
                 }
+                return value
+            case .plain:
+                return value
             }
-            return value
         }
         // Standard-module identifiers (TLCExt, Bags, _Possible),
         // unless the model defines its own.
@@ -13945,6 +13949,75 @@ private func evaluateExceptAndControl(
                         line: expression.line, column: expression.column),
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
+            }
+            // A plain bound function at a nested
+            // index (MCCRDT's counter[n][o] per
+            // successor): the inner lookup decides
+            // an entry index in the borrowed bound
+            // value, and the outer key applies to
+            // that entry borrowed in place.
+            // Evaluating the inner index generically
+            // copied the inner function value out
+            // (retaining its entry buffer) only to
+            // apply the outer key and release it --
+            // this function was the caller of about
+            // 43% of MCCRDT's retain time and 40%
+            // of its release time (slice 150).
+            // Evaluation order is the generic
+            // path's: the binding is classified
+            // before the inner key evaluates, the
+            // inner lookup fails before the outer
+            // key evaluates, and the outer key
+            // evaluates before a non-function inner
+            // value fails. The entry is revalidated
+            // after the outer key evaluates; a
+            // reshaped environment falls back to
+            // the generic inner read with the outer
+            // key already evaluated, as the
+            // single-index path does.
+            if case .identifier = innerBase.kind,
+               let entryIndex = environment.index(
+                   ofID: innerBase.nameID) {
+                switch identifierBinding(
+                    of: environment.entries[entryIndex].value) {
+                case .deferred(let message):
+                    throw TLAError.evaluation(message: message)
+                case .plain:
+                    let innerKeyValue = try evaluate(
+                        innerKey, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables)
+                    guard entryIndex
+                            < environment.entries.count,
+                          environment.entries[entryIndex].id
+                              == innerBase.nameID
+                    else { break }
+                    let innerIndex = try tlaApplyIndex(
+                        environment.entries[entryIndex].value,
+                        key: innerKeyValue)
+                    let keyValue = try evaluate(
+                        key, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables)
+                    if entryIndex < environment.entries.count,
+                       environment.entries[entryIndex].id
+                           == innerBase.nameID,
+                       let applied = try tlaApplyNestedEntry(
+                           environment.entries[entryIndex].value,
+                           innerIndex: innerIndex,
+                           innerKey: innerKeyValue,
+                           key: keyValue) {
+                        return applied
+                    }
+                    let baseValue = try evaluate(
+                        base, environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables)
+                    return try tlaApply(
+                        baseValue, key: keyValue)
+                case .lazyFunction:
+                    break
+                }
             }
         case .functionCall(_, let arguments):
             if let box = operators.box(id: base.nameID),
@@ -17141,10 +17214,15 @@ private func scalarKeyIndex(
             // on the probe is wasted work per
             // update (MCCRDT's ![n][n]; slice 149).
             for index in entries.indices {
-                if case .modelValue(let name)
-                    = entries[index].key, name == probe
-                {
+                // Switch borrowed: the if-case
+                // match copied each scanned key,
+                // retaining its name (slice 150).
+                switch entries[index].key {
+                case .modelValue(let name)
+                    where name == probe:
                     return (true, index)
+                default:
+                    break
                 }
             }
             return (true, nil)
@@ -17164,10 +17242,15 @@ private func scalarKeyIndex(
             // (MCCRDT's node lookups per successor;
             // slice 147).
             for index in entries.indices {
-                if case .modelValue(let name)
-                    = entries[index].key, name == probe
-                {
+                // Switch borrowed: the if-case
+                // match copied each scanned key,
+                // retaining its name (slice 150).
+                switch entries[index].key {
+                case .modelValue(let name)
+                    where name == probe:
                     return (true, index)
+                default:
+                    break
                 }
             }
             return (true, nil)
@@ -17298,8 +17381,12 @@ private func intervalDirectIndex(
           case .int(let firstKey) = entries[0].key
     else { return nil }
     let offset = probe - firstKey
+    // The candidate key read borrowed: the
+    // derived equality copied it (and the probe)
+    // per lookup (slice 150).
     guard entries.indices.contains(offset),
-          entries[offset].key == key
+          case .int(let candidate) = entries[offset].key,
+          candidate == probe
     else { return nil }
     for index in 0..<offset {
         guard case .int(let earlier) = entries[index].key,
@@ -17309,11 +17396,17 @@ private func intervalDirectIndex(
     return offset
 }
 
-/// TLA+ function application `f[x]`: a record/function lookup by
-/// key, or a sequence index (1-based).
-func tlaApply(
+/// Where `f[x]` lands in `f`: the entry index of
+/// a record/function lookup by key, or the element
+/// index of a sequence index (1-based), with
+/// `tlaApply`'s failures. Deciding the index
+/// without copying the value out lets a nested
+/// index apply its outer key to the inner entry
+/// borrowed in place (slice 150).
+@inline(__always)
+func tlaApplyIndex(
     _ base: borrowing Value, key: borrowing Value
-) throws(TLAError) -> Value {
+) throws(TLAError) -> Int {
     switch base {
     case .array(let elements):
         let position: Int
@@ -17327,10 +17420,10 @@ func tlaApply(
                 message: "sequence index \(position) out of bounds (length \(elements.count))"
             )
         }
-        return elements[position - 1]
+        return position - 1
     case .dictionary(let entries):
         if let offset = intervalDirectIndex(entries, key: key) {
-            return entries[offset].value
+            return offset
         }
         // Scalar keys search by direct comparison, with
         // the same failure order (slice 127).
@@ -17342,7 +17435,7 @@ func tlaApply(
                     message: "function has no value for key \(key) (outside its domain)"
                 )
             }
-            return entries[index].value
+            return index
         }
         // Scalar-tuple keys search by structural
         // order, with the same failure order
@@ -17355,29 +17448,117 @@ func tlaApply(
                     message: "function has no value for key \(key) (outside its domain)"
                 )
             }
-            return entries[index].value
+            return index
         }
         // TLC searches a function's domain linearly, comparing
         // each key: an incomparable key reached before the match
-        // is an evaluation failure.
-        var found: DictionaryEntry?
-        for entry in entries {
-            if !areTriviallyComparable(entry.key, key) {
-                try checkComparable(entry.key, key)
+        // is an evaluation failure. Entries are read
+        // borrowed by index: iterating copied each
+        // scanned entry, retaining its key and value.
+        for index in entries.indices {
+            if !areTriviallyComparable(
+                entries[index].key, key) {
+                try checkComparable(
+                    entries[index].key, copy key)
             }
-            if valuesEqual(entry.key, key) {
-                found = entry
-                break
+            if valuesEqual(entries[index].key, key) {
+                return index
             }
         }
-        guard let entry = found else {
-            throw TLAError.evaluation(
-                message: "function has no value for key \(key) (outside its domain)"
-            )
-        }
-        return entry.value
+        throw TLAError.evaluation(
+            message: "function has no value for key \(key) (outside its domain)"
+        )
     default:
         throw TLAError.evaluation(message: "applying a non-function value \(base)")
+    }
+}
+
+/// TLA+ function application `f[x]`: a record/function lookup by
+/// key, or a sequence index (1-based).
+func tlaApply(
+    _ base: borrowing Value, key: borrowing Value
+) throws(TLAError) -> Value {
+    switch base {
+    case .array(let elements):
+        return elements[
+            try tlaApplyIndex(base, key: key)]
+    case .dictionary(let entries):
+        return entries[
+            try tlaApplyIndex(base, key: key)].value
+    default:
+        // Throws the non-function failure.
+        _ = try tlaApplyIndex(base, key: key)
+        throw TLAError.evaluation(
+            message: "applying a non-function value \(base)")
+    }
+}
+
+/// Whether a dictionary entry key is the inner
+/// key a nested index searched for, decided for
+/// scalar keys by direct payload comparison: the
+/// general `valuesEqual` walk (buffer test, then
+/// nested switches) per nested read cost more
+/// than the copy the borrowed path saves.
+/// Non-scalar keys fall back to it (slice 150).
+@inline(__always)
+private func scalarKeyMatches(
+    _ entryKey: borrowing Value,
+    _ innerKey: borrowing Value
+) -> Bool {
+    switch entryKey {
+    case .modelValue(let name):
+        switch innerKey {
+        case .modelValue(let probe): return name == probe
+        default: return false
+        }
+    case .string(let name):
+        switch innerKey {
+        case .string(let probe): return name == probe
+        default: return false
+        }
+    case .int(let value):
+        switch innerKey {
+        case .int(let probe): return value == probe
+        default: return false
+        }
+    case .bool(let value):
+        switch innerKey {
+        case .bool(let probe): return value == probe
+        default: return false
+        }
+    default:
+        return valuesEqual(entryKey, innerKey)
+    }
+}
+
+/// The outer application of a nested index whose
+/// inner lookup already decided `innerIndex` in
+/// the borrowed `base`: applies `key` to that
+/// entry borrowed in place, or nil when the entry
+/// no longer matches the inner key (the
+/// environment reshaped under the outer key's
+/// evaluation, and the caller falls back to the
+/// generic inner read). Slice 150.
+@inline(__always)
+private func tlaApplyNestedEntry(
+    _ base: borrowing Value,
+    innerIndex: Int,
+    innerKey: borrowing Value,
+    key: borrowing Value
+) throws(TLAError) -> Value? {
+    switch base {
+    case .dictionary(let entries)
+        where innerIndex < entries.count
+            && scalarKeyMatches(
+                entries[innerIndex].key, innerKey):
+        return try tlaApply(
+            entries[innerIndex].value, key: key)
+    case .array(let elements)
+        where innerIndex < elements.count:
+        return try tlaApply(
+            elements[innerIndex], key: key)
+    default:
+        return nil
     }
 }
 
