@@ -911,10 +911,16 @@ struct TLAParser {
     // MARK: Expressions
 
     /// Binary operators by symbol: (operator, precedence, rightAssoc).
-    /// Precedence follows TLA+: <=> lowest, then =>, then /\ and \/
-    /// at one level, comparisons, set operators, + -, * \div %.
+    /// The single precedence number drives grouping of the
+    /// forms SANY accepts; whether two adjacent operators may
+    /// appear unparenthesised at all is decided by their
+    /// SANY precedence *ranges* (`infixRange` below), whose
+    /// overlap is a parse error. `=>` and `^` are not
+    /// right-associative here: SANY rejects `a => b => c`
+    /// and `a ^ b ^ c`, so the second operator must return
+    /// to the enclosing loop, where the conflict is seen.
     static let binaryOperators: [String: (BinaryOperator, Int, Bool)] = [
-        "=>": (.implies, 1, true),
+        "=>": (.implies, 1, false),
         "<=>": (.iff, 2, false),
         "~>": (.implies, 2, false),
         "/\\": (.and, 3, false),
@@ -949,13 +955,80 @@ struct TLAParser {
         "\\o": (.concat, 12, false),
         "\\circ": (.concat, 12, false),
         "=<": (.lessOrEqual, 5, false),
-        "^": (.power, 13, true),
+        "^": (.power, 13, false),
         "(+)": (.bagCup, 11, false),
         "(-)": (.bagDiff, 11, false),
         "\\sqsubseteq": (.subBag, 5, false),
         "\\oplus": (.bagCup, 11, false),
         "\\ominus": (.bagDiff, 11, false),
     ]
+
+    /// SANY precedence ranges (low, high, associative) by
+    /// infix symbol. Two adjacent infix operators whose
+    /// ranges overlap conflict -- SANY rejects the
+    /// expression -- unless they are the same associative
+    /// operator (`a + b + c`, `a /\\ b /\\ c`; `\\X`
+    /// chains too, as an n-ary product). This is why
+    /// `x % 2 + 1` (% is 10-11, + is 10-10),
+    /// `8 \\div 2 * 2` (both 13-13), chained relations
+    /// (5-5), and mixed `/\\` with `\\/` (3-3) all
+    /// need parentheses, while `1 + 2 * 3` and
+    /// `10 - 2 + 3` (11-11 against 10-10) do not.
+    static func infixRange(
+        _ symbol: String
+    ) -> (low: Int, high: Int, associative: Bool) {
+        switch symbol {
+        case "=>": return (1, 1, false)
+        case "<=>", "~>": return (2, 2, false)
+        case "/\\", "\\/": return (3, 3, true)
+        case "=", "/=", "#", "<", "<=", ">", ">=", "=<",
+             "\\in", "\\notin", "\\subseteq", "\\leq",
+             "\\geq", "\\sqsubseteq",
+             "\\preceq", "\\succeq", "\\prec", "\\succ",
+             "\\ll", "\\gg", "\\sim", "\\simeq",
+             "\\approx", "\\asymp", "\\cong", "\\doteq",
+             "\\propto", "\\subset", "\\supset",
+             "\\supseteq", "\\sqsubset", "\\sqsupset":
+            return (5, 5, false)
+        case "\\cdot": return (5, 14, true)
+        case "@@": return (6, 6, true)
+        case ":>": return (7, 7, false)
+        case "\\cup", "\\union", "\\cap", "\\intersect":
+            return (8, 8, true)
+        case "\\": return (8, 8, false)
+        case "..": return (9, 9, false)
+        case "$$", "$", "??", "##",
+             "\\sqcap", "\\sqcup", "\\uplus":
+            return (9, 13, true)
+        case "!!", "?": return (9, 13, false)
+        case "\\wr": return (9, 14, false)
+        case "+", "++", "(+)", "\\oplus":
+            return (10, 10, true)
+        case "%": return (10, 11, false)
+        case "%%", "|", "||": return (10, 11, true)
+        case "\\X", "\\times": return (10, 13, true)
+        case "-", "--", "(-)", "\\ominus":
+            return (11, 11, true)
+        case "*", "**", "&", "&&", "\\o", "\\circ",
+             "\\odot", "\\otimes",
+             "\\bigcirc", "\\bullet", "\\star":
+            return (13, 13, true)
+        case "\\div", "\\oslash": return (13, 13, false)
+        case "^", "^^": return (14, 14, false)
+        case "\\bigcap", "\\bigcup":
+            return (8, 8, true)
+        default:
+            // A user symbol off the table: fall back to the
+            // grouping precedence, mapped onto SANY's scale.
+            switch userInfixPrecedence(symbol) {
+            case 5: return (5, 5, false)
+            case 8: return (8, 8, true)
+            case 12: return (13, 13, true)
+            case 13: return (14, 14, false)
+            default: return (10, 10, true)
+            }
+        }
+    }
 
     /// Infix symbols a definition may introduce beyond the
     /// builtins, with their precedences on the binaryOperators
@@ -1013,10 +1086,44 @@ struct TLAParser {
         "\\bigcirc", "\\bullet", "\\star",
     ]
 
+    /// Reject an infix operator whose SANY precedence range
+    /// overlaps the previous operator at this level (see
+    /// `infixRange`), and a negated right operand after an
+    /// operator binding tighter than prefix minus (12):
+    /// `2 * -3` and `2 ^ -1` are precedence conflicts in
+    /// SANY, while `1 + -2` is fine.
+    func checkPrecedenceConflict(
+        previous: String?, symbol: String
+    ) throws(TLAError) {
+        let range = Self.infixRange(symbol)
+        if let previous {
+            let previousRange = Self.infixRange(previous)
+            let overlaps = previousRange.low <= range.high
+                && range.low <= previousRange.high
+            if overlaps,
+               !(previous == symbol && range.associative) {
+                throw error(
+                    "precedence conflict between "
+                        + "'\(previous)' and '\(symbol)'; "
+                        + "parenthesise to disambiguate")
+            }
+        }
+        if range.low > 12, isSymbol("-", at: 1) {
+            throw error(
+                "precedence conflict between "
+                    + "'\(symbol)' and '-'; "
+                    + "parenthesise to disambiguate",
+                at: peek(1))
+        }
+    }
+
     mutating func parseExpr(
         minPrecedence: Int, bullet: Int?
     ) throws(TLAError) -> Expr {
         var left = try parsePrefix(bullet: bullet)
+        // The previous infix operator consumed at this
+        // level, for SANY's precedence-conflict rule.
+        var previousInfix: String?
         // One precedence-climbing loop for user postfix, user
         // infix, and builtin infix operators, so mixed forms
         // (`a + b & c`, `x & y = z`) group by precedence rather
@@ -1065,6 +1172,9 @@ struct TLAParser {
             // than comparisons, so a composed action can
             // sit as one conjunct/disjunct of Next.
             if symbol == "\\cdot", 4 >= minPrecedence {
+                try checkPrecedenceConflict(
+                    previous: previousInfix, symbol: symbol)
+                previousInfix = symbol
                 let line = current.line
                 advance()
                 let right = try parseExpr(
@@ -1083,6 +1193,9 @@ struct TLAParser {
                     ? Self.userInfixPrecedence(symbol) : nil)
             if let precedence = userPrecedence,
                precedence >= minPrecedence {
+                try checkPrecedenceConflict(
+                    previous: previousInfix, symbol: symbol)
+                previousInfix = symbol
                 let line = current.line
                 advance()
                 let right = try parseExpr(
@@ -1097,6 +1210,9 @@ struct TLAParser {
                     = Self.binaryOperators[symbol],
                   precedence >= minPrecedence
             else { break }
+            try checkPrecedenceConflict(
+                previous: previousInfix, symbol: symbol)
+            previousInfix = symbol
             let line = current.line
             advance()
             let right = try parseExpr(

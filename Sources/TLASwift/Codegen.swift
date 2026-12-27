@@ -443,7 +443,8 @@ private func print(
     parentPrecedence: Int,
     isRightChild: Bool,
     symmetric: Set<String>,
-    payloadEnums: Set<String>
+    payloadEnums: Set<String>,
+    parentOperatorSymbol: String? = nil
 ) -> String {
     switch expression.kind {
     case .literal(let value):
@@ -887,7 +888,7 @@ private func print(
             let baseText = print(base, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             return "Head(\(baseText))"
         }
-        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild, symmetric: symmetric, payloadEnums: payloadEnums)
+        return print(inner, types: types, parentPrecedence: parentPrecedence, isRightChild: isRightChild, symmetric: symmetric, payloadEnums: payloadEnums, parentOperatorSymbol: parentOperatorSymbol)
     case .conditional(let condition, let thenExpr, let elseExpr):
         let conditionText = print(condition, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         let thenText = print(thenExpr, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
@@ -983,8 +984,14 @@ private func print(
         return "<>"
             + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .leadsTo(let left, let right):
-        let text = print(left, types: types, parentPrecedence: 1, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
-            + " ~> " + print(right, types: types, parentPrecedence: 1, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
+        func child(_ child: Expr, isRight: Bool) -> String {
+            let text = print(child, types: types, parentPrecedence: 1, isRightChild: isRight, symmetric: symmetric, payloadEnums: payloadEnums, parentOperatorSymbol: "~>")
+            // A chained `~>` is a SANY precedence conflict.
+            if case .leadsTo = child.kind { return "(\(text))" }
+            return text
+        }
+        let text = child(left, isRight: false)
+            + " ~> " + child(right, isRight: true)
         return parentPrecedence > 1 ? "(\(text))" : text
     case .actionBox(let body, let subscriptExpression, let isAlways):
         let prefix = isAlways ? "[][" : "["
@@ -1093,14 +1100,37 @@ private func print(
                 || isStringExpression(right, types: types))
         let symbol = isStringConcat ? "\\o" : binaryOperator.tlaSymbol
         let precedence = binaryOperator.precedence
-        let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
-        let rightText = print(right, types: types, parentPrecedence: precedence, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
+        let leftText = print(left, types: types, parentPrecedence: precedence, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums, parentOperatorSymbol: symbol)
+        var rightText = print(right, types: types, parentPrecedence: precedence, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums, parentOperatorSymbol: symbol)
+        // A negated right operand after an operator binding
+        // tighter than prefix minus is a SANY precedence
+        // conflict (`count * -1`); parenthesise it.
+        if case .unary(.negate, _) = right.kind,
+           TLAParser.infixRange(symbol).low > 12 {
+            rightText = "(\(rightText))"
+        }
         let text = "\(leftText) \(symbol) \(rightText)"
         // TLA+ does not give /\ and \/ the Swift && / || precedence split,
         // so a mixed conjunction/disjunction is always parenthesised.
         let mixedLogic = (binaryOperator == .and && parentPrecedence == BinaryOperator.or.precedence)
             || (binaryOperator == .or && parentPrecedence == BinaryOperator.and.precedence)
+        // Adjacent operators whose SANY precedence ranges
+        // overlap conflict unless they are the same
+        // associative operator (`a \cup b \cap c`,
+        // `a * b \div c`, chained relations): the child
+        // is parenthesised against its parent operator.
+        var rangeConflict = false
+        if let parentOperatorSymbol {
+            let range = TLAParser.infixRange(symbol)
+            let parentRange = TLAParser.infixRange(
+                parentOperatorSymbol)
+            rangeConflict = range.low <= parentRange.high
+                && parentRange.low <= range.high
+                && !(symbol == parentOperatorSymbol
+                    && range.associative)
+        }
         let needsParentheses = mixedLogic
+            || rangeConflict
             || precedence < parentPrecedence
             || (isRightChild && precedence == parentPrecedence && !isAssociative(binaryOperator))
         return needsParentheses ? "(\(text))" : text

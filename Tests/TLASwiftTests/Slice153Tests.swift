@@ -134,7 +134,10 @@ struct Slice153Tests {
     @Test func booleanChainShortCircuit() throws {
         // A deciding left operand spares the right
         // one, including its failures, in both
-        // chain shapes and nested mixes.
+        // chain shapes and nested mixes. The mixes
+        // are parenthesised: SANY rejects adjacent
+        // /\ and \/ (both precedence 3) as
+        // ambiguous, as slice 157 now does too.
         try expectExhausted(
             """
             ---- MODULE ChainShort ----
@@ -146,8 +149,8 @@ struct Slice153Tests {
                 /\\ (FALSE /\\ (1 \\div 0 = 0))
                 = FALSE
                 /\\ (TRUE \\/ (1 \\div 0 = 0))
-                /\\ (TRUE /\\ FALSE \\/ TRUE)
-                /\\ ~(FALSE \\/ FALSE /\\ TRUE)
+                /\\ ((TRUE /\\ FALSE) \\/ TRUE)
+                /\\ ~((FALSE \\/ FALSE) /\\ TRUE)
             Spec == Init /\\ [][Next]_g
             ====
             """, states: 1)

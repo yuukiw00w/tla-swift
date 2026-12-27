@@ -10952,7 +10952,7 @@ private func evaluateCaptured(
 /// struct per identifier read and lazy
 /// application (slice 144).
 private func evaluateCaptured(
-    _ box: OperatorBox,
+    _ box: borrowing OperatorBox,
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
@@ -10993,7 +10993,7 @@ private func evaluateCaptured(
 /// before anything is cached, so errors and divergence
 /// behave as before.
 private func isClosedConstantOperator(
-    _ box: OperatorBox, operators: OperatorTable,
+    _ box: borrowing OperatorBox, operators: OperatorTable,
     constantNames: Set<String>, variables: [String],
     visited: Set<String> = []
 ) -> Bool {
@@ -11069,7 +11069,7 @@ private func isCheapStraightLineBody(_ body: Expr) -> Bool {
 /// its arguments and constants, so it can memoise by
 /// argument values.
 private func isPureOperatorCall(
-    _ box: OperatorBox, operators: OperatorTable,
+    _ box: borrowing OperatorBox, operators: OperatorTable,
     variables: [String]
 ) -> Bool {
     if let eligibility = box.callEligibilityValue() {
@@ -11121,7 +11121,7 @@ private func isPureOperatorCall(
 /// per new state would pay the key fingerprint for no
 /// hit.
 func stateMemoPlan(
-    _ box: OperatorBox, operators: OperatorTable
+    _ box: borrowing OperatorBox, operators: OperatorTable
 ) -> [(id: Int, box: ObjectIdentifier?)]? {
     if let stored = box.storedStateMemoPlan() {
         return stored
@@ -11523,7 +11523,7 @@ private func letValueCacheSafe(
 }
 
 private func memoisationEnvironmentClean(
-    _ box: OperatorBox, call: Bool,
+    _ box: borrowing OperatorBox, call: Bool,
     environment: Environment
 ) -> Bool {
     guard let relevant = box.relevantNames(call: call)
@@ -12303,48 +12303,52 @@ private func evaluatePrimary(
 /// nil when an argument shape or a known-ineligible
 /// box already ruled memoisation out (slice 143).
 private func evaluateOperatorCallBody(
-    box: OperatorBox,
+    box: borrowing OperatorBox,
     callCacheArguments: [Value]?,
     environment: inout Environment,
     operators: inout OperatorTable,
     depth: Int,
     variables: borrowing [String]
 ) throws(TLAError) -> Value {
-    let cacheArguments = callCacheArguments.flatMap {
-        arguments -> [Value]? in
-        // Counted with an early stop at the cap: the
-        // walk used to visit every node of a large
-        // argument only to reject it (slice 128).
-        func withinNodeCap(_ arguments: [Value]) -> Bool {
-            var remaining = 64
-            var stack = arguments
-            while let value = stack.popLast() {
-                remaining -= 1
-                if remaining < 0 { return false }
-                switch value {
-                case .dictionary(let entries):
-                    for entry in entries {
-                        stack.append(entry.key)
-                        stack.append(entry.value)
-                    }
-                case .array(let elements),
-                     .set(let elements):
-                    stack.append(contentsOf: elements)
-                default:
-                    break
+    // Counted with an early stop at the cap: the
+    // walk used to visit every node of a large
+    // argument only to reject it (slice 128).
+    // Written without the flatMap closure so the
+    // borrowed box is never captured (slice 157).
+    func withinNodeCap(_ arguments: [Value]) -> Bool {
+        var remaining = 64
+        var stack = arguments
+        while let value = stack.popLast() {
+            remaining -= 1
+            if remaining < 0 { return false }
+            switch value {
+            case .dictionary(let entries):
+                for entry in entries {
+                    stack.append(entry.key)
+                    stack.append(entry.value)
                 }
+            case .array(let elements),
+                 .set(let elements):
+                stack.append(contentsOf: elements)
+            default:
+                break
             }
-            return true
         }
-        guard withinNodeCap(arguments),
-              isPureOperatorCall(
-                  box, operators: operators,
-                  variables: copy variables),
-              memoisationEnvironmentClean(
-                  box, call: true, environment: environment)
-        else { return nil }
-        return arguments
+        return true
     }
+    let cacheArguments: [Value]? =
+        if let arguments = callCacheArguments,
+           withinNodeCap(arguments),
+           isPureOperatorCall(
+               box, operators: operators,
+               variables: copy variables),
+           memoisationEnvironmentClean(
+               box, call: true, environment: environment)
+        {
+            arguments
+        } else {
+            nil
+        }
     if let cacheArguments,
        let cached = box.cachedCallValue(
            arguments: cacheArguments) {
@@ -18160,7 +18164,9 @@ private func capturedOperators(
     // Sorted by id: capture order is not semantic, and
     // deterministic order keeps operator equality and
     // cache keys stable across captures of the same names.
-    captured.sort { $0.id < $1.id }
+    if captured.count > 1 {
+        captured.sort { $0.id < $1.id }
+    }
     return captured
 }
 
@@ -18213,8 +18219,12 @@ func capturedBindingsWithMentions(
                 CapturedOperator(id: id, box: box))
         }
     }
-    capturedEnvironment.sort { $0.id < $1.id }
-    capturedOperators.sort { $0.id < $1.id }
+    if capturedEnvironment.count > 1 {
+        capturedEnvironment.sort { $0.id < $1.id }
+    }
+    if capturedOperators.count > 1 {
+        capturedOperators.sort { $0.id < $1.id }
+    }
     return (
         capturedEnvironment, capturedOperators,
         calls, identifiers)

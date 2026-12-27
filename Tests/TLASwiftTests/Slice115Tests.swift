@@ -75,7 +75,10 @@ struct Slice115Tests {
         // MCReplicatedLog: ExecuteTx assigns executed and
         // leaves log UNCHANGED, then Reduction reads both
         // intermediate values. ENABLED of a composition
-        // is the existential reading too.
+        // is the existential reading too. (The invariant's
+        // product-over-two is parenthesised: SANY rejects
+        // adjacent * and \div, both precedence 13, as
+        // ambiguous; slice 157.)
         let result = try checkTLA(source: """
             ---- MODULE ComposeVars ----
             EXTENDS Naturals
@@ -89,7 +92,7 @@ struct Slice115Tests {
                     ELSE UNCHANGED <<a, b>>
             Spec == Init /\\ [][Next]_<<a, b>>
             Inv == /\\ a <= 2
-                   /\\ b = 5 - a * (a - 1) \\div 2 - a
+                   /\\ b = 5 - ((a * (a - 1)) \\div 2) - a
                    /\\ ENABLED (Bump \\cdot Drain)
             ====
             """, config: "SPECIFICATION Spec\nINVARIANT Inv\n")

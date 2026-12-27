@@ -134,17 +134,27 @@ struct Environment: Equatable, Sendable {
         return entries[index].value
     }
 
-    mutating func set(_ value: Value?, forID id: Int) {
-        if let index = index(ofID: id) {
-            if let value {
-                entries[index].value = value
+    // The value is borrowed (slice 157): binder
+    // and call paths install a domain element or
+    // argument they already hold, and copying it
+    // into the parameter retained its buffers
+    // only for the entry store to retain them
+    // again and the parameter copy to release.
+    mutating func set(
+        _ value: borrowing Value?, forID id: Int
+    ) {
+        switch value {
+        case .some(let wrapped):
+            if let index = index(ofID: id) {
+                entries[index].value = copy wrapped
             } else {
+                entries.append(
+                    Entry(id: id, value: copy wrapped))
+            }
+        case .none:
+            if let index = index(ofID: id) {
                 entries.remove(at: index)
             }
-            return
-        }
-        if let value {
-            entries.append(Entry(id: id, value: value))
         }
     }
 
@@ -173,8 +183,8 @@ struct Environment: Equatable, Sendable {
     }
 
     mutating func restore(_ saved: [(id: Int, value: Value?)]) {
-        for entry in saved {
-            set(entry.value, forID: entry.id)
+        for index in saved.indices {
+            set(saved[index].value, forID: saved[index].id)
         }
     }
 
@@ -205,22 +215,32 @@ struct Environment: Equatable, Sendable {
             id: id, index: entries.count, previous: nil)
     }
 
-    mutating func set(_ value: Value?, for binding: Binding) {
-        if binding.index < entries.count,
-           entries[binding.index].id == binding.id {
-            if let value {
-                entries[binding.index].value = value
-            } else {
-                entries.remove(at: binding.index)
+    mutating func set(
+        _ value: borrowing Value?, for binding: Binding
+    ) {
+        switch value {
+        case .some(let wrapped):
+            if binding.index < entries.count,
+               entries[binding.index].id == binding.id {
+                entries[binding.index].value = copy wrapped
+                return
             }
-            return
+            if binding.index == entries.count,
+               !entries.contains(
+                   where: { $0.id == binding.id }) {
+                entries.append(Entry(
+                    id: binding.id, value: copy wrapped))
+                return
+            }
+            set(copy wrapped, forID: binding.id)
+        case .none:
+            if binding.index < entries.count,
+               entries[binding.index].id == binding.id {
+                entries.remove(at: binding.index)
+                return
+            }
+            set(nil, forID: binding.id)
         }
-        if binding.index == entries.count, let value,
-           !entries.contains(where: { $0.id == binding.id }) {
-            entries.append(Entry(id: binding.id, value: value))
-            return
-        }
-        set(value, forID: binding.id)
     }
 
     mutating func restore(_ binding: Binding) {
@@ -236,9 +256,10 @@ struct Environment: Equatable, Sendable {
     ) -> [Binding] {
         var installed: [Binding] = []
         installed.reserveCapacity(bindings.count)
-        for entry in bindings {
-            installed.append(
-                installOne(id: entry.id, value: entry.value))
+        for index in bindings.indices {
+            installed.append(installOne(
+                id: bindings[index].id,
+                value: bindings[index].value))
         }
         return installed
     }
@@ -252,13 +273,14 @@ struct Environment: Equatable, Sendable {
     /// one or two parameters through here without
     /// building token/value arrays (slice 147).
     mutating func installOne(
-        id: Int, value: Value
+        id: Int, value: borrowing Value
     ) -> Binding {
         let token = binding(forID: id)
         if token.previous != nil {
-            entries[token.index].value = value
+            entries[token.index].value = copy value
         } else {
-            entries.append(Entry(id: id, value: value))
+            entries.append(
+                Entry(id: id, value: copy value))
         }
         return token
     }
@@ -272,9 +294,10 @@ struct Environment: Equatable, Sendable {
     ) -> [Binding] {
         var installed: [Binding] = []
         installed.reserveCapacity(captured.count)
-        for entry in captured {
-            installed.append(
-                installOne(id: entry.id, value: entry.value))
+        for index in captured.indices {
+            installed.append(installOne(
+                id: captured[index].id,
+                value: captured[index].value))
         }
         return installed
     }
