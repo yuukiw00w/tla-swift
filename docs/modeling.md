@@ -7155,3 +7155,37 @@ was synced by SSH direct push (temporary branch,
 fast-forward to cd59353, branch deleted; no GitHub
 push) and its full parallel `swift test` passed 1452
 tests in 73 suites.
+
+Slice 158 (2026-12-28) rejects prefix-operator
+precedence conflicts as SANY does and borrows on
+scalar paths. Prefix ranges (`~` 4-4,
+`[]`/`<>`/`ENABLED`/`UNCHANGED` 4-15, `SUBSET`/`UNION`
+8-8, `DOMAIN` 9-9, `-` 12-12, postfix 15-15, measured
+against SANY rev 52a6ba2d) mean a wide prefix takes a
+primary or nested-prefix operand: `ENABLED x'`,
+`[]x = 1`, `SUBSET s \cup t`, and `DOMAIN f .. 3` are
+parse errors, while `ENABLED (x' = 1)`, `[]~x = 1`,
+and `[]x /\ y` parse, and a proof-step label after a
+theorem statement is not an infix `<`. Codegen
+parenthesises primed/binary operands of wide and set
+prefixes so generated TLA+ round-trips. One recorded
+approximation: `DOMAIN f \X s` is rejected although
+SANY accepts it, a consequence of the grouping scale
+putting `..` above `\X`. On performance, identifier
+reads stopped binding the name string on the hot path
+and the integer/model-value helpers borrow their
+values; a `withUTF8` typed-name test, a top-level
+boolean-chain operand function, and forced inlining
+of the environment/operator-table lookups were each
+measured slower on MCCRDT in the same session and
+reverted. Final interleaved A/B, verdicts and counts
+unchanged: MCCRDT 6,000 states median 8.960 -> 9.077 s
+(+1.3%), GameOfLife N=3 x10 median 3.599 -> 3.561 s
+(-1.1%) -- flat inside load noise, no improvement
+claimed, and neither reaches the 60 s Examples cap.
+VM full suite 1460 tests pass; corpus 889/900
+unchanged; Examples 118/120 this session (recorded
+117/120); website builds. The Mac was synced by SSH
+direct push (temporary branch, fast-forward to
+1e8b4fb, branch deleted; no GitHub push) and its full
+parallel `swift test` passed 1459 tests in 74 suites.

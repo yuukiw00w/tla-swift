@@ -7178,3 +7178,89 @@ only an initial commit; nothing was pushed from here).
       generation), prefix-operator/prime precedence
       conflicts, CI/Pages first run after the user's
       push.
+
+## Slice 158: prefix precedence conflicts and scalar borrowing (2026-12-28)
+
+- [x] Prefix-operator/prime precedence conflicts are now
+      rejected as SANY rejects them, test-first
+      (Slice158Tests, 7 tests; the rejection cases were
+      red before the parser change). SANY prefix ranges:
+      `~` 4-4, `[]`/`<>`/`ENABLED`/`UNCHANGED` 4-15,
+      `SUBSET`/`UNION` 8-8, `DOMAIN` 9-9, `-`/`-.` 12-12,
+      postfix 15-15 (ranges measured against SANY in
+      tla2tools rev 52a6ba2d). A prefix operand is parsed
+      above its range's high end and a following operator
+      whose range reaches the prefix low end is a parse
+      error: `ENABLED x'`, `UNCHANGED x'`, `[]x'`,
+      `ENABLED x = 1`, `[]x = 1`, `SUBSET s \cup t`,
+      `DOMAIN f .. 3`, `-x \X s`. Parenthesised and
+      nested forms still parse (`ENABLED (x' = 1)`,
+      `ENABLED <<x' = 1>>_x`, `[]~x = 1`, `[]DOMAIN f'`,
+      `[]x /\ y`), and a proof-step label after a theorem
+      statement (`THEOREM Spec => []Inv` then `<1>1.`)
+      is not read as an infix `<` -- the full suite
+      caught that one (Slice101Tests) and a regression
+      test pins it. Codegen parenthesises primed/binary
+      operands of wide prefixes and set prefixes
+      (`UNCHANGED (x')` is never emitted bare; `DOMAIN
+      (s \cup t)`), so generated TLA+ round-trips. Known
+      approximation, recorded in the parser: `DOMAIN
+      f \X s` is rejected although SANY accepts it,
+      because this parser's grouping scale puts `..`
+      above `\X` where SANY's low ends are 9 and 10;
+      rejecting `DOMAIN f .. 3` as SANY does was kept
+      over accepting the `\X` form.
+- [x] Remaining-timeout performance, profile-led, no
+      improvement claimed: MCCRDT (6,000 states) and
+      GameOfLife (N=3) profiles are retain/release bound
+      (`swift_retain`/`swift_release` roughly 26% / 38%
+      of samples) around EXCEPT evaluation and operator
+      calls. Kept changes are borrowing hygiene on scalar
+      paths: identifier reads no longer bind the name
+      string on the hot path (cold paths read it from
+      the interner), `intPair`/`intOperation` and the
+      model-value comparison borrow their values (nested
+      switches, since a guard-case over two borrowed
+      values consumes the second), and the typed
+      model-value byte test borrows its name. Measured
+      and reverted in the same session: a `withUTF8`
+      typed-name test, a top-level boolean-chain operand
+      function, and `@inline(__always)` on the
+      environment/operator-table lookups each made
+      MCCRDT slower (the batch as first built was
+      +6% median on MCCRDT 6,000 states). Final
+      same-session interleaved A/B (release, verdicts
+      and explored counts unchanged): MCCRDT 6,000
+      states median 8.960 -> 9.077 s (+1.3%, 5 pairs);
+      GameOfLife N=3 x10 median 3.599 -> 3.561 s
+      (-1.1%, 6 pairs) -- both inside load noise,
+      recorded flat. Neither model reaches the 60 s
+      Examples cap; both still time out there. The
+      dominant cost remains evaluator retain/release
+      on child-node pattern bindings, which Swift has
+      no borrowed-pattern syntax to avoid.
+- [x] Verification: VM full suite 1460 tests in 74
+      suites pass (1453 + 7; the first full run caught
+      the proof-step-label regression above, fixed and
+      rerun green). Corpus 900 batch unchanged at
+      889/900 (98.8%; the 5 deliberate
+      verdict-differences plus 6 recordings predating
+      the slice-155 TLC changes; the corpus
+      `unchanged_prime_precedence` case now matches as
+      a parse error). Examples batch 118/120 this
+      session (SlidingPuzzles inside the cap is the
+      load effect; recorded 117/120 stands; MCCRDT
+      and GameOfLife still time out at 60 s). Website
+      builds (9 pages + llms.txt). Mac repository
+      updated by SSH direct push to a temporary branch
+      `vm-sync-slice158`, fast-forwarded `main` to
+      1e8b4fb, temporary branch deleted; full parallel
+      `swift test` on the Mac (macOS 27.2.1, Xcode 27.3,
+      Apple Swift 6.4.4) passed 1459 tests in 74 suites
+      (79.4 s; the one-test difference from the VM is
+      the Linux-only Slice125Tests test). No push to
+      GitHub was made; the user pushes from the Mac.
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT EXCEPT evaluation, GameOfLife successor
+      generation), CI/Pages first run after the user's
+      push.
