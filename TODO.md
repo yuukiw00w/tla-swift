@@ -6389,3 +6389,71 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 146: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states in 10.8 s -- retain/release
+      about 27% combined plus the deinit slow
+      path, EXCEPT evaluation 64% inclusive,
+      scalar-key search 5%; GameOfLife N=3
+      repeated -- retain/release about 35%
+      combined, the CHOOSE-order walks
+      (isScalarContainer, scalarContainerOrder,
+      scalarTupleOrder) re-walking tuple leaves
+      per neighbour point, operator-table
+      replace/box and the shared cache locks
+      among the callers
+- [x] An already-ordered scalar-tuple set's
+      CHOOSE order is decided by the one fused
+      tuple walk (which validates every leaf)
+      instead of a scalar-container walk plus
+      an order walk; one element is its own
+      order; strings / payload-free
+      enumerations / model values order by
+      decorated intern rank instead of built
+      padded sort-key strings (ranks taken in
+      element order, so first-use assignment
+      is unchanged). A body's collected
+      call/identifier names cache on the
+      expression node instead of a locked
+      dictionary keyed by node identity.
+      Operator-table slot reads go through the
+      buffer pointer, and the fingerprint /
+      LET-box hashes mix the box address
+      directly instead of
+      `ObjectIdentifier.hashValue`. The
+      fingerprint test caught a latent defect:
+      the entry mix crossed two independent
+      lanes after finalising, so the XOR over
+      bindings was unchanged when two names
+      swapped boxes; the box lane is now
+      seeded with the id lane
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly (load
+      average above 2 during the session):
+      GameOfLife N=3 x10 faster after in two
+      pairs (4.23 -> 4.10 s; 4.44 -> 4.05 s)
+      and flat in a reversed pair
+      (4.30 vs 4.32 s); MCCRDT 6,000 states
+      flat (9.84 -> 10.40 s; 9.36 -> 9.34 s;
+      reversed 9.61 vs 9.56 s). Verdicts and
+      explored counts unchanged; MCCRDT and
+      GameOfLife still exceed the 60 s cap
+- [x] Slice146Tests, 6 tests. VM full suite
+      1374 tests pass (1368 + 6). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-146
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

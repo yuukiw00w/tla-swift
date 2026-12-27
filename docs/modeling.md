@@ -6752,3 +6752,46 @@ unchanged; Examples 118/120 this session
 (SlidingPuzzles inside the cap remains the
 load effect), so the recorded count stays
 117/120.
+
+Slice 146 decides an already-ordered
+scalar-tuple set's CHOOSE order with the one
+fused tuple walk (which validates every
+leaf even past a decided prefix) instead of
+a scalar-container walk plus an order walk
+over the same leaves per neighbour point,
+orders strings / payload-free enumerations /
+model values by decorated intern rank
+instead of built padded sort-key strings
+(ranks taken in element order, so first-use
+rank assignment is unchanged), caches a
+body's collected call/identifier names on
+the expression node instead of a locked
+dictionary keyed by node identity, reads
+operator-table slots through the buffer
+pointer, and mixes box addresses directly
+in the fingerprint / LET-box hashes instead
+of `ObjectIdentifier.hashValue`. The
+fingerprint test caught a latent defect:
+the entry mix crossed two independent lanes
+after finalising, so the XOR over bindings
+was unchanged when two names swapped boxes
+and the mentions cache could have served
+one arrangement's entries to the swapped
+one; the box lane is now seeded with the
+id lane before finalising.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: GameOfLife N=3
+x10 was faster after in two pairs
+(4.23 -> 4.10 s; 4.44 -> 4.05 s) and flat
+in a reversed pair (4.30 vs 4.32 s);
+MCCRDT 6,000 states was flat (9.84 ->
+10.40 s; 9.36 -> 9.34 s; reversed 9.61 vs
+9.56 s). Verdicts and explored counts
+unchanged; MCCRDT and GameOfLife still
+exceed the 60 s cap. VM full suite 1374
+tests pass; corpus 900 batch 895/900
+unchanged; Examples 118/120 this session
+(SlidingPuzzles inside the cap remains the
+load effect), so the recorded count stays
+117/120.

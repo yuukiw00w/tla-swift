@@ -2113,3 +2113,32 @@ this session 118/120 (SlidingPuzzles inside
 the cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+Slice 146 (2026-12-27): an already-ordered
+scalar-tuple set's CHOOSE order is decided
+by the one fused tuple walk instead of a
+scalar-container walk plus an order walk,
+strings / payload-free enumerations / model
+values order by decorated intern rank
+instead of built padded sort-key strings, a
+body's collected call/identifier names cache
+on the expression node instead of a locked
+identity-keyed dictionary, operator-table
+slot reads go through the buffer pointer,
+and the fingerprint / LET-box hashes mix the
+box address directly. The fingerprint test
+caught a latent defect: swapping two names'
+boxes left the table fingerprint unchanged,
+so the box lane is now seeded with the id
+lane. Same-session interleaved A/B, load
+variance recorded honestly: GameOfLife N=3
+x10 faster after in two pairs (4.23 ->
+4.10 s; 4.44 -> 4.05 s) and flat reversed
+(4.30 vs 4.32 s), MCCRDT 6,000 states flat;
+verdicts and explored counts unchanged. The
+corpus 900 batch stays 895/900 (99.4%), the
+same 5 verdict-differences. Examples batch
+this session 118/120 (SlidingPuzzles inside
+the cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.
