@@ -6702,3 +6702,53 @@ cap. VM full suite 1362 tests pass; corpus
 this session (SlidingPuzzles inside the cap
 is the load effect of slices 140-141), so the
 recorded count stays 117/120.
+
+Slice 145 reuses LET operator boxes across
+evaluations of the same LET node. Every
+`score(p)` evaluation built fresh boxes for
+its LET bindings, so a parameterless
+binding's memoised value died with the scope
+and `nbrs` rebuilt its set per cell per
+state; every MCCRDT Gossip attempt likewise
+rebuilt the LET `Max` box, each with its own
+lock object. A capture-free binding's box is
+now kept on the LET node and reused when the
+captured operator boxes and the sibling
+boxes it mentions are the very same boxes
+(retained in the entry: keying on identity
+alone is an ABA hazard, as a sibling box
+freed after its scope can be reallocated at
+the same address for a different capture --
+the full suite caught exactly that stale
+reuse before the boxes were retained). A
+binding capturing environment values is not
+reused: hashing and comparing the captures
+per evaluation (GameOfLife's `points`,
+keyed on the cell) cost more than rebuilding
+saved, measured flat-to-slower with reuse.
+A self-mention or a sibling installed later
+never reuses, so dynamic sibling resolution
+is unchanged where it matters. LET markers
+and boxes install through tokens and the
+replace that saves the previous box instead
+of snapshot arrays and restore scans, and
+the operator box's memoisation lock is
+inline instead of a separate allocation.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states was faster after in most pairs across
+three sessions (10.33/10.08 -> 9.76/9.38 s;
+11.12/10.30 -> 9.66/9.62 s; a final session
+mixed at 10.44/10.15 -> 9.86/10.63 s), and
+GameOfLife was flat (full 94.53 -> 94.73 s
+in one pair; N=3, 512 states, 10 runs per
+side, three rounds within noise in both
+directions). Verdicts and explored counts
+unchanged; MCCRDT and GameOfLife still
+exceed the 60 s cap. VM full suite 1368
+tests pass; corpus 900 batch 895/900
+unchanged; Examples 118/120 this session
+(SlidingPuzzles inside the cap remains the
+load effect), so the recorded count stays
+117/120.

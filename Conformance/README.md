@@ -2084,3 +2084,32 @@ Examples batch this session 118/120
 effect of slices 140-141, so the recorded
 117/120 stands), and MCCRDT and GameOfLife
 still time out.
+
+Slice 145 (2026-12-27): a capture-free LET
+binding's operator box is kept on the LET
+node and reused across evaluations when the
+captured operator boxes and mentioned
+sibling boxes are the very same boxes
+(retained in the entry; identity alone is an
+ABA hazard the full suite caught), so
+GameOfLife's `nbrs` and MCCRDT's LET `Max`
+stop rebuilding per cell / per Gossip
+attempt, and a parameterless binding's
+memoised value survives its scope. A binding
+capturing environment values is not reused
+(keying on the captures measured
+flat-to-slower for GameOfLife's `points`).
+LET installs go through tokens and the
+saving replace, and the operator box's lock
+is inline. Same-session interleaved A/B,
+load variance recorded honestly: MCCRDT
+6,000 states faster after in most pairs
+across three sessions, GameOfLife flat
+(full 94.53 -> 94.73 s; N=3 within noise);
+verdicts and explored counts unchanged. The
+corpus 900 batch stays 895/900 (99.4%), the
+same 5 verdict-differences. Examples batch
+this session 118/120 (SlidingPuzzles inside
+the cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.

@@ -6317,3 +6317,75 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 145: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- EXCEPT evaluation 66%
+      inclusive, retain/release about 31%
+      combined; GameOfLife full run (65,536
+      states, 97 s under profile) --
+      retain/release about 33% combined, with
+      LET evaluation, operator-box allocation,
+      and environment / operator-table
+      installs among the retain callers. Every
+      `score(p)` built fresh operator boxes
+      for its LET bindings, so a parameterless
+      binding's memoised value died with the
+      scope (`nbrs` rebuilt per cell per
+      state), and every MCCRDT Gossip attempt
+      rebuilt the LET `Max` box, each box
+      allocating its own lock object
+- [x] A capture-free LET binding's box is kept
+      on the LET node and reused across
+      evaluations when the captured operator
+      boxes and the sibling boxes it mentions
+      are the very same boxes, retained in the
+      entry (identity alone is an ABA hazard:
+      a sibling box freed after its scope can
+      be reallocated at the same address for a
+      different capture, which the full suite
+      caught as a stale reuse before the
+      boxes were retained). A binding
+      capturing environment values is not
+      reused -- hashing/comparing the captures
+      per evaluation (GameOfLife's `points`,
+      keyed on the cell) measured
+      flat-to-slower than rebuilding. A
+      self-mention or a later sibling never
+      reuses. LET markers/boxes install
+      through tokens and the saving replace
+      instead of snapshot arrays and restore
+      scans; the operator box's memoisation
+      lock is inline; empty operator-parameter
+      and parameter fields allocate nothing
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly:
+      MCCRDT 6,000 states faster after in most
+      pairs across three sessions
+      (10.33/10.08 -> 9.76/9.38 s;
+      11.12/10.30 -> 9.66/9.62 s; final
+      session mixed 10.44/10.15 ->
+      9.86/10.63 s); GameOfLife flat (full
+      94.53 -> 94.73 s one pair; N=3 x10
+      three rounds within noise both ways).
+      Verdicts and explored counts unchanged;
+      MCCRDT and GameOfLife still exceed the
+      60 s cap
+- [x] Slice145Tests, 6 tests. VM full suite
+      1368 tests pass (1362 + 6). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-145
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)
