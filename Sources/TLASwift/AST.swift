@@ -1850,6 +1850,33 @@ func intPair(
     }
 }
 
+/// Whether every element is an int pair and the
+/// list is strictly increasing, so it is its own
+/// canonical form and every adjacent pair
+/// compares (int leaves on both sides): CHOOSE
+/// over such a domain (GameOfLife's neighbour
+/// points) needs neither the comparability
+/// validation walk nor the CHOOSE-order walk
+/// over the same tuples (slice 149). Empty and
+/// single-pair lists qualify.
+func isCanonicalIntPairSet(
+    _ elements: borrowing [Value]
+) -> Bool {
+    var previous: (Int, Int)?
+    for index in elements.indices {
+        guard let current = intPair(elements[index])
+        else { return false }
+        if let previous,
+           !(previous.0 < current.0
+               || (previous.0 == current.0
+                   && previous.1 < current.1)) {
+            return false
+        }
+        previous = current
+    }
+    return true
+}
+
 func isCanonicalScalarTupleSet(_ elements: [Value]) -> Bool {
     guard elements.count > 1 else { return false }
     // Int pairs compare lexicographically, the

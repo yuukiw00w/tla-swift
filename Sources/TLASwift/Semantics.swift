@@ -2410,26 +2410,87 @@ enum IdentifierBinding {
     case deferred(String)
 }
 
+@inline(__always)
 func identifierBinding(
     of value: borrowing Value
 ) -> IdentifierBinding {
-    guard case .modelValue(let marker) = copy value,
-          marker.utf8.first == 1 else {
+    // Switch borrowed: copying the value retained
+    // a bound function's entry buffer at every
+    // indexed identifier read (slice 149).
+    switch value {
+    case .modelValue(let marker)
+        where marker.utf8.first == 1:
+        if marker.hasPrefix("\u{1}deferred:") {
+            return .deferred(
+                String(marker.dropFirst(10)))
+        }
+        if marker == "\u{1}lazyFunction" {
+            return .lazyFunction
+        }
+        return .plain
+    default:
         return .plain
     }
-    if marker.hasPrefix("\u{1}deferred:") {
-        return .deferred(String(marker.dropFirst(10)))
+}
+
+/// Whether an identifier read resolves to the
+/// operator definition: unbound in the
+/// environment, or bound to the lazy-function
+/// marker a LET installs. A plain or deferred
+/// binding shadows the definition, so a fast
+/// path that would apply the definition's
+/// constructor must not take it (slice 149: a
+/// binder shadowing a constructor operator at
+/// a nested index read the operator's body
+/// instead of the bound function).
+func identifierReadsOperatorDefinition(
+    id: Int, environment: borrowing Environment
+) -> Bool {
+    guard let index = environment.index(ofID: id)
+    else { return true }
+    if case .lazyFunction = identifierBinding(
+        of: environment.entries[index].value) {
+        return true
     }
-    if marker == "\u{1}lazyFunction" {
-        return .lazyFunction
-    }
-    return .plain
+    return false
 }
 
 /// The EXCEPT `@` name id, interned once: applying
 /// an EXCEPT re-interned it through the lock per
 /// leaf (slice 132).
 let atNameID = NameInterner.id(for: "@")
+
+/// The infinite-set name ids, interned once:
+/// every binder-domain evaluation asked whether
+/// the domain was `Nat` / `Int` / `STRING` by
+/// string comparison, then copied the bound
+/// value out of the environment (retaining a
+/// domain set's buffer) only to test it for nil
+/// (slice 149).
+private let natNameID = NameInterner.id(for: "Nat")
+private let intNameID = NameInterner.id(for: "Int")
+private let stringNameID = NameInterner.id(for: "STRING")
+
+/// The name when `expression` is an unbound
+/// `Nat` / `Int` / `STRING` identifier -- the
+/// infinite set a binder cannot enumerate --
+/// decided by interned id and an environment
+/// index probe that copies no value.
+@inline(__always)
+func unboundInfiniteSetName(
+    _ expression: borrowing Expr,
+    environment: borrowing Environment,
+    operators: borrowing OperatorTable
+) -> String? {
+    guard case .identifier(let name) = expression.kind,
+          expression.nameID == natNameID
+              || expression.nameID == intNameID
+              || expression.nameID == stringNameID,
+          environment.index(ofID: expression.nameID) == nil,
+          !operators.contains(id: expression.nameID)
+    else { return nil }
+    return name
+}
 
 func collectNameIDs(in expression: borrowing Expr, calls: inout [Int], identifiers: inout [Int]) {
     // A body's distinct names are few: a small array
@@ -12354,10 +12415,9 @@ private func evaluateBinderDomain(
     depth: Int,
     variables: borrowing [String]
 ) throws(TLAError) -> [Value] {
-    if case .identifier(let name) = binder.domain.kind,
-       ["Nat", "Int", "STRING"].contains(name),
-       environment.value(forID: binder.domain.nameID) == nil,
-       !operators.contains(id: binder.domain.nameID)
+    if let name = unboundInfiniteSetName(
+        binder.domain, environment: environment,
+        operators: operators)
     {
         throw TLAError.evaluation(
             message: "cannot enumerate the infinite set \(name) "
@@ -12954,10 +13014,9 @@ private func evaluateCallAndSet(
         var combinationCount = 1
         var sawEmptyDomain = false
         for binder in binders {
-            if case .identifier(let name) = binder.domain.kind,
-               ["Nat", "Int", "STRING"].contains(name),
-               environment.value(forID: binder.domain.nameID) == nil,
-               !operators.contains(id: binder.domain.nameID) {
+            if let name = unboundInfiniteSetName(
+                binder.domain, environment: environment,
+                operators: operators) {
                 throw TLAError.evaluation(
                     message: "cannot enumerate the infinite set \(name) "
                         + "for binder '\(binder.name)'; bound it with a finite set"
@@ -13207,10 +13266,9 @@ private func evaluateCallAndSet(
         var combinationCount = 1
         var sawEmptyDomain = false
         for binder in binders {
-            if case .identifier(let name) = binder.domain.kind,
-               ["Nat", "Int", "STRING"].contains(name),
-               environment.value(forID: binder.domain.nameID) == nil,
-               !operators.contains(id: binder.domain.nameID) {
+            if let name = unboundInfiniteSetName(
+                binder.domain, environment: environment,
+                operators: operators) {
                 throw TLAError.evaluation(
                     message: "cannot enumerate the infinite set \(name) "
                         + "for binder '\(binder.name)'; bound it with a finite set"
@@ -13354,10 +13412,9 @@ private func evaluateCallAndSet(
         var combinationCount = 1
         var sawEmptyDomain = false
         for binder in binders {
-            if case .identifier(let name) = binder.domain.kind,
-               ["Nat", "Int", "STRING"].contains(name),
-               environment.value(forID: binder.domain.nameID) == nil,
-               !operators.contains(id: binder.domain.nameID) {
+            if let name = unboundInfiniteSetName(
+                binder.domain, environment: environment,
+                operators: operators) {
                 throw TLAError.evaluation(
                     message: "cannot enumerate the infinite set \(name) "
                         + "for binder '\(binder.name)'; bound it with a finite set"
@@ -13855,8 +13912,20 @@ private func evaluateExceptAndControl(
             if case .functionConstructor = innerBase.kind {
                 outerConstructor = innerBase
             } else if case .identifier = innerBase.kind,
+                      // The slot shape first: a plain
+                      // state function (MCCRDT's
+                      // counter[n][o]) has no operator
+                      // box, so the shadowing scan of
+                      // the environment never runs for
+                      // it (slice 149).
+                      let shape = operators.boxShape(
+                          id: innerBase.nameID),
+                      shape.parameterCount == 0,
+                      shape.isFunctionConstructorDefinition,
+                      identifierReadsOperatorDefinition(
+                          id: innerBase.nameID,
+                          environment: environment),
                       let box = operators.box(id: innerBase.nameID),
-                      box.parameterCount == 0,
                       !box.hasCaptures,
                       case .functionConstructor
                           = box.expression.kind {
@@ -13949,11 +14018,14 @@ private func evaluateExceptAndControl(
             // parameter named like a LET binding it reads
             // otherwise applies itself forever. The key
             // still reads the caller's scope.
-            let boundValue = environment.value(
-                forID: base.nameID)
-            if boundValue == nil
-                || boundValue == lazyFunctionMarker,
-               let box = operators.box(id: base.nameID),
+            // Reaching here, the binding above was
+            // absent or the lazy marker (plain and
+            // deferred returned or threw), so only
+            // the operator definition can apply;
+            // rescanning the environment for the
+            // bound value repeated the index scan
+            // per lazy application (slice 149).
+            if let box = operators.box(id: base.nameID),
                box.parameterCount == 0,
                box.expression.kind.isLazyFunctionForm {
                 guard depth < 10_000 else {
@@ -14158,10 +14230,9 @@ private func evaluateExceptAndControl(
         // fifth of that run). Domain evaluation,
         // normalisation failure, CHOOSE order, and the
         // enumeration cap match binderCombinations.
-        if case .identifier(let name) = binder.domain.kind,
-           ["Nat", "Int", "STRING"].contains(name),
-           environment.value(forID: binder.domain.nameID) == nil,
-           !operators.contains(id: binder.domain.nameID) {
+        if let name = unboundInfiniteSetName(
+            binder.domain, environment: environment,
+            operators: operators) {
             throw TLAError.evaluation(
                 message: "cannot enumerate the infinite set \(name) "
                     + "for binder '\(binder.name)'; bound it with a finite set"
@@ -14173,14 +14244,26 @@ private func evaluateExceptAndControl(
                 operators: &operators, depth: depth,
                 variables: variables),
             context: "domain of binder '\(binder.name)'")
-        try validateComparableElements(domain)
+        // A canonical int-pair domain (GameOfLife's
+        // neighbour points, one CHOOSE per point)
+        // compares pairwise and is already in
+        // CHOOSE order, so the validation and
+        // ordering walks over the same tuples are
+        // both decided by the one fused pass; any
+        // other domain keeps both walks, in the
+        // same order (slice 149).
+        let canonicalIntPairs = isCanonicalIntPairSet(domain)
+        if !canonicalIntPairs {
+            try validateComparableElements(domain)
+        }
         guard domain.count <= 1_000_000 else {
             throw TLAError.evaluation(
                 message: "binder domains are too large to enumerate")
         }
         let token = environment.binding(forID: binder.nameID)
         defer { environment.restore(token) }
-        for element in chooseOrdered(domain) {
+        for element in canonicalIntPairs
+            ? domain : chooseOrdered(domain) {
             environment.set(element, for: token)
             let value = try evaluate(
                 body, environment: &environment, operators: &operators, depth: depth, variables: variables
@@ -15172,7 +15255,7 @@ private func evaluateUnary(
     case .unary(.domain, let inner):
         var constructor = inner
         if case .identifier = inner.kind,
-           environment.value(forID: inner.nameID) == nil,
+           environment.index(ofID: inner.nameID) == nil,
            let box = operators.box(id: inner.nameID),
            box.parameterCount == 0 {
             constructor = box.expression
@@ -15535,6 +15618,52 @@ private func evaluateBinary(
             }
             return .infiniteSet(.intersection([leftValue, rightValue]))
         case .setMinus:
+            // Removing one int pair from a canonical
+            // int-pair set (GameOfLife's Sum
+            // recursion) in one fused pass: verify
+            // strictly increasing and find the pair
+            // together, instead of the canonical
+            // walk plus the order scan over the
+            // same tuples. Anything else falls
+            // through to the paths below unchanged
+            // (slice 149).
+            if case .set(let elements) = leftValue,
+               case .set(let removed) = rightValue,
+               removed.count == 1,
+               let removedPair = intPair(removed[0]) {
+                var previous: (Int, Int)?
+                var foundIndex: Int?
+                var canonical = true
+                for index in elements.indices {
+                    guard let current
+                        = intPair(elements[index])
+                    else {
+                        canonical = false
+                        break
+                    }
+                    if let previous,
+                       !(previous.0 < current.0
+                           || (previous.0 == current.0
+                               && previous.1
+                                   < current.1)) {
+                        canonical = false
+                        break
+                    }
+                    if current.0 == removedPair.0,
+                       current.1 == removedPair.1 {
+                        foundIndex = index
+                    }
+                    previous = current
+                }
+                if canonical {
+                    guard let foundIndex else {
+                        return leftValue
+                    }
+                    var remaining = elements
+                    remaining.remove(at: foundIndex)
+                    return .set(remaining)
+                }
+            }
             // Removing one scalar tuple from a canonical
             // scalar-tuple set (GameOfLife's Sum recursion,
             // `S \ {x}` per neighbour point) keeps the
@@ -15830,7 +15959,7 @@ func setMembershipChecker(
             // body has no expression-level membership semantics
             // of its own (Messages == record sets unioned); a
             // builder body keeps the substitution path.
-            if environment.value(forID: expression.nameID) != nil {
+            if environment.index(ofID: expression.nameID) != nil {
                 return true
             }
             guard let box = operators.box(id: expression.nameID)
@@ -15883,7 +16012,7 @@ func setMembershipChecker(
     case .literal, .setLiteral:
         true
     case .identifier:
-        environment.value(forID: setExpression.nameID) != nil
+        environment.index(ofID: setExpression.nameID) != nil
     default:
         false
     }
@@ -16012,16 +16141,17 @@ func structuredSetMembership(
                 // Typed model values of two types do not
                 // compare, even with an untyped value
                 // between them that compares with both.
-                var typedType: Character?
+                var typedType: UInt8?
                 for value in domainValues {
                     guard case .modelValue(let name) = value,
-                          isTypedModelValue(name)
+                          let typeByte
+                              = typedModelValueTypeByte(name)
                     else { continue }
-                    if let typedType, typedType != name.first {
+                    if let typedType, typedType != typeByte {
                         oneScalarKind = false
                         break
                     }
-                    typedType = name.first
+                    typedType = typeByte
                 }
             }
             let scalarContainers = domainValues.allSatisfy {
@@ -16315,9 +16445,9 @@ func binderCombinations(
 ) throws(TLAError) -> [[(id: Int, name: String, value: Value)]] {
     var combinations: [[(id: Int, name: String, value: Value)]] = [[]]
     for binder in binders {
-        if case .identifier(let name) = binder.domain.kind,
-           ["Nat", "Int", "STRING"].contains(name),
-           environment[name] == nil, !operators.contains(name: name) {
+        if let name = unboundInfiniteSetName(
+            binder.domain, environment: environment,
+            operators: operators) {
             throw TLAError.evaluation(
                 message: "cannot enumerate the infinite set \(name) "
                     + "for binder '\(binder.name)'; bound it with a finite set"
@@ -17005,13 +17135,28 @@ private func scalarKeyIndex(
         }
         return (true, nil)
     case .modelValue(let probe):
+        if !checkComparability {
+            // EXCEPT searches by equality alone:
+            // no entry can fail, so the typed test
+            // on the probe is wasted work per
+            // update (MCCRDT's ![n][n]; slice 149).
+            for index in entries.indices {
+                if case .modelValue(let name)
+                    = entries[index].key, name == probe
+                {
+                    return (true, index)
+                }
+            }
+            return (true, nil)
+        }
         // A model-value probe decides every entry
         // kind here, as checkComparable does: an
         // untyped probe compares unequal to everything
         // but itself, a typed probe rejects every
         // non-model entry and typed entries of another
         // type, in scan order.
-        let probeTyped = isTypedModelValue(probe)
+        let probeTypeByte = typedModelValueTypeByte(probe)
+        let probeTyped = probeTypeByte != nil
         if !probeTyped {
             // Nothing scanned can fail: the search is
             // the name comparison alone, without
@@ -17031,9 +17176,10 @@ private func scalarKeyIndex(
             switch entries[index].key {
             case .modelValue(let name):
                 if name == probe { return (true, index) }
-                if checkComparability, probeTyped,
-                   isTypedModelValue(name),
-                   name.first != probe.first {
+                if checkComparability,
+                   let entryTypeByte
+                       = typedModelValueTypeByte(name),
+                   entryTypeByte != probeTypeByte {
                     try checkComparable(
                         entries[index].key, copy key)
                 }
@@ -17143,8 +17289,12 @@ private func scalarTupleKeyIndex(
 private func intervalDirectIndex(
     _ entries: borrowing [DictionaryEntry], key: borrowing Value
 ) -> Int? {
-    guard case .int(let probe) = copy key,
-          !entries.isEmpty,
+    let probe: Int
+    switch key {
+    case .int(let value): probe = value
+    default: return nil
+    }
+    guard !entries.isEmpty,
           case .int(let firstKey) = entries[0].key
     else { return nil }
     let offset = probe - firstKey
@@ -17166,7 +17316,10 @@ func tlaApply(
 ) throws(TLAError) -> Value {
     switch base {
     case .array(let elements):
-        guard case .int(let position) = copy key else {
+        let position: Int
+        switch key {
+        case .int(let value): position = value
+        default:
             throw TLAError.evaluation(message: "sequence index is not an integer: \(key)")
         }
         guard (1...elements.count).contains(position) else {
@@ -17615,10 +17768,10 @@ func isInfiniteSetExpression(
     operators: inout OperatorTable
 ) -> Bool {
     switch expression.kind {
-    case .identifier(let name):
-        return ["Nat", "Int", "STRING"].contains(name)
-            && environment.value(forID: expression.nameID) == nil
-            && !operators.contains(id: expression.nameID)
+    case .identifier:
+        return unboundInfiniteSetName(
+            expression, environment: environment,
+            operators: operators) != nil
     case .functionCall(let name, let arguments) where name == "Seq":
         guard arguments.count == 1,
               !operators.contains(id: expression.nameID) else { return false }
@@ -17739,10 +17892,9 @@ func isMember(
     depth: Int,
     variables: borrowing [String] = []
 ) throws(TLAError) -> Bool {
-    if case .identifier(let name) = setExpression.kind,
-       ["Nat", "Int", "STRING"].contains(name),
-       environment.value(forID: setExpression.nameID) == nil,
-       !operators.contains(id: setExpression.nameID) {
+    if let name = unboundInfiniteSetName(
+        setExpression, environment: environment,
+        operators: operators) {
         switch (name, element) {
         case ("Nat", .int(let value)): return value >= 0
         case ("Int", .int): return true
@@ -17968,7 +18120,7 @@ func isMember(
     var resolvedSet = setExpression
     var didResolve = false
     if case .identifier = setExpression.kind,
-       environment.value(forID: setExpression.nameID) == nil,
+       environment.index(ofID: setExpression.nameID) == nil,
        let analyzedOperator = operators[setExpression.nameID],
        analyzedOperator.parameters.isEmpty {
         resolvedSet = analyzedOperator.expression
@@ -18507,9 +18659,9 @@ func cardinalityOfSetExpression(
         }
         return 1 << innerCount
     case .identifier(let name)
-        where ["Nat", "Int", "STRING"].contains(name)
-            && environment.value(forID: expression.nameID) == nil
-            && !operators.contains(id: expression.nameID):
+        where unboundInfiniteSetName(
+            expression, environment: environment,
+            operators: operators) != nil:
         throw TLAError.evaluation(
             message: "Cardinality of the infinite set \(name)"
         )
@@ -18553,7 +18705,7 @@ func forcesRecordConversion(
             exceptBase, environment: &environment,
             operators: &operators, depth: depth, variables: variables)
     case .identifier:
-        if environment.value(forID: base.nameID) == nil,
+        if environment.index(ofID: base.nameID) == nil,
            let box = operators.box(id: base.nameID),
            box.parameterCount == 0 {
             return try forcesRecordConversion(
@@ -18649,7 +18801,7 @@ func firstElement(
         }
         return lowInt <= highInt ? .int(lowInt) : nil
     case .identifier:
-        if environment.value(forID: expression.nameID) == nil,
+        if environment.index(ofID: expression.nameID) == nil,
            let analyzedOperator = operators[expression.nameID],
            analyzedOperator.parameters.isEmpty {
             return try firstElement(
@@ -20315,11 +20467,17 @@ private func intOperation(
 /// before the first `_`) cannot be compared across types; the
 /// comparison itself is an evaluation failure.
 func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
+    // The underscore byte test first: splitting
+    // both names allocated a component array per
+    // model-value comparison, and the common
+    // untyped names (MCCRDT's nodes) have no
+    // underscore to split on (slice 149).
     guard case .modelValue(let leftName) = left,
           case .modelValue(let rightName) = right,
+          leftName.utf8.contains(UInt8(ascii: "_")),
+          rightName.utf8.contains(UInt8(ascii: "_")),
           let leftType = leftName.split(separator: "_").first,
           let rightType = rightName.split(separator: "_").first,
-          leftName.contains("_"), rightName.contains("_"),
           leftType != rightType else {
         return
     }
@@ -20339,26 +20497,34 @@ func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
 /// underscore at position 1 and length above 2 (`t_1` is typed,
 /// `t_` and `ab_1` are not), matching TLC's ModelValue.
 func isTypedModelValue(_ name: String) -> Bool {
-    // Byte test first: this runs per model-value candidate in
-    // set membership, and grapheme counting/indexing showed in
-    // the queue profile. A second byte of "_" means the first
-    // grapheme is one ASCII character; with an all-ASCII name
-    // the byte count is the grapheme count. Anything else
-    // falls back to the grapheme reading.
-    // The second byte by index (slice 148):
-    // the view iterator and its per-byte
-    // next() showed in MCCRDT's profile
-    // beside the comparability walks that
-    // ask this per model-value pair.
+    typedModelValueTypeByte(name) != nil
+}
+
+/// The type byte of a typed model value (`a` for
+/// `a_x`), nil when untyped: the second byte being
+/// "_" means the first grapheme is one ASCII
+/// character, so its byte is the type character
+/// TLC compares. Deciding pairs by this byte
+/// instead of `name.first` avoids building a
+/// grapheme per comparison (slice 149). The
+/// grapheme reading still decides the non-ASCII
+/// tail, where byte and grapheme counts differ.
+@inline(__always)
+func typedModelValueTypeByte(_ name: String) -> UInt8? {
     let utf8 = name.utf8
-    guard utf8.count > 2 else { return false }
+    guard utf8.count > 2 else { return nil }
     guard utf8[utf8.index(
         utf8.startIndex, offsetBy: 1)]
         == UInt8(ascii: "_")
-    else { return false }
-    if utf8.allSatisfy({ $0 < 128 }) { return true }
-    return name.count > 2
-        && name[name.index(name.startIndex, offsetBy: 1)] == "_"
+    else { return nil }
+    if utf8.allSatisfy({ $0 < 128 }) {
+        return utf8[utf8.startIndex]
+    }
+    guard name.count > 2,
+          name[name.index(name.startIndex, offsetBy: 1)]
+              == "_"
+    else { return nil }
+    return utf8[utf8.startIndex]
 }
 
 /// The evaluator's internal markers (a deferred operator-argument
@@ -20409,27 +20575,38 @@ func deepNormalize(_ value: Value) throws(TLAError) {
 func areTriviallyComparable(
     _ left: borrowing Value, _ right: borrowing Value
 ) -> Bool {
-    // Nested cases and index loops, not a tuple switch
-    // and zip: both copied (retained) the values and
-    // every element per candidate in the linear
-    // searches (slice 132).
+    // Nested switches and index loops, not a tuple
+    // switch and zip: both copied (retained) the
+    // values and every element per candidate in
+    // the linear searches (slice 132). The right
+    // side switches too: if-case matching a
+    // borrowed value consumes it, so the copy it
+    // forced retained the right buffer per
+    // candidate (slice 149).
     switch left {
     case .bool:
-        if case .bool = copy right { return true }
+        switch right {
+        case .bool: return true
+        default: break
+        }
     case .int:
-        if case .int = copy right { return true }
+        switch right {
+        case .int: return true
+        default: break
+        }
     case .string:
-        switch copy right {
+        switch right {
         case .string, .enumeration: return true
         default: break
         }
     case .enumeration:
-        switch copy right {
+        switch right {
         case .string, .enumeration: return true
         default: break
         }
     case .modelValue(let leftName):
-        if case .modelValue(let rightName) = copy right {
+        switch right {
+        case .modelValue(let rightName):
             // checkComparable rejects only typed model
             // values of different types; every other
             // model-value pair compares (unequal unless
@@ -20437,96 +20614,126 @@ func areTriviallyComparable(
             // searches Items = {a, b, c} per sequence
             // element, so paying the full comparison
             // walk per candidate was measurable there.
-            return !(isTypedModelValue(leftName)
-                && isTypedModelValue(rightName)
-                && leftName.first != rightName.first)
+            // The type byte decides, not the
+            // first grapheme: building a
+            // Character per pair showed in
+            // MCCRDT's profile (slice 149).
+            let leftType = typedModelValueTypeByte(leftName)
+            let rightType
+                = typedModelValueTypeByte(rightName)
+            return leftType == nil || rightType == nil
+                || leftType == rightType
+        default:
+            // An untyped model value compares
+            // unequal to any other value; a typed
+            // one rejects non-model values, which
+            // the full walk still decides.
+            return !isTypedModelValue(leftName)
         }
-        // An untyped model value compares unequal to
-        // any other value; a typed one rejects
-        // non-model values, which the full walk still
-        // decides.
-        return !isTypedModelValue(leftName)
     case .optional(let wrapped):
         // checkComparable unwraps; nil compares with
         // anything.
-        return wrapped.map {
-            areTriviallyComparable($0, right)
-        } ?? true
+        switch wrapped {
+        case .some(let value):
+            return areTriviallyComparable(value, right)
+        case .none:
+            return true
+        }
     case .array(let leftElements):
-        guard case .array(let rightElements) = copy right
-        else { break }
-        // Differing lengths decide without reaching
-        // the elements; equal lengths compare pairwise
-        // until a difference, so pairwise trivial
-        // comparability is sufficient.
-        if leftElements.count != rightElements.count {
-            return true
-        }
-        for index in leftElements.indices
-        where !areTriviallyComparable(
-            leftElements[index], rightElements[index]) {
-            return false
-        }
-        return true
-    case .dictionary(let leftEntries):
-        guard case .dictionary(let rightEntries) = copy right
-        else { break }
-        if leftEntries.count != rightEntries.count {
-            return true
-        }
-        // Same keys in the same order (records built
-        // the same way): values decide. Otherwise the
-        // sorted walk in checkComparable still decides.
-        for index in leftEntries.indices {
-            guard sameValueBuffer(
-                leftEntries[index].key, rightEntries[index].key)
-                || leftEntries[index].key
-                    == rightEntries[index].key,
-                areTriviallyComparable(
-                    leftEntries[index].value,
-                    rightEntries[index].value)
-            else { return false }
-        }
-        return true
-    case .set(let leftElements):
-        guard case .set(let rightElements) = copy right
-        else { break }
-        // checkComparable validates each side's
-        // adjacent pairs, then compares the canonical
-        // forms pairwise. Adjacent and pairwise
-        // trivial comparability (the edge sets and
-        // message sets of the timeout models) is
-        // sufficient; anything else falls back.
-        func adjacentTrivial(_ elements: [Value]) -> Bool {
-            for index in elements.indices.dropFirst()
+        switch right {
+        case .array(let rightElements):
+            // Differing lengths decide without
+            // reaching the elements; equal lengths
+            // compare pairwise until a difference,
+            // so pairwise trivial comparability is
+            // sufficient.
+            if leftElements.count
+                != rightElements.count {
+                return true
+            }
+            for index in leftElements.indices
             where !areTriviallyComparable(
-                elements[index - 1], elements[index]) {
+                leftElements[index],
+                rightElements[index]) {
                 return false
             }
             return true
+        default:
+            break
         }
-        guard adjacentTrivial(leftElements),
-              adjacentTrivial(rightElements)
-        else { return false }
-        for index in 0..<min(
-            leftElements.count, rightElements.count)
-        where !areTriviallyComparable(
-            leftElements[index], rightElements[index]) {
-            return false
+    case .dictionary(let leftEntries):
+        switch right {
+        case .dictionary(let rightEntries):
+            if leftEntries.count != rightEntries.count {
+                return true
+            }
+            // Same keys in the same order (records
+            // built the same way): values decide.
+            // Otherwise the sorted walk in
+            // checkComparable still decides.
+            for index in leftEntries.indices {
+                guard sameValueBuffer(
+                    leftEntries[index].key,
+                    rightEntries[index].key)
+                    || leftEntries[index].key
+                        == rightEntries[index].key,
+                    areTriviallyComparable(
+                        leftEntries[index].value,
+                        rightEntries[index].value)
+                else { return false }
+            }
+            return true
+        default:
+            break
         }
-        return true
+    case .set(let leftElements):
+        switch right {
+        case .set(let rightElements):
+            // checkComparable validates each side's
+            // adjacent pairs, then compares the
+            // canonical forms pairwise. Adjacent
+            // and pairwise trivial comparability
+            // (the edge sets and message sets of
+            // the timeout models) is sufficient;
+            // anything else falls back.
+            func adjacentTrivial(
+                _ elements: [Value]
+            ) -> Bool {
+                for index in elements.indices.dropFirst()
+                where !areTriviallyComparable(
+                    elements[index - 1],
+                    elements[index]) {
+                    return false
+                }
+                return true
+            }
+            guard adjacentTrivial(leftElements),
+                  adjacentTrivial(rightElements)
+            else { return false }
+            for index in 0..<min(
+                leftElements.count, rightElements.count)
+            where !areTriviallyComparable(
+                leftElements[index],
+                rightElements[index]) {
+                return false
+            }
+            return true
+        default:
+            break
+        }
     case .infiniteSet:
         break
     }
-    if case .modelValue(let name) = copy right {
+    switch right {
+    case .modelValue(let name):
         return !isTypedModelValue(name)
+    case .optional(.some(let wrapped)):
+        return areTriviallyComparable(left, wrapped)
+    case .optional(.none):
+        return true
+    default:
+        return false
     }
-    if case .optional(let wrapped) = copy right {
-        return wrapped.map {
-            areTriviallyComparable(left, $0)
-        } ?? true
-    }
-    return false
 }
 
 func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
@@ -20560,8 +20767,9 @@ func checkComparable(_ left: Value, _ right: Value) throws(TLAError) {
         if isTypedModelValue(name) { try fail() }
     case (.modelValue(let leftName), .modelValue(let rightName)):
         // Typed model values of different types do not compare.
-        if isTypedModelValue(leftName), isTypedModelValue(rightName),
-           leftName.first != rightName.first {
+        if let leftType = typedModelValueTypeByte(leftName),
+           let rightType = typedModelValueTypeByte(rightName),
+           leftType != rightType {
             try fail()
         }
         return
@@ -20689,7 +20897,7 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
     // and its exact failure.
     if elements.count > 1 {
         var kind: Int?
-        var typedType: Character?
+        var typedType: UInt8?
         var oneKind = true
         var scalarTuples = true
         for index in elements.indices {
@@ -20707,12 +20915,13 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
             case .enumeration: elementKind = 3
             case .modelValue(let name):
                 elementKind = 4
-                if isTypedModelValue(name) {
+                if let typeByte
+                    = typedModelValueTypeByte(name) {
                     if let typedType,
-                       typedType != name.first {
+                       typedType != typeByte {
                         oneKind = false
                     }
-                    typedType = name.first
+                    typedType = typeByte
                 }
             default:
                 oneKind = false
@@ -20785,27 +20994,39 @@ func valuesEqual(
     // The same buffer is the same value, without the
     // derived-equality walk over every entry (slice 128).
     if sameValueBuffer(left, right) { return true }
-    // Nested cases and index loops, not derived
+    // Nested switches and index loops, not derived
     // equality plus a tuple switch plus zip: the
     // search paths compare a probe against every
     // candidate, and each of those copied (retained)
     // both values and their elements, then walked
-    // them again (slice 132).
+    // them again (slice 132; the right side
+    // switches for the same reason, slice 149).
     switch left {
     case .bool(let a):
-        if case .bool(let b) = copy right { return a == b }
+        switch right {
+        case .bool(let b): return a == b
+        default: break
+        }
     case .int(let a):
-        if case .int(let b) = copy right { return a == b }
+        switch right {
+        case .int(let b): return a == b
+        default: break
+        }
     case .string(let a):
-        if case .string(let b) = copy right { return a == b }
+        switch right {
+        case .string(let b): return a == b
+        default: break
+        }
     case .modelValue(let a):
-        if case .modelValue(let b) = copy right {
-            return a == b
+        switch right {
+        case .modelValue(let b): return a == b
+        default: break
         }
     case .enumeration(let typeName, let caseName, let payloads):
-        if case .enumeration(
+        switch right {
+        case .enumeration(
             let otherType, let otherCase, let otherPayloads
-        ) = copy right {
+        ):
             guard typeName == otherType, caseName == otherCase,
                   payloads.count == otherPayloads.count
             else { return false }
@@ -20817,6 +21038,8 @@ func valuesEqual(
                 return false
             }
             return true
+        default:
+            break
         }
     case .optional(let wrapped):
         // Optional promotion: compare against the
@@ -20825,13 +21048,14 @@ func valuesEqual(
         case .some(let value):
             return valuesEqual(value, right)
         case .none:
-            if case .optional(.none) = copy right {
-                return true
+            switch right {
+            case .optional(.none): return true
+            default: return false
             }
-            return false
         }
     case .dictionary(let leftEntries):
-        if case .dictionary(let rightEntries) = copy right {
+        switch right {
+        case .dictionary(let rightEntries):
             guard leftEntries.count == rightEntries.count
             else { return false }
             // Records built the same way carry their
@@ -20866,23 +21090,30 @@ func valuesEqual(
                         rightEntries[rightIndex].value)
                     break
                 }
-                if !matched { return false }
+                    if !matched { return false }
             }
             return true
+        default:
+            break
         }
     case .array(let leftElements):
-        if case .array(let rightElements) = copy right {
+        switch right {
+        case .array(let rightElements):
             guard leftElements.count == rightElements.count
             else { return false }
             for index in leftElements.indices
             where !valuesEqual(
-                leftElements[index], rightElements[index]) {
+                leftElements[index],
+                rightElements[index]) {
                 return false
             }
             return true
+        default:
+            break
         }
     case .set(let leftElements):
-        if case .set(let rightElements) = copy right {
+        switch right {
+        case .set(let rightElements):
             // Sets compare as sets, canonicalised.
             let canonicalLeft = canonicalSetElements(leftElements)
             let canonicalRight =
@@ -20891,18 +21122,29 @@ func valuesEqual(
             else { return false }
             for index in canonicalLeft.indices
             where !valuesEqual(
-                canonicalLeft[index], canonicalRight[index]) {
+                canonicalLeft[index],
+                canonicalRight[index]) {
                 return false
             }
             return true
+        default:
+            break
         }
     case .infiniteSet(let set):
-        if case .infiniteSet(let other) = copy right {
+        switch right {
+        case .infiniteSet(let other):
             return set == other
+        default:
+            break
         }
     }
-    if case .optional(let wrapped) = copy right {
-        return wrapped.map { valuesEqual(left, $0) } ?? false
+    switch right {
+    case .optional(.some(let wrapped)):
+        return valuesEqual(left, wrapped)
+    case .optional(.none):
+        return false
+    default:
+        break
     }
     // A tuple is a function on 1..n, so it equals the
     // dictionary (function) with that domain and the
