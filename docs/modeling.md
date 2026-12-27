@@ -6967,3 +6967,33 @@ cap. VM full suite 1409 tests pass; corpus
 118/120 this session (SlidingPuzzles inside
 the cap remains the load effect), so the
 recorded count stays 117/120.
+
+Slice 152 binds the single-binder
+set-builder and function constructor forms
+(MCCRDT's gossip view and result constructors,
+GameOfLife's neighbour points and next grid),
+the single tuple-binder quantifier, and a
+lazy constructor applied at a point
+(GameOfLife's `sc[point]`) through token
+locals, reading the first two bound ids
+without building the id array, instead of
+allocating a token array per evaluation.
+Tuple components past the second keep
+tokens; domain evaluation, destructure
+failure order, domain membership decided
+before binding, and shadowing restore are
+unchanged.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states flat (8.94/8.82/9.01 -> 9.30/8.88/8.85
+s, the first after-run a load spike);
+GameOfLife N=3 x10 faster after in every
+pair (4.06/3.97/3.97 -> 4.01/3.95/3.93 s).
+Verdicts and explored counts unchanged;
+MCCRDT and GameOfLife still exceed the 60 s
+cap. VM full suite 1418 tests pass; corpus
+900 batch 895/900 unchanged; Examples
+118/120 this session (SlidingPuzzles inside
+the cap remains the load effect), so the
+recorded count stays 117/120.

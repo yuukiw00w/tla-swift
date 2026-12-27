@@ -2305,3 +2305,31 @@ session 118/120 (SlidingPuzzles inside the
 cap remains the load effect, so the recorded
 117/120 stands), and MCCRDT and GameOfLife
 still time out.
+
+Slice 152 (2026-12-27): the single-binder
+set-builder and function constructor forms
+(MCCRDT's gossip view and result constructors,
+GameOfLife's neighbour points and next grid),
+the single tuple-binder quantifier, and
+applying a lazy constructor at a point
+(GameOfLife's `sc[point]`) bind through token
+locals instead of a token array -- and, for a
+plain binder, the one-element id array behind
+it -- per evaluation; tuple components past
+the second keep tokens, and domain
+evaluation, destructure failure order, domain
+membership before binding, and shadowing
+restore are unchanged. Same-session
+interleaved A/B, load variance recorded
+honestly: MCCRDT 6,000 states flat
+(8.94/8.82/9.01 -> 9.30/8.88/8.85 s, the
+first after-run a load spike), GameOfLife
+N=3 x10 faster after in every pair
+(4.06/3.97/3.97 -> 4.01/3.95/3.93 s);
+verdicts and explored counts unchanged. The
+corpus 900 batch stays 895/900 (99.4%), the
+same 5 verdict-differences. Examples batch
+this session 118/120 (SlidingPuzzles inside
+the cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.

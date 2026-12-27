@@ -6797,3 +6797,62 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 152: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 27%
+      combined plus the deinit slow path,
+      EXCEPT/control evaluation 67% inclusive;
+      GameOfLife N=3 repeated --
+      retain/release about 38% combined. The
+      single-binder set-builder and function
+      constructor forms (MCCRDT's gossip view
+      and result constructors, GameOfLife's
+      neighbour points and next grid), the
+      single tuple-binder quantifier, and
+      applying a lazy constructor at a point
+      (GameOfLife's `sc[point]`) located their
+      binding tokens through
+      `bindings(forIDs:)`, allocating a token
+      array -- and, for a plain binder, the
+      one-element id array behind it -- per
+      evaluation
+- [x] The first two bound ids read without
+      building the id array
+      (`firstBoundNameID` /
+      `secondBoundNameID`), and those forms
+      bind through token locals, keeping
+      tokens only for tuple components past
+      the second; domain evaluation,
+      destructure failure order, domain
+      membership decided before binding,
+      shadowing restore (also on a throw),
+      and the multi-binder paths are
+      unchanged
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly: MCCRDT
+      6,000 states flat (8.94/8.82/9.01 ->
+      9.30/8.88/8.85 s, the first after-run a
+      load spike); GameOfLife N=3 x10 faster
+      after in every pair (4.06/3.97/3.97 ->
+      4.01/3.95/3.93 s, about -1%). Verdicts
+      and explored counts unchanged; MCCRDT
+      and GameOfLife still exceed the 60 s cap
+- [x] Slice152Tests, 9 tests. VM full suite
+      1418 tests pass (1409 + 9). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-152
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)
