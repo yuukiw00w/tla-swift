@@ -106,6 +106,21 @@ indirect enum ValueType: Equatable, Sendable {
     /// held as `arg1`, `arg2`, ... in order, each typed.
     /// A record view's fields are named by the projection
     /// instead (and may be untyped).
+    /// Whether `normalized(_:as:)` returns a
+    /// value of this type unchanged (the scalar
+    /// types): operator calls skip the
+    /// normaliser for such arguments and
+    /// results instead of copying the value
+    /// through it per call (slices 153/154).
+    var isScalar: Bool {
+        switch self {
+        case .int, .bool, .string, .enumeration:
+            return true
+        default:
+            return false
+        }
+    }
+
     var isTuple: Bool {
         guard case .record(let fields) = self, !fields.isEmpty
         else { return false }

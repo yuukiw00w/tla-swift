@@ -12408,6 +12408,32 @@ private func evaluateOperatorCallBody(
     return result
 }
 
+/// The elements of a plain bound set domain
+/// (MCCRDT's `Node` at every binder,
+/// GameOfLife's LET `nbrs` and Sum's `S`),
+/// read from the environment entry:
+/// evaluating the identifier generically
+/// copied the set value out only to extract
+/// the same elements, a retain/release pair
+/// per binder per successor (slice 154). A
+/// bound non-set -- a deferred-error or
+/// lazy-function marker, a scalar -- returns
+/// nil and keeps the generic evaluation and
+/// its exact failure, as does an unbound
+/// name.
+private func boundSetDomainElements(
+    _ domain: borrowing Expr,
+    environment: borrowing Environment
+) -> [Value]? {
+    guard case .identifier = domain.kind,
+          let entryIndex = environment.index(
+              ofID: domain.nameID),
+          case .set(let elements) =
+              environment.entries[entryIndex].value
+    else { return nil }
+    return elements
+}
+
 /// One binder's domain, evaluated and normalised as
 /// the binder-combination paths do: an infinite-set
 /// name is a clear error, and enumerating the domain
@@ -12430,6 +12456,12 @@ private func evaluateBinderDomain(
             message: "cannot enumerate the infinite set \(name) "
                 + "for binder '\(binder.name)'; bound it with a finite set"
         )
+    }
+    if let elements = boundSetDomainElements(
+        binder.domain, environment: environment)
+    {
+        try validateComparableElements(elements)
+        return elements
     }
     let domain = try setElements(
         of: evaluate(
@@ -12608,14 +12640,19 @@ private func evaluateCallAndSet(
                 for index in 0..<evaluatedCount {
                     let argumentValue: Value
                     do {
-                        argumentValue = normalized(
-                            try evaluate(
-                                arguments[index].value,
-                                environment: &environment,
-                                operators: &operators,
-                                depth: depth,
-                                variables: variables),
-                            as: box.parameterTypes[index])
+                        let rawValue = try evaluate(
+                            arguments[index].value,
+                            environment: &environment,
+                            operators: &operators,
+                            depth: depth,
+                            variables: variables)
+                        argumentValue =
+                            box.parameterTypesAreScalar
+                            ? rawValue
+                            : normalized(
+                                rawValue,
+                                as: box
+                                    .parameterTypes[index])
                         callCacheArguments?.append(
                             argumentValue)
                     } catch let error {
@@ -12669,14 +12706,16 @@ private func evaluateCallAndSet(
                 box.parameterTypes, arguments)
             {
                 do {
-                    let argumentValue = normalized(
-                        try evaluate(
-                            argument.value,
-                            environment: &environment,
-                            operators: &operators,
-                            depth: depth,
-                            variables: variables),
-                        as: type)
+                    let rawValue = try evaluate(
+                        argument.value,
+                        environment: &environment,
+                        operators: &operators,
+                        depth: depth,
+                        variables: variables)
+                    let argumentValue =
+                        box.parameterTypesAreScalar
+                        ? rawValue
+                        : normalized(rawValue, as: type)
                     argumentValues.append(argumentValue)
                     callCacheArguments?.append(argumentValue)
                 } catch let error {
@@ -12876,13 +12915,13 @@ private func evaluateCallAndSet(
                 continue
             }
             do {
-                let argumentValue = normalized(
-                    try evaluate(
-                        argument.value, environment: &environment,
-                        operators: &operators, depth: depth, variables: variables
-                    ),
-                    as: parameter.type
+                let rawValue = try evaluate(
+                    argument.value, environment: &environment,
+                    operators: &operators, depth: depth, variables: variables
                 )
+                let argumentValue = parameter.type.isScalar
+                    ? rawValue
+                    : normalized(rawValue, as: parameter.type)
                 environmentBindings.append((
                     parameter.nameID, argumentValue))
                 callCacheArguments?.append(argumentValue)
@@ -12985,13 +13024,10 @@ private func evaluateCallAndSet(
         if binders.count == 1, let tupleNames = binders[0].tupleNames {
             // Destructure lazily: a deciding element before a
             // malformed one stops the search, as in TLC.
-            let domain = try setElements(
-                of: evaluate(
-                    binders[0].domain, environment: &environment,
-                    operators: &operators, depth: depth,
-                    variables: variables),
-                context: "domain of binder '\(binders[0].name)'")
-            try validateComparableElements(domain)
+            let domain = try evaluateBinderDomain(
+                binders[0], environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
             // Trail scoping through token locals,
             // as the set-builder path below
             // (slice 152).
@@ -13139,21 +13175,10 @@ private func evaluateCallAndSet(
         var combinationCount = 1
         var sawEmptyDomain = false
         for binder in binders {
-            if let name = unboundInfiniteSetName(
-                binder.domain, environment: environment,
-                operators: operators) {
-                throw TLAError.evaluation(
-                    message: "cannot enumerate the infinite set \(name) "
-                        + "for binder '\(binder.name)'; bound it with a finite set"
-                )
-            }
-            let domain = try setElements(
-                of: evaluate(
-                    binder.domain, environment: &environment,
-                    operators: &operators, depth: depth,
-                    variables: variables),
-                context: "domain of binder '\(binder.name)'")
-            try validateComparableElements(domain)
+            let domain = try evaluateBinderDomain(
+                binder, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
             domains.append(domain)
             if domain.isEmpty { sawEmptyDomain = true }
             combinationCount *= max(domain.count, 1)
@@ -13482,21 +13507,10 @@ private func evaluateCallAndSet(
         var combinationCount = 1
         var sawEmptyDomain = false
         for binder in binders {
-            if let name = unboundInfiniteSetName(
-                binder.domain, environment: environment,
-                operators: operators) {
-                throw TLAError.evaluation(
-                    message: "cannot enumerate the infinite set \(name) "
-                        + "for binder '\(binder.name)'; bound it with a finite set"
-                )
-            }
-            let domain = try setElements(
-                of: evaluate(
-                    binder.domain, environment: &environment,
-                    operators: &operators, depth: depth,
-                    variables: variables),
-                context: "domain of binder '\(binder.name)'")
-            try validateComparableElements(domain)
+            let domain = try evaluateBinderDomain(
+                binder, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
             domains.append(domain)
             if domain.isEmpty { sawEmptyDomain = true }
             combinationCount *= max(domain.count, 1)
@@ -13705,21 +13719,10 @@ private func evaluateCallAndSet(
         var combinationCount = 1
         var sawEmptyDomain = false
         for binder in binders {
-            if let name = unboundInfiniteSetName(
-                binder.domain, environment: environment,
-                operators: operators) {
-                throw TLAError.evaluation(
-                    message: "cannot enumerate the infinite set \(name) "
-                        + "for binder '\(binder.name)'; bound it with a finite set"
-                )
-            }
-            let domain = try setElements(
-                of: evaluate(
-                    binder.domain, environment: &environment,
-                    operators: &operators, depth: depth,
-                    variables: variables),
-                context: "domain of binder '\(binder.name)'")
-            try validateComparableElements(domain)
+            let domain = try evaluateBinderDomain(
+                binder, environment: &environment,
+                operators: &operators, depth: depth,
+                variables: variables)
             domains.append(domain)
             if domain.isEmpty { sawEmptyDomain = true }
             combinationCount *= max(domain.count, 1)
@@ -14580,13 +14583,21 @@ private func evaluateExceptAndControl(
             // Destructure lazily in canonical order: a witness
             // before a malformed element stops the search, as in
             // TLC, instead of failing on the whole domain first.
-            let domain = try setElements(
-                of: evaluate(
-                    binder.domain, environment: &environment,
-                    operators: &operators, depth: depth, variables: variables
-                ),
-                context: "domain of binder '\(binder.name)'"
-            )
+            let domain: [Value]
+            if let elements = boundSetDomainElements(
+                binder.domain, environment: environment)
+            {
+                domain = elements
+            } else {
+                domain = try setElements(
+                    of: evaluate(
+                        binder.domain,
+                        environment: &environment,
+                        operators: &operators, depth: depth,
+                        variables: variables),
+                    context:
+                        "domain of binder '\(binder.name)'")
+            }
             let saved = environment.savedValues(
                 forIDs: binder.boundNameIDs)
             defer { environment.restore(saved) }
@@ -14629,20 +14640,27 @@ private func evaluateExceptAndControl(
         // fifth of that run). Domain evaluation,
         // normalisation failure, CHOOSE order, and the
         // enumeration cap match binderCombinations.
-        if let name = unboundInfiniteSetName(
-            binder.domain, environment: environment,
-            operators: operators) {
-            throw TLAError.evaluation(
-                message: "cannot enumerate the infinite set \(name) "
-                    + "for binder '\(binder.name)'; bound it with a finite set"
-            )
+        let domain: [Value]
+        if let elements = boundSetDomainElements(
+            binder.domain, environment: environment)
+        {
+            domain = elements
+        } else {
+            if let name = unboundInfiniteSetName(
+                binder.domain, environment: environment,
+                operators: operators) {
+                throw TLAError.evaluation(
+                    message: "cannot enumerate the infinite set \(name) "
+                        + "for binder '\(binder.name)'; bound it with a finite set"
+                )
+            }
+            domain = try setElements(
+                of: evaluate(
+                    binder.domain, environment: &environment,
+                    operators: &operators, depth: depth,
+                    variables: variables),
+                context: "domain of binder '\(binder.name)'")
         }
-        let domain = try setElements(
-            of: evaluate(
-                binder.domain, environment: &environment,
-                operators: &operators, depth: depth,
-                variables: variables),
-            context: "domain of binder '\(binder.name)'")
         // A canonical int-pair domain (GameOfLife's
         // neighbour points, one CHOOSE per point)
         // compares pairwise and is already in
@@ -16875,24 +16893,12 @@ func binderCombinations(
 ) throws(TLAError) -> [[(id: Int, name: String, value: Value)]] {
     var combinations: [[(id: Int, name: String, value: Value)]] = [[]]
     for binder in binders {
-        if let name = unboundInfiniteSetName(
-            binder.domain, environment: environment,
-            operators: operators) {
-            throw TLAError.evaluation(
-                message: "cannot enumerate the infinite set \(name) "
-                    + "for binder '\(binder.name)'; bound it with a finite set"
-            )
-        }
-        let enumerated = try setElements(
-            of: evaluate(
-                binder.domain, environment: &environment,
-                operators: &operators, depth: depth, variables: variables
-            ),
-            context: "domain of binder '\(binder.name)'"
-        )
         // Enumerating a binder domain normalizes it, as in TLC:
         // CHOOSE x \in {1, "a"} fails before any witness test.
-        try validateComparableElements(enumerated)
+        let enumerated = try evaluateBinderDomain(
+            binder, environment: &environment,
+            operators: &operators, depth: depth,
+            variables: variables)
         let domain = chooseOrder
             ? chooseOrdered(enumerated) : enumerated
         if let tupleNames = binder.tupleNames {
@@ -21398,6 +21404,20 @@ private enum ValidatedElementsCache {
     private final class Table: @unchecked Sendable {
         let lock = CoreLock()
         var validated: Set<[Value]> = []
+        /// Validated lists by element-buffer
+        /// address (slice 154): the same domain
+        /// buffer (GameOfLife's `Pos` tuples)
+        /// revalidates at every binder per
+        /// state, and the one-kind / scalar-tuple
+        /// walk over it bought nothing after the
+        /// first success. The stored copy
+        /// retains the buffer, so its address
+        /// cannot be recycled by another list
+        /// while the entry lives, and a
+        /// copy-on-write mutation of a caller's
+        /// copy lands in a fresh buffer that
+        /// validates from scratch.
+        var byBuffer: [UInt: [Value]] = [:]
     }
 
     private static let table = Table()
@@ -21416,6 +21436,38 @@ private enum ValidatedElementsCache {
         }
         table.validated.insert(elements)
     }
+
+    private static func bufferKey(
+        _ elements: borrowing [Value]
+    ) -> UInt {
+        elements.withUnsafeBufferPointer {
+            UInt(bitPattern: Int(bitPattern: $0.baseAddress))
+        }
+    }
+
+    static func containsBuffer(
+        _ elements: borrowing [Value]
+    ) -> Bool {
+        let key = bufferKey(elements)
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        guard let stored = table.byBuffer[key]
+        else { return false }
+        return stored.count == elements.count
+            && bufferKey(stored) == key
+    }
+
+    static func storeBuffer(
+        _ elements: borrowing [Value]
+    ) {
+        let key = bufferKey(elements)
+        table.lock.lock()
+        defer { table.lock.unlock() }
+        if table.byBuffer.count >= 4096 {
+            table.byBuffer.removeAll(keepingCapacity: true)
+        }
+        table.byBuffer[key] = copy elements
+    }
 }
 
 /// Normalizing a set (Cardinality, Permutations, ToString, set
@@ -21423,6 +21475,13 @@ private enum ValidatedElementsCache {
 /// incomparable values fails there even though constructing it
 /// did not.
 func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) {
+    // A domain buffer already validated (slice
+    // 154): small lists walk cheaper than the
+    // lock, so only larger ones consult it.
+    if elements.count >= 8,
+       ValidatedElementsCache.containsBuffer(elements) {
+        return
+    }
     // One-kind scalar domains (MCCRDT's Node model
     // values, revalidated at every binder per
     // successor) and scalar-tuple domains
@@ -21470,7 +21529,12 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
             }
             kind = elementKind
         }
-        if oneKind || scalarTuples { return }
+        if oneKind || scalarTuples {
+            if elements.count >= 8 {
+                ValidatedElementsCache.storeBuffer(elements)
+            }
+            return
+        }
     }
     // Scalar domains validate in one adjacent pass already;
     // the cache is for structured elements, where the walk
@@ -21490,6 +21554,9 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
         }
     }
     if cacheable, ValidatedElementsCache.contains(copy elements) {
+        if elements.count >= 8 {
+            ValidatedElementsCache.storeBuffer(elements)
+        }
         return
     }
     // An overridden value (Nat, Any, Seq(S)) does not order
@@ -21520,6 +21587,9 @@ func validateComparableElements(_ elements: borrowing [Value]) throws(TLAError) 
     }
     if cacheable {
         ValidatedElementsCache.store(copy elements)
+    }
+    if elements.count >= 8 {
+        ValidatedElementsCache.storeBuffer(elements)
     }
 }
 

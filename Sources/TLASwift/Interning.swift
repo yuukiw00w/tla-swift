@@ -405,6 +405,12 @@ final class OperatorBox: @unchecked Sendable {
     /// declared type, copying the result value
     /// and the type per call (slice 153).
     let returnTypeIsScalar: Bool
+    /// Whether every parameter type is scalar,
+    /// decided once for the same reason: the
+    /// direct call path normalised each
+    /// argument through its declared type per
+    /// call (slice 154).
+    let parameterTypesAreScalar: Bool
     let parameterIDs: [Int]
     let parameterTypes: [ValueType]
     let hasCaptures: Bool
@@ -574,12 +580,9 @@ final class OperatorBox: @unchecked Sendable {
                     })
         expression = value.expression
         returnType = value.returnType
-        switch value.returnType {
-        case .int, .bool, .string, .enumeration:
-            returnTypeIsScalar = true
-        default:
-            returnTypeIsScalar = false
-        }
+        returnTypeIsScalar = value.returnType.isScalar
+        parameterTypesAreScalar = value.parameters
+            .allSatisfy { $0.type.isScalar }
         parameterIDs = value.parameters.isEmpty
             ? [] : value.parameters.map(\.nameID)
         parameterTypes = value.parameters.isEmpty
