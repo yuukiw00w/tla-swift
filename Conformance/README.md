@@ -2438,3 +2438,13 @@ A/B was MCCRDT 6,000 states median -0.7% and
 GameOfLife N=3 x10 median -1.3%, inside load noise;
 captured-environment LET box reuse was re-measured
 about +1% on GameOfLife and reverted.
+
+Slice 161 (2026-12-28) is performance-only
+env-first nested-index classification and
+buffer-pointer key search: corpus 900 batch
+unchanged at 889/900 (98.8%), Examples batch
+117/120 this session (recorded 117/120 stands;
+MCCRDT and GameOfLife still time out at the 60 s
+cap). The interleaved A/B was MCCRDT 6,000
+states median -2.1% (faster in all pairs) and
+GameOfLife N=3 x10 median flat.

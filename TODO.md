@@ -7389,3 +7389,58 @@ only an initial commit; nothing was pushed from here).
       (MCCRDT EXCEPT evaluation, GameOfLife successor
       generation), CI/Pages first run after the user's
       push.
+
+## Slice 161: env-first nested index, buffer-pointer key search (2026-12-28)
+
+- [x] Remaining-timeout performance. Profiles
+      (gprofng, release): MCCRDT 6,000 states
+      10.9 s under load with
+      `evaluateExceptAndControl` inclusive 66%,
+      retain/release about 22% combined plus deinit
+      slow path, `scalarKeyIndex` inclusive 6.1%;
+      GameOfLife N=3 x10 4.2 s with retain/release
+      about 15% combined. The nested-index path
+      (`counter[n][o]` per MCCRDT successor) probed
+      the operator table for a constructor shape
+      and then rescanned the environment for the
+      plain bound function it actually reads; it now
+      classifies the binding from one environment
+      scan, reuses that entry index for the plain
+      path, and only asks the table when the name
+      is unbound or the lazy marker. The scalar-key,
+      scalar-tuple-key, and interval-direct searches
+      read entries through the buffer pointer, and
+      environment token writes / operator-table slot
+      rewrites mutate through the mutable buffer,
+      dropping the bounds and exclusivity checks per
+      scanned entry and per install/restore.
+      Same-session interleaved A/B (release,
+      verdicts and explored counts unchanged):
+      MCCRDT 6,000 states median 10.780 -> 10.556 s
+      (-2.1%, faster in all 3 pairs); GameOfLife
+      N=3 x10 median 4.353 -> 4.349 s (flat).
+      Neither reaches the 60 s Examples cap; both
+      still time out there.
+- [x] Verification: Slice161Tests (7) pin nested
+      plain/shadowed/lazy index reads, scalar-key
+      failure order, EXCEPT model-key search,
+      int-pair lookup, and binding-token restore
+      after a reshape. VM full suite 1479 tests in
+      77 suites pass. Corpus 900 batch unchanged at
+      889/900 (98.8%). Examples batch 117/120 this
+      session (recorded 117/120 stands; MCCRDT and
+      GameOfLife still time out at 60 s). Website
+      builds (9 pages + llms.txt). Mac repository
+      updated by SSH direct push to a temporary
+      branch `vm-sync-slice161`, fast-forwarded
+      `main` to 2822c9e, temporary branch deleted;
+      full parallel `swift test` on the Mac
+      (macOS 27.2.1, Xcode 27.3, Apple Swift 6.4.4)
+      passed 1478 tests in 77 suites (78.9 s; the
+      one-test difference from the VM is the
+      Linux-only Slice125Tests test). No push to
+      GitHub was made; the user pushes from the Mac.
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT EXCEPT evaluation, GameOfLife successor
+      generation), CI/Pages first run after the user's
+      push.

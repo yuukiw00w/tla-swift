@@ -7253,3 +7253,27 @@ direct push (temporary branch, fast-forward to
 45fed82, branch deleted; no GitHub push) and its
 full parallel `swift test` passed 1471 tests in 76
 suites.
+
+Slice 161 (2026-12-28) classifies a nested index's
+identifier base from one environment scan.
+`counter[n][o]` probed the operator table for a
+constructor shape and then rescanned the
+environment for the plain bound function it
+actually reads, per MCCRDT successor; the plain
+path now reuses the scan's entry index, and only
+an unbound name or the lazy marker asks the
+table. The scalar-key, scalar-tuple-key, and
+interval-direct searches read entries through
+the buffer pointer, and environment token writes
+and operator-table slot rewrites mutate through
+the mutable buffer. Interleaved A/B, verdicts
+and counts unchanged: MCCRDT 6,000 states median
+10.780 -> 10.556 s (-2.1%, all pairs faster),
+GameOfLife N=3 x10 median flat; neither reaches
+the 60 s Examples cap. VM full suite 1479 tests
+pass; corpus 889/900 unchanged; Examples 117/120
+this session (recorded 117/120); website builds.
+The Mac was synced by SSH direct push (temporary
+branch, fast-forward to 2822c9e, branch deleted;
+no GitHub push) and its full parallel
+`swift test` passed 1478 tests in 77 suites.
