@@ -6795,3 +6795,34 @@ unchanged; Examples 118/120 this session
 (SlidingPuzzles inside the cap remains the
 load effect), so the recorded count stays
 117/120.
+
+Slice 147 keeps the small-arity direct
+operator call's argument values and binding
+tokens in locals instead of two heap arrays
+per call (GameOfLife's `score(p)`, MCCRDT's
+LET `Max(a, b)` and `Min(...)`), answers
+memoisation eligibility from an atomic
+both-caches-disabled flag without the box
+lock once adaptive memoisation has disabled
+both caches (a plain Bool on WASI; the flag
+is only a hint, so a stale false takes the
+locked path and correctness never depends on
+it), borrows EXCEPT updates through the path
+recursion instead of copying the update at
+every level, and searches an untyped
+model-value probe by name comparison alone,
+since nothing it scans can fail the lookup.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states faster after in every pair
+(9.60/9.63/9.51 -> 9.02/9.16/9.05 s, about
+-5%); GameOfLife N=3 x10 flat across four
+pairs. Verdicts and explored counts
+unchanged; MCCRDT and GameOfLife still
+exceed the 60 s cap. VM full suite 1379
+tests pass; corpus 900 batch 895/900
+unchanged; Examples 118/120 this session
+(SlidingPuzzles inside the cap remains the
+load effect), so the recorded count stays
+117/120.

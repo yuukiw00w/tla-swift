@@ -6457,3 +6457,61 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 147: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 28%
+      combined, EXCEPT evaluation 64% inclusive,
+      scalar-key search about 3%; GameOfLife N=3
+      repeated -- retain/release about 33%
+      combined plus the deinit slow path, the
+      operator-table replace/box and the shared
+      cache locks among the callers. The direct
+      operator-call path built an argument-value
+      array, a binding-token array, and a
+      memo-eligibility lock round trip per call
+      (score(p), Max(a, b), Min(...)), EXCEPT
+      copied its update at every path level, and
+      an untyped model-value probe asked whether
+      every scanned entry key was typed
+- [x] One- and two-parameter direct calls keep
+      argument values and binding tokens in
+      locals (install order, deferred-error
+      shape, and restore unchanged); a box whose
+      memoisation caches are both known disabled
+      answers eligibility from an atomic flag
+      without the lock (a plain Bool on WASI,
+      where there is one thread; the flag is a
+      hint, a stale false takes the locked
+      path); EXCEPT updates are read by index
+      and borrowed through the path recursion;
+      an untyped model-value probe searches by
+      name comparison alone, since nothing it
+      scans can fail
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly: MCCRDT
+      6,000 states faster after in every pair
+      (9.60/9.63/9.51 -> 9.02/9.16/9.05 s, about
+      -5%); GameOfLife N=3 x10 flat across four
+      pairs (before 4.16/4.10/4.10/4.21 s, after
+      4.25/4.22/4.18/4.17 s). Verdicts and
+      explored counts unchanged; MCCRDT and
+      GameOfLife still exceed the 60 s cap
+- [x] Slice147Tests, 5 tests. VM full suite
+      1379 tests pass (1374 + 5). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-147
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

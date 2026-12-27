@@ -2142,3 +2142,27 @@ this session 118/120 (SlidingPuzzles inside
 the cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+The 147th slice keeps the small-arity direct
+operator call's argument values and binding
+tokens in locals instead of two heap arrays
+per call, answers memoisation eligibility
+from an atomic both-caches-disabled flag
+without the box lock once adaptive
+memoisation has disabled both caches (a
+plain Bool on WASI; the flag is only a hint),
+borrows EXCEPT updates through the path
+recursion, and searches an untyped
+model-value probe by name comparison alone.
+Same-session interleaved A/B, load variance
+recorded honestly: MCCRDT 6,000 states
+faster after in every pair (9.60/9.63/9.51
+-> 9.02/9.16/9.05 s, about -5%), GameOfLife
+N=3 x10 flat across four pairs; verdicts and
+explored counts unchanged. The corpus 900
+batch stays 895/900 (99.4%), the same 5
+verdict-differences. Examples batch this
+session 118/120 (SlidingPuzzles inside the
+cap remains the load effect, so the recorded
+117/120 stands), and MCCRDT and GameOfLife
+still time out.
