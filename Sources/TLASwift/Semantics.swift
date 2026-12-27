@@ -14268,29 +14268,111 @@ private func evaluateExceptAndControl(
         case .tlaIndex(let innerBase, let innerKey):
             // [k \in S |-> [y \in T |-> e]][a][b]: the outer
             // application yields the inner constructor with k
-            // bound, still lazy.
+            // bound, still lazy. An identifier base is
+            // classified from one environment scan first
+            // (slice 161): a plain bound function
+            // (MCCRDT's counter[n][o] per successor)
+            // never reaches the operator-table shape
+            // probe, and the entry index the scan found
+            // is the one the plain path reads. Only an
+            // unbound name or the lazy marker asks the
+            // table whether a constructor definition
+            // applies. Evaluation order is unchanged:
+            // classification (and a deferred error)
+            // before the inner key, the inner lookup
+            // before the outer key, the outer key
+            // before a non-function inner value fails.
             var outerConstructor: Expr?
             if case .functionConstructor = innerBase.kind {
                 outerConstructor = innerBase
-            } else if case .identifier = innerBase.kind,
-                      // The slot shape first: a plain
-                      // state function (MCCRDT's
-                      // counter[n][o]) has no operator
-                      // box, so the shadowing scan of
-                      // the environment never runs for
-                      // it (slice 149).
-                      let shape = operators.boxShape(
-                          id: innerBase.nameID),
-                      shape.parameterCount == 0,
-                      shape.isFunctionConstructorDefinition,
-                      identifierReadsOperatorDefinition(
-                          id: innerBase.nameID,
-                          environment: environment),
-                      let box = operators.box(id: innerBase.nameID),
-                      !box.hasCaptures,
-                      case .functionConstructor
-                          = box.expression.kind {
-                outerConstructor = box.expression
+            } else if case .identifier = innerBase.kind {
+                let entryIndex = environment.index(
+                    ofID: innerBase.nameID)
+                var readsDefinition = entryIndex == nil
+                if let entryIndex {
+                    switch identifierBinding(
+                        of: environment.entries[entryIndex]
+                            .value) {
+                    case .deferred(let message):
+                        throw TLAError.evaluation(
+                            message: message)
+                    case .plain:
+                        // The inner lookup decides an
+                        // entry index in the borrowed
+                        // bound value, and the outer
+                        // key applies to that entry
+                        // borrowed in place (slice 150).
+                        // The entry is revalidated
+                        // after each key evaluates; a
+                        // reshaped environment falls
+                        // back to the generic inner
+                        // read, as the single-index
+                        // path does.
+                        let innerKeyValue = try evaluate(
+                            innerKey,
+                            environment: &environment,
+                            operators: &operators,
+                            depth: depth,
+                            variables: variables)
+                        if entryIndex
+                                < environment.entries.count,
+                           environment.entries[entryIndex]
+                               .id == innerBase.nameID {
+                            let innerIndex =
+                                try tlaApplyIndex(
+                                    environment
+                                        .entries[entryIndex]
+                                        .value,
+                                    key: innerKeyValue)
+                            let keyValue = try evaluate(
+                                key,
+                                environment: &environment,
+                                operators: &operators,
+                                depth: depth,
+                                variables: variables)
+                            if entryIndex
+                                    < environment.entries
+                                        .count,
+                               environment
+                                   .entries[entryIndex].id
+                                   == innerBase.nameID,
+                               let applied =
+                                   try tlaApplyNestedEntry(
+                                       environment
+                                           .entries[
+                                               entryIndex]
+                                           .value,
+                                       innerIndex: innerIndex,
+                                       innerKey:
+                                           innerKeyValue,
+                                       key: keyValue) {
+                                return applied
+                            }
+                            let baseValue = try evaluate(
+                                base,
+                                environment: &environment,
+                                operators: &operators,
+                                depth: depth,
+                                variables: variables)
+                            return try tlaApply(
+                                baseValue, key: keyValue)
+                        }
+                    case .lazyFunction:
+                        readsDefinition = true
+                    }
+                }
+                if readsDefinition,
+                   let shape = operators.boxShape(
+                       id: innerBase.nameID),
+                   shape.parameterCount == 0,
+                   shape.isFunctionConstructorDefinition,
+                   let box = operators.box(
+                       id: innerBase.nameID),
+                   !box.hasCaptures,
+                   case .functionConstructor
+                       = box.expression.kind {
+                    outerConstructor = box.expression
+                }
             }
             if let outerConstructor,
                case .functionConstructor(let binders, let body)
@@ -14306,75 +14388,6 @@ private func evaluateExceptAndControl(
                         line: expression.line, column: expression.column),
                     environment: &environment, operators: &operators,
                     depth: depth, variables: variables)
-            }
-            // A plain bound function at a nested
-            // index (MCCRDT's counter[n][o] per
-            // successor): the inner lookup decides
-            // an entry index in the borrowed bound
-            // value, and the outer key applies to
-            // that entry borrowed in place.
-            // Evaluating the inner index generically
-            // copied the inner function value out
-            // (retaining its entry buffer) only to
-            // apply the outer key and release it --
-            // this function was the caller of about
-            // 43% of MCCRDT's retain time and 40%
-            // of its release time (slice 150).
-            // Evaluation order is the generic
-            // path's: the binding is classified
-            // before the inner key evaluates, the
-            // inner lookup fails before the outer
-            // key evaluates, and the outer key
-            // evaluates before a non-function inner
-            // value fails. The entry is revalidated
-            // after the outer key evaluates; a
-            // reshaped environment falls back to
-            // the generic inner read with the outer
-            // key already evaluated, as the
-            // single-index path does.
-            if case .identifier = innerBase.kind,
-               let entryIndex = environment.index(
-                   ofID: innerBase.nameID) {
-                switch identifierBinding(
-                    of: environment.entries[entryIndex].value) {
-                case .deferred(let message):
-                    throw TLAError.evaluation(message: message)
-                case .plain:
-                    let innerKeyValue = try evaluate(
-                        innerKey, environment: &environment,
-                        operators: &operators, depth: depth,
-                        variables: variables)
-                    guard entryIndex
-                            < environment.entries.count,
-                          environment.entries[entryIndex].id
-                              == innerBase.nameID
-                    else { break }
-                    let innerIndex = try tlaApplyIndex(
-                        environment.entries[entryIndex].value,
-                        key: innerKeyValue)
-                    let keyValue = try evaluate(
-                        key, environment: &environment,
-                        operators: &operators, depth: depth,
-                        variables: variables)
-                    if entryIndex < environment.entries.count,
-                       environment.entries[entryIndex].id
-                           == innerBase.nameID,
-                       let applied = try tlaApplyNestedEntry(
-                           environment.entries[entryIndex].value,
-                           innerIndex: innerIndex,
-                           innerKey: innerKeyValue,
-                           key: keyValue) {
-                        return applied
-                    }
-                    let baseValue = try evaluate(
-                        base, environment: &environment,
-                        operators: &operators, depth: depth,
-                        variables: variables)
-                    return try tlaApply(
-                        baseValue, key: keyValue)
-                case .lazyFunction:
-                    break
-                }
             }
         case .functionCall(_, let arguments):
             if let box = operators.box(id: base.nameID),
@@ -17539,152 +17552,160 @@ private func scalarKeyIndex(
     key: borrowing Value,
     checkComparability: Bool
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
-    // One loop per probe kind, entry keys read
-    // borrowed by index: the nested probe/entry
-    // switch through a throwing closure per entry
-    // was MCCRDT's EXCEPT/lookup profile (slice 137;
-    // slices 127/135 removed the copies). Each loop
-    // keeps the linear-search failure order: an
-    // incomparable entry reached before the match
-    // throws through `checkComparable` when
-    // `checkComparability` is set, and a structured
-    // entry the scalar reading cannot decide returns
-    // unhandled for the generic search.
-    switch key {
-    case .bool(let probe):
-        for index in entries.indices {
-            switch entries[index].key {
-            case .bool(let value):
-                if value == probe { return (true, index) }
-            case .int, .string:
-                if checkComparability {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            case .modelValue(let name):
-                if checkComparability,
-                   isTypedModelValue(name) {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            default:
-                return (false, nil)
-            }
-        }
-        return (true, nil)
-    case .int(let probe):
-        for index in entries.indices {
-            switch entries[index].key {
-            case .int(let value):
-                if value == probe { return (true, index) }
-            case .bool, .string:
-                if checkComparability {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            case .modelValue(let name):
-                if checkComparability,
-                   isTypedModelValue(name) {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            default:
-                return (false, nil)
-            }
-        }
-        return (true, nil)
-    case .string(let probe):
-        for index in entries.indices {
-            switch entries[index].key {
-            case .string(let value):
-                if value == probe { return (true, index) }
-            case .enumeration:
-                break  // Comparable, never equal.
-            case .bool, .int:
-                if checkComparability {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            case .modelValue(let name):
-                if checkComparability,
-                   isTypedModelValue(name) {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            default:
-                return (false, nil)
-            }
-        }
-        return (true, nil)
-    case .modelValue(let probe):
-        if !checkComparability {
-            // EXCEPT searches by equality alone:
-            // no entry can fail, so the typed test
-            // on the probe is wasted work per
-            // update (MCCRDT's ![n][n]; slice 149).
-            for index in entries.indices {
-                // Switch borrowed: the if-case
-                // match copied each scanned key,
-                // retaining its name (slice 150).
-                switch entries[index].key {
-                case .modelValue(let name)
-                    where name == probe:
-                    return (true, index)
+    // Entries are read through the buffer
+    // pointer: the bounds check and entry
+    // projection per scanned entry were part
+    // of the remaining-timeout profiles
+    // (slice 161), as on Environment.index.
+    return try entries.withUnsafeBufferPointer {
+        (buffer) throws(TLAError) in
+        // One loop per probe kind, entry keys read
+        // borrowed by index: the nested probe/entry
+        // switch through a throwing closure per entry
+        // was MCCRDT's EXCEPT/lookup profile (slice 137;
+        // slices 127/135 removed the copies). Each loop
+        // keeps the linear-search failure order: an
+        // incomparable entry reached before the match
+        // throws through `checkComparable` when
+        // `checkComparability` is set, and a structured
+        // entry the scalar reading cannot decide returns
+        // unhandled for the generic search.
+        switch key {
+        case .bool(let probe):
+            for index in buffer.indices {
+                switch buffer[index].key {
+                case .bool(let value):
+                    if value == probe { return (true, index) }
+                case .int, .string:
+                    if checkComparability {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
+                case .modelValue(let name):
+                    if checkComparability,
+                       isTypedModelValue(name) {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
                 default:
-                    break
+                    return (false, nil)
                 }
             }
             return (true, nil)
-        }
-        // A model-value probe decides every entry
-        // kind here, as checkComparable does: an
-        // untyped probe compares unequal to everything
-        // but itself, a typed probe rejects every
-        // non-model entry and typed entries of another
-        // type, in scan order.
-        let probeTypeByte = typedModelValueTypeByte(probe)
-        let probeTyped = probeTypeByte != nil
-        if !probeTyped {
-            // Nothing scanned can fail: the search is
-            // the name comparison alone, without
-            // asking whether each entry key is typed
-            // (MCCRDT's node lookups per successor;
-            // slice 147).
-            for index in entries.indices {
-                // Switch borrowed: the if-case
-                // match copied each scanned key,
-                // retaining its name (slice 150).
-                switch entries[index].key {
-                case .modelValue(let name)
-                    where name == probe:
-                    return (true, index)
+        case .int(let probe):
+            for index in buffer.indices {
+                switch buffer[index].key {
+                case .int(let value):
+                    if value == probe { return (true, index) }
+                case .bool, .string:
+                    if checkComparability {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
+                case .modelValue(let name):
+                    if checkComparability,
+                       isTypedModelValue(name) {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
                 default:
-                    break
+                    return (false, nil)
                 }
             }
             return (true, nil)
-        }
-        for index in entries.indices {
-            switch entries[index].key {
-            case .modelValue(let name):
-                if name == probe { return (true, index) }
-                if checkComparability,
-                   let entryTypeByte
-                       = typedModelValueTypeByte(name),
-                   entryTypeByte != probeTypeByte {
-                    try checkComparable(
-                        entries[index].key, copy key)
-                }
-            default:
-                if checkComparability, probeTyped {
-                    try checkComparable(
-                        entries[index].key, copy key)
+        case .string(let probe):
+            for index in buffer.indices {
+                switch buffer[index].key {
+                case .string(let value):
+                    if value == probe { return (true, index) }
+                case .enumeration:
+                    break  // Comparable, never equal.
+                case .bool, .int:
+                    if checkComparability {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
+                case .modelValue(let name):
+                    if checkComparability,
+                       isTypedModelValue(name) {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
+                default:
+                    return (false, nil)
                 }
             }
+            return (true, nil)
+        case .modelValue(let probe):
+            if !checkComparability {
+                // EXCEPT searches by equality alone:
+                // no entry can fail, so the typed test
+                // on the probe is wasted work per
+                // update (MCCRDT's ![n][n]; slice 149).
+                for index in buffer.indices {
+                    // Switch borrowed: the if-case
+                    // match copied each scanned key,
+                    // retaining its name (slice 150).
+                    switch buffer[index].key {
+                    case .modelValue(let name)
+                        where name == probe:
+                        return (true, index)
+                    default:
+                        break
+                    }
+                }
+                return (true, nil)
+            }
+            // A model-value probe decides every entry
+            // kind here, as checkComparable does: an
+            // untyped probe compares unequal to everything
+            // but itself, a typed probe rejects every
+            // non-model entry and typed entries of another
+            // type, in scan order.
+            let probeTypeByte = typedModelValueTypeByte(probe)
+            let probeTyped = probeTypeByte != nil
+            if !probeTyped {
+                // Nothing scanned can fail: the search is
+                // the name comparison alone, without
+                // asking whether each entry key is typed
+                // (MCCRDT's node lookups per successor;
+                // slice 147).
+                for index in buffer.indices {
+                    // Switch borrowed: the if-case
+                    // match copied each scanned key,
+                    // retaining its name (slice 150).
+                    switch buffer[index].key {
+                    case .modelValue(let name)
+                        where name == probe:
+                        return (true, index)
+                    default:
+                        break
+                    }
+                }
+                return (true, nil)
+            }
+            for index in buffer.indices {
+                switch buffer[index].key {
+                case .modelValue(let name):
+                    if name == probe { return (true, index) }
+                    if checkComparability,
+                       let entryTypeByte
+                           = typedModelValueTypeByte(name),
+                       entryTypeByte != probeTypeByte {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
+                default:
+                    if checkComparability, probeTyped {
+                        try checkComparable(
+                            buffer[index].key, copy key)
+                    }
+                }
+            }
+            return (true, nil)
+        default:
+            return (false, nil)
         }
-        return (true, nil)
-    default:
-        return (false, nil)
     }
 }
 
@@ -17707,65 +17728,73 @@ private func scalarTupleKeyIndex(
     key: borrowing Value,
     checkComparability: Bool
 ) throws(TLAError) -> (handled: Bool, index: Int?) {
-    guard isScalarTuple(key) else {
-        return (false, nil)
-    }
-    // An int-pair probe (GameOfLife's
-    // `grid[<<x, y>>]` per neighbour point)
-    // scans int-pair entries by equality
-    // alone: comparable by construction, and
-    // the order walk's leaf extraction and
-    // tail validation per entry bought
-    // nothing once equality is the question.
-    // A non-pair entry keeps the general
-    // per-entry decision below, so the
-    // linear failure order is unchanged
-    // (slice 148).
-    if let probe = intPair(key) {
-        for index in entries.indices {
-            if let entry = intPair(entries[index].key) {
-                if entry.0 == probe.0,
-                   entry.1 == probe.1
+    // Entries are read through the buffer
+    // pointer: the bounds check and entry
+    // projection per scanned entry were part
+    // of the remaining-timeout profiles
+    // (slice 161), as on Environment.index.
+    return try entries.withUnsafeBufferPointer {
+        (buffer) throws(TLAError) in
+        guard isScalarTuple(key) else {
+            return (false, nil)
+        }
+        // An int-pair probe (GameOfLife's
+        // `grid[<<x, y>>]` per neighbour point)
+        // scans int-pair entries by equality
+        // alone: comparable by construction, and
+        // the order walk's leaf extraction and
+        // tail validation per entry bought
+        // nothing once equality is the question.
+        // A non-pair entry keeps the general
+        // per-entry decision below, so the
+        // linear failure order is unchanged
+        // (slice 148).
+        if let probe = intPair(key) {
+            for index in buffer.indices {
+                if let entry = intPair(buffer[index].key) {
+                    if entry.0 == probe.0,
+                       entry.1 == probe.1
+                    {
+                        return (true, index)
+                    }
+                    continue
+                }
+                if let order = scalarTupleOrder(
+                    buffer[index].key, key)
                 {
+                    if order == 0 { return (true, index) }
+                    continue
+                }
+                if checkComparability,
+                   !areTriviallyComparable(
+                       buffer[index].key, key) {
+                    try checkComparable(
+                        buffer[index].key, copy key)
+                }
+                if valuesEqual(buffer[index].key, key) {
                     return (true, index)
                 }
-                continue
             }
+            return (true, nil)
+        }
+        for index in buffer.indices {
             if let order = scalarTupleOrder(
-                entries[index].key, key)
+                buffer[index].key, key)
             {
                 if order == 0 { return (true, index) }
                 continue
             }
             if checkComparability,
-               !areTriviallyComparable(
-                   entries[index].key, key) {
+               !areTriviallyComparable(buffer[index].key, key) {
                 try checkComparable(
-                    entries[index].key, copy key)
+                    buffer[index].key, copy key)
             }
-            if valuesEqual(entries[index].key, key) {
+            if valuesEqual(buffer[index].key, key) {
                 return (true, index)
             }
         }
         return (true, nil)
     }
-    for index in entries.indices {
-        if let order = scalarTupleOrder(
-            entries[index].key, key)
-        {
-            if order == 0 { return (true, index) }
-            continue
-        }
-        if checkComparability,
-           !areTriviallyComparable(entries[index].key, key) {
-            try checkComparable(
-                entries[index].key, copy key)
-        }
-        if valuesEqual(entries[index].key, key) {
-            return (true, index)
-        }
-    }
-    return (true, nil)
 }
 
 /// Direct index for the common function-over-an-
@@ -17781,28 +17810,31 @@ private func scalarTupleKeyIndex(
 private func intervalDirectIndex(
     _ entries: borrowing [DictionaryEntry], key: borrowing Value
 ) -> Int? {
-    let probe: Int
-    switch key {
-    case .int(let value): probe = value
-    default: return nil
-    }
-    guard !entries.isEmpty,
-          case .int(let firstKey) = entries[0].key
-    else { return nil }
-    let offset = probe - firstKey
-    // The candidate key read borrowed: the
-    // derived equality copied it (and the probe)
-    // per lookup (slice 150).
-    guard entries.indices.contains(offset),
-          case .int(let candidate) = entries[offset].key,
-          candidate == probe
-    else { return nil }
-    for index in 0..<offset {
-        guard case .int(let earlier) = entries[index].key,
-              earlier < probe
+    return entries.withUnsafeBufferPointer {
+        buffer in
+        let probe: Int
+        switch key {
+        case .int(let value): probe = value
+        default: return nil
+        }
+        guard !buffer.isEmpty,
+              case .int(let firstKey) = buffer[0].key
         else { return nil }
+        let offset = probe - firstKey
+        // The candidate key read borrowed: the
+        // derived equality copied it (and the probe)
+        // per lookup (slice 150).
+        guard buffer.indices.contains(offset),
+              case .int(let candidate) = buffer[offset].key,
+              candidate == probe
+        else { return nil }
+        for index in 0..<offset {
+            guard case .int(let earlier) = buffer[index].key,
+                  earlier < probe
+            else { return nil }
+        }
+        return offset
     }
-    return offset
 }
 
 /// Where `f[x]` lands in `f`: the entry index of

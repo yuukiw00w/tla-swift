@@ -146,7 +146,14 @@ struct Environment: Equatable, Sendable {
         switch value {
         case .some(let wrapped):
             if let index = index(ofID: id) {
-                entries[index].value = copy wrapped
+                // Through the mutable buffer: the
+                // bounds and exclusivity checks per
+                // binder/parameter write were part
+                // of the remaining-timeout
+                // profiles (slice 161).
+                entries.withUnsafeMutableBufferPointer {
+                    $0[index].value = copy wrapped
+                }
             } else {
                 entries.append(
                     Entry(id: id, value: copy wrapped))
@@ -222,7 +229,9 @@ struct Environment: Equatable, Sendable {
         case .some(let wrapped):
             if binding.index < entries.count,
                entries[binding.index].id == binding.id {
-                entries[binding.index].value = copy wrapped
+                entries.withUnsafeMutableBufferPointer {
+                    $0[binding.index].value = copy wrapped
+                }
                 return
             }
             if binding.index == entries.count,
@@ -277,7 +286,9 @@ struct Environment: Equatable, Sendable {
     ) -> Binding {
         let token = binding(forID: id)
         if token.previous != nil {
-            entries[token.index].value = copy value
+            entries.withUnsafeMutableBufferPointer {
+                $0[token.index].value = copy value
+            }
         } else {
             entries.append(
                 Entry(id: id, value: copy value))
@@ -1017,13 +1028,22 @@ struct OperatorTable: Sendable {
                 toggleFingerprint(id: id, box: previous)
             }
             if box == nil {
-                slots[index] = (
-                    id: -2, box: nil, shape: 0)
+                slots.withUnsafeMutableBufferPointer {
+                    $0[index] = (
+                        id: -2, box: nil, shape: 0)
+                }
                 count -= 1
             } else {
-                slots[index].box = box
-                slots[index].shape =
-                    OperatorTable.shape(of: box!)
+                // Through the mutable buffer, as
+                // on Environment's token write:
+                // LET/captured install and restore
+                // rewrite a slot per application
+                // (slice 161).
+                let shape = OperatorTable.shape(of: box!)
+                slots.withUnsafeMutableBufferPointer {
+                    $0[index].box = box
+                    $0[index].shape = shape
+                }
                 toggleFingerprint(id: id, box: box!)
             }
             return previous
