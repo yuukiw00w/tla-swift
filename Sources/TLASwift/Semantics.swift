@@ -11701,7 +11701,12 @@ private func evaluatePrimary(
     switch expression.kind {
     case .literal(let value):
         return value
-    case .identifier(let name):
+    case .identifier:
+        // The name is bound only on the cold paths
+        // below (standard identifiers, unknown-name
+        // diagnostics), from the interner: binding it
+        // in the pattern copied the string at every
+        // identifier read (slice 158).
         if let value = environment.value(forID: expression.nameID) {
             // A deferred operator-argument error (see the
             // function-call case): TLC evaluates arguments only
@@ -11739,6 +11744,7 @@ private func evaluatePrimary(
         // unless the model defines its own.
         if !operators.contains(id: expression.nameID) {
             // A qualified standard identifier: M!Int.
+            let name = NameInterner.name(for: expression.nameID)
             let plainName = name.split(separator: "!").last
                 .map(String.init) ?? name
             switch plainName {
@@ -11806,7 +11812,9 @@ private func evaluatePrimary(
         if let box = operators.box(id: expression.nameID),
            box.parameterCount == 0 {
             guard depth < 10_000 else {
-                throw TLAError.evaluation(message: "operator nesting too deep at '\(name)'")
+                throw TLAError.evaluation(
+                    message: "operator nesting too deep at "
+                        + "'\(NameInterner.name(for: expression.nameID))'")
             }
             if let cached = box.cachedValue(),
                memoisationEnvironmentClean(
@@ -11830,7 +11838,9 @@ private func evaluatePrimary(
             }
             return value
         }
-        throw TLAError.evaluation(message: "unknown name '\(name)'")
+        throw TLAError.evaluation(
+            message: "unknown name "
+                + "'\(NameInterner.name(for: expression.nameID))'")
     case .memberAccess(_, let caseName):
         throw TLAError.evaluation(message: "unresolved enum case '.\(caseName)'")
     case .enumCase(let typeName, let caseName, let arguments):
@@ -16300,6 +16310,11 @@ private func evaluateBooleanChain(
     // spine node before any operand evaluated
     // (slice 153).
     if expression.booleanSpineLength < 31 {
+        // A nested function, kept nested: a
+        // top-level form taking the chain operator,
+        // depth, and variables as parameters measured
+        // slower on both remaining-timeout models in
+        // the same session (slice 158).
         func evaluateOperand(
             _ operand: borrowing Expr,
             environment: inout Environment,
@@ -20996,16 +21011,31 @@ func valueKind(_ value: Value) -> String {
     }
 }
 
-private func intPair(_ left: Value, _ right: Value, _ symbol: String) throws(TLAError) -> (Int, Int) {
-    guard case .int(let leftInt) = left, case .int(let rightInt) = right else {
-        throw TLAError.evaluation(message: "'\(symbol)' requires Int operands")
+private func intPair(
+    _ left: borrowing Value, _ right: borrowing Value,
+    _ symbol: String
+) throws(TLAError) -> (Int, Int) {
+    // Nested switches: a guard-case over both
+    // borrowed values consumes the second
+    // (slice 158).
+    switch left {
+    case .int(let leftInt):
+        switch right {
+        case .int(let rightInt):
+            return (leftInt, rightInt)
+        default:
+            break
+        }
+    default:
+        break
     }
-    return (leftInt, rightInt)
+    throw TLAError.evaluation(
+        message: "'\(symbol)' requires Int operands")
 }
 
 private func intOperation(
-    _ left: Value,
-    _ right: Value,
+    _ left: borrowing Value,
+    _ right: borrowing Value,
     _ symbol: String,
     _ operation: (Int, Int) -> (partialValue: Int, overflow: Bool)
 ) throws(TLAError) -> Int {
@@ -21025,25 +21055,36 @@ private func intOperation(
 /// TLC's typed model values (`T_a`, `U_a`: the type is the part
 /// before the first `_`) cannot be compared across types; the
 /// comparison itself is an evaluation failure.
-func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
-    // The underscore byte test first: splitting
-    // both names allocated a component array per
-    // model-value comparison, and the common
-    // untyped names (MCCRDT's nodes) have no
-    // underscore to split on (slice 149).
-    guard case .modelValue(let leftName) = left,
-          case .modelValue(let rightName) = right,
-          leftName.utf8.contains(UInt8(ascii: "_")),
-          rightName.utf8.contains(UInt8(ascii: "_")),
-          let leftType = leftName.split(separator: "_").first,
-          let rightType = rightName.split(separator: "_").first,
-          leftType != rightType else {
+func checkModelValueComparison(
+    _ left: borrowing Value, _ right: borrowing Value
+) throws(TLAError) {
+    // Nested switches, not a guard-case over both:
+    // the guard copied both names before deciding
+    // either was a model value, and equality of
+    // scalars is the common case (slice 158). The
+    // underscore byte test still comes first, so
+    // splitting only runs for names that have one.
+    switch left {
+    case .modelValue(let leftName):
+        switch right {
+        case .modelValue(let rightName):
+            guard leftName.utf8.contains(UInt8(ascii: "_")),
+                  rightName.utf8.contains(UInt8(ascii: "_")),
+                  let leftType = leftName.split(separator: "_").first,
+                  let rightType = rightName.split(separator: "_").first,
+                  leftType != rightType else {
+                return
+            }
+            throw TLAError.evaluation(
+                message: "Attempted to compare model values \(leftName) and "
+                    + "\(rightName) of different types"
+            )
+        default:
+            return
+        }
+    default:
         return
     }
-    throw TLAError.evaluation(
-        message: "Attempted to compare model values \(leftName) and "
-            + "\(rightName) of different types"
-    )
 }
 
 /// TLC compares values with `compareTo` when it normalizes a set,
@@ -21055,7 +21096,7 @@ func checkModelValueComparison(_ left: Value, _ right: Value) throws(TLAError) {
 /// A model value is typed when its name is `x_rest` with the
 /// underscore at position 1 and length above 2 (`t_1` is typed,
 /// `t_` and `ab_1` are not), matching TLC's ModelValue.
-func isTypedModelValue(_ name: String) -> Bool {
+func isTypedModelValue(_ name: borrowing String) -> Bool {
     typedModelValueTypeByte(name) != nil
 }
 
@@ -21069,7 +21110,12 @@ func isTypedModelValue(_ name: String) -> Bool {
 /// grapheme reading still decides the non-ASCII
 /// tail, where byte and grapheme counts differ.
 @inline(__always)
-func typedModelValueTypeByte(_ name: String) -> UInt8? {
+func typedModelValueTypeByte(
+    _ name: borrowing String
+) -> UInt8? {
+    // Borrowed since slice 158; a `withUTF8`
+    // variant measured slower on MCCRDT in the
+    // same session and was reverted.
     let utf8 = name.utf8
     guard utf8.count > 2 else { return nil }
     guard utf8[utf8.index(

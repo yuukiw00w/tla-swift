@@ -1252,8 +1252,10 @@ there is no level checking (proofs) yet. Ambiguous operator
 precedence is rejected as SANY rejects it: adjacent infix
 operators whose precedence ranges overlap (`x % 2 + 1`,
 `8 \div 2 * 2`, chained relations, mixed `/\` with `\/`)
-need parentheses, and generated TLA+ is parenthesised by the
-same rule so it round-trips. `EXTENDS` and `INSTANCE`
+need parentheses, as do prefix-operator conflicts
+(`ENABLED x'`, `[]x = 1`, `SUBSET s \cup t` -- write
+`ENABLED (x' = 1)`), and generated TLA+ is parenthesised
+by the same rule so it round-trips. `EXTENDS` and `INSTANCE`
 load sibling `.tla` modules beside the checked file, and TLC's CLI
 flags are accepted: `-config`, `-continue`, `-dfid N`, `-simulate` /
 `-generate` with `-depth` and `-seed`, `-deadlock`, `-Dkey=value`,

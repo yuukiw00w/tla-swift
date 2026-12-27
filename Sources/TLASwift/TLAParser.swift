@@ -1117,10 +1117,69 @@ struct TLAParser {
         }
     }
 
+    /// Parse a prefix operator's operand and reject a
+    /// following operator that conflicts with the prefix
+    /// operator's SANY precedence range. Prefix ranges:
+    /// `~` 4-4, `[]`/`<>`/`ENABLED`/`UNCHANGED` 4-15,
+    /// `SUBSET`/`UNION` 8-8, `DOMAIN` 9-9, `-`/`-.`
+    /// 12-12. The operand is parsed above the range's
+    /// high end (on this parser's grouping scale), so
+    /// `[]x = 1` leaves `=` unconsumed and the check
+    /// then rejects it, as SANY does; a following
+    /// operator whose range stays below the prefix
+    /// range (`[]x /\ y`, `DOMAIN f = s`) is fine, and
+    /// a nested prefix operand (`[]~x = 1`,
+    /// `ENABLED ~x'`) discharges the outer check
+    /// because the inner operand consumes the operator.
+    /// `DOMAIN`'s operand minimum is 11 rather than a
+    /// scale-exact value: this parser's grouping scale
+    /// puts `..` (10) above `\X` (9) where SANY's low
+    /// ends are 9 and 10, so `DOMAIN f \X s` is
+    /// rejected here although SANY accepts it, in
+    /// exchange for rejecting `DOMAIN f .. 3` as SANY
+    /// does.
+    mutating func parsePrefixOperand(
+        name: String, low: Int, operandMinPrecedence: Int,
+        bullet: Int?
+    ) throws(TLAError) -> Expr {
+        let operand = try parseExpr(
+            minPrecedence: operandMinPrecedence, bullet: bullet)
+        // A proof-step label (`<1> USE ...`) following
+        // a theorem statement is not an infix `<`.
+        let isProofStepLabel = isSymbol("<")
+            && { if case .number = peek(1).kind {
+                return isSymbol(">", at: 2)
+            }; return false }()
+        if !isProofStepLabel,
+           case .symbol(let symbol) = current.kind {
+            let nextHigh: Int?
+            if symbol == "'"
+                || userPostfixOperators.contains(symbol) {
+                nextHigh = 15
+            } else if symbol == "\\cdot" {
+                nextHigh = 14
+            } else if Self.binaryOperators[symbol] != nil
+                || Self.definableInfixUseSymbols.contains(symbol)
+                || userInfixOperators[symbol] != nil {
+                nextHigh = Self.infixRange(symbol).high
+            } else {
+                nextHigh = nil
+            }
+            if let nextHigh, nextHigh >= low {
+                throw error(
+                    "precedence conflict between "
+                        + "'\(name)' and '\(symbol)'; "
+                        + "parenthesise to disambiguate")
+            }
+        }
+        return operand
+    }
+
     mutating func parseExpr(
         minPrecedence: Int, bullet: Int?
     ) throws(TLAError) -> Expr {
-        var left = try parsePrefix(bullet: bullet)
+        var left = try parsePrefix(
+            bullet: bullet, minPrecedence: minPrecedence)
         // The previous infix operator consumed at this
         // level, for SANY's precedence-conflict rule.
         var previousInfix: String?
@@ -1137,7 +1196,12 @@ struct TLAParser {
                 postfix = symbol + second
                 postfixWidth = 2
             }
-            if userPostfixOperators.contains(postfix) {
+            // Postfix operators (precedence 15) are not
+            // consumed above that level: a wide prefix
+            // operator's operand (`ENABLED x^+`) leaves
+            // them for the conflict check.
+            if minPrecedence <= 15,
+               userPostfixOperators.contains(postfix) {
                 let line = current.line
                 for _ in 0..<postfixWidth { advance() }
                 left = Expr(.functionCall(name: postfix, arguments: [
@@ -1228,7 +1292,9 @@ struct TLAParser {
         return left
     }
 
-    mutating func parsePrefix(bullet: Int?) throws(TLAError) -> Expr {
+    mutating func parsePrefix(
+        bullet: Int?, minPrecedence: Int = 0
+    ) throws(TLAError) -> Expr {
         let token = current
         if isSymbol("/\\") || isSymbol("\\/") {
             // Passed by name as an operator argument: Apply2(/\, ...)
@@ -1273,12 +1339,16 @@ struct TLAParser {
         }
         if isSymbol("~") {
             advance()
-            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            let operand = try parsePrefixOperand(
+                name: "~", low: 4, operandMinPrecedence: 4,
+                bullet: bullet)
             return Expr(.unary(.not, operand), line: token.line)
         }
         if isSymbol("-"), userPrefixOperators.contains("-.") {
             advance()
-            let operand = try parseExpr(minPrecedence: 12, bullet: bullet)
+            let operand = try parsePrefixOperand(
+                name: "-.", low: 12, operandMinPrecedence: 12,
+                bullet: bullet)
             return Expr(.functionCall(name: "-.", arguments: [
                 CallArgument(label: nil, value: operand)
             ]), line: token.line)
@@ -1299,8 +1369,11 @@ struct TLAParser {
             // than * and \div (13 in SANY's table, 12 here), so
             // -7 \div 2 is -(7 \div 2); tighter than %, +, and
             // .., which then apply outside: -7 % 2 is (-7) % 2
-            // and -3..3 is (-3)..3.
-            let operand = try parseExpr(minPrecedence: 12, bullet: bullet)
+            // and -3..3 is (-3)..3. A following operator
+            // whose range reaches 12 (`-x \X s`) conflicts.
+            let operand = try parsePrefixOperand(
+                name: "-", low: 12, operandMinPrecedence: 12,
+                bullet: bullet)
             return Expr(.unary(.negate, operand), line: token.line)
         }
         if isSymbol("[]") {
@@ -1321,32 +1394,52 @@ struct TLAParser {
                 position = saved
             }
             advance()
-            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            let operand = try parsePrefixOperand(
+                name: "[]", low: 4, operandMinPrecedence: 16,
+                bullet: bullet)
             return Expr(.always(operand), line: token.line)
         }
         if isSymbol("<>") {
             advance()
-            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            let operand = try parsePrefixOperand(
+                name: "<>", low: 4, operandMinPrecedence: 16,
+                bullet: bullet)
             return Expr(.eventually(operand), line: token.line)
         }
         if isKeyword("DOMAIN") || isKeyword("SUBSET") || isKeyword("UNION") {
             let keyword = token.text
             advance()
-            let operand = try parseExpr(minPrecedence: 13, bullet: bullet)
+            // DOMAIN is 9-9, SUBSET/UNION 8-8: the operand
+            // reaches over tighter operators (`SUBSET
+            // 1..2`, `DOMAIN f + 1` group inside), and a
+            // following operator at the prefix level
+            // (`SUBSET s \cup t`, `DOMAIN f .. 3`) is a
+            // precedence conflict.
+            let operand = try parsePrefixOperand(
+                name: keyword,
+                low: keyword == "DOMAIN" ? 9 : 8,
+                operandMinPrecedence: keyword == "DOMAIN" ? 11 : 9,
+                bullet: bullet)
             let unary: UnaryOperator = keyword == "DOMAIN"
                 ? .domain : keyword == "SUBSET" ? .subset : .unionSet
             return Expr(.unary(unary, operand), line: token.line)
         }
         if isKeyword("UNCHANGED") {
             advance()
-            let operand = try parseExpr(minPrecedence: 9, bullet: bullet)
+            let operand = try parsePrefixOperand(
+                name: "UNCHANGED", low: 4,
+                operandMinPrecedence: 16, bullet: bullet)
             return Expr(.unchanged(operand), line: token.line)
         }
         if isKeyword("ENABLED") {
             advance()
-            // Like []: the operand may be an equality (ENABLED x' = 1)
-            // but a following /\ or \/ stays outside.
-            let operand = try parseExpr(minPrecedence: 4, bullet: bullet)
+            // Like []: the operand is a primary or nested
+            // prefix form; an equality or prime needs
+            // parentheses (ENABLED (x' = 1)), while a
+            // following /\ or \/ stays outside.
+            let operand = try parsePrefixOperand(
+                name: "ENABLED", low: 4,
+                operandMinPrecedence: 16, bullet: bullet)
             return Expr(.enabled(operand), line: token.line)
         }
         if isSymbol("\\E") || isSymbol("\\A") {
@@ -1530,7 +1623,8 @@ struct TLAParser {
             }
             return result
         }
-        return try parsePostfix(bullet: bullet)
+        return try parsePostfix(
+            bullet: bullet, minPrecedence: minPrecedence)
     }
 
     /// A bullet list: `/\` or `\/` items aligned in one column.
@@ -1642,10 +1736,15 @@ struct TLAParser {
         return nil
     }
 
-    mutating func parsePostfix(bullet: Int?) throws(TLAError) -> Expr {
+    mutating func parsePostfix(
+        bullet: Int?, minPrecedence: Int = 0
+    ) throws(TLAError) -> Expr {
         var expression = try parsePrimary(bullet: bullet)
         while true {
-            if isSymbol("'") {
+            // Prime (precedence 15) is not consumed above
+            // that level: `ENABLED x'` leaves it for the
+            // prefix conflict check.
+            if minPrecedence <= 15, isSymbol("'") {
                 let line = current.line
                 advance()
                 expression = Expr(.prime(expression), line: line)

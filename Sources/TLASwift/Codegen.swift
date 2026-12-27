@@ -973,16 +973,39 @@ private func print(
             + print(body, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
         return parentPrecedence > 0 ? "(\(text))" : text
     case .prime(let inner):
-        return print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + "'"
-    case .unchanged(let inner):
-        return "UNCHANGED "
-            + print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
-    case .always(let inner):
-        return "[]"
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
-    case .eventually(let inner):
-        return "<>"
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
+        // A binary or primed operand needs parentheses:
+        // `s \cup t'` primes only `t`, and `[]x'` /
+        // `UNCHANGED x'` are SANY precedence conflicts.
+        switch inner.kind {
+        case .binary, .leadsTo:
+            return "("
+                + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+                + ")'"
+        default:
+            return print(inner, types: types, parentPrecedence: 8, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums) + "'"
+        }
+    case .unchanged(let inner), .always(let inner),
+         .eventually(let inner):
+        // Wide prefix operators (4-15): a primed or
+        // binary operand is parenthesised, since
+        // `UNCHANGED x'` and `[]x = 1` are SANY
+        // precedence conflicts. A nested prefix operand
+        // (`[]~x`, `[]DOMAIN f`) stays bare.
+        let prefix: String
+        switch expression.kind {
+        case .unchanged: prefix = "UNCHANGED "
+        case .always: prefix = "[]"
+        default: prefix = "<>"
+        }
+        switch inner.kind {
+        case .prime, .binary, .leadsTo:
+            return prefix + "("
+                + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+                + ")"
+        default:
+            return prefix
+                + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
+        }
     case .leadsTo(let left, let right):
         func child(_ child: Expr, isRight: Bool) -> String {
             let text = print(child, types: types, parentPrecedence: 1, isRightChild: isRight, symmetric: symmetric, payloadEnums: payloadEnums, parentOperatorSymbol: "~>")
@@ -1035,14 +1058,35 @@ private func print(
         return "ENABLED ("
             + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
             + ")" 
-    case .unary(.domain, let inner):
-        return "DOMAIN "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
-    case .unary(.subset, let inner):
-        return "SUBSET "
-            + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
-    case .unary(.unionSet, let inner):
-        return "UNION "
+    case .unary(.domain, let inner), .unary(.subset, let inner),
+         .unary(.unionSet, let inner):
+        // DOMAIN (9-9) and SUBSET/UNION (8-8): a binary
+        // operand at or below the prefix level is
+        // parenthesised (`DOMAIN (s \cup t)`, since
+        // `DOMAIN s \cup t` groups the DOMAIN first and
+        // `SUBSET s \cup t` is a precedence conflict);
+        // tighter operands group inside as SANY reads
+        // them (`SUBSET 1..2`, `DOMAIN f + 1`).
+        let keyword: String
+        let operandFloor: Int
+        switch expression.kind {
+        case .unary(.domain, _):
+            keyword = "DOMAIN "
+            operandFloor = 11
+        case .unary(.subset, _):
+            keyword = "SUBSET "
+            operandFloor = 9
+        default:
+            keyword = "UNION "
+            operandFloor = 9
+        }
+        if case .binary(let binaryOperator, _, _) = inner.kind,
+           binaryOperator.precedence < operandFloor {
+            return keyword + "("
+                + print(inner, types: types, parentPrecedence: 0, isRightChild: false, symmetric: symmetric, payloadEnums: payloadEnums)
+                + ")"
+        }
+        return keyword
             + print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
     case .unary(.not, let inner):
         let innerText = print(inner, types: types, parentPrecedence: 7, isRightChild: true, symmetric: symmetric, payloadEnums: payloadEnums)
