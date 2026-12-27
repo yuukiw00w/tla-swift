@@ -1,3 +1,11 @@
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(WASILibc)
+import WASILibc
+#endif
+
 /// Name interning for the evaluator hot path (thirty-second
 /// slice). Profiling the philosophers benchmark showed string
 /// hashing and dictionary finds at roughly a fifth of CPU:
@@ -406,7 +414,15 @@ final class OperatorBox: @unchecked Sendable {
     /// (pure, closed over constants), then the first
     /// successful evaluation is kept. Guarded by the
     /// lock because parallel workers share boxes.
-    private let lock = CoreLock()
+    /// The memoisation lock, inline in the box:
+    /// a separate lock object allocated per box,
+    /// and LET / lazy-constructor boxes are built
+    /// per successor in the timeout models
+    /// (slice 145). WASI has one thread, so there
+    /// it is a no-op, as in `CoreLock`.
+    #if !os(WASI)
+    private var mutex = pthread_mutex_t()
+    #endif
     private var cachedConstantValue: Value?
     private var constantEligibility: Bool?
     /// Memoised pure operator calls by argument values
@@ -476,49 +492,76 @@ final class OperatorBox: @unchecked Sendable {
         } else {
             isFunctionConstructorDefinition = false
         }
-        operatorParameterArities = Dictionary(
-            uniqueKeysWithValues: value.operatorParameters.map {
-                (NameInterner.id(for: $0.key), $0.value)
-            })
+        operatorParameterArities =
+            value.operatorParameters.isEmpty
+            ? [:]
+            : Dictionary(
+                uniqueKeysWithValues:
+                    value.operatorParameters.map {
+                        (NameInterner.id(for: $0.key), $0.value)
+                    })
         expression = value.expression
         returnType = value.returnType
-        parameterIDs = value.parameters.map(\.nameID)
-        parameterTypes = value.parameters.map(\.type)
+        parameterIDs = value.parameters.isEmpty
+            ? [] : value.parameters.map(\.nameID)
+        parameterTypes = value.parameters.isEmpty
+            ? [] : value.parameters.map(\.type)
         hasCaptures = !value.capturedOperators.isEmpty
             || !value.capturedEnvironment.isEmpty
         parameters = value.parameters
         capturedEnvironment = value.capturedEnvironment
         capturedOperators = value.capturedOperators
         cacheFirstValue = value.cacheFirstValue
+        #if !os(WASI)
+        pthread_mutex_init(&mutex, nil)
+        #endif
+    }
+
+    private func lockBox() {
+        #if !os(WASI)
+        pthread_mutex_lock(&mutex)
+        #endif
+    }
+
+    private func unlockBox() {
+        #if !os(WASI)
+        pthread_mutex_unlock(&mutex)
+        #endif
+    }
+
+    deinit {
+        #if !os(WASI)
+        pthread_mutex_destroy(&mutex)
+        #endif
     }
 
     func cachedValue() -> Value? {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         return cachedConstantValue
     }
 
     func storeCachedValue(_ value: Value) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         cachedConstantValue = value
     }
 
     func eligibility() -> Bool? {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         return constantEligibility
     }
 
     func storeEligibility(_ eligible: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         constantEligibility = eligible
     }
 
     func cachedCallValue(arguments: [Value]) -> Value? {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         if let cached = callCache[arguments] {
             callMissesSinceHit = 0
             return cached
@@ -532,8 +575,8 @@ final class OperatorBox: @unchecked Sendable {
     }
 
     func storeCallValue(arguments: [Value], value: Value) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         if callEligibility == false { return }
         if callCache.count < 100_000 {
             callCache[arguments] = value
@@ -547,8 +590,8 @@ final class OperatorBox: @unchecked Sendable {
     func memoEligibility()
         -> (call: Bool?, stateMemoIneligible: Bool)
     {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         let ineligible: Bool =
             if case .some(nil) = stateMemoPlan {
                 true
@@ -559,30 +602,30 @@ final class OperatorBox: @unchecked Sendable {
     }
 
     func callEligibilityValue() -> Bool? {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         return callEligibility
     }
 
     func storeCallEligibility(_ eligible: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         callEligibility = eligible
     }
 
     func relevantNames(
         call: Bool
     ) -> [(id: Int, constant: Value?)]? {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         return call ? callRelevantNames : constantRelevantNames
     }
 
     func storeRelevantNames(
         _ names: [(id: Int, constant: Value?)], call: Bool
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         if call {
             callRelevantNames = names
         } else {
@@ -595,24 +638,24 @@ final class OperatorBox: @unchecked Sendable {
     func storedStateMemoPlan()
         -> [(id: Int, box: ObjectIdentifier?)]??
     {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         return stateMemoPlan
     }
 
     func storeStateMemoPlan(
         _ plan: [(id: Int, box: ObjectIdentifier?)]?
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         stateMemoPlan = plan
     }
 
     func cachedStateMemoValue(
         fingerprint: StateFingerprint
     ) -> Value? {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         if let cached = stateMemoCache[fingerprint] {
             stateMemoMissesSinceHit = 0
             return cached
@@ -630,8 +673,8 @@ final class OperatorBox: @unchecked Sendable {
     func storeStateMemoValue(
         fingerprint: StateFingerprint, value: Value
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        lockBox()
+        defer { unlockBox() }
         if case .some(nil) = stateMemoPlan { return }
         if stateMemoCache.count >= 16_384 {
             stateMemoCache.removeAll(keepingCapacity: true)

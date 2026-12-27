@@ -668,6 +668,46 @@ struct Expr: Equatable, Hashable, Sendable,
         var value: Value?
     }
 
+    /// One LET binding's operator box, kept on the
+    /// LET node for reuse across evaluations
+    /// (slice 145): every `score(p)` evaluation
+    /// built fresh boxes for its LET bindings, so
+    /// a parameterless binding's memoised value
+    /// died with the scope and GameOfLife's
+    /// `points` rebuilt its neighbour set per
+    /// cell per state, and every MCCRDT Gossip
+    /// attempt rebuilt the LET `Max` box. The box
+    /// is reused only when everything it read is
+    /// unchanged: the captured environment values
+    /// are equal, the captured operator boxes and
+    /// the sibling boxes the binding mentions are
+    /// the very same boxes, and the value-cache
+    /// eligibility agrees. A binding mentioning
+    /// itself or a sibling not yet installed is
+    /// never reused (the evaluator decides).
+    struct LetBoxCacheEntry {
+        let bindingIndex: Int
+        let capturedEnvironment: [CapturedValue]
+        // The boxes themselves, retained: keying
+        // on identity alone is an ABA hazard -- a
+        // sibling box freed after its scope can be
+        // reallocated at the same address for a
+        // different capture, and the stale entry
+        // then matches (caught by Slice145Tests
+        // in the full suite).
+        let capturedOperators: [CapturedOperator]
+        let siblings: [CapturedOperator]
+        let cacheFirstValue: Bool
+        let box: OperatorBox
+        /// A mix of the key fields, decided when
+        /// stored: scanning entries compared the
+        /// captured values structurally per entry
+        /// (GameOfLife's `points` entries key on
+        /// the cell tuple), which cost more than
+        /// the box it saved (slice 145).
+        var captureHash: UInt64 = 0
+    }
+
     private final class Box: @unchecked Sendable {
         let kind: Kind
         let line: Int
@@ -680,6 +720,11 @@ struct Expr: Equatable, Hashable, Sendable,
         /// allocated on every expression construction
         /// and regressed MCCRDT (slice 142).
         var closedCache: ClosedConstantCache?
+        /// Reusable LET binding boxes (slice 145),
+        /// guarded by the same shared lock. Only
+        /// LET nodes ever fill it, and the
+        /// evaluator caps it, clearing whole.
+        var letBoxCache: [LetBoxCacheEntry] = []
         /// Whether this node is a set construction
         /// worth memoising when closed-constant,
         /// decided at construction: asking the kind
@@ -799,6 +844,93 @@ struct Expr: Equatable, Hashable, Sendable,
         Expr.closedCacheLock.lock()
         defer { Expr.closedCacheLock.unlock() }
         box.closedCache = cache
+    }
+
+    /// The reusable LET box for one binding whose
+    /// captures match exactly (slice 145), or nil.
+    private static func letBoxHash(
+        bindingIndex: Int,
+        capturedEnvironment: [CapturedValue],
+        capturedOperators: [CapturedOperator],
+        siblings: [CapturedOperator],
+        cacheFirstValue: Bool
+    ) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        func mix(_ word: UInt64) {
+            hash ^= word &+ 0x9e37_79b9_7f4a_7c15
+            hash &*= 0x0000_0100_0000_01b3
+            hash ^= hash >> 29
+        }
+        mix(UInt64(bitPattern: Int64(bindingIndex)))
+        mix(cacheFirstValue ? 1 : 0)
+        for captured in capturedEnvironment {
+            mix(UInt64(bitPattern: Int64(captured.id)))
+            mix(fastValueHash(captured.value))
+        }
+        for captured in capturedOperators {
+            mix(UInt64(bitPattern: Int64(captured.id)))
+            mix(UInt64(bitPattern: Int64(
+                ObjectIdentifier(captured.box).hashValue)))
+        }
+        for sibling in siblings {
+            mix(UInt64(bitPattern: Int64(sibling.id)))
+            mix(UInt64(bitPattern: Int64(
+                ObjectIdentifier(sibling.box).hashValue)))
+        }
+        return hash
+    }
+
+    func letBox(
+        bindingIndex: Int,
+        capturedEnvironment: [CapturedValue],
+        capturedOperators: [CapturedOperator],
+        siblings: [CapturedOperator],
+        cacheFirstValue: Bool
+    ) -> OperatorBox? {
+        let hash = Expr.letBoxHash(
+            bindingIndex: bindingIndex,
+            capturedEnvironment: capturedEnvironment,
+            capturedOperators: capturedOperators,
+            siblings: siblings,
+            cacheFirstValue: cacheFirstValue)
+        Expr.closedCacheLock.lock()
+        defer { Expr.closedCacheLock.unlock() }
+        for entry in box.letBoxCache
+        where entry.captureHash == hash
+            && entry.bindingIndex == bindingIndex
+            && entry.cacheFirstValue == cacheFirstValue
+            && entry.capturedOperators.count
+                == capturedOperators.count
+            && entry.siblings.count == siblings.count
+            && entry.capturedEnvironment
+                == capturedEnvironment
+            && zip(entry.capturedOperators, capturedOperators)
+                .allSatisfy({
+                    $0.id == $1.id && $0.box === $1.box
+                })
+            && zip(entry.siblings, siblings).allSatisfy({
+                $0.id == $1.id && $0.box === $1.box
+            })
+        {
+            return entry.box
+        }
+        return nil
+    }
+
+    func storeLetBox(_ entry: LetBoxCacheEntry) {
+        var entry = entry
+        entry.captureHash = Expr.letBoxHash(
+            bindingIndex: entry.bindingIndex,
+            capturedEnvironment: entry.capturedEnvironment,
+            capturedOperators: entry.capturedOperators,
+            siblings: entry.siblings,
+            cacheFirstValue: entry.cacheFirstValue)
+        Expr.closedCacheLock.lock()
+        defer { Expr.closedCacheLock.unlock() }
+        if box.letBoxCache.count >= 64 {
+            box.letBoxCache.removeAll(keepingCapacity: true)
+        }
+        box.letBoxCache.append(entry)
     }
 
     /// The structural description the stored-property

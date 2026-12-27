@@ -14103,9 +14103,6 @@ private func evaluateExceptAndControl(
         // evaluation (GameOfLife's score LET per
         // cell per state; slice 144).
         let bindingIDs = bindings.map(\.nameID)
-        let savedOperators = operators.savedOperators(
-            forIDs: bindingIDs)
-        defer { operators.restore(savedOperators) }
         // A LET binding shadows an environment entry of the
         // same name (a state variable, a parameter, a binder):
         // identifier reads consult the environment first, so
@@ -14113,29 +14110,30 @@ private func evaluateExceptAndControl(
         // and `LET x == 5 IN x` reads the state variable. The
         // lazy-function marker makes the read evaluate the
         // binding's expression instead, on use, as TLC does.
-        let savedValues = environment.savedValues(
-            forIDs: bindingIDs)
-        defer { environment.restore(savedValues) }
+        // Markers install through tokens and operator boxes
+        // through the replace that saves the previous box:
+        // the saved-values / saved-operators snapshots and
+        // their restore scans ran per LET evaluation, which
+        // GameOfLife's `score` LET repeats per cell per
+        // state (slice 145).
+        var markerTokens: [Environment.Binding] = []
+        markerTokens.reserveCapacity(bindings.count)
         for binding in bindings {
-            environment.set(lazyFunctionMarker, forID: binding.nameID)
+            let token = environment.binding(
+                forID: binding.nameID)
+            markerTokens.append(token)
+            environment.set(lazyFunctionMarker, for: token)
         }
-        for binding in bindings {
-            var analyzed = AnalyzedOperator(
-                name: binding.name,
-                kind: .helper,
-                parameters: zip(
-                    binding.parameters, binding.parameterIDs
-                ).map {
-                    AnalyzedParameter(
-                        label: nil, name: $0.0, type: .int,
-                        line: expression.line, nameID: $0.1)
-                },
-                returnType: .int,
-                expression: binding.value,
-                line: expression.line,
-                operatorParameters: binding.operatorParameters,
-                nameID: binding.nameID
-            )
+        var installed: [(id: Int, previous: OperatorBox?)] = []
+        installed.reserveCapacity(bindings.count)
+        defer {
+            for entry in installed.reversed() {
+                operators.setBox(
+                    entry.previous, forID: entry.id)
+            }
+            environment.restoreBindings(markerTokens)
+        }
+        for (index, binding) in bindings.enumerated() {
             // The binding's free names resolve where the
             // LET is written, not where it is read: a
             // binder in the body shadowing one of them
@@ -14148,16 +14146,115 @@ private func evaluateExceptAndControl(
             let excluded = binding.parameterIDs.isEmpty
                 ? bindingIDs
                 : binding.parameterIDs + bindingIDs
-            let captured = capturedBindings(
+            let captured = capturedBindingsWithMentions(
                 forBody: binding.value, excludingIDs: excluded,
                 environment: environment, operators: operators)
-            analyzed.capturedEnvironment = captured.environment
-            analyzed.capturedOperators = captured.operators
-            if letValueCacheEligible(
-                binding, body: body, operators: operators) {
-                analyzed.cacheFirstValue = true
+            let cacheFirstValue = letValueCacheEligible(
+                binding, body: body, operators: operators)
+            // Reuse the box a previous evaluation of
+            // this LET node built for this binding
+            // when nothing it read has changed
+            // (slice 145): the captures match, and
+            // every sibling it mentions is already
+            // installed as the very same box. A
+            // self-mention (recursion) or a sibling
+            // installed later (its box at read time
+            // is not the one in scope now) never
+            // reuses, so dynamic sibling resolution
+            // is unchanged where it matters.
+            var siblings: [CapturedOperator] = []
+            var reusable = true
+            func considerMention(_ id: Int) {
+                guard bindingIDs.contains(id) else { return }
+                if id == binding.nameID {
+                    reusable = false
+                    return
+                }
+                if siblings.contains(where: { $0.id == id }) {
+                    return
+                }
+                guard let siblingIndex = bindingIDs
+                    .firstIndex(of: id),
+                    siblingIndex < index,
+                    let siblingBox = operators.box(id: id)
+                else {
+                    reusable = false
+                    return
+                }
+                siblings.append(CapturedOperator(
+                    id: id, box: siblingBox))
             }
-            operators[binding.nameID] = analyzed
+            for id in captured.calls { considerMention(id) }
+            for id in captured.identifiers {
+                considerMention(id)
+            }
+            // A binding capturing environment
+            // values keys its reuse on them, and
+            // hashing/comparing the captures per
+            // evaluation cost more than rebuilding
+            // the box and value saved (GameOfLife's
+            // `points`, keyed on the cell, measured
+            // flat-to-slower with reuse and faster
+            // without; slice 145). Capture-free
+            // bindings -- `nbrs`, MCCRDT's `Max` --
+            // reuse unconditionally on the sibling
+            // identities above.
+            if !captured.environment.isEmpty {
+                reusable = false
+            }
+            let box: OperatorBox
+            if reusable,
+               let reused = expression.letBox(
+                   bindingIndex: index,
+                   capturedEnvironment: captured.environment,
+                   capturedOperators: captured.operators,
+                   siblings: siblings,
+                   cacheFirstValue: cacheFirstValue)
+            {
+                box = reused
+            } else {
+                var analyzed = AnalyzedOperator(
+                    name: binding.name,
+                    kind: .helper,
+                    parameters: zip(
+                        binding.parameters,
+                        binding.parameterIDs
+                    ).map {
+                        AnalyzedParameter(
+                            label: nil, name: $0.0,
+                            type: .int,
+                            line: expression.line,
+                            nameID: $0.1)
+                    },
+                    returnType: .int,
+                    expression: binding.value,
+                    line: expression.line,
+                    operatorParameters:
+                        binding.operatorParameters,
+                    nameID: binding.nameID
+                )
+                analyzed.capturedEnvironment =
+                    captured.environment
+                analyzed.capturedOperators = captured.operators
+                analyzed.cacheFirstValue = cacheFirstValue
+                box = OperatorBox(analyzed)
+                if reusable {
+                    expression.storeLetBox(
+                        Expr.LetBoxCacheEntry(
+                            bindingIndex: index,
+                            capturedEnvironment:
+                                captured.environment,
+                            capturedOperators:
+                                captured.operators,
+                            siblings: siblings,
+                            cacheFirstValue: cacheFirstValue,
+                            box: box))
+                }
+            }
+            installed.append((
+                id: binding.nameID,
+                previous: operators.replaceBox(
+                    box, forID: binding.nameID)))
         }
         return try evaluate(
             body, environment: &environment, operators: &operators, depth: depth, variables: variables
@@ -17162,6 +17259,23 @@ func capturedBindings(
     operators: borrowing OperatorTable
 ) -> (environment: [CapturedValue],
       operators: [CapturedOperator]) {
+    let captured = capturedBindingsWithMentions(
+        forBody: body, excludingIDs: excluded,
+        environment: environment, operators: operators)
+    return (captured.environment, captured.operators)
+}
+
+/// `capturedBindings` plus the body's mentioned
+/// call/identifier ids: LET box reuse keys on the
+/// sibling boxes a binding mentions, which the
+/// captures deliberately exclude (slice 145).
+func capturedBindingsWithMentions(
+    forBody body: Expr, excludingIDs excluded: [Int],
+    environment: borrowing Environment,
+    operators: borrowing OperatorTable
+) -> (environment: [CapturedValue],
+      operators: [CapturedOperator],
+      calls: [Int], identifiers: [Int]) {
     let (calls, identifiers) = collectedNameIDs(
         in: body, operators: operators)
     var capturedEnvironment: [CapturedValue] = []
@@ -17187,7 +17301,9 @@ func capturedBindings(
     }
     capturedEnvironment.sort { $0.id < $1.id }
     capturedOperators.sort { $0.id < $1.id }
-    return (capturedEnvironment, capturedOperators)
+    return (
+        capturedEnvironment, capturedOperators,
+        calls, identifiers)
 }
 
 func operatorArgument(
