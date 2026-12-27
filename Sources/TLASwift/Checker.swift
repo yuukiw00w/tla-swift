@@ -218,6 +218,97 @@ func formulaFairnessReadVariables(
     }
 }
 
+/// The state-variable indices a fairness/assumption
+/// subscript reads, when it is a variable or a tuple
+/// of variables (through parameterless definitions,
+/// as `vars == <<a, b>>`): its value in a state is
+/// then those slices, and comparing them needs no
+/// environment build or evaluation per edge
+/// (slice 162). Nil for any other shape, whose
+/// evaluation -- and its exact failure -- stays.
+func subscriptVariableIndices(
+    _ expression: Expr, model: AnalyzedModel,
+    operators: OperatorTable
+) -> [Int]? {
+    // Linear in the variable count, which is small:
+    // building a name dictionary per edge cost more
+    // than the evaluation this replaces.
+    func indexByName(_ name: String) -> Int? {
+        model.variables.firstIndex { $0.name == name }
+    }
+    func flatten(
+        _ expr: Expr, depth: Int, visited: Set<String>
+    ) -> [Int]? {
+        guard depth < 100 else { return nil }
+        switch expr.kind {
+        case .identifier(let name):
+            if let index = indexByName(name) {
+                return [index]
+            }
+            guard !visited.contains(name),
+                  let definition = operators[name],
+                  definition.parameters.isEmpty
+            else { return nil }
+            return flatten(
+                definition.expression, depth: depth + 1,
+                visited: visited.union([name]))
+        case .arrayLiteral(let elements):
+            var indices: [Int] = []
+            for element in elements {
+                guard let part = flatten(
+                    element, depth: depth + 1,
+                    visited: visited)
+                else { return nil }
+                indices += part
+            }
+            return indices
+        case .tupleLiteral(let arguments):
+            var indices: [Int] = []
+            for argument in arguments {
+                guard let part = flatten(
+                    argument.value, depth: depth + 1,
+                    visited: visited)
+                else { return nil }
+                indices += part
+            }
+            return indices
+        case .label(_, let body):
+            return flatten(
+                body, depth: depth + 1, visited: visited)
+        default:
+            return nil
+        }
+    }
+    return flatten(expression, depth: 0, visited: [])
+}
+
+/// Whether the subscript slices differ between the
+/// two states (see `subscriptVariableIndices`).
+func subscriptChanged(
+    _ indices: [Int], before: [Value], after: [Value]
+) -> Bool {
+    indices.contains { before[$0] != after[$0] }
+}
+
+/// The step-predicate environment: the after state
+/// plainly, the before state under `before.<name>`
+/// (bound by interned id, slice 162).
+func stepEnvironment(
+    model: AnalyzedModel, before: [Value], after: [Value]
+) -> Environment {
+    var environment = environment(for: after, model: model)
+    let beforeIDs = model.beforeVariableIDs.count
+        == model.variables.count
+        ? model.beforeVariableIDs
+        : model.variables.map {
+            NameInterner.id(for: "before.\($0.name)")
+        }
+    for (id, value) in zip(beforeIDs, before) {
+        environment.set(value, forID: id)
+    }
+    return environment
+}
+
 /// Whether a step takes a formula: the step form holds and
 /// the subscript value changes. Also the `<<A>>_e` step test
 /// for action-diamond temporal properties.
@@ -229,19 +320,34 @@ func formulaStepTaken(
     var operators = operators
     let variableNames = model.variables.map(\.name)
     do throws(TLAError) {
-        var beforeEnvironment = environment(for: before, model: model)
-        let beforeValue = try evaluate(
-            subscriptExpression, environment: &beforeEnvironment,
-            operators: &operators, variables: variableNames)
-        var afterEnvironment = environment(for: after, model: model)
-        let afterValue = try evaluate(
-            subscriptExpression, environment: &afterEnvironment,
-            operators: &operators, variables: variableNames)
-        guard beforeValue != afterValue else { return (false, nil) }
-        var stepEnvironment = environment(for: after, model: model)
-        for (variable, value) in zip(model.variables, before) {
-            stepEnvironment["before.\(variable.name)"] = value
+        let indices = subscriptVariableIndices(
+            subscriptExpression, model: model,
+            operators: operators)
+        if let indices {
+            guard subscriptChanged(
+                indices, before: before, after: after)
+            else { return (false, nil) }
+        } else {
+            var beforeEnvironment = environment(
+                for: before, model: model)
+            let beforeValue = try evaluate(
+                subscriptExpression,
+                environment: &beforeEnvironment,
+                operators: &operators,
+                variables: variableNames)
+            var afterEnvironment = environment(
+                for: after, model: model)
+            let afterValue = try evaluate(
+                subscriptExpression,
+                environment: &afterEnvironment,
+                operators: &operators,
+                variables: variableNames)
+            guard beforeValue != afterValue else {
+                return (false, nil)
+            }
         }
+        var stepEnvironment = stepEnvironment(
+            model: model, before: before, after: after)
         let value = try evaluate(
             step, environment: &stepEnvironment,
             operators: &operators, variables: variableNames)
@@ -267,19 +373,36 @@ func formulaStepSatisfiesBox(
     var operators = operators
     let variableNames = model.variables.map(\.name)
     do throws(TLAError) {
-        var beforeEnvironment = environment(for: before, model: model)
-        let beforeValue = try evaluate(
-            subscriptExpression, environment: &beforeEnvironment,
-            operators: &operators, variables: variableNames)
-        var afterEnvironment = environment(for: after, model: model)
-        let afterValue = try evaluate(
-            subscriptExpression, environment: &afterEnvironment,
-            operators: &operators, variables: variableNames)
-        if beforeValue == afterValue { return (true, nil) }
-        var stepEnvironment = environment(for: after, model: model)
-        for (variable, value) in zip(model.variables, before) {
-            stepEnvironment["before.\(variable.name)"] = value
+        let indices = subscriptVariableIndices(
+            subscriptExpression, model: model,
+            operators: operators)
+        if let indices {
+            if !subscriptChanged(
+                indices, before: before, after: after)
+            {
+                return (true, nil)
+            }
+        } else {
+            var beforeEnvironment = environment(
+                for: before, model: model)
+            let beforeValue = try evaluate(
+                subscriptExpression,
+                environment: &beforeEnvironment,
+                operators: &operators,
+                variables: variableNames)
+            var afterEnvironment = environment(
+                for: after, model: model)
+            let afterValue = try evaluate(
+                subscriptExpression,
+                environment: &afterEnvironment,
+                operators: &operators,
+                variables: variableNames)
+            if beforeValue == afterValue {
+                return (true, nil)
+            }
         }
+        var stepEnvironment = stepEnvironment(
+            model: model, before: before, after: after)
         let value = try evaluate(
             step, environment: &stepEnvironment,
             operators: &operators, variables: variableNames)
@@ -308,6 +431,324 @@ func specAssumptionsSatisfied(
         if !result.satisfies { return (false, nil) }
     }
     return (true, nil)
+}
+
+/// A generator step's solutions from one before
+/// state, solved once for every edge out of it
+/// (slice 162): the after states' fingerprints,
+/// and whether any of them changes the subscript
+/// (the fairness-enabled answer). Per-edge taken /
+/// satisfies then read off this set instead of
+/// re-evaluating the step -- MCCRDT evaluated nine
+/// `WF_vars(Gossip(n, o))` steps and the existential
+/// Gossip assumption for every generated successor.
+struct DerivedStepSolutions {
+    let afterFingerprints: Set<StateFingerprint>
+    let enabled: Bool
+}
+
+/// Why a derivation did not produce solutions:
+/// `disable` marks a shape that will not derive
+/// from any state (partial assignment, too many
+/// solutions), so later states skip the solve; a
+/// crashing right-hand side may be state-dependent
+/// and keeps trying, with the per-edge evaluation
+/// reporting the crash exactly as before.
+enum DerivedStepResult {
+    case derived(DerivedStepSolutions)
+    case fallback(disable: Bool)
+}
+
+/// Names whose evaluation can observe or change
+/// the run: a step mentioning one is never derived
+/// (the per-edge evaluation keeps its effects).
+private let derivationImpureNames: Set<String> = [
+    "PrintT", "Print", "TLCGet", "TLCSet",
+    "TLCGetOrDefault", "TLCGetAndSet", "TLCCache",
+    "PickSuccessor", "Trace", "CounterExample",
+    "ToTrace", "_Counts", "_PrintCounts", "_Track",
+    "_CheckName", "_JsonTrace", "JsonSerialize",
+    "ndJsonSerialize", "JsonDeserialize",
+    "ndJsonDeserialize", "Serialize", "Deserialize",
+    "Assert", "AssertEq", "AssertError",
+    "RandomElement", "RandomSubset",
+    "RandomSetOfSubsets", "RandomSubsetSet",
+    "TestRandomSetOfSubsets", "TLCEvalDefinition",
+]
+
+/// Whether `expression` reads a plain state
+/// variable (the after state, in step form) or an
+/// impure name, expanding definition references:
+/// a definition's free names resolve in its own
+/// scope, so expanding one resets the bound set to
+/// its parameters. `before.<variable>` reads are
+/// the before state and do not count. An operator
+/// parameter or a prime counts as unsafe: what
+/// they read is not decided here.
+private func readsAfterStateOrImpure(
+    _ expression: Expr, bound: Set<String>,
+    variables: Set<String>, operators: OperatorTable,
+    visited: Set<String>, depth: Int
+) -> Bool {
+    guard depth < 100 else { return true }
+    func unsafe(
+        _ expr: Expr, bound: Set<String> = bound,
+        visited: Set<String> = visited
+    ) -> Bool {
+        readsAfterStateOrImpure(
+            expr, bound: bound, variables: variables,
+            operators: operators, visited: visited,
+            depth: depth + 1)
+    }
+    func plainName(_ name: String) -> String {
+        name.split(separator: "!").last.map(String.init)
+            ?? name
+    }
+    switch expression.kind {
+    case .prime, .enabled:
+        return true
+    case .identifier(let name):
+        if bound.contains(name) { return false }
+        if derivationImpureNames.contains(plainName(name)) {
+            return true
+        }
+        if variables.contains(name) { return true }
+        if name.hasPrefix("before.") { return false }
+        guard !visited.contains(name),
+              let definition = operators[name],
+              definition.parameters.isEmpty,
+              definition.operatorParameters.isEmpty
+        else { return false }
+        return unsafe(
+            definition.expression, bound: [],
+            visited: visited.union([name]))
+    case .functionCall(let name, let arguments):
+        if arguments.contains(where: { unsafe($0.value) }) {
+            return true
+        }
+        if bound.contains(name) { return false }
+        if derivationImpureNames.contains(plainName(name)) {
+            return true
+        }
+        // A builtin reads only its arguments; a
+        // parameter-count mismatch crashes evaluation
+        // either way. An operator-parameter definition
+        // is not expanded here and counts unsafe.
+        guard let definition = operators[name] else {
+            return false
+        }
+        guard definition.operatorParameters.isEmpty else {
+            return true
+        }
+        guard !visited.contains(name),
+              definition.parameters.count == arguments.count
+        else { return false }
+        return unsafe(
+            definition.expression,
+            bound: Set(definition.parameters.map(\.name)),
+            visited: visited.union([name]))
+    case .quantified(_, let binders, let body),
+         .functionConstructor(let binders, let body):
+        if binders.contains(where: { unsafe($0.domain) }) {
+            return true
+        }
+        return unsafe(
+            body,
+            bound: bound.union(binders.flatMap(\.boundNames)))
+    case .setBuilder(let element, let binders, let predicate):
+        var inner = bound
+        for binder in binders {
+            if unsafe(binder.domain, bound: inner) {
+                return true
+            }
+            inner.formUnion(binder.boundNames)
+        }
+        if unsafe(element, bound: inner) { return true }
+        return predicate.map { unsafe($0, bound: inner) }
+            ?? false
+    case .choose(let binder, let body):
+        if unsafe(binder.domain) { return true }
+        return unsafe(
+            body, bound: bound.union(binder.boundNames))
+    case .letIn(let bindings, let body):
+        let names = bound.union(bindings.map(\.name))
+        for binding in bindings {
+            if !binding.operatorParameters.isEmpty {
+                return true
+            }
+            if unsafe(
+                binding.value,
+                bound: names.union(binding.parameters))
+            {
+                return true
+            }
+        }
+        return unsafe(body, bound: names)
+    case .lambda(let parameters, let body):
+        return unsafe(body, bound: bound.union(parameters))
+    case .except(let base, let updates):
+        if unsafe(base) { return true }
+        for update in updates {
+            for component in update.path {
+                if case .key(let key) = component,
+                   unsafe(key)
+                {
+                    return true
+                }
+            }
+            if unsafe(update.value, bound: bound.union(["@"])) {
+                return true
+            }
+        }
+        return false
+    case .allSatisfy(let base, let predicate):
+        return unsafe(base)
+            || unsafe(predicate, bound: bound.union(["$0"]))
+    default:
+        return expressionChildren(of: expression)
+            .contains { unsafe($0) }
+    }
+}
+
+/// Whether a step predicate is a generator: an
+/// existential, disjunction, or conjunction of
+/// equalities assigning a plain variable from an
+/// expression reading only the before state (and
+/// binders/constants) and before-state guards,
+/// possibly under a LET whose
+/// bindings likewise read no after state. For
+/// such a step, evaluating it against an after
+/// state decides exactly whether that state is
+/// one of the solutions the predicate solver
+/// enumerates from the before state, and a crash
+/// in a right-hand side crashes that enumeration
+/// too -- so the caller falls back on a solve
+/// crash and the per-edge evaluation reports it.
+func isGeneratorStep(
+    _ step: Expr, model: AnalyzedModel,
+    operators: OperatorTable
+) -> Bool {
+    let variables = Set(model.variables.map(\.name))
+    func readsAfter(_ expr: Expr, bound: Set<String>) -> Bool {
+        readsAfterStateOrImpure(
+            expr, bound: bound, variables: variables,
+            operators: operators, visited: [], depth: 0)
+    }
+    func generator(_ expr: Expr, bound: Set<String>) -> Bool {
+        switch expr.kind {
+        case .binary(.and, let left, let right):
+            // A conjunct reading only the before
+            // state is a guard: the solver filters
+            // solutions by it, as evaluation would.
+            func conjunct(_ part: Expr) -> Bool {
+                generator(part, bound: bound)
+                    || !readsAfter(part, bound: bound)
+            }
+            return conjunct(left) && conjunct(right)
+        case .binary(.or, let left, let right):
+            return generator(left, bound: bound)
+                && generator(right, bound: bound)
+        case .binary(.equal, let left, let right):
+            func assigns(
+                _ target: Expr, from value: Expr
+            ) -> Bool {
+                guard case .identifier(let name)
+                    = target.kind,
+                    variables.contains(name),
+                    !bound.contains(name)
+                else { return false }
+                return !readsAfter(value, bound: bound)
+            }
+            return assigns(left, from: right)
+                || assigns(right, from: left)
+        case .quantified(false, let binders, let body):
+            if binders.contains(where: {
+                readsAfter($0.domain, bound: bound)
+            }) {
+                return false
+            }
+            return generator(
+                body,
+                bound: bound.union(
+                    binders.flatMap(\.boundNames)))
+        case .letIn(let bindings, let body):
+            let names = bound.union(bindings.map(\.name))
+            for binding in bindings {
+                if !binding.operatorParameters.isEmpty
+                    || readsAfter(
+                        binding.value,
+                        bound: names.union(
+                            binding.parameters))
+                {
+                    return false
+                }
+            }
+            return generator(body, bound: names)
+        case .label(_, let body):
+            return generator(body, bound: bound)
+        default:
+            return false
+        }
+    }
+    return generator(step, bound: [])
+}
+
+/// Solve a generator step once from `before`: every
+/// solution must assign every variable (a partial
+/// assignment leaves the after state open, so
+/// taken cannot be read off it), and the solution
+/// count is capped -- an existential over a large
+/// domain enumerates here what per-edge evaluation
+/// short-circuited, so past the cap the caller
+/// disables derivation for this step.
+func derivedStepSolutions(
+    step: Expr, subscriptIndices: [Int],
+    model: AnalyzedModel, before: [Value],
+    operators: OperatorTable
+) -> DerivedStepResult {
+    var environment = model.constantEnvironment
+    let beforeIDs = model.beforeVariableIDs.count
+        == model.variables.count
+        ? model.beforeVariableIDs
+        : model.variables.map {
+            NameInterner.id(for: "before.\($0.name)")
+        }
+    for (id, value) in zip(beforeIDs, before) {
+        environment.set(value, forID: id)
+    }
+    var solver = PredicateSolver(
+        variables: model.variables.map(\.name),
+        operators: operators, primed: false)
+    let solutions: [[String: Value]]
+    do throws(TLAError) {
+        solutions = try solver.solve(
+            step, environment: environment, bound: [],
+            assignment: [:], domains: [:], depth: 0)
+    } catch {
+        return .fallback(disable: false)
+    }
+    guard solutions.count <= 256 else {
+        return .fallback(disable: true)
+    }
+    var fingerprints: Set<StateFingerprint> = []
+    var enabled = false
+    for solution in solutions {
+        var after: [Value] = []
+        after.reserveCapacity(model.variables.count)
+        for variable in model.variables {
+            guard let value = solution[variable.name]
+            else { return .fallback(disable: true) }
+            after.append(value)
+        }
+        fingerprints.insert(stateFingerprint(of: after))
+        if subscriptChanged(
+            subscriptIndices, before: before, after: after)
+        {
+            enabled = true
+        }
+    }
+    return .derived(DerivedStepSolutions(
+        afterFingerprints: fingerprints, enabled: enabled))
 }
 
 /// Reconstructed state bodies, cached across trace builds so a
@@ -2175,11 +2616,73 @@ private func runCheckSearch(
             }
         }
     var fairnessEnabledCache: [FairnessEnabledKey: Bool] = [:]
+    // Generator-step derivation eligibility
+    // (slice 162), decided once: the subscript
+    // indices when the step is a generator over a
+    // variable-tuple subscript. Identity transforms
+    // (VIEW/SYMMETRY) fingerprint a different state
+    // than the concrete successor, and refinements
+    // read mapped states, so both keep the per-edge
+    // evaluation; the parallel search above does
+    // too (formula fairness already excludes it).
+    let derivationAllowed = refinements.isEmpty
+        && !hasIdentityTransform
+    let fairnessStepSubscripts: [[[Int]?]] =
+        model.formulaFairness.enumerated().map {
+            fairnessIndex, entry in
+            entry.instances.enumerated().map {
+                instanceIndex, instance in
+                let readNames = fairnessReadVariables[
+                    fairnessIndex][instanceIndex]
+                guard derivationAllowed,
+                      instance.mappedNames.isEmpty,
+                      instance.enabledAction == nil,
+                      readNames != nil,
+                      isGeneratorStep(
+                          instance.step, model: model,
+                          operators: operators)
+                else { return nil }
+                return subscriptVariableIndices(
+                    instance.subscriptExpression,
+                    model: model, operators: operators)
+            }
+        }
+    let assumptionStepSubscripts: [[Int]?] =
+        model.specStepAssumptions.map { assumption in
+            guard derivationAllowed,
+                  isGeneratorStep(
+                      assumption.step, model: model,
+                      operators: operators)
+            else { return nil }
+            return subscriptVariableIndices(
+                assumption.subscriptExpression,
+                model: model, operators: operators)
+        }
+    var fairnessDerivationOff: [[Bool]] =
+        model.formulaFairness.map { entry in
+            entry.instances.map { _ in false }
+        }
+    var assumptionDerivationOff: [Bool] =
+        model.specStepAssumptions.map { _ in false }
     while frontier < graph.count,
           !TLCRuntime.shared.exitRequested {
         // The frontier body is retained until expanded below.
         let state = graph.bodies[frontier]!
         setRuntimeContext(to: frontier)
+        // This state's derived step solutions
+        // (slice 162), filled by the fairness-enabled
+        // pass and the assumption pass below and read
+        // per generated edge.
+        var derivedFairness: [[DerivedStepSolutions?]] =
+            hasTemporal && !model.formulaFairness.isEmpty
+            ? model.formulaFairness.map { entry in
+                entry.instances.map { _ in nil }
+            }
+            : []
+        var derivedAssumptions: [DerivedStepSolutions?] =
+            hasTemporal && !model.specStepAssumptions.isEmpty
+            ? model.specStepAssumptions.map { _ in nil }
+            : []
         if expandable[frontier] {
             // Abstract fair instances enabled in the mapped state
             // join the liveness graph's fairness.
@@ -2230,8 +2733,38 @@ private func runCheckSearch(
                                     state[variableIndexByName[name]!]
                                 })
                         }
+                        // A generator step solves once
+                        // here; its solution set answers
+                        // both enabled now and taken per
+                        // edge below (slice 162). A
+                        // fallback keeps the enabled
+                        // solver and per-edge evaluation.
+                        if let indices =
+                            fairnessStepSubscripts[
+                                fairnessIndex][instanceIndex],
+                           !fairnessDerivationOff[
+                               fairnessIndex][instanceIndex]
+                        {
+                            switch derivedStepSolutions(
+                                step: instance.step,
+                                subscriptIndices: indices,
+                                model: model, before: state,
+                                operators: operators)
+                            {
+                            case .derived(let derived):
+                                derivedFairness[fairnessIndex][instanceIndex] = derived
+                            case .fallback(let disable):
+                                if disable {
+                                    fairnessDerivationOff[fairnessIndex][instanceIndex] = true
+                                }
+                            }
+                        }
                         let result: (enabled: Bool, crash: String?)
-                        if let cacheKey,
+                        if let derived = derivedFairness[
+                            fairnessIndex][instanceIndex]
+                        {
+                            result = (derived.enabled, nil)
+                        } else if let cacheKey,
                            let cached =
                             fairnessEnabledCache[cacheKey] {
                             result = (cached, nil)
@@ -2265,6 +2798,35 @@ private func runCheckSearch(
                                 .insert(identity)
                         }
                         graph.fairnessByInstance[identity] = entry.fairness
+                    }
+                }
+            }
+            // Spec assumptions likewise solve once
+            // per state (slice 162); a fallback keeps
+            // the per-edge evaluation and its crash.
+            if hasTemporal {
+                for (assumptionIndex, assumption)
+                in model.specStepAssumptions.enumerated() {
+                    guard let indices =
+                        assumptionStepSubscripts[
+                            assumptionIndex],
+                        !assumptionDerivationOff[
+                            assumptionIndex]
+                    else { continue }
+                    switch derivedStepSolutions(
+                        step: assumption.step,
+                        subscriptIndices: indices,
+                        model: model, before: state,
+                        operators: operators)
+                    {
+                    case .derived(let derived):
+                        derivedAssumptions[assumptionIndex]
+                            = derived
+                    case .fallback(let disable):
+                        if disable {
+                            assumptionDerivationOff[
+                                assumptionIndex] = true
+                        }
                     }
                 }
             }
@@ -2616,14 +3178,43 @@ private func runCheckSearch(
                         }
                         for (fairnessIndex, entry)
                         in model.formulaFairness.enumerated() {
-                            for instance in entry.instances {
-                                let result = formulaStepTaken(
-                                    step: instance.step,
-                                    subscriptExpression:
-                                        instance.subscriptExpression,
-                                    model: model, before: state,
-                                    after: successor,
-                                    operators: operators)
+                            for (instanceIndex, instance)
+                            in entry.instances.enumerated() {
+                                // Derived solutions answer
+                                // taken by fingerprint: the
+                                // successor fingerprint is
+                                // the concrete state's here
+                                // (derivation excludes
+                                // identity transforms).
+                                let result: (
+                                    taken: Bool, crash: String?
+                                )
+                                if let derived = derivedFairness[
+                                    fairnessIndex][instanceIndex],
+                                   let indices =
+                                    fairnessStepSubscripts[fairnessIndex][instanceIndex]
+                                {
+                                    result = (
+                                        taken: subscriptChanged(
+                                            indices,
+                                            before: state,
+                                            after: successor)
+                                            && derived
+                                                .afterFingerprints
+                                                .contains(
+                                                    successorFingerprint),
+                                        crash: nil)
+                                } else {
+                                    result = formulaStepTaken(
+                                        step: instance.step,
+                                        subscriptExpression:
+                                            instance
+                                                .subscriptExpression,
+                                        model: model,
+                                        before: state,
+                                        after: successor,
+                                        operators: operators)
+                                }
                                 if let crash = result.crash,
                                    let outcome = report(.crashed(Crash(
                                        message: crash,
@@ -2641,8 +3232,42 @@ private func runCheckSearch(
                                 }
                             }
                         }
-                        let assumption = assumptionSatisfied(
-                            before: state, after: successor)
+                        // Derived assumptions answer by
+                        // fingerprint, as taken above;
+                        // any underived assumption keeps
+                        // the whole per-edge evaluation.
+                        let assumption: (
+                            satisfies: Bool, crash: String?
+                        )
+                        if !derivedAssumptions.isEmpty,
+                           derivedAssumptions.allSatisfy({
+                               $0 != nil
+                           })
+                        {
+                            assumption = (
+                                satisfies:
+                                    zip(
+                                        derivedAssumptions,
+                                        assumptionStepSubscripts
+                                    ).allSatisfy {
+                                        derived, indices in
+                                        guard let derived,
+                                              let indices
+                                        else { return false }
+                                        return !subscriptChanged(
+                                            indices,
+                                            before: state,
+                                            after: successor)
+                                            || derived
+                                                .afterFingerprints
+                                                .contains(
+                                                    successorFingerprint)
+                                    },
+                                crash: nil)
+                        } else {
+                            assumption = assumptionSatisfied(
+                                before: state, after: successor)
+                        }
                         if let crash = assumption.crash,
                            let outcome = report(.crashed(Crash(
                                message: crash,

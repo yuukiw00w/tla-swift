@@ -490,6 +490,15 @@ struct AnalyzedModel: Sendable {
     /// state. Empty where a construction site did not set it;
     /// the caller falls back to mapping `variables`.
     var variableIDs: [Int] = []
+    /// The interned ids of `before.<variable>`, in
+    /// `variables` order, built with `variableIDs`:
+    /// step-predicate evaluation binds the before
+    /// state under those names per generated edge,
+    /// and interpolating plus re-interning each name
+    /// there took the interner lock per edge
+    /// (slice 162). Empty where a construction site
+    /// did not set it; callers fall back to interning.
+    var beforeVariableIDs: [Int] = []
     let constantTypes: [String: ValueType]
     var actions: [AnalyzedAction]
     var invariants: [AnalyzedInvariant]
@@ -1754,6 +1763,9 @@ func analyze(_ inputModel: Model) throws(TLAError) -> AnalyzedModel {
     )
     analyzed.constantEnvironment = Environment(constantValues)
     analyzed.variableIDs = resolvedVariables.map(\.nameID)
+    analyzed.beforeVariableIDs = resolvedVariables.map {
+        NameInterner.id(for: "before.\($0.name)")
+    }
     analyzed.viewName = viewNames.first?.name
     analyzed.symmetryPermutations = symmetryPermutations
     analyzed.refinements = refinements

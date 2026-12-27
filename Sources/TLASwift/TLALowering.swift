@@ -1900,6 +1900,9 @@ struct TLALowering {
         model.variableIDs = module.variables.map {
             NameInterner.id(for: $0)
         }
+        model.beforeVariableIDs = module.variables.map {
+            NameInterner.id(for: "before.\($0)")
+        }
         model.postconditions = postconditions
         for name in config?.possible ?? [] {
             guard let definition = definitions[name] else {
