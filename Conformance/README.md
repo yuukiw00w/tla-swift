@@ -2396,3 +2396,22 @@ session 118/120 (SlidingPuzzles inside the
 cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+Slice 155 (2026-12-27) re-ran the real-TLC verification on
+the current rolling v1.8.0 jar (rev 52a6ba2d, built
+2026-12-27T01:43Z, sha256
+660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8;
+the slice-106 jar was 9b36e67c...): **70/70 models agree**,
+liveness **46/46**. Record the jar revision and checksum
+on every re-run -- v1.8.0 is rebuilt in place, so the tag
+alone does not identify the tools. The same window's TLC
+semantic fixes (BagIn by DOMAIN, a121004b; `\div` negative
+divisor rejected, fb60cad5 / 52a6ba2d) are followed in the
+checker, which moves the corpus 900 batch to 889/900
+against the tla-ts corpus as fetched (c15c4251a): the 5
+long-standing verdict-differences plus 6 files whose
+recorded outcomes predate those TLC changes. tla-ts's one
+corpus change in the window (RECURSIVE operator parameter,
+5f61a42ed) is followed and its two files pass. Examples
+batch 118/120 this session (recorded 117/120; MCCRDT and
+GameOfLife still time out).

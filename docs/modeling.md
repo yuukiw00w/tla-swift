@@ -7074,3 +7074,28 @@ batch 895/900 unchanged; Examples 118/120
 this session (SlidingPuzzles inside the cap
 remains the load effect), so the recorded
 count stays 117/120.
+
+Slice 155 (2026-12-27): upstream follow-up. tla-ts moved
+d0c5be4cb -> c15c4251a (805 commits, mostly TypeScript/Node,
+npm studies, coverage parity, performance); its TLC corpus
+changed in one commit, 5f61a42ed (#2627): SANY checks only
+the last parameter against a RECURSIVE declaration's plain
+slots, so `Map(f(_), s)` under `RECURSIVE Map(_, _)` is
+accepted and runs in TLC. Lowering now matches that instead
+of rejecting any operator parameter. tla2tools v1.8.0 is a
+rolling release; the jar fetched 2026-12-27 (rev 52a6ba2d,
+sha256 660e7b33...) re-verifies 70/70 models and 46/46
+liveness comparisons. Two TLC semantic fixes are followed:
+`BagIn(e, B)` is `e \in DOMAIN B` (a121004b; zero/negative
+counts are in the bag), and `\div` rejects a negative
+divisor like `%` (fb60cad5 / 52a6ba2d, TLC's exact
+message). Swift `/`/`%` keep truncating semantics, so
+codegen divides absolute values and restores Swift's sign
+rather than handing TLC a negative divisor. The corpus
+900 batch reads 889/900 against the corpus as fetched:
+the 5 long-standing verdict-differences plus 6 files whose
+recorded outcomes predate those two TLC changes. Examples
+118/120 this session (recorded 117/120). macOS
+verification of slices 92-155 is still pending: the sync
+bundle failed an execution-risk check and was not
+transferred, so nothing ran on the Mac this slice.

@@ -6997,3 +6997,78 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 155: upstream follow-up (2026-12-27)
+
+User asked to check TLA upstream and tla-ts for updates and do
+everything worthwhile, and granted build-Mac use for 2026-12-27.
+Push stays with the user (the GitHub repository now exists with
+only an initial commit; nothing was pushed from here).
+
+- [x] tla-ts checked: d0c5be4cb (2026-12-20, 0.0.23) ->
+      c15c4251a (2026-12-27, 0.0.30), 805 commits. Mostly
+      TypeScript/Node frontend, npm studies, -coverage count
+      parity, and performance; the TLC corpus changed in exactly
+      one commit (5f61a42ed, #2627). Followed that one: SANY
+      checks only the last parameter against a RECURSIVE
+      declaration's plain slots, so an operator parameter
+      before a plain last one is accepted and runs (the two
+      updated corpus files now pass; the slice-19/37 tests that
+      pinned the old rejection now pin the acceptance, with
+      the reason recorded). Soundness cases from the same
+      window were checked and do not reproduce here: the PTL
+      `ASSUME NEW f \in {x} PROVE [](f = x)` false theorem is
+      unproven (outside the fragment), and a PROPERTY
+      quantifier over a variable-mentioning empty set is
+      rejected as unsupported, not reported as success.
+      CommunityModules override short-circuiting (SelectInSeq)
+      is TLC evaluation-order behaviour, which this checker
+      deliberately does not reproduce (logical semantics
+      deviation, unchanged).
+- [x] TLA upstream checked: tla2tools v1.8.0 is a rolling
+      release and its jar had moved (fetched 2026-12-27:
+      rev 52a6ba2d, built 2026-12-27T01:43Z, sha256
+      660e7b33...; the slice-106 jar was 9b36e67c...).
+      Real TLC/SANY re-verification on the new jar: 70/70
+      models agree, liveness 46/46. Two semantic fixes in the
+      window are followed, test-first: Bags!BagIn follows its
+      definition `e \in DOMAIN B` (a121004b, 2026-12-24; a
+      zero/negative count is in the bag), and `\div` rejects
+      a negative divisor like `%` (fb60cad5 / 52a6ba2d,
+      2026-12-27; TLC's exact message). Swift `/` and `%`
+      keep truncating semantics for a negative divisor, so
+      codegen now divides absolute values and restores
+      Swift's sign instead of handing TLC a negative divisor.
+      TLAPS: no semantic change since 2026-12-20 (tests only;
+      stable still 1.5.0). CommunityModules: no commits since
+      2026-12-16. tlaplus/Examples: HEAD 59fd4c8 unchanged,
+      the checkout in use.
+- [x] Slice155Tests, 8 tests; VM full suite 1440 tests
+      pass (1432 + 8). Corpus 900 batch is now
+      889/900 (98.8%) against the tla-ts corpus as fetched:
+      the 5 long-standing verdict-differences, plus 6 corpus
+      files whose recorded outcomes predate the BagIn and
+      negative-divisor TLC changes above (5 division, 1
+      bags_instance_named) -- the checker follows current
+      TLC, verified directly against the new jar, and the
+      corpus has not caught up. Examples batch this session
+      118/120 (SlidingPuzzles inside the cap is the load
+      effect, recorded 117/120 stands); MCCRDT and
+      GameOfLife still time out. Website builds (9 pages +
+      llms.txt).
+- [ ] macOS verification of slices 92-155: NOT done this
+      slice. The Mac is reachable (macOS 27.2.1, Xcode 27.3,
+      Swift 6.4.4; its checkout is still at slice 90,
+      6265053, with origin yuukiw00w/tla-swift added), but
+      the git bundle prepared for sync failed an
+      execution-risk check, so it was not transferred or
+      applied. Needs the user's explicit go-ahead to use the
+      bundle (or another transfer route) on a Mac-permission
+      day. No push was made.
+- [ ] Next candidates: ambiguous-precedence rejection
+      (SANY rejects `x % 2 + 1`, `8 \div 2 * 2`, chained
+      relations; this parser groups them -- tla-ts #3180
+      followed tlapm here, and a range-table parser change
+      wants its own slice), remaining timeout performance
+      (MCCRDT, GameOfLife), CI/Pages first run after the
+      user's push.
