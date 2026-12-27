@@ -7444,3 +7444,86 @@ only an initial commit; nothing was pushed from here).
       (MCCRDT EXCEPT evaluation, GameOfLife successor
       generation), CI/Pages first run after the user's
       push.
+
+## Slice 162: generator step derivation (2026-12-28)
+
+- [x] Remaining-timeout performance, structural:
+      MCCRDT's temporal overhead was about 22% of
+      the 6,000-state run (9.64 s with the property,
+      7.37 s without it, 7.54 s with the property
+      but no fairness/assumption, same session):
+      nine `WF_vars(Gossip(n, o))` instances were
+      enabled-solved per state and taken-evaluated
+      per generated edge, and the
+      `<>[][\E n, o : Gossip(n, o)]_vars` assumption
+      re-evaluated its existential per edge
+      (`formulaStepSatisfiesBox` inclusive 10.8% of
+      the profile; retain/release about 24% plus
+      deinit, `evaluateExceptAndControl` inclusive
+      65%). A step predicate that is a generator --
+      existentials, disjunctions, and conjunctions
+      of equalities assigning variables from
+      before-state values and before-state guards,
+      under LETs reading no after state, with a
+      variable-tuple subscript and no impure name --
+      now solves once per state; enabled, taken,
+      and assumption-satisfies read off that
+      solution set by successor fingerprint. Every
+      other shape keeps the per-edge evaluation and
+      its exact failure: partial assignment or over
+      256 solutions disables derivation for that
+      step, a crashing right-hand side falls back
+      (the enabled/per-edge path reports the crash
+      as before), and VIEW/SYMMETRY, refinements,
+      mapped fairness instances, and the parallel
+      search are excluded. The fallback paths also
+      compare a variable-tuple subscript by state
+      slices instead of two environment builds and
+      evaluations, and bind `before.<variable>` by
+      precomputed interned id. GameOfLife's profile
+      remains retain/release/deinit about 42%, LET
+      eligibility/capture about 6% inclusive
+      (overlapping), mutex unlock 2.4%; a spin lock
+      for both hot cache locks measured GameOfLife
+      N=3 x10 median -2.7% (4 pairs, all faster)
+      but MCCRDT +2.8% (3 pairs, all slower), and
+      the expression-node lock alone measured
+      GameOfLife about +1% against the pre-slice
+      binary in two sessions, so both were reverted
+      in the same slice. Same-session interleaved
+      A/B (release, verdicts and explored counts
+      unchanged): MCCRDT 6,000 states median
+      8.606 -> 8.143 s (-5.4%, faster in all
+      3 pairs); GameOfLife N=3 x10 median
+      3.511 -> 3.521 s (+0.3%, flat). Neither
+      reaches the 60 s Examples cap; both still
+      time out there.
+- [x] Verification: Slice162Tests (7) pin the
+      gossip fairness+assumption shape,
+      nondeterministic and before-guard fairness,
+      partial-assignment and after-state-guard
+      fallbacks, and crashing fairness/assumption
+      steps; written and green before the change.
+      VM full suite 1486 tests in 78 suites pass.
+      Corpus 900 batch unchanged at 889/900
+      (98.8%). Examples batch 118/120 this session
+      (SlidingPuzzles inside the cap is the load
+      effect; recorded 117/120 stands; MCCRDT and
+      GameOfLife still time out at 60 s). Website
+      builds (9 pages + llms.txt). README
+      unchanged: no user-facing behaviour change.
+      Mac repository updated by SSH direct push to
+      a temporary branch `vm-sync-slice162`,
+      fast-forwarded `main` to bc23316, temporary
+      branch deleted; full parallel `swift test`
+      on the Mac (macOS 27.2.1, Xcode 27.3, Apple
+      Swift 6.4.4) passed 1485 tests in 78 suites
+      (82.0 s; the one-test difference from the VM
+      is the Linux-only Slice125Tests test; the
+      first Mac run reported one unidentified
+      issue and two reruns were green). No push to
+      GitHub was made; the user pushes from the Mac.
+- [ ] Next candidates: remaining timeout performance
+      (MCCRDT EXCEPT evaluation, GameOfLife successor
+      generation), CI/Pages first run after the user's
+      push.

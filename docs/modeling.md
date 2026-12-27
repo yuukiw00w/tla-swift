@@ -7277,3 +7277,39 @@ The Mac was synced by SSH direct push (temporary
 branch, fast-forward to 2822c9e, branch deleted;
 no GitHub push) and its full parallel
 `swift test` passed 1478 tests in 77 suites.
+
+Slice 162 (2026-12-28) solves generator fairness
+and Spec-assumption steps once per state. MCCRDT
+enabled-solved nine `WF_vars(Gossip(n, o))`
+instances per state, taken-evaluated them per
+generated edge, and re-evaluated the
+`<>[][\E n, o : Gossip(n, o)]_vars` existential
+per edge -- about 22% of its 6,000-state run. A
+step that is a generator (existentials,
+disjunctions, and conjunctions of equalities
+assigning variables from before-state values and
+before-state guards, under LETs reading no after
+state, variable-tuple subscript, no impure name)
+now solves once per state, and enabled, taken,
+and assumption-satisfies read off the solution
+set by successor fingerprint; partial assignment,
+too many solutions, a crashing right-hand side,
+VIEW/SYMMETRY, refinements, mapped instances, and
+the parallel search keep the per-edge evaluation
+and its exact failure. A spin lock for the hot
+cache locks was measured and reverted (GameOfLife
+-2.7% with both locks spinning but MCCRDT +2.8%;
+the expression-node lock alone about +1% on
+GameOfLife). Interleaved A/B, verdicts and counts
+unchanged: MCCRDT 6,000 states median
+8.606 -> 8.143 s (-5.4%, all pairs faster),
+GameOfLife N=3 x10 median flat; neither reaches
+the 60 s Examples cap. VM full suite 1486 tests
+pass; corpus 889/900 unchanged; Examples 118/120
+this session (recorded 117/120); website builds.
+The Mac was synced by SSH direct push (temporary
+branch, fast-forward to bc23316, branch deleted;
+no GitHub push) and its full parallel
+`swift test` passed 1485 tests in 78 suites (the
+first Mac run reported one unidentified issue;
+two reruns were green).
