@@ -288,22 +288,28 @@ struct Slice37Tests {
     }
 
     @Test func recursiveOperatorParameterArityChecked() throws {
-        #expect(throws: TLAError.self) {
-            _ = try checkTLA(
-                source: """
-                    ---- MODULE CorpusCase ----
-                    EXTENDS Integers, Sequences
-                    RECURSIVE Map(_, _)
-                    Map(f(_), s) == IF s = <<>> THEN <<>> ELSE <<f(Head(s))>> \\o Map(f, Tail(s))
-                    Test == Map(LAMBDA x : x + 1, <<1, 2>>) = <<2, 3>>
-                    VARIABLE conformance_state
-                    Init == conformance_state = TRUE
-                    Next == UNCHANGED conformance_state
-                    Inv == conformance_state /\\ Test
-                    ====
-                    """,
-                config: "INIT Init\nNEXT Next\nINVARIANT Inv\n"
-            )
-        }
+        // Slice 155: SANY checks only the last parameter
+        // against a RECURSIVE declaration's plain slots
+        // (tla-ts #2627), so Map(f(_), s) is accepted and
+        // runs, as in TLC. This test pinned a rejection
+        // when the corpus recorded correct: for it.
+        let result = try checkTLA(
+            source: """
+                ---- MODULE CorpusCase ----
+                EXTENDS Integers, Sequences
+                RECURSIVE Map(_, _)
+                Map(f(_), s) == IF s = <<>> THEN <<>> ELSE <<f(Head(s))>> \\o Map(f, Tail(s))
+                Test == Map(LAMBDA x : x + 1, <<1, 2>>) = <<2, 3>>
+                VARIABLE conformance_state
+                Init == conformance_state = TRUE
+                Next == UNCHANGED conformance_state
+                Inv == conformance_state /\\ Test
+                ====
+                """,
+            config: "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+        )
+        #expect(
+            result == .noViolationExhausted(exploredStates: 1),
+            "gave \(result)")
     }
 }

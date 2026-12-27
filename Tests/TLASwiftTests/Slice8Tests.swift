@@ -309,6 +309,9 @@ func maxFive() -> Bool { count <= 5 }
 }
 
 @Test func divisionCompilesWithTheFloorCorrection() throws {
+    // Slice 155: the correction divides absolute values
+    // and restores Swift's sign, because TLC now rejects
+    // a negative divisor for \div as well as %.
     let source = """
     var count = 0
     func halve() { count = count / 2 }
@@ -317,12 +320,14 @@ func maxFive() -> Bool { count <= 5 }
     """
     let tla = try compile(source: source, moduleName: "Div")
     #expect(tla.contains(
-        "count' = IF (count % 2 = 0) \\/ ((count >= 0) = (2 > 0)) "
-            + "THEN count \\div 2 ELSE count \\div 2 + 1"
+        "count' = (IF (count >= 0) = (2 > 0) THEN 1 ELSE -1) "
+            + "* ((IF count >= 0 THEN count ELSE -(count)) "
+            + "\\div (IF 2 > 0 THEN 2 ELSE -(2)))"
     ))
     #expect(tla.contains(
-        "count' = IF (count % 3 = 0) \\/ ((count >= 0) = (3 > 0)) "
-            + "THEN count % 3 ELSE count % 3 - (3)"
+        "count' = (IF count >= 0 THEN 1 ELSE -1) "
+            + "* ((IF count >= 0 THEN count ELSE -(count)) "
+            + "% (IF 3 > 0 THEN 3 ELSE -(3)))"
     ))
 }
 
@@ -509,6 +514,7 @@ func maxFive() -> Bool { count <= 5 }
     let result = try check(source: source, moduleName: "Div", maxStates: 10)
     #expect(result == .noViolationExhausted(exploredStates: 1))
     let tla = try compile(source: source, moduleName: "Div")
-    // The nested division's inner correction is parenthesised.
-    #expect(tla.contains("THEN (IF"))
+    // The nested division's inner correction is parenthesised
+    // (slice 155 absolute-value form).
+    #expect(tla.contains("* ((IF"))
 }

@@ -166,8 +166,11 @@ struct Slice19Tests {
     // MARK: INSTANCE
 
     @Test func instanceOfStandardModule() throws {
+        // Slice 155: BagIn follows its definition
+        // (e \in DOMAIN B) after tla2tools a121004b,
+        // so a zero count is still in the bag.
         try expectHolds(
-            "Test == ~M!BagIn(1, 1 :> 0)", extends: "TLC",
+            "Test == M!BagIn(1, 1 :> 0)", extends: "TLC",
             extra: "M == INSTANCE Bags")
         let result = try checkTLA(
             source: """
@@ -238,20 +241,18 @@ struct Slice19Tests {
     // MARK: Operator arguments and misc syntax
 
     @Test func builtinOperatorsAsArguments() throws {
-        // A RECURSIVE declaration has only plain _ slots, so a
-        // recursive Fold taking an operator parameter is a
-        // semantic error. (SANY accepts it when the last
-        // parameter is plain — a flagged bug the corpus records
-        // a correct: rejection for; slice 37. This test pinned
-        // the buggy acceptance before.)
-        #expect(throws: TLAError.self) {
-            try expectHolds(
-                "Test == Fold(\\cup, {}, {{1}, {2}}) = {1, 2}",
-                extra: "RECURSIVE Fold(_, _, _)\n"
-                    + "Fold(op(_, _), acc, s) == IF s = {} THEN acc "
-                    + "ELSE LET e == CHOOSE chosen \\in s : TRUE "
-                    + "IN Fold(op, op(acc, e), s \\ {e})")
-        }
+        // Slice 155: SANY checks only the last parameter
+        // against a RECURSIVE declaration's plain slots
+        // (tla-ts #2627 updated its corpus to record
+        // this), so a recursive Fold taking an operator
+        // parameter before plain ones is accepted, as
+        // TLC runs it. Slice 37 had pinned a rejection.
+        try expectHolds(
+            "Test == Fold(\\cup, {}, {{1}, {2}}) = {1, 2}",
+            extra: "RECURSIVE Fold(_, _, _)\n"
+                + "Fold(op(_, _), acc, s) == IF s = {} THEN acc "
+                + "ELSE LET e == CHOOSE chosen \\in s : TRUE "
+                + "IN Fold(op, op(acc, e), s \\ {e})")
         try expectHolds(
             "Test == SortSeq(<<3, 1, 2>>, <) = <<1, 2, 3>>",
             extends: "Sequences, TLC")

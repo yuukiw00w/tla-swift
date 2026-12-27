@@ -1048,11 +1048,13 @@ private func print(
         return "-\(innerText)"
     case .binary(let binaryOperator, let left, let right)
     where binaryOperator == .divide || binaryOperator == .remainder:
-        // Swift truncates toward zero; TLA+ `\div` and `%` floor.
-        // The correction: when the remainder is nonzero and the signs
-        // disagree, the truncating quotient is one more than the
-        // flooring one, and the truncating remainder is the flooring
-        // remainder minus the divisor.
+        // Swift truncates toward zero; TLA+ `\div` and `%` floor,
+        // and TLC rejects a negative divisor for both (tla2tools
+        // fb60cad5 / 52a6ba2d, 2026-12-27). Divide the absolute
+        // values and restore the sign Swift would give: the
+        // quotient takes the sign of the operands' agreement,
+        // the remainder the dividend's. A zero divisor stays
+        // zero, so TLC errors where Swift traps.
         func operand(_ operand: Expr) -> String {
             let text = print(
                 operand, types: types,
@@ -1068,15 +1070,20 @@ private func print(
         }
         let dividend = operand(left)
         let divisor = operand(right)
-        let condition = "(\(dividend) % \(divisor) = 0)"
-            + " \\/ ((\(dividend) >= 0) = (\(divisor) > 0))"
+        let absDividend =
+            "(IF \(dividend) >= 0 THEN \(dividend)"
+            + " ELSE -(\(dividend)))"
+        let absDivisor =
+            "(IF \(divisor) > 0 THEN \(divisor)"
+            + " ELSE -(\(divisor)))"
         let text: String
         if binaryOperator == .divide {
-            text = "IF \(condition) THEN \(dividend) \\div \(divisor)"
-                + " ELSE \(dividend) \\div \(divisor) + 1"
+            text = "(IF (\(dividend) >= 0) = (\(divisor) > 0)"
+                + " THEN 1 ELSE -1)"
+                + " * (\(absDividend) \\div \(absDivisor))"
         } else {
-            text = "IF \(condition) THEN \(dividend) % \(divisor)"
-                + " ELSE \(dividend) % \(divisor) - (\(divisor))"
+            text = "(IF \(dividend) >= 0 THEN 1 ELSE -1)"
+                + " * (\(absDividend) % \(absDivisor))"
         }
         return parentPrecedence > 0 ? "(\(text))" : text
     case .binary(let binaryOperator, let left, let right):

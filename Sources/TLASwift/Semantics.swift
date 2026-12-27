@@ -16215,9 +16215,14 @@ private func evaluateBinary(
                     message: "integer overflow computing \(pair.0) \(symbol) -1"
                 )
             }
-            if binaryOperator == .tlaRemainder, pair.1 < 0 {
+            if pair.1 < 0 {
+                // % always rejected a negative divisor;
+                // tla2tools fb60cad5 / 52a6ba2d (2026-12-27)
+                // made \div reject one too.
                 throw TLAError.evaluation(
-                    message: "The second argument of % is negative.")
+                    message: "The second argument of \(symbol) "
+                        + "should be a positive number, "
+                        + "but instead it is:\n\(pair.1)")
             }
             var quotient = pair.0 / pair.1
             var remainder = pair.0 % pair.1
@@ -20401,16 +20406,16 @@ private func evaluateBuiltin(
         return entries.first(where: { valuesEqual($0.key, element) })?.value
             ?? .int(0)
     case "BagIn":
+        // Bags defines BagIn(e, B) == e \in DOMAIN B, so a
+        // zero or negative count still counts as in the bag.
+        // (tla2tools a121004b, 2026-12-24, fixed the Java
+        // override, which required count > 0.)
         let element = try argument(0)
         let entries = try bagEntries(of: argument(1), operatorName: name)
         for entry in entries {
             try checkComparable(entry.key, element)
             if valuesEqual(entry.key, element) {
-                guard case .int(let count) = entry.value else {
-                    throw TLAError.evaluation(
-                        message: "BagIn count for \(element) is not an integer")
-                }
-                return .bool(count > 0)
+                return .bool(true)
             }
         }
         return .bool(false)

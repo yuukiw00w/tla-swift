@@ -1350,16 +1350,16 @@ struct TLALowering {
                     line: declaration.line
                 )
             }
-            // A RECURSIVE declaration has only plain _ slots, so
-            // an operator parameter anywhere in the definition is
-            // an arity mismatch. (SANY's Generator overwrites its
-            // paramsMatch flag per parameter and so accepts an
-            // operator parameter before a plain last one; that is
-            // a flagged SANY bug the corpus records a correct:
-            // rejection for, not reproduced here.)
-            if definition.parameters.contains(where: {
-                definition.operatorParameters[$0] != nil
-            }) {
+            // A RECURSIVE declaration has only plain _ slots.
+            // SANY's Generator overwrites its paramsMatch flag
+            // per parameter, so only the last parameter is
+            // checked against its slot: an operator parameter
+            // before a plain last one is accepted and works in
+            // TLC, one in last position is an arity mismatch.
+            // (tla-ts #2627 updated its corpus to record this
+            // SANY behaviour; slice 155 follows it.)
+            if let last = definition.parameters.last,
+               definition.operatorParameters[last] != nil {
                 throw semanticError(
                     "RECURSIVE declares '\(declaration.name)' but "
                         + "its definition takes an operator parameter",

@@ -71,6 +71,9 @@ struct Slice151Tests {
         // The deciding combination comes before the
         // one whose body would fail, in binder order
         // (first binder slowest), for both quantifiers.
+        // (Slice 155 rewrote the first body: it used
+        // 1 \div (n - 2), whose negative divisor TLC
+        // now rejects before the deciding rows.)
         try expectExhausted(
             """
             ---- MODULE TwoQuantShort ----
@@ -81,7 +84,7 @@ struct Slice151Tests {
             TypeOK ==
                 /\\ ~(\\A n, o \\in {1, 2} :
                         n + o > 2
-                            \\/ 1 \\div (n - 2) > 0)
+                            \\/ -(1 \\div (2 - n)) > 0)
                 /\\ (\\E n, o \\in {1, 2} :
                         n + o = 2
                             \\/ 1 \\div (n - 1) > 0)
