@@ -7034,3 +7034,43 @@ cap. VM full suite 1426 tests pass; corpus
 118/120 this session (SlidingPuzzles inside
 the cap remains the load effect), so the
 recorded count stays 117/120.
+
+Slice 154 skips argument normalisation for
+scalar parameter types on all three operator
+call paths (all-scalar decided once on the
+operator box; the return-type half landed in
+slice 153), reads a plain bound set binder
+domain's elements from the environment entry
+instead of evaluating the identifier
+generically -- MCCRDT's `Node` at every
+binder, GameOfLife's LET `nbrs` and Sum's
+`S` at CHOOSE -- with a bound non-set
+(deferred/lazy marker, scalar) keeping the
+generic evaluation and its exact failure,
+and memoises a validated element buffer of
+eight or more by buffer address with the
+list retained (GameOfLife's `Pos` tuples
+revalidated at every binder per state), so
+a copy-on-write mutation validates from
+scratch and only successes are kept. The
+general multi-binder loops and
+`binderCombinations` now share
+`evaluateBinderDomain` instead of
+duplicating it.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states flat within load (the first three
+pairs after slower, 9.12/8.78/8.87 ->
+9.06/9.06/9.07 s; the reverse-order three
+pairs after faster, 9.01/9.20/8.92 ->
+8.98/9.09/8.88 s); GameOfLife N=3 x10
+faster after in every pair (3.66/3.77/3.75
+-> 3.45/3.45/3.50 s, about -7%). Verdicts
+and explored counts unchanged; MCCRDT and
+GameOfLife still exceed the 60 s cap. VM
+full suite 1432 tests pass; corpus 900
+batch 895/900 unchanged; Examples 118/120
+this session (SlidingPuzzles inside the cap
+remains the load effect), so the recorded
+count stays 117/120.

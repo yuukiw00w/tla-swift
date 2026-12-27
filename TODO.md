@@ -6926,3 +6926,74 @@ then implement smallest-first:
       performance (MCCRDT's EXCEPT evaluation
       and GameOfLife's successor generation;
       retain/release still dominates both)
+
+## Slice 154: remaining timeout performance (2026-12-27)
+
+- [x] Profile first (gprofng, release): MCCRDT
+      6,000 states -- retain/release about 22%
+      combined plus the deinit slow path,
+      EXCEPT/control evaluation 68% inclusive;
+      GameOfLife N=3 repeated --
+      retain/release about 30% combined plus
+      the deinit slow path. Every operator
+      call normalised each argument through
+      its declared parameter type even where
+      that type is a scalar the normaliser
+      returns unchanged (the return-type half
+      landed in slice 153); every binder
+      domain that is a plain bound set
+      (MCCRDT's `Node`, GameOfLife's LET
+      `nbrs` and Sum's `S`) evaluated the
+      identifier generically, copying the set
+      value out of the environment only to
+      extract its elements; and comparability
+      validation re-walked the same domain
+      element buffer (GameOfLife's `Pos`
+      tuples) at every binder per state
+- [x] A scalar parameter type skips argument
+      normalisation on all three call paths
+      (all-scalar decided once on the operator
+      box, per-parameter on the general
+      path); a plain bound set domain reads
+      its elements from the environment entry
+      in `evaluateBinderDomain` -- which the
+      general multi-binder loops and
+      `binderCombinations` now share instead
+      of duplicating -- and at both CHOOSE
+      domain sites, with a bound non-set
+      (deferred/lazy marker, scalar) keeping
+      the generic evaluation and its exact
+      failure; a validated element buffer of
+      eight or more is memoised by buffer
+      address with the list retained, so a
+      copy-on-write mutation validates from
+      scratch and only successes are kept
+- [x] Same-session interleaved A/B (release),
+      load variance recorded honestly: MCCRDT
+      6,000 states flat within load (the
+      first three pairs after slower,
+      9.12/8.78/8.87 -> 9.06/9.06/9.07 s; the
+      reverse-order three pairs after faster,
+      9.01/9.20/8.92 -> 8.98/9.09/8.88 s);
+      GameOfLife N=3 x10 faster after in
+      every pair (3.66/3.77/3.75 ->
+      3.45/3.45/3.50 s, about -7%). Verdicts
+      and explored counts unchanged; MCCRDT
+      and GameOfLife still exceed the 60 s cap
+- [x] Slice154Tests, 6 tests. VM full suite
+      1432 tests pass (1426 + 6). Corpus 900
+      batch 895/900 (99.4%) unchanged, the
+      same 5 verdict-differences. Examples
+      batch this session 118/120
+      (SlidingPuzzles inside the cap remains
+      the load effect, so the recorded count
+      stays 117/120); MCCRDT and GameOfLife
+      still time out. Website builds (9 pages
+      + llms.txt)
+- [ ] macOS verification of this slice (next
+      build-Mac permission; slices 92-154
+      pending)
+- [ ] Next candidates: remaining timeout
+      performance (MCCRDT's EXCEPT evaluation
+      and GameOfLife's successor generation;
+      retain/release still dominates both)

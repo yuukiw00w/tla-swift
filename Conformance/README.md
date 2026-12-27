@@ -2365,3 +2365,34 @@ session 118/120 (SlidingPuzzles inside the
 cap remains the load effect, so the
 recorded 117/120 stands), and MCCRDT and
 GameOfLife still time out.
+
+Slice 154 (2026-12-27): scalar parameter
+types skip argument normalisation on all
+three operator call paths (all-scalar
+decided once on the operator box); a plain
+bound set binder domain reads its elements
+from the environment entry instead of
+evaluating the identifier generically
+(MCCRDT's `Node`, GameOfLife's LET `nbrs`
+and Sum's `S`), with a bound non-set
+keeping the generic evaluation and its
+exact failure; and a validated element
+buffer of eight or more is memoised by
+buffer address with the list retained, so
+a copy-on-write mutation validates from
+scratch. Same-session interleaved A/B, load
+variance recorded honestly: MCCRDT 6,000
+states flat within load (first three pairs
+after slower, 9.12/8.78/8.87 ->
+9.06/9.06/9.07 s; reverse-order three pairs
+after faster, 9.01/9.20/8.92 ->
+8.98/9.09/8.88 s), GameOfLife N=3 x10
+faster after in every pair (3.66/3.77/3.75
+-> 3.45/3.45/3.50 s, about -7%); verdicts
+and explored counts unchanged. The corpus
+900 batch stays 895/900 (99.4%), the same
+5 verdict-differences. Examples batch this
+session 118/120 (SlidingPuzzles inside the
+cap remains the load effect, so the
+recorded 117/120 stands), and MCCRDT and
+GameOfLife still time out.
