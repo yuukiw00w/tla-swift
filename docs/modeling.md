@@ -6937,3 +6937,33 @@ unchanged; Examples 118/120 this session
 (SlidingPuzzles inside the cap remains the
 load effect), so the recorded count stays
 117/120.
+
+Slice 151 iterates two plain binders as nested
+loops over tokens located once in the
+quantifier, set-builder, and
+function-constructor forms (MCCRDT's
+`\A n, o \in Node` and Min set-builder,
+GameOfLife's `Pos`), instead of the general
+multi-binder paths' domains array,
+binding-token arrays per binder node, and
+recursion through a capturing closure per
+node. Domains still evaluate up front in
+binder order, the combination cap is decided
+after each domain as the general paths decide
+it, and binder order, short-circuiting, and
+shadowing restore are unchanged; tuple
+binders keep the general path.
+
+Same-session interleaved A/B (release), load
+variance recorded honestly: MCCRDT 6,000
+states faster after in every pair
+(9.09/9.16/9.94 -> 8.91/8.89/8.91 s, the last
+before-run a load spike); GameOfLife N=3 x10
+flat (3.93/4.00/3.81 -> 3.90/3.95/3.95 s).
+Verdicts and explored counts unchanged;
+MCCRDT and GameOfLife still exceed the 60 s
+cap. VM full suite 1409 tests pass; corpus
+900 batch 895/900 unchanged; Examples
+118/120 this session (SlidingPuzzles inside
+the cap remains the load effect), so the
+recorded count stays 117/120.
